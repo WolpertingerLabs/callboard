@@ -231,8 +231,8 @@ export function repoLockstepErrors(root) {
 
 /**
  * Errors for a callboard publish whose drawlatch pin is not on npm. `published`
- * is what `npm view <pkg>@<pin> version` printed: empty when nothing matches,
- * and for a range possibly several versions, so it must equal the pin exactly.
+ * is the `version` of the pin's registry manifest ({@link publishedVersionFromManifest}),
+ * empty when there is none, and must equal the pin exactly.
  */
 export function drawlatchRegistryErrors(pin, published) {
   if (!pin) return [`package.json does not depend on ${DRAWLATCH}`];
@@ -241,33 +241,69 @@ export function drawlatchRegistryErrors(pin, published) {
 }
 
 /**
- * The version `npm view <pkg>@<pin> version --json` reported: "" for E404 (no
- * such version), and a thrown Error for anything else (offline, auth, a
- * registry fault), so a publish never goes ahead blind. `--json` because npm
- * reports errors there on stdout even when the log level silences stderr
- * (as `npm run -s` does).
+ * The registry URL of one version's manifest: `<registry>/<scope>%2f<name>/<version>`.
+ *
+ * A publish becomes visible in two stages, and this endpoint skips the second:
+ * 1. npm processes a publish asynchronously. `npm publish` gets `202` ("being
+ *    processed and may take a few minutes") and the version exists nowhere
+ *    until processing ends: about two minutes for 1.0.0-alpha.69, which is
+ *    what outlasted the publish workflow's old two-minute retry budget. No
+ *    endpoint can see it sooner; the workflow's retry budget covers this.
+ * 2. The registry's CDN caches the packument that `npm view` reads for up to
+ *    five more minutes (`cache-control: public, max-age=300`), and
+ *    `npm publish` fetches the packument just before uploading, so the edge
+ *    holds a copy without the new version. This documented per-version
+ *    endpoint (`GET /{package}/{version}`) is served uncached from the origin
+ *    (`cf-cache-status: DYNAMIC`), so it sees the version as soon as stage 1
+ *    ends.
+ *
+ * The pin is exact (version lockstep), which is all this endpoint resolves. No
+ * credentials are sent: drawlatch is public, and a registry that demands auth
+ * answers 401/403, which fails the check closed.
  */
-export function publishedVersionFromNpmView(stdout) {
-  let parsed;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    throw new Error(`unexpected npm view output: ${String(stdout).trim() || "(empty)"}`);
-  }
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.error) {
-    if (parsed.error.code === "E404") return "";
-    throw new Error(`${parsed.error.code}: ${parsed.error.summary}`);
-  }
-  // A range matching several versions prints an array; an exact pin prints one string.
-  return Array.isArray(parsed) ? parsed.join("\n") : String(parsed);
+export function versionManifestUrl(registry, name, version) {
+  const base = String(registry).replace(/\/+$/, "");
+  return `${base}/${name.replace("/", "%2f")}/${encodeURIComponent(version)}`;
 }
 
-function npmViewStdout(pin) {
+/**
+ * The version the registry reported for a {@link versionManifestUrl} request:
+ * "" for 404 (no such version), and a thrown Error for anything else (auth, a
+ * registry fault, a malformed body), so a publish never goes ahead blind.
+ */
+export function publishedVersionFromManifest(status, body) {
+  if (status === 404) return "";
+  if (status !== 200) throw new Error(`registry answered HTTP ${status}`);
+  let parsed;
   try {
-    return execFileSync("npm", ["view", `${DRAWLATCH}@${pin}`, "version", "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  } catch (err) {
-    return String(err.stdout ?? ""); // non-zero exit still carries the JSON error
+    parsed = JSON.parse(body);
+  } catch {
+    throw new Error(`unexpected registry response: ${String(body).trim().slice(0, 200) || "(empty)"}`);
   }
+  if (typeof parsed?.version !== "string") throw new Error("registry response has no version");
+  return parsed.version;
+}
+
+/**
+ * The registry npm would use for `name`, from `npm config get` output: the
+ * scope's own registry (`@scope:registry=` in .npmrc) when one is set, else the
+ * default `registry`. npm prints "undefined" for an unset key.
+ */
+export function registryFor(scopedRegistry, defaultRegistry) {
+  const scoped = String(scopedRegistry ?? "").trim();
+  return scoped && scoped !== "undefined" ? scoped : String(defaultRegistry).trim();
+}
+
+/** `npm config get <key>`, honouring .npmrc and npm_config_* (needs no node_modules). */
+function npmConfigGet(key) {
+  return execFileSync("npm", ["config", "get", key], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+}
+
+async function fetchPublishedVersion(pin) {
+  const scope = DRAWLATCH.split("/")[0];
+  const url = versionManifestUrl(registryFor(npmConfigGet(`${scope}:registry`), npmConfigGet("registry")), DRAWLATCH, pin);
+  const res = await fetch(url, { headers: { accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(30_000) });
+  return publishedVersionFromManifest(res.status, await res.text());
 }
 
 const SKIP_ENV = "CALLBOARD_SKIP_REGISTRY_CHECK";
@@ -281,7 +317,7 @@ export function registryCheckSkipped(argv, env) {
   return argv.includes("--prepublish") && env[SKIP_ENV] === "1";
 }
 
-function registryMain() {
+async function registryMain() {
   if (registryCheckSkipped(process.argv.slice(2), process.env)) {
     console.log(`Registry check skipped (${SKIP_ENV}=1) — the publish workflow runs deps:check:registry after publishing drawlatch.`);
     return;
@@ -291,7 +327,7 @@ function registryMain() {
   let published = "";
   if (pin) {
     try {
-      published = publishedVersionFromNpmView(npmViewStdout(pin));
+      published = await fetchPublishedVersion(pin);
     } catch (err) {
       console.error(`Could not query the npm registry for ${DRAWLATCH}@${pin}: ${err.message}`);
       process.exit(1);
@@ -353,6 +389,6 @@ function main() {
 // Importing this file must not run the check or exit the process — the scanner
 // above is unit-tested, and `backend/dist` need not even exist for that.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.includes("--registry")) registryMain();
+  if (process.argv.includes("--registry")) await registryMain();
   else main();
 }
