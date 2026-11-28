@@ -1762,7 +1762,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // The readable error a deny-ended turn was given, for when the SDK then
   // rethrows the same diagnostic as an exception (catch block below).
   let deniedTurnEndDetail: string | undefined;
-  const hookOpts = buildHookOptions(hookAskOverride);
+  const hookOpts = buildHookOptions({ scope: space?.agentScope, cwd: folder, hookAskOverride });
 
   // Build MCP servers map: start with configured servers, add Callboard agent tools if this is an agent session
   const mcpServers: Record<string, McpServerEntry> = mcpOpts ? { ...mcpOpts.mcpServers } : {};

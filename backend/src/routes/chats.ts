@@ -62,6 +62,7 @@ import { chatListCache, CHAT_LIST_CACHE_TTL, CHAT_LIST_CACHE_MAX_AGE, clearChatL
 import { clearListCaches } from "../services/list-caches.js";
 import { parseIntParam } from "../utils/query-params.js";
 import { heldMessageService } from "../services/held-message-service.js";
+import { appPluginInScope } from "../services/space-agent-scope.js";
 export { clearChatListCache, clearListCaches };
 
 const log = createLogger("chats");
@@ -228,7 +229,7 @@ function scopeOfChat(chatId: string): SpaceAgentScope | undefined {
  */
 function scopeAppPlugins<T extends { plugins: { id: string }[] }>(data: T, scope: SpaceAgentScope | undefined): T {
   if (!scope?.plugins) return data;
-  return { ...data, plugins: data.plugins.filter((plugin) => scope.plugins!.includes(plugin.id)) };
+  return { ...data, plugins: data.plugins.filter((plugin) => appPluginInScope(scope, plugin.id)) };
 }
 
 /** The agent scope of a `?space=` a new-chat request names, if it is a real space. */
