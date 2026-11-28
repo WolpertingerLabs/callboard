@@ -84,7 +84,12 @@ export interface SpawnContribution {
 
 export interface SpawnSettingsContributor {
   name: string;
-  contribute(ctx: SpawnContext): SpawnContribution | undefined;
+  /**
+   * May be async: a contributor that reads the disk or runs git must not block
+   * the event loop (every chat in the daemon shares it). A throw or rejection
+   * refuses the spawn.
+   */
+  contribute(ctx: SpawnContext): SpawnContribution | undefined | Promise<SpawnContribution | undefined>;
 }
 
 /** H-02: the repo-config decision and lockdown, from the folder as it is now. */
@@ -151,15 +156,21 @@ export function firstNonJsonValue(v: unknown, path: string): string | undefined 
   return path; // null, undefined, a function, a symbol, a bigint, a class instance…
 }
 
+/** Set an own property, whatever the key (`__proto__`, `constructor`): never a prototype write. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function mergeInto(settings: Record<string, unknown>, add: Record<string, unknown>): void {
   for (const [k, v] of Object.entries(add)) {
-    const prev = settings[k];
+    const prev = Object.hasOwn(settings, k) ? settings[k] : undefined;
     if (isPlainObject(prev) && isPlainObject(v)) {
-      const next = { ...prev };
+      const next: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(prev)) setOwn(next, pk, pv);
       mergeInto(next, v);
-      settings[k] = next;
-    } else if (Array.isArray(prev) && Array.isArray(v)) settings[k] = [...new Set([...prev, ...v])];
-    else settings[k] = v;
+      setOwn(settings, k, next);
+    } else if (Array.isArray(prev) && Array.isArray(v)) setOwn(settings, k, [...new Set([...prev, ...v])]);
+    else setOwn(settings, k, v);
   }
 }
 
@@ -173,8 +184,10 @@ export const NON_AUTHORITATIVE_SETTINGS: Readonly<Record<string, Readonly<Record
 
 /** The first path in a non-authoritative contribution outside {@link NON_AUTHORITATIVE_SETTINGS}, or undefined. */
 export function firstDisallowedSetting(settings: Record<string, unknown>): string | undefined {
+  // Own-property lookups only: `constructor`, `toString` or `__proto__` must
+  // not resolve to something on Object.prototype and pass as allowed.
   for (const [k, v] of Object.entries(settings)) {
-    const allowed = NON_AUTHORITATIVE_SETTINGS[k];
+    const allowed = Object.hasOwn(NON_AUTHORITATIVE_SETTINGS, k) ? NON_AUTHORITATIVE_SETTINGS[k] : undefined;
     if (!allowed || !isPlainObject(v)) return `settings.${k}`;
     for (const [inner, x] of Object.entries(v)) {
       if (!Object.hasOwn(allowed, inner)) return `settings.${k}.${inner}`;
@@ -237,21 +250,27 @@ export class ClaudeSpawner {
     private readonly log: (level: "info" | "warn", text: string) => void = () => {},
   ) {}
 
-  /** The merged contribution for the folder as it is now. Throws a refusal. Writes nothing. */
-  check(): SpawnContribution {
-    const merged = mergeContributions(
-      this.contributors.map((c) => {
-        const out = c.contribute(this.ctx);
+  /**
+   * The merged contribution for the folder as it is now. Rejects with a
+   * refusal, or when any contributor throws. Writes nothing. Contributors run
+   * concurrently; each call has its own results, so concurrent checks (or a
+   * check racing a prepare) share no mutable state.
+   */
+  async check(): Promise<SpawnContribution> {
+    const outs = await Promise.all(
+      this.contributors.map(async (c) => {
+        const out = await c.contribute(this.ctx);
         return out && { ...out, source: `the "${c.name}" contributor` };
       }),
     );
+    const merged = mergeContributions(outs);
     if (merged.refusal) throw new Error(merged.refusal);
     return merged;
   }
 
-  /** The query to start the next CLI process with. Call immediately before every `query()`. */
-  prepare<Q extends { prompt: unknown; options: O }, O extends BaseOptions>(base: Q): Q {
-    const merged = this.check();
+  /** The query to start the next CLI process with. Await immediately before every `query()`. */
+  async prepare<Q extends { prompt: unknown; options: O }, O extends BaseOptions>(base: Q): Promise<Q> {
+    const merged = await this.check();
     for (const n of merged.notes ?? []) this.log(n.level, n.text);
     // Never inherit a previous spawn's (or anyone's) settings or strict flag.
     const { settings: _settings, strictMcpConfig: _strict, ...rest } = base.options;

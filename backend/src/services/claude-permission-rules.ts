@@ -82,8 +82,9 @@
  * operator's own user-tier rules are treated like the repo's: the chat's
  * policy wins wherever it is not allow.
  */
-import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { execFile } from "node:child_process";
+import type { Dirent } from "node:fs";
+import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DefaultPermissions } from "shared/types/index.js";
@@ -127,13 +128,34 @@ export interface SettingsAllowScan {
   skillAllowedTools?: boolean;
 }
 
-/** `{ permissions, hooks }` of a settings file, or `undefined` when it is absent. An unreadable file counts as defining everything. */
-function readSettings(
-  file: string,
-): { permissions?: Record<string, unknown>; hooks?: Record<string, unknown>; enabledPlugins?: Record<string, unknown>; unreadable?: true } | undefined {
-  if (!existsSync(file)) return undefined;
+/*
+ * Everything below runs before every CLI spawn, inside the daemon that serves
+ * every chat, so none of it blocks the event loop: file reads, folder walks
+ * and git are all async (measured with a timer-drift probe, see the PR). The
+ * bounds (file sizes, walk size/depth/time, git timeout) and their fail-closed
+ * answers are unchanged. All scan state is local to one call, so concurrent
+ * spawns share nothing mutable.
+ */
+
+/** Whether `path` exists (follows symlinks). */
+async function exists(path: string): Promise<boolean> {
   try {
-    const parsed = JSON.parse(readSmallFile(file)) as { permissions?: unknown; hooks?: unknown; enabledPlugins?: unknown };
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** `{ permissions, hooks }` of a settings file, or `undefined` when it is absent. An unreadable file counts as defining everything. */
+async function readSettings(
+  file: string,
+): Promise<
+  { permissions?: Record<string, unknown>; hooks?: Record<string, unknown>; enabledPlugins?: Record<string, unknown>; unreadable?: true } | undefined
+> {
+  if (!(await exists(file))) return undefined;
+  try {
+    const parsed = JSON.parse(await readSmallFile(file)) as { permissions?: unknown; hooks?: unknown; enabledPlugins?: unknown };
     const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : undefined);
     return { permissions: obj(parsed?.permissions), hooks: obj(parsed?.hooks), enabledPlugins: obj(parsed?.enabledPlugins) };
   } catch {
@@ -149,13 +171,13 @@ function readSettings(
  * `.claude/settings.local.json` in `cwd` and every folder above it. Reading
  * more folders than the CLI does can only add rules — the safe side.
  */
-export function scanSettingsAllowRules(
+export async function scanSettingsAllowRules(
   cwd: string,
   env: Record<string, string | undefined> = process.env,
   pluginPaths: readonly string[] = [],
   /** The SDK `options.hooks` the session passes (callboard's app-plugin hooks, buildHookOptions). */
   sdkHooks?: Record<string, unknown> | null,
-): SettingsAllowScan {
+): Promise<SettingsAllowScan> {
   const files = [join(claudeConfigDir(env), "settings.json")];
   for (let dir = cwd; ; dir = dirname(dir)) {
     files.push(join(dir, ".claude", "settings.json"), join(dir, ".claude", "settings.local.json"));
@@ -163,7 +185,7 @@ export function scanSettingsAllowRules(
   }
   const scan: SettingsAllowScan = { allow: [], additionalDirectories: false, preToolUseHooks: false };
   for (const file of files) {
-    const settings = readSettings(file);
+    const settings = await readSettings(file);
     if (!settings) continue;
     if (settings.unreadable) {
       scan.allow.push("*");
@@ -180,17 +202,19 @@ export function scanSettingsAllowRules(
     if (Array.isArray(perms?.additionalDirectories) && perms.additionalDirectories.length > 0) scan.additionalDirectories = true;
     if (settings.hooks?.PreToolUse !== undefined) scan.preToolUseHooks = true;
   }
-  if (!scan.skillAllowedTools && scanSkillAllowedTools(cwd, env, pluginPaths)) scan.skillAllowedTools = true;
+  if (!scan.skillAllowedTools && (await scanSkillAllowedTools(cwd, env, pluginPaths))) scan.skillAllowedTools = true;
   // PreToolUse hooks that do not live in a settings file: SDK callback hooks,
   // and the hooks a plugin brings (`hooks/hooks.json`, or its manifest's
   // `hooks` key). Measured: each one answering "allow" ran Bash unasked.
-  if (hasPreToolUse(sdkHooks) || pluginPaths.some(pluginDeclaresPreToolUse)) scan.preToolUseHooks = true;
+  if (hasPreToolUse(sdkHooks)) scan.preToolUseHooks = true;
+  for (const root of pluginPaths) if (!scan.preToolUseHooks && (await pluginDeclaresPreToolUse(root))) scan.preToolUseHooks = true;
   return scan;
 }
 
 /** Whether a hooks map (`{ PreToolUse: [...] , ... }`) has PreToolUse entries. */
 function hasPreToolUse(hooks: unknown): boolean {
   if (!hooks || typeof hooks !== "object") return false;
+  if (!Object.hasOwn(hooks, "PreToolUse")) return false;
   const pre = (hooks as Record<string, unknown>).PreToolUse;
   return Array.isArray(pre) ? pre.length > 0 : pre !== undefined;
 }
@@ -201,24 +225,27 @@ function hasPreToolUse(hooks: unknown): boolean {
  * inline, or a path (or paths) to such a file. Unreadable or unparseable
  * counts as yes.
  */
-function pluginDeclaresPreToolUse(root: string): boolean {
-  const fileDeclares = (file: string): boolean => {
-    if (!existsSync(file)) return false;
+async function pluginDeclaresPreToolUse(root: string): Promise<boolean> {
+  const fileDeclares = async (file: string): Promise<boolean> => {
+    if (!(await exists(file))) return false;
     try {
-      const parsed = JSON.parse(readSmallFile(file)) as { hooks?: unknown };
+      const parsed = JSON.parse(await readSmallFile(file)) as { hooks?: unknown };
       return hasPreToolUse(parsed?.hooks ?? parsed);
     } catch {
       return true;
     }
   };
-  if (fileDeclares(join(root, "hooks", "hooks.json"))) return true;
+  if (await fileDeclares(join(root, "hooks", "hooks.json"))) return true;
   const manifest = join(root, ".claude-plugin", "plugin.json");
-  if (!existsSync(manifest)) return false;
+  if (!(await exists(manifest))) return false;
   try {
-    const hooks = (JSON.parse(readSmallFile(manifest)) as { hooks?: unknown }).hooks;
+    const hooks = (JSON.parse(await readSmallFile(manifest)) as { hooks?: unknown }).hooks;
     if (hooks === undefined) return false;
     const paths = typeof hooks === "string" ? [hooks] : Array.isArray(hooks) ? hooks : null;
-    if (paths) return paths.some((p) => typeof p !== "string" || fileDeclares(join(root, p)));
+    if (paths) {
+      for (const p of paths) if (typeof p !== "string" || (await fileDeclares(join(root, p)))) return true;
+      return false;
+    }
     return hasPreToolUse((hooks as { hooks?: unknown }).hooks ?? hooks);
   } catch {
     return true;
@@ -238,10 +265,10 @@ const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
  * {@link MAX_JSON_FILE_BYTES} — so every caller's catch reads it as "could
  * approve anything" (fail closed), before any read starts.
  */
-function readSmallFile(file: string): string {
-  const st = statSync(file);
+async function readSmallFile(file: string): Promise<string> {
+  const st = await stat(file);
   if (!st.isFile() || st.size > MAX_JSON_FILE_BYTES) throw new Error(`${file}: not a regular file of at most 4 MiB`);
-  return readFileSync(file, "utf8");
+  return readFile(file, "utf8");
 }
 
 /** Upper bounds on the skill scan; past them it answers "yes" (fail closed). */
@@ -270,6 +297,25 @@ export function declaresAllowedTools(text: string): boolean {
   return /allowed[\s_-]*tools/i.test(frontmatter) || /\\[ux0-9]/i.test(frontmatter);
 }
 
+/** Type flags of a directory entry, following a symlink. */
+async function entryKind(dir: string, entry: Dirent): Promise<{ isDir: boolean; isFile: boolean } | undefined> {
+  if (!entry.isSymbolicLink()) return { isDir: entry.isDirectory(), isFile: entry.isFile() };
+  try {
+    const st = await stat(join(dir, entry.name));
+    return { isDir: st.isDirectory(), isFile: st.isFile() };
+  } catch {
+    return undefined;
+  }
+}
+
+async function listDir(dir: string): Promise<Dirent[] | undefined> {
+  try {
+    return await readdir(dir, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether any skill, command or agent definition Claude Code loads for this
  * session declares `allowed-tools` — the sources measured with the bundled
@@ -287,87 +333,74 @@ export function declaresAllowedTools(text: string): boolean {
  * Fail closed: an unreadable file, unclosed frontmatter, or a scan past its
  * bounds counts as declaring.
  */
-export function scanSkillAllowedTools(cwd: string, env: Record<string, string | undefined> = process.env, pluginPaths: readonly string[] = []): boolean {
+export async function scanSkillAllowedTools(
+  cwd: string,
+  env: Record<string, string | undefined> = process.env,
+  pluginPaths: readonly string[] = [],
+): Promise<boolean> {
   let files = 0;
-  const check = (file: string): boolean => {
+  const check = async (file: string): Promise<boolean> => {
     if (++files > SKILL_SCAN_MAX_FILES) throw new ScanLimit();
+    let handle: FileHandle | undefined;
     try {
       // A FIFO would block the open, a device never end: only regular files are read.
-      if (!statSync(file).isFile()) return true;
-      const fd = openSync(file, "r");
-      try {
-        const buf = Buffer.alloc(FRONTMATTER_READ_BYTES);
-        const n = readSync(fd, buf, 0, buf.length, 0);
-        return declaresAllowedTools(buf.subarray(0, n).toString("utf8"));
-      } finally {
-        closeSync(fd);
-      }
+      if (!(await stat(file)).isFile()) return true;
+      handle = await open(file, "r");
+      const buf = Buffer.alloc(FRONTMATTER_READ_BYTES);
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+      return declaresAllowedTools(buf.subarray(0, bytesRead).toString("utf8"));
     } catch {
       return true;
+    } finally {
+      await handle?.close().catch(() => {});
     }
   };
-  /** Every `.md` file under `dir`, to `depth` levels (Infinity-ish by default). */
-  const walk = (dir: string, depth: number): boolean => {
+  /** Every `.md` file under `dir`. */
+  const walk = async (dir: string, depth: number): Promise<boolean> => {
     if (depth > SKILL_SCAN_MAX_DEPTH) throw new ScanLimit();
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return false; // absent
-    }
+    const entries = await listDir(dir);
+    if (!entries) return false; // absent
     for (const entry of entries) {
+      const kind = await entryKind(dir, entry);
+      if (!kind) continue;
       const path = join(dir, entry.name);
-      let isDir = entry.isDirectory();
-      let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
-        try {
-          const st = statSync(path);
-          isDir = st.isDirectory();
-          isFile = st.isFile();
-        } catch {
-          continue;
-        }
-      }
-      if (isDir ? walk(path, depth + 1) : isFile && entry.name.toLowerCase().endsWith(".md") && check(path)) return true;
+      if (kind.isDir ? await walk(path, depth + 1) : kind.isFile && entry.name.toLowerCase().endsWith(".md") && (await check(path))) return true;
     }
     return false;
   };
   /** `skills/<name>/SKILL.md` and `skills/*.md`, the way the CLI loads them. */
-  const skills = (dir: string): boolean => {
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return false;
-    }
+  const skills = async (dir: string): Promise<boolean> => {
+    const entries = await listDir(dir);
+    if (!entries) return false;
     for (const entry of entries) {
       const path = join(dir, entry.name);
-      if (entry.name.toLowerCase().endsWith(".md") && !entry.isDirectory() && check(path)) return true;
+      if (entry.name.toLowerCase().endsWith(".md") && !entry.isDirectory() && (await check(path))) return true;
       if (entry.isDirectory() || entry.isSymbolicLink()) {
         const skillFile = join(path, "SKILL.md");
-        if (existsSync(skillFile) && check(skillFile)) return true;
+        if ((await exists(skillFile)) && (await check(skillFile))) return true;
       }
     }
     return false;
   };
-  const claudeDir = (base: string) => skills(join(base, "skills")) || walk(join(base, "commands"), 0) || walk(join(base, "agents"), 0);
+  const claudeDir = async (base: string) =>
+    (await skills(join(base, "skills"))) || (await walk(join(base, "commands"), 0)) || (await walk(join(base, "agents"), 0));
   try {
-    if (claudeDir(claudeConfigDir(env))) return true;
+    if (await claudeDir(claudeConfigDir(env))) return true;
     for (let dir = cwd; ; dir = dirname(dir)) {
-      if (claudeDir(join(dir, ".claude"))) return true;
+      if (await claudeDir(join(dir, ".claude"))) return true;
       if (dirname(dir) === dir) break;
     }
     // Below the folder: the CLI discovers `.claude/skills` in a subfolder once
     // the model touches a file there (measured), skipping only what git
     // ignores. So every `.claude` folder below `cwd` that git does not ignore
     // counts — and `.git` itself, which the CLI did not skip.
-    for (const dotClaude of descendantClaudeDirs(cwd)) {
-      if (claudeDir(dotClaude)) return true;
+    for (const dotClaude of await descendantClaudeDirs(cwd)) {
+      if (await claudeDir(dotClaude)) return true;
     }
     for (const root of pluginPaths) {
-      if (pluginDeclaresCustomPaths(root)) {
-        if (walk(root, 0)) return true;
-      } else if (claudeDir(root)) return true;
+      if (await pluginDeclaresCustomPaths(root)) {
+        if (await walk(root, 0)) return true;
+      } else if (await claudeDir(root)) return true;
     }
     return false;
   } catch {
@@ -379,8 +412,20 @@ export function scanSkillAllowedTools(cwd: string, env: Record<string, string | 
 const DESCENDANT_MAX_DIRS = 20_000;
 const DESCENDANT_MAX_DEPTH = 24;
 const GIT_LIST_TIMEOUT_MS = 5_000;
-/** Wall-clock budget for the walk (it runs at session start); past it, fail closed. */
+/** Wall-clock budget for the walk (it runs before every spawn); past it, fail closed. */
 const DESCENDANT_BUDGET_MS = 1_500;
+
+/** Run git with a hard timeout (SIGKILL: a hung git must not outlive it). Rejects on any failure. */
+function git(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      ["-C", cwd, ...args],
+      { encoding: "utf8", timeout: GIT_LIST_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 },
+      (err, stdout) => (err ? reject(err) : resolve(stdout)),
+    ).stdin?.end();
+  });
+}
 
 /**
  * Every `.claude` folder below `cwd` (not `cwd/.claude` itself, which the
@@ -391,83 +436,68 @@ const DESCENDANT_BUDGET_MS = 1_500;
  * targets of listed symlinks; elsewhere, all of them. Throws {@link ScanLimit}
  * when a bound is hit or git cannot answer.
  */
-function descendantClaudeDirs(cwd: string): string[] {
+async function descendantClaudeDirs(cwd: string): Promise<string[]> {
   const found = new Set<string>();
   const visited = new Set<string>();
   let dirs = 0;
-  const deadline = Date.now() + DESCENDANT_BUDGET_MS;
+  // The walk's own budget, from its first step (not counting the git calls, which have their own timeout).
+  let deadline: number | undefined;
   /** Every `.claude` folder under `dir`, following symlinked folders once each. */
-  const walkAll = (dir: string, depth: number): void => {
-    if (depth > DESCENDANT_MAX_DEPTH || ++dirs > DESCENDANT_MAX_DIRS || (dirs % 256 === 0 && Date.now() > deadline)) throw new ScanLimit();
+  const walkAll = async (dir: string, depth: number): Promise<void> => {
+    deadline ??= Date.now() + DESCENDANT_BUDGET_MS;
+    if (depth > DESCENDANT_MAX_DEPTH || ++dirs > DESCENDANT_MAX_DIRS || Date.now() > deadline) throw new ScanLimit();
     let real: string;
     try {
-      real = realpathSync(dir);
+      real = await realpath(dir);
     } catch {
       return;
     }
     if (visited.has(real)) return;
     visited.add(real);
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = await listDir(dir);
+    if (!entries) return;
     for (const entry of entries) {
+      const kind = await entryKind(dir, entry);
+      if (!kind?.isDir) continue;
       const path = join(dir, entry.name);
-      let isDir = entry.isDirectory();
-      if (entry.isSymbolicLink()) {
-        try {
-          isDir = statSync(path).isDirectory();
-        } catch {
-          continue;
-        }
-      }
-      if (!isDir) continue;
       if (entry.name === ".claude") found.add(path);
-      walkAll(path, depth + 1);
+      await walkAll(path, depth + 1);
     }
   };
 
-  const inGit = (() => {
-    try {
-      return (
-        execFileSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
-          encoding: "utf8",
-          timeout: GIT_LIST_TIMEOUT_MS,
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim() === "true"
-      );
-    } catch {
-      return false;
-    }
-  })();
+  let inGit: boolean;
+  try {
+    inGit = (await git(cwd, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
+  } catch (err) {
+    // Not a repository, or no git: walk everything. But a git that had to be
+    // killed (hung, or a repo that makes it hang) could not answer: fail closed.
+    if ((err as { killed?: boolean }).killed) throw new ScanLimit();
+    inGit = false;
+  }
   if (!inGit) {
-    walkAll(cwd, 0);
+    await walkAll(cwd, 0);
     found.delete(join(cwd, ".claude"));
     return [...found];
   }
 
-  const gitList = (args: string[]): string => {
+  const gitList = async (args: string[]): Promise<string> => {
     try {
-      return execFileSync("git", ["-C", cwd, "ls-files", "-z", ...args], {
-        encoding: "utf8",
-        timeout: GIT_LIST_TIMEOUT_MS,
-        maxBuffer: 256 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
+      return await git(cwd, ["ls-files", "-z", ...args]);
     } catch {
       throw new ScanLimit();
     }
   };
-  const listing = gitList(["--cached", "--others", "--exclude-standard", "--stage"]);
+  const [listing, ignored] = await Promise.all([
+    gitList(["--cached", "--others", "--exclude-standard", "--stage"]),
+    gitList(["--others", "--ignored", "--exclude-standard", "--directory"]),
+  ]);
   // The CLI skips a nested `.claude` only when the folder that HOLDS it is
   // ignored, not when the skill file or `.claude` itself is (measured: a
   // `.gitignore` of `*.md`, `.claude/` or `**/skills/` did not stop it). So
   // ignored entries count too, unless the ignored part ends above `.claude`:
   // `--directory` collapses an ignored folder to one `dir/` entry, and an
   // entry with a `.claude` segment means that `.claude` folder is reachable.
-  for (const rel of gitList(["--others", "--ignored", "--exclude-standard", "--directory"]).split("\0")) {
+  for (const rel of ignored.split("\0")) {
     if (!rel) continue;
     const parts = rel.replace(/\/$/, "").split("/");
     const at = parts.indexOf(".claude");
@@ -484,35 +514,36 @@ function descendantClaudeDirs(cwd: string): string[] {
     const at = parts.indexOf(".claude");
     if (at > 0) found.add(join(cwd, ...parts.slice(0, at + 1)));
     // A symlink (tracked mode 120000, or any untracked entry that is one) may lead to a folder with its own `.claude`.
-    if (mode === "120000" || (!staged && isSymlinkToDir(join(cwd, rel)))) walkAll(join(cwd, rel), 1);
+    if (mode === "120000" || (!staged && (await isSymlinkToDir(join(cwd, rel))))) await walkAll(join(cwd, rel), 1);
     // A nested repository or submodule (mode 160000, or an untracked "dir/") is not listed inside: walk it.
-    if (mode === "160000" || rel.endsWith("/")) walkAll(join(cwd, rel), 1);
+    if (mode === "160000" || rel.endsWith("/")) await walkAll(join(cwd, rel), 1);
   }
   const dotGit = join(cwd, ".git");
   try {
-    if (statSync(dotGit).isDirectory()) walkAll(dotGit, 1);
-  } catch {
+    if ((await stat(dotGit)).isDirectory()) await walkAll(dotGit, 1);
+  } catch (err) {
+    if (err instanceof ScanLimit) throw err;
     /* a worktree's `.git` is a file, or there is none */
   }
   found.delete(join(cwd, ".claude"));
   return [...found];
 }
 
-function isSymlinkToDir(path: string): boolean {
+async function isSymlinkToDir(path: string): Promise<boolean> {
   try {
-    return lstatSync(path).isSymbolicLink() && statSync(path).isDirectory();
+    return (await lstat(path)).isSymbolicLink() && (await stat(path)).isDirectory();
   } catch {
     return false;
   }
 }
 
 /** Whether a plugin manifest points the CLI at component folders other than the defaults. */
-function pluginDeclaresCustomPaths(root: string): boolean {
+async function pluginDeclaresCustomPaths(root: string): Promise<boolean> {
   const manifest = join(root, ".claude-plugin", "plugin.json");
-  if (!existsSync(manifest)) return false;
+  if (!(await exists(manifest))) return false;
   try {
-    const parsed = JSON.parse(readSmallFile(manifest)) as Record<string, unknown>;
-    return ["skills", "commands", "agents"].some((k) => parsed[k] !== undefined);
+    const parsed = JSON.parse(await readSmallFile(manifest)) as Record<string, unknown>;
+    return ["skills", "commands", "agents"].some((k) => Object.hasOwn(parsed, k) && parsed[k] !== undefined);
   } catch {
     return true;
   }
@@ -566,9 +597,9 @@ export interface PolicyAskInputs {
 export function policyAskContributor(inputs: PolicyAskInputs): SpawnSettingsContributor {
   return {
     name: "policy-ask",
-    contribute(ctx) {
+    async contribute(ctx) {
       if (ctx.providerKind !== "claude-code") return undefined;
-      const scan = scanSettingsAllowRules(ctx.cwd, ctx.env(), inputs.pluginPaths(), inputs.sdkHooks());
+      const scan = await scanSettingsAllowRules(ctx.cwd, ctx.env(), inputs.pluginPaths(), inputs.sdkHooks());
       return { settings: { permissions: { ask: policyAskRules(inputs.permissions(), scan, inputs.mcpServerNames()) } } };
     },
   };

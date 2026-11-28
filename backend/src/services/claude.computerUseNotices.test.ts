@@ -79,13 +79,17 @@ function quickProvider() {
   return provider;
 }
 /** A provider whose first turn stays running until it is closed — a busy chat. */
+/** `spawned` turns true once the busy (first) run has really started its CLI query. */
+const busy = { spawned: false };
 function busyProvider() {
   const provider = quickProvider();
   let first = true;
+  busy.spawned = false;
   const original = provider.query.bind(provider);
   provider.query = (req) => {
     if (!first) return original(req);
     first = false;
+    busy.spawned = true;
     original(req); // keep the record
     let release!: () => void;
     const closed = new Promise<void>((resolve) => {
@@ -204,6 +208,9 @@ describe("open requests and the chat's turns", () => {
     busyProvider();
     const firstRun = await sendMessage({ chatId: chat.id, prompt: "start" } as never);
     await vi.waitFor(() => expect(sessionRegistry.get(chat.id)).toBeDefined());
+    // Busy = a turn is running: the spawn is prepared asynchronously, and a
+    // run stopped before it spawns starts no process at all.
+    await vi.waitFor(() => expect(busy.spawned).toBe(true));
     const answers: boolean[] = [];
     const approval = openHumanApproval(chat.id, { toolName: "mcp__computer_use__cu_action", input: { summary: "Click" } }, (yes) => {
       answers.push(yes);

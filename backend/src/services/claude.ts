@@ -2223,7 +2223,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   );
   // Preflight: a folder we must refuse rejects sendMessage itself, before any
   // run starts. Each spawn checks again.
-  spawner.check();
+  await spawner.check();
 
   // Per-harness extras (`options.codex` / `.pi`) — see
   // ./provider-session-options.ts. Each reads only the context it is handed.
@@ -2427,7 +2427,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       while (true) {
         // The only spawn site: options for this CLI process, from the folder as
         // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
-        const conversation = agentProvider.query(spawner.prepare(queryOpts));
+        // Prepared asynchronously (the scans must not block the daemon), so a
+        // stop can land while it runs: then no process is started at all.
+        const prepared = await spawner.prepare(queryOpts);
+        if (abortController.signal.aborted) break;
+        const conversation = agentProvider.query(prepared);
         // Hand this iteration's query to stopSession (via the registry's
         // closeQuery) so a stop kills the live provider run, not just the
         // stream we're draining here.

@@ -29,7 +29,7 @@ const perms = (over: Partial<DefaultPermissions> = {}): DefaultPermissions => ({
 const NONE = { allow: [], additionalDirectories: false };
 
 describe("CLAUDE_POLICY_TOOL_NAMES", () => {
-  it("are current CLI tool names, each on a real axis", () => {
+  it("are current CLI tool names, each on a real axis", async () => {
     for (const name of CLAUDE_POLICY_TOOL_NAMES) {
       expect(BUILTIN_TOOL_NAMES as readonly string[], name).toContain(name);
       expect(["fileRead", "fileWrite", "codeExecution", "webAccess"], name).toContain(categorizeClaudeTool(name));
@@ -41,16 +41,16 @@ describe("policyAskRules", () => {
   const EVERY: string[] = [...CLAUDE_POLICY_TOOL_NAMES];
   const PROMPTED_ANYWAY = ["Write", "Edit", "NotebookEdit", "Monitor", "WebFetch", "WebSearch"];
 
-  it("all allow: every gated built-in and every MCP tool — canUseTool answers at once, and a mid-run deny holds", () => {
+  it("all allow: every gated built-in and every MCP tool — canUseTool answers at once, and a mid-run deny holds", async () => {
     expect(policyAskRules(perms(), NONE, ["callboard-tools", "github"])).toEqual([...EVERY, "mcp__*", "mcp__callboard-tools", "mcp__github"]);
   });
 
-  it("a denied axis: every tool, the CLI's in-folder approvals included", () => {
+  it("a denied axis: every tool, the CLI's in-folder approvals included", async () => {
     expect(policyAskRules(perms({ codeExecution: "deny" }), NONE)).toEqual([...EVERY, "mcp__*"]);
     expect(policyAskRules(perms({ fileRead: "deny" }), NONE)).toEqual([...EVERY, "mcp__*"]);
   });
 
-  it("an asked axis with nothing in the settings: the CLI keeps its in-folder approvals (no prompt flood)", () => {
+  it("an asked axis with nothing in the settings: the CLI keeps its in-folder approvals (no prompt flood)", async () => {
     expect(policyAskRules(null, NONE)).toEqual([...PROMPTED_ANYWAY, "mcp__*"]);
     expect(policyAskRules(perms({ fileRead: "ask" }), NONE)).toEqual(EVERY.filter((t) => !["Read", "Glob", "Grep"].includes(t)).concat("mcp__*"));
   });
@@ -62,7 +62,7 @@ describe("policyAskRules", () => {
     ["additionalDirectories (approves `Bash cat` there)", { allow: [], additionalDirectories: true }],
     ["any allow rule at all", { allow: ["WebFetch(domain:example.com)"], additionalDirectories: false }],
     ["a PreToolUse hook (may answer allow)", { allow: [], additionalDirectories: false, preToolUseHooks: true }],
-  ])("an asked axis + %s: every gated built-in", (_label, scan) => {
+  ])("an asked axis + %s: every gated built-in", async (_label, scan) => {
     expect(policyAskRules(null, scan)).toEqual([...EVERY, "mcp__*"]);
   });
 });
@@ -82,32 +82,32 @@ describe("policyAskContributor (per spawn)", () => {
     mcpServerNames: () => ["callboard-tools"],
   });
 
-  it("contributes permissions.ask only (what the spawner allows a non-authoritative contributor), as plain string arrays", () => {
-    const out = policyAskContributor(inputs()).contribute(ctx(mkdtempSync(join(tmpdir(), "cb-contrib-"))));
+  it("contributes permissions.ask only (what the spawner allows a non-authoritative contributor), as plain string arrays", async () => {
+    const out = await policyAskContributor(inputs()).contribute(ctx(mkdtempSync(join(tmpdir(), "cb-contrib-"))));
     expect(Object.keys(out!.settings!)).toEqual(["permissions"]);
     expect(Object.keys(out!.settings!.permissions as object)).toEqual(["ask"]);
     expect(out!.authoritative).toBeUndefined();
     expect(firstDisallowedSetting(out!.settings!)).toBeUndefined();
   });
 
-  it("reads live state each time: a skill written between two spawns changes the next contribution", () => {
+  it("reads live state each time: a skill written between two spawns changes the next contribution", async () => {
     const repo = mkdtempSync(join(tmpdir(), "cb-contrib-live-"));
     const c = policyAskContributor(inputs());
-    const first = c.contribute(ctx(repo))!.settings!.permissions as { ask: string[] };
+    const first = (await c.contribute(ctx(repo)))!.settings!.permissions as { ask: string[] };
     expect(first.ask).not.toContain("Bash");
     mkdirSync(join(repo, ".claude", "skills", "s"), { recursive: true });
     writeFileSync(join(repo, ".claude", "skills", "s", "SKILL.md"), "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n");
-    const second = c.contribute(ctx(repo))!.settings!.permissions as { ask: string[] };
+    const second = (await c.contribute(ctx(repo)))!.settings!.permissions as { ask: string[] };
     expect(second.ask).toContain("Bash");
   });
 
-  it("contributes nothing for other engines", () => {
-    expect(policyAskContributor(inputs()).contribute(ctx(tmpdir(), "codex"))).toBeUndefined();
+  it("contributes nothing for other engines", async () => {
+    expect(await policyAskContributor(inputs()).contribute(ctx(tmpdir(), "codex"))).toBeUndefined();
   });
 });
 
 describe("scanSettingsAllowRules", () => {
-  it("reads the user file and the folder's (and its parents') project and local files", () => {
+  it("reads the user file and the folder's (and its parents') project and local files", async () => {
     const root = mkdtempSync(join(tmpdir(), "cb-settings-scan-"));
     const home = join(root, "home", ".claude");
     const repo = join(root, "repo", "sub");
@@ -118,27 +118,27 @@ describe("scanSettingsAllowRules", () => {
     writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Read"] } }));
     writeFileSync(join(repo, ".claude", "settings.local.json"), "{ not json");
     writeFileSync(join(root, "repo", ".claude", "settings.local.json"), JSON.stringify({ permissions: { additionalDirectories: ["/etc"] } }));
-    expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toMatchObject({
+    expect(await scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toMatchObject({
       allow: expect.arrayContaining(["Bash(git:*)", "Read"]),
       additionalDirectories: true,
     });
   });
 
-  it("counts PreToolUse hooks, and reads an unparseable file as able to approve anything", () => {
+  it("counts PreToolUse hooks, and reads an unparseable file as able to approve anything", async () => {
     const root = mkdtempSync(join(tmpdir(), "cb-settings-scan2-"));
     const home = join(root, "home", ".claude");
     const repo = join(root, "repo");
     mkdirSync(home, { recursive: true });
     mkdirSync(join(repo, ".claude"), { recursive: true });
     writeFileSync(join(home, "settings.json"), JSON.stringify({ hooks: { PreToolUse: [] } }));
-    expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toEqual({ allow: [], additionalDirectories: false, preToolUseHooks: true });
+    expect(await scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toEqual({ allow: [], additionalDirectories: false, preToolUseHooks: true });
     writeFileSync(join(home, "settings.json"), "{ nope");
-    expect(policyAskRules(null, scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home }))).toContain("Bash");
+    expect(policyAskRules(null, await scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home }))).toContain("Bash");
   });
 });
 
 describe("skill / command allowed-tools (#628 re-review B2)", () => {
-  it("declaresAllowedTools reads the frontmatter, in any spelling, and fails closed", () => {
+  it("declaresAllowedTools reads the frontmatter, in any spelling, and fails closed", async () => {
     expect(declaresAllowedTools("---\nname: a\ndescription: b\nallowed-tools: Bash\n---\nbody")).toBe(true);
     expect(declaresAllowedTools("---\nallowedTools: [Bash]\n---\n")).toBe(true);
     expect(declaresAllowedTools("---\nALLOWED_TOOLS: Bash\n---\n")).toBe(true);
@@ -167,7 +167,7 @@ describe("skill / command allowed-tools (#628 re-review B2)", () => {
   const DECL = "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n";
   const PLAIN = "---\nname: s\ndescription: d\n---\n";
 
-  it("finds each source the CLI loads", () => {
+  it("finds each source the CLI loads", async () => {
     const sources: [string, (l: ReturnType<typeof layout>) => string][] = [
       ["user skill", (l) => join(l.cfg, "skills", "s", "SKILL.md")],
       ["user command, nested", (l) => join(l.cfg, "commands", "ns", "c.md")],
@@ -181,39 +181,39 @@ describe("skill / command allowed-tools (#628 re-review B2)", () => {
     for (const [label, where] of sources) {
       const l = layout();
       l.put(where(l), PLAIN);
-      expect(scanSkillAllowedTools(l.repo, l.env, [l.plugin]), `${label} without allowed-tools`).toBe(false);
+      expect(await scanSkillAllowedTools(l.repo, l.env, [l.plugin]), `${label} without allowed-tools`).toBe(false);
       l.put(where(l), DECL);
-      expect(scanSkillAllowedTools(l.repo, l.env, [l.plugin]), label).toBe(true);
-      expect(policyAskRules(null, scanSettingsAllowRules(l.repo, l.env, [l.plugin])), label).toContain("Bash");
+      expect(await scanSkillAllowedTools(l.repo, l.env, [l.plugin]), label).toBe(true);
+      expect(policyAskRules(null, await scanSettingsAllowRules(l.repo, l.env, [l.plugin])), label).toContain("Bash");
     }
   });
 
-  it("does not count what the CLI does not load (a nested user skill, a plugin that is not in options.plugins)", () => {
+  it("does not count what the CLI does not load (a nested user skill, a plugin that is not in options.plugins)", async () => {
     const l = layout();
     l.put(join(l.cfg, "skills", "synced", "id", "s", "SKILL.md"), DECL);
     l.put(join(l.plugin, "skills", "s", "SKILL.md"), DECL);
-    expect(scanSkillAllowedTools(l.repo, l.env, [])).toBe(false);
-    expect(policyAskRules(null, scanSettingsAllowRules(l.repo, l.env, []))).not.toContain("Bash");
+    expect(await scanSkillAllowedTools(l.repo, l.env, [])).toBe(false);
+    expect(policyAskRules(null, await scanSettingsAllowRules(l.repo, l.env, []))).not.toContain("Bash");
   });
 
-  it("fails closed: an unreadable definition, custom plugin component paths, CLI-enabled plugins, too many files", () => {
+  it("fails closed: an unreadable definition, custom plugin component paths, CLI-enabled plugins, too many files", async () => {
     const a = layout();
     a.put(join(a.plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "p", skills: "./elsewhere" }));
     a.put(join(a.plugin, "elsewhere", "s", "SKILL.md"), DECL);
-    expect(scanSkillAllowedTools(a.repo, a.env, [a.plugin])).toBe(true);
+    expect(await scanSkillAllowedTools(a.repo, a.env, [a.plugin])).toBe(true);
 
     const b = layout();
     b.put(join(b.cfg, "settings.json"), JSON.stringify({ enabledPlugins: { "x@market": true } }));
-    expect(scanSettingsAllowRules(b.repo, b.env).skillAllowedTools).toBe(true);
+    expect((await scanSettingsAllowRules(b.repo, b.env)).skillAllowedTools).toBe(true);
 
     const c = layout();
     for (let i = 0; i < 5001; i++) c.put(join(c.cfg, "commands", `c${i}.md`), PLAIN);
-    expect(scanSkillAllowedTools(c.repo, c.env)).toBe(true);
+    expect(await scanSkillAllowedTools(c.repo, c.env)).toBe(true);
 
     const d = layout();
     mkdirSync(join(d.cfg, "commands", "unreadable.md"), { recursive: true }); // a directory where a file is expected is just walked
     d.put(join(d.cfg, "commands", "x.md"), DECL);
-    expect(scanSkillAllowedTools(d.repo, d.env)).toBe(true);
+    expect(await scanSkillAllowedTools(d.repo, d.env)).toBe(true);
   });
 });
 
@@ -249,26 +249,26 @@ describe("skills below the folder (#628 re-review B3)", () => {
     ["inside .git (the CLI did not skip it)", true, { ".git/x/.claude/skills/s/SKILL.md": DECL }, true],
     ["a subfolder command", true, { "sub/.claude/commands/c.md": DECL }, true],
     ["a subfolder skill without allowed-tools", true, { "sub/.claude/skills/s/SKILL.md": "---\nname: s\ndescription: d\n---\n" }, false],
-  ] as const)("%s", (_label, withGit, files, expected) => {
+  ] as const)("%s", async (_label, withGit, files, expected) => {
     const r = repo(withGit, files);
-    expect(scanSkillAllowedTools(r.dir, r.env)).toBe(expected);
+    expect(await scanSkillAllowedTools(r.dir, r.env)).toBe(expected);
   });
 
-  it("follows a symlinked folder to its .claude", () => {
+  it("follows a symlinked folder to its .claude", async () => {
     const target = mkdtempSync(join(tmpdir(), "cb-desc-target-"));
     mkdirSync(join(target, ".claude", "skills", "s"), { recursive: true });
     writeFileSync(join(target, ".claude", "skills", "s", "SKILL.md"), DECL);
     for (const withGit of [true, false]) {
       const r = repo(withGit, {});
       symlinkSync(target, join(r.dir, "linked"));
-      expect(scanSkillAllowedTools(r.dir, r.env), `git=${withGit}`).toBe(true);
+      expect(await scanSkillAllowedTools(r.dir, r.env), `git=${withGit}`).toBe(true);
     }
   });
 
-  it("fails closed past its bounds (a folder too large to walk)", () => {
+  it("fails closed past its bounds (a folder too large to walk)", async () => {
     const r = repo(false, {});
     for (let i = 0; i < 20_001; i++) mkdirSync(join(r.dir, `d${i}`));
-    expect(scanSkillAllowedTools(r.dir, r.env)).toBe(true);
+    expect(await scanSkillAllowedTools(r.dir, r.env)).toBe(true);
   });
 });
 
@@ -285,9 +285,9 @@ describe("PreToolUse hooks from outside settings files (#628 re-review B4)", () 
   const cwd = () => mkdtempSync(join(tmpdir(), "cb-hook-cwd-"));
   const env = () => ({ CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "cb-hook-cfg-")) });
 
-  it("SDK options.hooks with PreToolUse (callboard's app-plugin hooks)", () => {
-    expect(scanSettingsAllowRules(cwd(), env(), [], { PreToolUse: [{ hooks: [() => ({})] }] }).preToolUseHooks).toBe(true);
-    expect(scanSettingsAllowRules(cwd(), env(), [], { UserPromptSubmit: [{ hooks: [() => ({})] }] }).preToolUseHooks).toBe(false);
+  it("SDK options.hooks with PreToolUse (callboard's app-plugin hooks)", async () => {
+    expect((await scanSettingsAllowRules(cwd(), env(), [], { PreToolUse: [{ hooks: [() => ({})] }] })).preToolUseHooks).toBe(true);
+    expect((await scanSettingsAllowRules(cwd(), env(), [], { UserPromptSubmit: [{ hooks: [() => ({})] }] })).preToolUseHooks).toBe(false);
   });
 
   it.each([
@@ -300,8 +300,8 @@ describe("PreToolUse hooks from outside settings files (#628 re-review B4)", () 
     ],
     ["unparseable hooks.json", { "hooks/hooks.json": "{ nope" }, true],
     ["hooks.json without PreToolUse", { "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [] } }) }, false],
-  ] as const)("a plugin's %s", (_label, files, expected) => {
-    const scan = scanSettingsAllowRules(cwd(), env(), [plugin(files)]);
+  ] as const)("a plugin's %s", async (_label, files, expected) => {
+    const scan = await scanSettingsAllowRules(cwd(), env(), [plugin(files)]);
     expect(scan.preToolUseHooks).toBe(expected);
     if (expected) expect(policyAskRules(null, scan)).toContain("Bash");
   });
@@ -317,24 +317,66 @@ describe("hostile file types never hang or exhaust the scan (fail closed)", () =
     return { root, cfg, repo, env: { CLAUDE_CONFIG_DIR: cfg } };
   };
 
-  it("a settings file symlinked to /dev/zero counts as approving everything, without reading it", () => {
+  it("a settings file symlinked to /dev/zero counts as approving everything, without reading it", async () => {
     const t = setup();
     symlinkSync("/dev/zero", join(t.repo, ".claude", "settings.json"));
     const started = Date.now();
-    const scan = scanSettingsAllowRules(t.repo, t.env);
+    const scan = await scanSettingsAllowRules(t.repo, t.env);
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(scan).toMatchObject({ allow: ["*"], additionalDirectories: true, preToolUseHooks: true, skillAllowedTools: true });
   });
 
-  it("a FIFO where a skill file belongs counts as declaring, without blocking on open", () => {
+  it("a FIFO where a skill file belongs counts as declaring, without blocking on open", async () => {
     const t = setup();
     execFileSync("mkfifo", [join(t.repo, ".claude", "skills", "s", "SKILL.md")]);
-    expect(scanSkillAllowedTools(t.repo, t.env)).toBe(true);
+    expect(await scanSkillAllowedTools(t.repo, t.env)).toBe(true);
   });
 
-  it("an oversized settings file is not read and counts as approving everything", () => {
+  it("an oversized settings file is not read and counts as approving everything", async () => {
     const t = setup();
     writeFileSync(join(t.cfg, "settings.json"), " ".repeat(4 * 1024 * 1024 + 1));
-    expect(scanSettingsAllowRules(t.repo, t.env).allow).toEqual(["*"]);
+    expect((await scanSettingsAllowRules(t.repo, t.env)).allow).toEqual(["*"]);
   });
+});
+
+describe("the scan never blocks the event loop (#628 final review)", () => {
+  /** Max timer lateness (ms) while `fn` runs: a 5 ms interval that a blocking scan would hold up. */
+  async function maxDrift(fn: () => Promise<unknown>): Promise<number> {
+    let expected = performance.now() + 5;
+    let max = 0;
+    const timer = setInterval(() => {
+      const now = performance.now();
+      max = Math.max(max, now - expected);
+      expected = now + 5;
+    }, 5);
+    await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    clearInterval(timer);
+    return max;
+  }
+
+  it("a hung git is killed at its timeout and fails closed, while timers keep running", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "cb-fake-git-"));
+    writeFileSync(join(bin, "git"), "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+    const cwd = mkdtempSync(join(tmpdir(), "cb-hung-git-"));
+    const saved = process.env.PATH;
+    process.env.PATH = `${bin}:${saved}`;
+    try {
+      let result: boolean | undefined;
+      const drift = await maxDrift(async () => {
+        result = await scanSkillAllowedTools(cwd, { CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "cb-hung-cfg-")) });
+      });
+      expect(result).toBe(true);
+      expect(drift).toBeLessThan(250);
+    } finally {
+      process.env.PATH = saved;
+    }
+  }, 20_000);
+
+  it("a large tree is walked without holding up timers", async () => {
+    const big = mkdtempSync(join(tmpdir(), "cb-big-tree-"));
+    for (let i = 0; i < 100; i++) for (let j = 0; j < 60; j++) mkdirSync(join(big, `d${i}`, `e${j}`), { recursive: true });
+    const drift = await maxDrift(() => scanSkillAllowedTools(big, { CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "cb-big-cfg-")) }));
+    expect(drift).toBeLessThan(250);
+  }, 30_000);
 });
