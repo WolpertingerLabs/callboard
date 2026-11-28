@@ -17,7 +17,7 @@ import { codexPolicyNote } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
-import { resolveCodexExecutionRoute, type CodexExecutionRoute } from "./codex-execution-route.js";
+import { describeCodexProbeFailure, resolveCodexExecutionRoute, type CodexExecutionRoute, type CodexProbeFailure } from "./codex-execution-route.js";
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
@@ -72,6 +72,20 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // key or from an ambient OpenRouter setup — see isCodexRoutedThroughOpenRouter
   // for why the env case additionally requires an explicit endpoint override.
   codexRoute ??= await resolveCodexExecutionRoute(agentSettings, folder);
+  // A chat that doesn't allow code execution must switch off every MCP server
+  // the user's Codex config defines, by name, so it needs that list. Code
+  // execution defaults to Ask, so this is most Codex chats: one failed probe
+  // (a slow first start, a busy machine) is retried once before refusing.
+  if (!codexAllowsExternalMcp(normalizePermissions(getDefaultPermissions())) && codexRoute.mcpServerNames === undefined) {
+    log.warn(`Codex chat ${trackingId}: ${describeCodexProbeFailure(codexRoute.probeFailure)}; retrying once`);
+    await new Promise((resolve) => setTimeout(resolve, CODEX_ROUTE_RETRY_DELAY_MS));
+    codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
+    if (codexRoute.mcpServerNames === undefined) {
+      const error = new CodexConfigUnreadableError(codexRoute.probeFailure);
+      log.error(`Codex chat ${trackingId}: ${error.message}`);
+      throw error;
+    }
+  }
   const reasoningTarget = await resolveReasoningTarget({ provider: "codex", model: chatModel, cwd: folder, codexRoute }, agentSettings);
   const useOpenRouter = reasoningTarget.injectedOpenRouter;
   // The ChatGPT login sent via OpenRouter: native model + reasoning (the route
@@ -213,6 +227,26 @@ function developerInstructionsFor(
   const merged = codexDeveloperInstructionsFor(route, both, trackingId);
   if (merged.developerInstructions !== undefined || !note || !primary) return merged;
   return codexDeveloperInstructionsFor(route, primary, trackingId);
+}
+
+/** Wait before the one retry of a failed Codex config probe. */
+export const CODEX_ROUTE_RETRY_DELAY_MS = 500;
+
+/**
+ * Refusal for a Codex chat whose effective Codex config can't be read when the
+ * chat doesn't allow code execution. Its message is shown in the chat as is,
+ * so it says what failed and what the user can do.
+ */
+export class CodexConfigUnreadableError extends Error {
+  constructor(readonly failure: CodexProbeFailure | undefined) {
+    super(
+      `Couldn't start this Codex chat: ${describeCodexProbeFailure(failure)}. ` +
+        "Callboard needs to read your Codex config to switch off the MCP servers it defines, because this chat's Code execution permission isn't Allow. " +
+        "To fix it, run `codex mcp list` to check that your Codex config loads, check the Codex executable in Settings → API → Codex, " +
+        "or, if you trust the MCP servers in your Codex config, set Code execution to Allow for this chat.",
+    );
+    this.name = "CodexConfigUnreadableError";
+  }
 }
 
 /** Server names callboard supplies to Codex itself, never disabled or named as withheld. */

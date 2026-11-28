@@ -101,7 +101,8 @@ vi.mock("./codex-execution-route.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
   resolveCodexExecutionRoute: async () => {
     codexRouteState.calls++;
-    return structuredClone(codexRouteState.next);
+    // A readable config with no MCP servers unless a case says otherwise.
+    return { mcpServerNames: [], ...structuredClone(codexRouteState.next) };
   },
 }));
 

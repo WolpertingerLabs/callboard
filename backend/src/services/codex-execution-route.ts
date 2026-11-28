@@ -52,6 +52,41 @@ export interface CodexExecutionRoute {
    * Read so a Callboard addition can be appended to it rather than replace it.
    */
   developerInstructions?: string | null;
+  /**
+   * Why the probe could not read the effective config, when it couldn't — for
+   * an actionable refusal ({@link describeCodexProbeFailure}). The message is
+   * trimmed and comes from the CLI or the OS, never from config values.
+   */
+  probeFailure?: CodexProbeFailure;
+}
+
+/** What went wrong reading the Codex config. */
+export interface CodexProbeFailure {
+  kind: "timeout" | "config" | "executable" | "protocol";
+  message: string;
+}
+
+/** Collapse whitespace, drop control characters and cap the length of a CLI/OS message. */
+function trimProbeMessage(message: unknown): string {
+  const text = typeof message === "string" ? message : String(message ?? "");
+  // eslint-disable-next-line no-control-regex
+  const flat = text
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return flat.length > 300 ? `${flat.slice(0, 299)}…` : flat;
+}
+
+/** A short sentence fragment naming what failed, e.g. "the Codex config probe timed out". */
+export function describeCodexProbeFailure(failure: CodexProbeFailure | undefined): string {
+  if (!failure) return "the Codex config probe failed";
+  const what = {
+    timeout: "the Codex config probe timed out",
+    config: "the Codex config could not be read",
+    executable: "the Codex executable failed",
+    protocol: "the Codex app-server gave an unexpected reply",
+  }[failure.kind];
+  return failure.message ? `${what} (${failure.message})` : what;
 }
 interface RouteConfig {
   model_provider?: unknown;
@@ -126,23 +161,32 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       // Held while `model/list` runs; a CLI that cannot answer it still yields the route.
       let cliUserAgent: unknown;
       let resolvedRoute: Omit<CodexExecutionRoute, "injectedOpenRouter"> | undefined;
-      const finish = (route: Omit<CodexExecutionRoute, "injectedOpenRouter"> = resolvedRoute ?? { route: "unknown" }) => {
+      // Why the config could not be read; recorded on the route when it wasn't.
+      let failure: CodexProbeFailure | undefined;
+      const fail = (kind: CodexProbeFailure["kind"], message: unknown) => {
+        failure ??= { kind, message: trimProbeMessage(message) };
+        finish();
+      };
+      const finish = (
+        route: Omit<CodexExecutionRoute, "injectedOpenRouter"> = resolvedRoute ?? { route: "unknown", ...(failure && { probeFailure: failure }) },
+      ) => {
         if (finished) return;
         finished = true;
         clearTimeout(timeout);
         child.kill();
         resolve(route);
       };
-      const timeout = setTimeout(() => finish(), 5000);
+      const timeout = setTimeout(() => fail("timeout", "no answer within 5 seconds"), 5000);
       const send = (value: unknown) => {
         if (!finished) child.stdin.write(JSON.stringify(value) + "\n");
       };
-      child.stdin.on("error", () => finish());
-      child.on("error", () => finish());
-      child.on("exit", () => finish());
+      // A broken pipe means the child is going; its exit (or the timeout) says more.
+      child.stdin.on("error", () => {});
+      child.on("error", (error) => fail("executable", error.message));
+      child.on("exit", (code, signal) => fail("executable", `exited ${signal ? `on ${signal}` : `with code ${code}`} before reading the config`));
       child.stdout.on("data", (chunk: Buffer) => {
         buffer += chunk.toString();
-        if (buffer.length > 4 * 1024 * 1024) return finish();
+        if (buffer.length > 4 * 1024 * 1024) return fail("protocol", "the reply was too large");
         let newline: number;
         while ((newline = buffer.indexOf("\n")) !== -1) {
           const line = buffer.slice(0, newline);
@@ -150,17 +194,19 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
           try {
             const response = JSON.parse(line);
             if (response.id === 1) {
-              if (response.error) return finish();
+              if (response.error) return fail("protocol", response.error?.message);
               cliUserAgent = response.result?.userAgent;
               send({ method: "initialized", params: {} });
               send({ id: 2, method: "config/read", params: { includeLayers: false, ...(cwd ? { cwd } : {}) } });
             } else if (response.id === 2) {
-              if (!response.result?.config) return finish();
+              if (response.error) return fail("config", response.error?.message);
+              if (!response.result?.config) return fail("protocol", "config/read returned no configuration");
               resolvedRoute = routeFromCodexConfig(response.result.config, env);
               const uiAliasPresence = codexUiAliasPresence(response.result.config);
               if (uiAliasPresence) resolvedRoute.uiAliasPresence = uiAliasPresence;
               const mcpServerNames = codexMcpServerNames(response.result.config);
               if (mcpServerNames) resolvedRoute.mcpServerNames = mcpServerNames;
+              else resolvedRoute.probeFailure = { kind: "config", message: "mcp_servers is not a table" };
               resolvedRoute.developerInstructions = codexDeveloperInstructions(response.result.config);
               if (resolvedRoute.route === "codex") {
                 const namespaces = directUiNamespacesFromConfig(cliUserAgent, response.result.config);
@@ -204,6 +250,7 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       injectedOpenRouter,
       ...(resolved.uiAliasPresence && { uiAliasPresence: resolved.uiAliasPresence }),
       ...(resolved.mcpServerNames && { mcpServerNames: resolved.mcpServerNames }),
+      ...(resolved.probeFailure && { probeFailure: resolved.probeFailure }),
       // The user's developer_instructions apply on any provider route.
       ...(resolved.developerInstructions !== undefined && { developerInstructions: resolved.developerInstructions }),
     };

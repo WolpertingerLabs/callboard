@@ -53,7 +53,7 @@ vi.mock("./permission-review.js", async (importOriginal) => ({
 // Codex turns: no CLI probe, no catalog lookups.
 vi.mock("./codex-execution-route.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
-  resolveCodexExecutionRoute: async () => ({ route: "codex", injectedOpenRouter: false }),
+  resolveCodexExecutionRoute: async () => ({ route: "codex", injectedOpenRouter: false, mcpServerNames: [] }),
 }));
 vi.mock("./reasoning-capabilities.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./reasoning-capabilities.js")>()),

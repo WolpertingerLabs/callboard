@@ -1,7 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSettings } from "shared";
-import { buildCodexExtras } from "./provider-session-options.js";
 import type { CodexExecutionRoute } from "./codex-execution-route.js";
+
+// Every case hands buildCodexExtras its route; the resolver only runs for the
+// one retry after a failed probe, and answers from this queue.
+const probe = vi.hoisted(() => ({ next: [] as unknown[], calls: 0 }));
+vi.mock("./codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => {
+    probe.calls++;
+    return probe.next.shift() ?? { route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "timeout", message: "no answer within 5 seconds" } };
+  },
+}));
+const { buildCodexExtras, CodexConfigUnreadableError } = await import("./provider-session-options.js");
+beforeEach(() => {
+  probe.next = [];
+  probe.calls = 0;
+});
 
 const ctx = (agentSettings: AgentSettings, codexRoute: CodexExecutionRoute) => ({
   agentSettings,
@@ -19,6 +34,7 @@ const subRoute: CodexExecutionRoute = {
   injectedOpenRouter: false,
   subscriptionViaOpenRouter: true,
   uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+  mcpServerNames: [],
   developerInstructions: null,
 };
 
@@ -186,8 +202,46 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     expect(extras.developerInstructions).toBeUndefined();
   });
 
-  it("marks an unreadable config as null so the adapter fails closed", async () => {
-    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }));
+  it("retries a failed probe once and carries on when the retry reads the config", async () => {
+    probe.next = [route];
+    const extras = await buildCodexExtras(
+      ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined, probeFailure: { kind: "timeout", message: "x" } }),
+    );
+    expect(probe.calls).toBe(1);
+    expect(extras.configMcpServerNames).toEqual(["user-db", "callboard-tools", "computer_use"]);
+  });
+
+  it("refuses with a readable, actionable message when the retry fails too", async () => {
+    probe.next = [
+      { route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "invalid type: integer `5`, expected a string in `model`" } },
+    ];
+    const attempt = buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }));
+    await expect(attempt).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+    const message = await attempt.catch((error: Error) => error.message);
+    expect(probe.calls).toBe(1);
+    expect(message).toContain("the Codex config could not be read (invalid type: integer `5`, expected a string in `model`)");
+    expect(message).toContain("`codex mcp list`");
+    expect(message).toContain("Codex executable in Settings → API → Codex");
+    expect(message).toContain("set Code execution to Allow for this chat");
+    expect(message).not.toMatch(/\n\s+at /);
+  });
+
+  it("names a timeout and an executable failure", async () => {
+    await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
+      /the Codex config probe timed out \(no answer within 5 seconds\)/,
+    );
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "executable", message: "spawn /opt/codex ENOENT" } }];
+    await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
+      /the Codex executable failed \(spawn \/opt\/codex ENOENT\)/,
+    );
+  });
+
+  it("doesn't probe again when Code execution is Allow", async () => {
+    const extras = await buildCodexExtras({
+      ...ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }),
+      getDefaultPermissions: () => allowAll,
+    });
+    expect(probe.calls).toBe(0);
     expect(extras.configMcpServerNames).toBeNull();
   });
 });

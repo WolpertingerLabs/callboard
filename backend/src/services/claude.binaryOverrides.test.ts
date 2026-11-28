@@ -27,7 +27,7 @@
  * prompt and ending the stream when it returns. Here it also records the
  * `AgentQueryRequest` it was handed, which is the whole observation.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,19 @@ import { join } from "node:path";
 import type { AgentEvent } from "../agents/ports/events.js";
 import type { AgentProvider, AgentQuery, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
 import type { StreamEvent } from "shared/types/index.js";
+
+// The override binaries below are stand-ins, not a real Codex, so the config
+// probe can't read through them. A readable config with no MCP servers: what
+// is under test is the extras' `pathOverride`, not the probe.
+vi.mock("./codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => ({
+    route: "codex",
+    injectedOpenRouter: false,
+    uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+    mcpServerNames: [],
+  }),
+}));
 
 const dataDir = mkdtempSync(join(tmpdir(), "callboard-binary-override-data-"));
 process.env.CALLBOARD_DATA_DIR = dataDir;

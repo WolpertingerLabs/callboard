@@ -3,7 +3,13 @@ import { mkdtemp, writeFile, rm, mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexDeveloperInstructions, resolveCodexExecutionRoute, routeFromCodexConfig, safeApiRoot } from "./codex-execution-route.js";
+import {
+  codexDeveloperInstructions,
+  describeCodexProbeFailure,
+  resolveCodexExecutionRoute,
+  routeFromCodexConfig,
+  safeApiRoot,
+} from "./codex-execution-route.js";
 import { translateCodexOptions } from "../agents/adapters/codex/optionsAdapter.js";
 let home: string;
 beforeEach(async () => {
@@ -238,4 +244,25 @@ describe("codexMcpServerNames", () => {
     expect(codexMcpServerNames({ mcp_servers: ["x"] })).toBeUndefined();
     expect(codexMcpServerNames(null)).toBeUndefined();
   });
+});
+
+describe("probe failures are recorded for an actionable refusal", () => {
+  it("records the real CLI's config error, trimmed", async () => {
+    await config("model = 5\n");
+    const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    expect(route.mcpServerNames).toBeUndefined();
+    expect(route.probeFailure?.kind).toBe("config");
+    expect(route.probeFailure?.message).toMatch(/invalid type: integer `5`, expected a string/);
+    expect(route.probeFailure?.message).not.toContain("\n");
+    expect(describeCodexProbeFailure(route.probeFailure)).toMatch(/^the Codex config could not be read \(invalid/);
+  }, 20_000);
+
+  it("records an executable that can't start", async () => {
+    const broken = join(home, "broken-codex");
+    await writeFile(broken, `#!${process.execPath}\nprocess.exit(3);\n`, { mode: 0o700 });
+    const failed = await resolveCodexExecutionRoute({ codexHome: home, codexPathOverride: broken }, home);
+    expect(failed.mcpServerNames).toBeUndefined();
+    expect(failed.probeFailure).toMatchObject({ kind: "executable" });
+    expect(describeCodexProbeFailure(failed.probeFailure)).toMatch(/^the Codex executable failed \(exited with code 3 before reading the config\)$/);
+  }, 20_000);
 });
