@@ -39,6 +39,7 @@ import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs
 import { scheduleJob } from "../services/cron-scheduler.js";
 import { createLogger } from "../utils/logger.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
+import { stripCallerBinding } from "../services/agent-settings.js";
 
 const log = createLogger("agent-export-import");
 
@@ -59,7 +60,7 @@ export async function dropUnsupportedActionEfforts(alias: string, fileName: stri
     try {
       await assertStoredReasoningEffort({ ...action, cwd } as Parameters<typeof assertStoredReasoningEffort>[0]);
     } catch (error) {
-      const label = typeof (entry as { name?: unknown }).name === "string" ? (entry as { name: string }).name : (entry as { id?: string }).id ?? "?";
+      const label = typeof (entry as { name?: unknown }).name === "string" ? (entry as { name: string }).name : ((entry as { id?: string }).id ?? "?");
       log.warn(`Import: ${fileName} for ${alias}: dropping reasoning effort "${String(action.effort)}" on "${label}": ${(error as Error).message}`);
       delete action.effort;
     }
@@ -303,7 +304,9 @@ export function applyWorkspacePlan(plan: WorkspacePlan): AppliedWorkspace {
       } catch (error) {
         const failure: RollbackFailure = { path: rel(change.path), error: (error as Error).message };
         if (change.kind === "replaced") failure.backup = rel(change.backup);
-        log.error(`Import rollback: could not undo ${change.kind} ${failure.path}: ${failure.error}${failure.backup ? `; original kept at ${failure.backup}` : ""}`);
+        log.error(
+          `Import rollback: could not undo ${change.kind} ${failure.path}: ${failure.error}${failure.backup ? `; original kept at ${failure.backup}` : ""}`,
+        );
         failures.push(failure);
       }
     }
@@ -418,11 +421,9 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
 
   archive.pipe(res);
 
-  // Always include agent.json
-  const agentJsonPath = join(dataDir, "agent.json");
-  if (existsSync(agentJsonPath)) {
-    archive.file(agentJsonPath, { name: "agent.json" });
-  }
+  // Always include agent.json — without the caller binding, which names a
+  // caller enrolled on this host and is operator-only (import drops it too).
+  archive.append(JSON.stringify(stripCallerBinding(agent), null, 2), { name: "agent.json" });
 
   // Include cron-jobs.json if it exists and has content
   const cronJobsPath = join(dataDir, "cron-jobs.json");
@@ -476,229 +477,237 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
 });
 
 // ── Import: POST /api/agents/import ──────────────────────────────
-agentExportImportRouter.post("/import", withUploadErrors(upload.single("file"), { tooLarge: "Zip too large; the limit is 50MB" }), async (req: Request, res: Response): Promise<void> => {
-  if (!req.file) {
-    res.status(400).json({ error: "No file uploaded. Please upload a .zip file." });
-    return;
-  }
-
-  let zip: AdmZip;
-  try {
-    zip = new AdmZip(req.file.buffer);
-  } catch {
-    res.status(400).json({ error: "Invalid zip file" });
-    return;
-  }
-
-  const entries = zip.getEntries();
-
-  // ── Zip bomb protection ────────────────────────────────────────
-  const MAX_DECOMPRESSED_SIZE = 100 * 1024 * 1024; // 100MB
-  const MAX_COMPRESSION_RATIO = 100; // 100:1
-  const MAX_ENTRY_COUNT = 1000;
-
-  const fileEntries = entries.filter((e: AdmZip.IZipEntry) => !e.isDirectory);
-
-  if (fileEntries.length > MAX_ENTRY_COUNT) {
-    res.status(400).json({ error: `Zip contains too many entries (${fileEntries.length}, max ${MAX_ENTRY_COUNT})` });
-    return;
-  }
-
-  let totalDecompressedSize = 0;
-  for (const entry of fileEntries) {
-    const uncompressedSize = entry.header.size;
-    const compressedSize = entry.header.compressedSize;
-    totalDecompressedSize += uncompressedSize;
-
-    if (compressedSize > 0 && uncompressedSize / compressedSize > MAX_COMPRESSION_RATIO) {
-      log.warn(`Import rejected — suspicious compression ratio for ${entry.entryName}: ${uncompressedSize}/${compressedSize}`);
-      res.status(400).json({ error: "Zip file rejected: suspicious compression ratio detected" });
+agentExportImportRouter.post(
+  "/import",
+  withUploadErrors(upload.single("file"), { tooLarge: "Zip too large; the limit is 50MB" }),
+  async (req: Request, res: Response): Promise<void> => {
+    if (!req.file) {
+      res.status(400).json({ error: "No file uploaded. Please upload a .zip file." });
       return;
     }
-  }
 
-  if (totalDecompressedSize > MAX_DECOMPRESSED_SIZE) {
-    log.warn(`Import rejected — total decompressed size ${totalDecompressedSize} exceeds limit ${MAX_DECOMPRESSED_SIZE}`);
-    res.status(400).json({ error: `Zip decompressed size exceeds the ${MAX_DECOMPRESSED_SIZE / (1024 * 1024)}MB limit` });
-    return;
-  }
-
-  const entryNames = fileEntries.map((e: AdmZip.IZipEntry) => e.entryName);
-
-  // getEntry() resolves a duplicate name to a different entry than iteration
-  // does (GHSA-p634-w6r4-rjp2), so one archive could carry two agent.json.
-  const duplicate = entryNames.find((name, i) => entryNames.indexOf(name) !== i);
-  if (duplicate) {
-    res.status(400).json({ error: `Zip contains duplicate entry: ${duplicate}` });
-    return;
-  }
-
-  for (const entry of entries) {
-    const reason = rejectEntryReason(entry);
-    if (reason) {
-      log.warn(`Import rejected — ${entry.entryName}: ${reason}`);
-      res.status(400).json({ error: `Zip entry ${entry.entryName} rejected: ${reason}` });
-      return;
-    }
-  }
-
-  // 1. Must contain agent.json at root
-  if (!entryNames.includes("agent.json")) {
-    res.status(400).json({ error: "Zip must contain agent.json at the root level" });
-    return;
-  }
-
-  // 2. Check all entries are in the whitelist
-  const disallowed = entryNames.filter((name: string) => !isAllowedEntry(name));
-  if (disallowed.length > 0) {
-    log.warn(`Import rejected — unexpected files in zip: ${disallowed.join(", ")}`);
-    res.status(400).json({
-      error: `Zip contains files outside the allowed whitelist: ${disallowed.join(", ")}`,
-    });
-    return;
-  }
-
-  // 3. Read every entry before anything is written, so a corrupt archive
-  // can't leave a half-imported agent behind.
-  const contents = new Map<string, Buffer>();
-  for (const entry of fileEntries) {
+    let zip: AdmZip;
     try {
-      contents.set(entry.entryName, readEntryData(entry));
-    } catch (error) {
-      log.warn(`Import rejected — could not read ${entry.entryName}: ${(error as Error).message}`);
-      res.status(400).json({ error: `Could not read ${entry.entryName} from zip` });
+      zip = new AdmZip(req.file.buffer);
+    } catch {
+      res.status(400).json({ error: "Invalid zip file" });
       return;
     }
-  }
 
-  // 4. Parse and validate agent.json
-  let agentConfig: AgentConfig;
-  try {
-    agentConfig = JSON.parse(contents.get("agent.json")!.toString("utf8")) as AgentConfig;
-  } catch {
-    res.status(400).json({ error: "agent.json is not valid JSON" });
-    return;
-  }
+    const entries = zip.getEntries();
 
-  if (!agentConfig.name || !agentConfig.alias || !agentConfig.description) {
-    res.status(400).json({ error: "agent.json must contain name, alias, and description fields" });
-    return;
-  }
+    // ── Zip bomb protection ────────────────────────────────────────
+    const MAX_DECOMPRESSED_SIZE = 100 * 1024 * 1024; // 100MB
+    const MAX_COMPRESSION_RATIO = 100; // 100:1
+    const MAX_ENTRY_COUNT = 1000;
 
-  // 5. Validate alias format
-  if (!isValidAlias(agentConfig.alias)) {
-    res.status(400).json({
-      error: "Alias must be 2-64 characters: lowercase letters, numbers, hyphens, underscores. Must start with a letter or number.",
-    });
-    return;
-  }
+    const fileEntries = entries.filter((e: AdmZip.IZipEntry) => !e.isDirectory);
 
-  // 6. Check if agent already exists
-  if (agentExists(agentConfig.alias)) {
-    res.status(409).json({ error: `An agent with alias "${agentConfig.alias}" already exists` });
-    return;
-  }
-
-  const alias = agentConfig.alias;
-
-  // ── Write workspace files ─────────────────────────────────
-  // All or nothing: every target is validated before the first write, and a
-  // write that still fails — or a createAgent that fails after them — is
-  // rolled back. Backups are only deleted once the agent exists.
-  const workspaceFiles = [...contents]
-    .filter(([name]) => name.startsWith("workspace/"))
-    .map(([name, data]): [string, Buffer] => [name.slice("workspace/".length), data]);
-
-  let plan: WorkspacePlan;
-  try {
-    plan = planWorkspaceWrites(getAgentWorkspacePath(alias), workspaceFiles);
-  } catch (error) {
-    log.warn(`Import rejected — ${alias}: ${(error as Error).message}`);
-    res.status(400).json({ error: `Import refused: ${(error as Error).message}` });
-    return;
-  }
-  let applied: AppliedWorkspace;
-  try {
-    applied = applyWorkspacePlan(plan);
-  } catch (error) {
-    const failure = error instanceof WorkspaceWriteError ? error : new WorkspaceWriteError(error as Error, []);
-    log.error(`Import failed — ${alias}: ${failure.message}`);
-    res.status(500).json(workspaceFailureBody(failure));
-    return;
-  }
-
-  // ── Write agent data ──────────────────────────────────────
-  // Set createdAt to now
-  agentConfig.createdAt = Date.now();
-  const agentDirExisted = existsSync(getAgentDataDir(alias));
-  try {
-    createAgent(agentConfig);
-  } catch (error) {
-    // Workspace first: a failure removing the agent dir must not skip it.
-    let failures: RollbackFailure[];
-    try {
-      failures = applied.rollback();
-    } catch (rollbackError) {
-      failures = [{ path: ".", error: (rollbackError as Error).message }];
+    if (fileEntries.length > MAX_ENTRY_COUNT) {
+      res.status(400).json({ error: `Zip contains too many entries (${fileEntries.length}, max ${MAX_ENTRY_COUNT})` });
+      return;
     }
-    if (!agentDirExisted) {
-      try {
-        workspaceFs.rmSync(getAgentDataDir(alias), { recursive: true, force: true });
-      } catch (rmError) {
-        log.error(`Import: could not remove partial agent dir for ${alias}: ${(rmError as Error).message}`);
+
+    let totalDecompressedSize = 0;
+    for (const entry of fileEntries) {
+      const uncompressedSize = entry.header.size;
+      const compressedSize = entry.header.compressedSize;
+      totalDecompressedSize += uncompressedSize;
+
+      if (compressedSize > 0 && uncompressedSize / compressedSize > MAX_COMPRESSION_RATIO) {
+        log.warn(`Import rejected — suspicious compression ratio for ${entry.entryName}: ${uncompressedSize}/${compressedSize}`);
+        res.status(400).json({ error: "Zip file rejected: suspicious compression ratio detected" });
+        return;
       }
     }
-    const failure = new WorkspaceWriteError(error as Error, failures);
-    log.error(`Import failed creating ${alias}: ${failure.message}`);
-    res.status(500).json(workspaceFailureBody(failure));
-    return;
-  }
-  applied.commit();
-  const workspacePath = ensureAgentWorkspaceDir(alias);
 
-  const dataDir = getAgentDataDir(alias);
+    if (totalDecompressedSize > MAX_DECOMPRESSED_SIZE) {
+      log.warn(`Import rejected — total decompressed size ${totalDecompressedSize} exceeds limit ${MAX_DECOMPRESSED_SIZE}`);
+      res.status(400).json({ error: `Zip decompressed size exceeds the ${MAX_DECOMPRESSED_SIZE / (1024 * 1024)}MB limit` });
+      return;
+    }
 
-  // Write cron-jobs.json if present
-  const cronBytes = contents.get("cron-jobs.json");
-  if (cronBytes) {
+    const entryNames = fileEntries.map((e: AdmZip.IZipEntry) => e.entryName);
+
+    // getEntry() resolves a duplicate name to a different entry than iteration
+    // does (GHSA-p634-w6r4-rjp2), so one archive could carry two agent.json.
+    const duplicate = entryNames.find((name, i) => entryNames.indexOf(name) !== i);
+    if (duplicate) {
+      res.status(400).json({ error: `Zip contains duplicate entry: ${duplicate}` });
+      return;
+    }
+
+    for (const entry of entries) {
+      const reason = rejectEntryReason(entry);
+      if (reason) {
+        log.warn(`Import rejected — ${entry.entryName}: ${reason}`);
+        res.status(400).json({ error: `Zip entry ${entry.entryName} rejected: ${reason}` });
+        return;
+      }
+    }
+
+    // 1. Must contain agent.json at root
+    if (!entryNames.includes("agent.json")) {
+      res.status(400).json({ error: "Zip must contain agent.json at the root level" });
+      return;
+    }
+
+    // 2. Check all entries are in the whitelist
+    const disallowed = entryNames.filter((name: string) => !isAllowedEntry(name));
+    if (disallowed.length > 0) {
+      log.warn(`Import rejected — unexpected files in zip: ${disallowed.join(", ")}`);
+      res.status(400).json({
+        error: `Zip contains files outside the allowed whitelist: ${disallowed.join(", ")}`,
+      });
+      return;
+    }
+
+    // 3. Read every entry before anything is written, so a corrupt archive
+    // can't leave a half-imported agent behind.
+    const contents = new Map<string, Buffer>();
+    for (const entry of fileEntries) {
+      try {
+        contents.set(entry.entryName, readEntryData(entry));
+      } catch (error) {
+        log.warn(`Import rejected — could not read ${entry.entryName}: ${(error as Error).message}`);
+        res.status(400).json({ error: `Could not read ${entry.entryName} from zip` });
+        return;
+      }
+    }
+
+    // 4. Parse and validate agent.json
+    let agentConfig: AgentConfig;
     try {
-      const cronData = JSON.parse(cronBytes.toString("utf8"));
-      await dropUnsupportedActionEfforts(alias, "cron-jobs.json", cronData);
-      writeFileSync(join(dataDir, "cron-jobs.json"), JSON.stringify(cronData, null, 2));
+      agentConfig = JSON.parse(contents.get("agent.json")!.toString("utf8")) as AgentConfig;
     } catch {
-      log.warn(`Import: invalid cron-jobs.json for ${alias}, skipping`);
+      res.status(400).json({ error: "agent.json is not valid JSON" });
+      return;
     }
-  }
 
-  // Write triggers.json if present
-  const triggersBytes = contents.get("triggers.json");
-  if (triggersBytes) {
+    if (!agentConfig.name || !agentConfig.alias || !agentConfig.description) {
+      res.status(400).json({ error: "agent.json must contain name, alias, and description fields" });
+      return;
+    }
+
+    // 5. Validate alias format
+    if (!isValidAlias(agentConfig.alias)) {
+      res.status(400).json({
+        error: "Alias must be 2-64 characters: lowercase letters, numbers, hyphens, underscores. Must start with a letter or number.",
+      });
+      return;
+    }
+
+    // 6. Check if agent already exists
+    if (agentExists(agentConfig.alias)) {
+      res.status(409).json({ error: `An agent with alias "${agentConfig.alias}" already exists` });
+      return;
+    }
+
+    const alias = agentConfig.alias;
+
+    // ── Write workspace files ─────────────────────────────────
+    // All or nothing: every target is validated before the first write, and a
+    // write that still fails — or a createAgent that fails after them — is
+    // rolled back. Backups are only deleted once the agent exists.
+    const workspaceFiles = [...contents]
+      .filter(([name]) => name.startsWith("workspace/"))
+      .map(([name, data]): [string, Buffer] => [name.slice("workspace/".length), data]);
+
+    let plan: WorkspacePlan;
     try {
-      const triggersData = JSON.parse(triggersBytes.toString("utf8"));
-      await dropUnsupportedActionEfforts(alias, "triggers.json", triggersData);
-      writeFileSync(join(dataDir, "triggers.json"), JSON.stringify(triggersData, null, 2));
-    } catch {
-      log.warn(`Import: invalid triggers.json for ${alias}, skipping`);
+      plan = planWorkspaceWrites(getAgentWorkspacePath(alias), workspaceFiles);
+    } catch (error) {
+      log.warn(`Import rejected — ${alias}: ${(error as Error).message}`);
+      res.status(400).json({ error: `Import refused: ${(error as Error).message}` });
+      return;
     }
-  }
-
-  // Ensure default cron jobs exist (heartbeat, consolidation)
-  ensureDefaultCronJobs(alias);
-
-  // Schedule active cron jobs (both imported and defaults)
-  const allJobs = listCronJobs(alias);
-  for (const job of allJobs) {
-    if (job.status === "active") {
-      scheduleJob(alias, job);
+    let applied: AppliedWorkspace;
+    try {
+      applied = applyWorkspacePlan(plan);
+    } catch (error) {
+      const failure = error instanceof WorkspaceWriteError ? error : new WorkspaceWriteError(error as Error, []);
+      log.error(`Import failed — ${alias}: ${failure.message}`);
+      res.status(500).json(workspaceFailureBody(failure));
+      return;
     }
-  }
 
-  log.info(`Imported agent "${alias}" successfully`);
+    // ── Write agent data ──────────────────────────────────────
+    // The caller binding is operator-only: an imported agent always arrives
+    // unbound and is assigned a caller on its Overview page.
+    agentConfig = stripCallerBinding(agentConfig);
 
-  res.status(201).json({
-    agent: {
-      ...agentConfig,
-      workspacePath,
-    },
-  });
-});
+    // Set createdAt to now
+    agentConfig.createdAt = Date.now();
+    const agentDirExisted = existsSync(getAgentDataDir(alias));
+    try {
+      createAgent(agentConfig);
+    } catch (error) {
+      // Workspace first: a failure removing the agent dir must not skip it.
+      let failures: RollbackFailure[];
+      try {
+        failures = applied.rollback();
+      } catch (rollbackError) {
+        failures = [{ path: ".", error: (rollbackError as Error).message }];
+      }
+      if (!agentDirExisted) {
+        try {
+          workspaceFs.rmSync(getAgentDataDir(alias), { recursive: true, force: true });
+        } catch (rmError) {
+          log.error(`Import: could not remove partial agent dir for ${alias}: ${(rmError as Error).message}`);
+        }
+      }
+      const failure = new WorkspaceWriteError(error as Error, failures);
+      log.error(`Import failed creating ${alias}: ${failure.message}`);
+      res.status(500).json(workspaceFailureBody(failure));
+      return;
+    }
+    applied.commit();
+    const workspacePath = ensureAgentWorkspaceDir(alias);
+
+    const dataDir = getAgentDataDir(alias);
+
+    // Write cron-jobs.json if present
+    const cronBytes = contents.get("cron-jobs.json");
+    if (cronBytes) {
+      try {
+        const cronData = JSON.parse(cronBytes.toString("utf8"));
+        await dropUnsupportedActionEfforts(alias, "cron-jobs.json", cronData);
+        writeFileSync(join(dataDir, "cron-jobs.json"), JSON.stringify(cronData, null, 2));
+      } catch {
+        log.warn(`Import: invalid cron-jobs.json for ${alias}, skipping`);
+      }
+    }
+
+    // Write triggers.json if present
+    const triggersBytes = contents.get("triggers.json");
+    if (triggersBytes) {
+      try {
+        const triggersData = JSON.parse(triggersBytes.toString("utf8"));
+        await dropUnsupportedActionEfforts(alias, "triggers.json", triggersData);
+        writeFileSync(join(dataDir, "triggers.json"), JSON.stringify(triggersData, null, 2));
+      } catch {
+        log.warn(`Import: invalid triggers.json for ${alias}, skipping`);
+      }
+    }
+
+    // Ensure default cron jobs exist (heartbeat, consolidation)
+    ensureDefaultCronJobs(alias);
+
+    // Schedule active cron jobs (both imported and defaults)
+    const allJobs = listCronJobs(alias);
+    for (const job of allJobs) {
+      if (job.status === "active") {
+        scheduleJob(alias, job);
+      }
+    }
+
+    log.info(`Imported agent "${alias}" successfully`);
+
+    res.status(201).json({
+      agent: {
+        ...agentConfig,
+        workspacePath,
+      },
+    });
+  },
+);

@@ -1183,6 +1183,44 @@ export function deleteEnrolledCaller(alias: string, overrideMode?: "local" | "re
   return { status: "deleted" };
 }
 
+/** Thrown by {@link assertCallerAssignable}; routes map it to a 400. */
+export class CallerNotAssignableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CallerNotAssignableError";
+  }
+}
+
+/**
+ * The agent ↔ caller binding decides which drawlatch identity, and so which
+ * credentials, an agent's sessions run as. It is operator-only: the agent
+ * tools cannot set it, imports arrive without it, and the authenticated HTTP
+ * `PUT /api/agents/:alias` (the agent's Overview page) is the one writer.
+ *
+ * This is that writer's check, for the active proxy mode. An incoming value is
+ * accepted when it is `""` (clear), equals the agent's current binding
+ * (so saving other fields still works after that caller's keys are gone), or
+ * names a caller enrolled in this mode. Throws `CallerNotAssignableError`.
+ */
+export function assertCallerAssignable(agent: AgentConfig, incoming: unknown): asserts incoming is string {
+  if (typeof incoming !== "string") {
+    throw new CallerNotAssignableError("mcpKeyAlias must be a string");
+  }
+  if (incoming === "") return;
+  const { proxyMode } = loadSettings();
+  const mode = proxyMode === "remote" ? "remote" : "local";
+  if (incoming === resolveAgentKeyAliasForMode(agent, mode)) return;
+  if (!isCallerEnrolled(incoming, mode)) {
+    throw new CallerNotAssignableError(`No enrolled caller "${incoming}" in ${mode} mode`);
+  }
+}
+
+/** A copy of `config` with every caller-binding field removed. */
+export function stripCallerBinding<T extends Partial<AgentConfig>>(config: T): T {
+  const { mcpKeyAlias: _a, mcpKeyAliasLocal: _l, mcpKeyAliasRemote: _r, ...rest } = config;
+  return rest as T;
+}
+
 /**
  * Route an incoming `mcpKeyAlias` value to the correct per-mode field
  * and strip the transient `mcpKeyAlias` before persistence.

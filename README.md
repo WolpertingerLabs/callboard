@@ -273,7 +273,7 @@ Each agent gets:
 - **A workspace** at `~/.callboard/agent-workspaces/<alias>/`, seeded with `CLAUDE.md`, `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md`.
 - **Two-tier memory:** daily journals in `memory/YYYY-MM-DD.md`, plus a curated `MEMORY.md`. Every session preloads `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md`, `MEMORY.md`, today's journal and yesterday's journal. Yesterday's journal is capped by the **journal budget** on the Memory tab, which defaults to 16k tokens. A capped journal keeps its tail and includes a note telling the agent to read the full file.
 - **Permissions:** the four original axes default to allow, and Browser Use and Computer Use are denied.
-- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach.
+- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach. Only you can assign it, on the agent's Overview page, and only to a caller enrolled on this machine. Agent tools can't set or clear it, and exported or imported agents carry no caller, so an imported agent arrives unbound.
 
 Setting `enabled: false` turns off an agent's crons, triggers and sessions.
 

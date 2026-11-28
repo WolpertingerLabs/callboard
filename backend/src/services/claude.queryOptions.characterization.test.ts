@@ -495,6 +495,20 @@ describe("sendMessage queryOpts characterization", () => {
     expect(await turn({ agentAlias: "bare-agent" })).toMatchSnapshot();
   });
 
+  it("claude-code: an agent cannot give itself a caller through update_agent (H-04)", async () => {
+    const { buildAgentToolsSpec } = await import("./agent-tools.js");
+    createAgent({ name: "Self", alias: "self-binder", description: "no caller", createdAt: 1 } as never);
+    const updateAgent = buildAgentToolsSpec("self-binder", undefined, {
+      getPermissions: () => ({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" }) as never,
+    }).tools.find((t) => t.name === "update_agent")!;
+    const result = await updateAgent.handler({ alias: "self-binder", mcpKeyAlias: "agent-caller" } as never);
+    expect(JSON.stringify(result)).toMatch(/operator-only/);
+    // The session the agent starts next gets no caller: no proxy, no MCP_KEY_ALIAS.
+    const serialized = JSON.stringify(await turn({ agentAlias: "self-binder" }));
+    expect(serialized).not.toContain("agent-caller");
+    expect(serialized).not.toContain("MCP_KEY_ALIAS");
+  });
+
   it("claude-code: resume recovers agentAlias and passes resume", async () => {
     const first = await turn({ agentAlias: "keyed-agent", model: "sonnet" });
     expect(await turn({ chatId: first.chatId, prompt: "again" })).toMatchSnapshot();
