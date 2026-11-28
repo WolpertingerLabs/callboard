@@ -129,6 +129,12 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Read",
@@ -152,7 +158,9 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -239,6 +247,12 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -253,7 +267,9 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -321,6 +337,12 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -334,7 +356,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__callboard-tools",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -407,6 +431,12 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -421,7 +451,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__job-tools",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
       "systemPrompt": {
         "append": "This session requires explicit completion. When the objective is fully achieved, you MUST call the complete_job_step tool as the last thing you do. If your turn ends without that call, you will be re-prompted to continue working.",
@@ -498,6 +530,12 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -512,7 +550,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__objective-tools",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
       "systemPrompt": {
         "append": "This session requires explicit completion. When the objective is fully achieved, you MUST call the objective_complete tool (optionally with a summary message and structured result data) as the last thing you do. If your turn ends without that call, you will be re-prompted to continue working.",
@@ -583,6 +623,12 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -596,7 +642,9 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
             "mcp__callboard-tools",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -664,6 +712,12 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -677,7 +731,9 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
             "mcp__callboard-tools",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -796,6 +852,12 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Read",
@@ -818,7 +880,9 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
             "mcp__mcp-proxy",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
       "systemPrompt": {
         "append": "You are a test.",
@@ -916,6 +980,12 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -931,7 +1001,9 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
             "mcp__callboard",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -1563,6 +1635,93 @@ exports[`sendMessage queryOpts characterization > pi: resume with a resolvable s
 }
 `;
 
+exports[`sendMessage queryOpts characterization > repository Claude config (H-02): \`settings\` carries the lockdown unless the folder's config may run (and always the H-01 policy's \`permissions.ask\`) > code execution Allow in a trusted folder: no lockdown, only the policy's ask rules 1`] = `
+{
+  "codexRouteCalls": 0,
+  "logs": [
+    "info: Injected callboard-tools MCP server",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
+  ],
+  "request": {
+    "options": {
+      "abortController": "[AbortController]",
+      "allowedTools": [
+        "mcp__callboard-tools__set_chat_status",
+        "mcp__callboard-tools__summon_user",
+        "mcp__callboard-tools__set_chat_title",
+        "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_codex_models",
+        "mcp__callboard-tools__list_openrouter_models",
+        "mcp__callboard-tools__get_session_status",
+        "mcp__callboard-tools__continue_chat",
+        "mcp__callboard-tools__list_pending_requests",
+        "mcp__callboard-tools__respond_to_request",
+        "mcp__callboard-tools__wait",
+        "mcp__callboard-tools__wait_condition_met",
+        "mcp__callboard-tools__describe_job_schema",
+        "mcp__callboard-tools__create_job",
+        "mcp__callboard-tools__update_job",
+        "mcp__callboard-tools__spawn_job",
+        "mcp__callboard-tools__resume_job_run",
+        "mcp__callboard-tools__retry_job_step",
+        "mcp__callboard-tools__list_model_aliases",
+      ],
+      "canUseTool": "[Function]",
+      "cwd": "<work>",
+      "env": {
+        "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
+        "CLAUDECODE": undefined,
+        "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
+        "HOME": "/nonexistent/queryopts-home",
+        "INHERITED_PLAIN": "kept",
+        "PATH": "<data>/bin",
+      },
+      "maxTurns": 200,
+      "mcpServerOrder": [
+        "computer_use",
+        "callboard-tools",
+      ],
+      "mcpServers": {
+        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "computer_use": "[ToolServer computer_use: 9 tools]",
+      },
+      "mcpServersDelivery": "argv",
+      "pathToClaudeCodeExecutable": "/opt/fake/bin/claude",
+      "permissionMode": "default",
+      "settingSources": [
+        "user",
+        "project",
+        "local",
+      ],
+      "settings": {
+        "permissions": {
+          "ask": [
+            "Read",
+            "Glob",
+            "Grep",
+            "Write",
+            "Edit",
+            "NotebookEdit",
+            "Bash",
+            "PowerShell",
+            "Monitor",
+            "WebFetch",
+            "WebSearch",
+            "mcp__*",
+            "mcp__computer_use",
+            "mcp__callboard-tools",
+          ],
+        },
+      },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
+      "stderr": "[Function]",
+    },
+    "prompt": "[AsyncIterable]",
+  },
+}
+`;
+
 exports[`sendMessage queryOpts characterization > tool servers that throw or come back empty are skipped, each with its own log line > agent, null 1`] = `
 {
   "codexRouteCalls": 0,
@@ -1603,6 +1762,12 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -1615,7 +1780,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
       "systemPrompt": {
         "append": "This session requires explicit completion. When the objective is fully achieved, you MUST call the objective_complete tool (optionally with a summary message and structured result data) as the last thing you do. If your turn ends without that call, you will be re-prompted to continue working.",
@@ -1671,6 +1838,12 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -1683,7 +1856,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
       "systemPrompt": {
         "append": "This session requires explicit completion. When the objective is fully achieved, you MUST call the objective_complete tool (optionally with a summary message and structured result data) as the last thing you do. If your turn ends without that call, you will be re-prompted to continue working.",
@@ -1736,6 +1911,12 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -1748,7 +1929,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",
@@ -1795,6 +1978,12 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
         "local",
       ],
       "settings": {
+        "apiKeyHelper": "",
+        "awsAuthRefresh": "",
+        "awsCredentialExport": "",
+        "disableAllHooks": true,
+        "gcpAuthRefresh": "",
+        "otelHeadersHelper": "",
         "permissions": {
           "ask": [
             "Write",
@@ -1807,7 +1996,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
         },
+        "proxyAuthHelper": "",
       },
+      "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
       "stderr": "[Function]",
     },
     "prompt": "[AsyncIterable]",

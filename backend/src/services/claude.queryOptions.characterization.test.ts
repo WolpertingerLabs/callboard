@@ -27,9 +27,9 @@
  * Harness: the recording provider from `claude.binaryOverrides.test.ts`.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import type { AgentEvent } from "../agents/ports/events.js";
 import type { AgentProvider, AgentQuery, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
@@ -187,6 +187,7 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting, setSessionProvidersForTesting } = await import("../agents/factory.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
 const { createAgent } = await import("./agent-file-service.js");
+const { trustFolder, untrustFolder } = await import("./repo-config-trust.js");
 
 createAgent({ name: "Keyed", alias: "keyed-agent", description: "has a caller", createdAt: 1, mcpKeyAlias: "agent-caller" } as never);
 createAgent({ name: "Bare", alias: "bare-agent", description: "no caller", createdAt: 1 } as never);
@@ -215,6 +216,14 @@ function normalize(value: unknown, path: string[] = []): unknown {
   for (const [k, v] of Object.entries(obj)) {
     if (path.length === 1 && path[0] === "options" && k === "env") {
       out.env = normalizeEnv(v as Record<string, string | undefined>);
+    } else if (path.length === 1 && path[0] === "options" && k === "settings" && typeof v === "string") {
+      // The flag settings reach the CLI as a file path (claude-settings-file.ts).
+      // Read it while the session is live, so the snapshot still pins the
+      // content, and pin that it is private.
+      const mode = statSync(v).mode & 0o777;
+      const dirMode = statSync(dirname(v)).mode & 0o777;
+      out.settingsFile = `<data>/run/claude-settings/<file> mode=${mode.toString(8)} dir=${dirMode.toString(8)}`;
+      out.settings = normalize(JSON.parse(readFileSync(v, "utf-8")), [...path, k]);
     } else {
       out[k] = normalize(v, [...path, k]);
     }
@@ -352,6 +361,7 @@ const SETTINGS_RESET = {
   codexOpenRouterApiKey: undefined,
   codexUseOpenRouter: undefined,
   codexSandboxMode: undefined,
+  claudeProjectHooks: undefined,
   openRouterApiKey: undefined,
   piProviderId: undefined,
   piApiKey: undefined,
@@ -412,6 +422,51 @@ describe("sendMessage queryOpts characterization", () => {
     expect((resumed.request as { options: { permissionMode?: string } }).options.permissionMode).toBe("default");
   });
 
+  describe("repository Claude config (H-02): `settings` carries the lockdown unless the folder's config may run (and always the H-01 policy's `permissions.ask`)", () => {
+    const ALLOW = { ...PERMS, codeExecution: "allow" };
+    type Opts = { options: { settings?: Record<string, unknown> } };
+    afterEach(() => {
+      untrustFolder(workDir);
+    });
+
+    it("code execution Allow in a trusted folder: no lockdown, only the policy's ask rules", async () => {
+      trustFolder(workDir);
+      const result = await turn({ defaultPermissions: ALLOW });
+      const settings = (result.request as Opts).options.settings;
+      expect(settings).not.toHaveProperty("disableAllHooks");
+      expect(Object.keys(settings ?? {})).toEqual(["permissions"]);
+      expect(result).toMatchSnapshot();
+    });
+
+    it("code execution Ask in a trusted folder: locked down, trust doesn't matter", async () => {
+      trustFolder(workDir);
+      expect(((await turn({ defaultPermissions: PERMS })).request as Opts).options.settings).toMatchObject({ disableAllHooks: true });
+    });
+
+    it("code execution Allow in an untrusted folder: locked down", async () => {
+      expect(((await turn({ defaultPermissions: ALLOW })).request as Opts).options.settings).toMatchObject({ disableAllHooks: true });
+    });
+
+    it('mode "always": Allow runs the config without trust, Ask still does not', async () => {
+      updateAgentSettings({ claudeProjectHooks: "always" } as never);
+      const always = ((await turn({ defaultPermissions: ALLOW })).request as Opts).options.settings;
+      expect(always).not.toHaveProperty("disableAllHooks");
+      expect(always).toMatchObject({ permissions: { ask: expect.arrayContaining(["mcp__*"]) } });
+      expect(((await turn({ defaultPermissions: PERMS })).request as Opts).options.settings).toMatchObject({ disableAllHooks: true });
+    });
+
+    it('mode "never": locked down even when Allow and trusted', async () => {
+      updateAgentSettings({ claudeProjectHooks: "never" } as never);
+      trustFolder(workDir);
+      expect(((await turn({ defaultPermissions: ALLOW })).request as Opts).options.settings).toMatchObject({ disableAllHooks: true });
+    });
+
+    it("codex and pi never get a settings key", async () => {
+      expect(((await turn({ provider: "codex", defaultPermissions: PERMS })).request as Opts).options.settings).toBeUndefined();
+      expect(((await turn({ provider: "pi", defaultPermissions: PERMS })).request as Opts).options.settings).toBeUndefined();
+    });
+  });
+
   it("claude-code: no claude binary resolved", async () => {
     // pathToClaudeCodeExecutable is omitted, not set to undefined/empty.
     claudeBinState.path = undefined;
@@ -421,9 +476,7 @@ describe("sendMessage queryOpts characterization", () => {
   it("claude-code: plugins + MCP + hooks, model, system prompt, maxTurns, permissions, default proxy caller", async () => {
     pluginState.enabled = true;
     proxyState.defaultCaller = "default-caller";
-    expect(
-      await turn({ model: "opus", systemPrompt: "You are a test.", maxTurns: 7, defaultPermissions: PERMS, activePlugins: ["nope"] }),
-    ).toMatchSnapshot();
+    expect(await turn({ model: "opus", systemPrompt: "You are a test.", maxTurns: 7, defaultPermissions: PERMS, activePlugins: ["nope"] })).toMatchSnapshot();
   });
 
   it("claude-code: explicit completion + job step tools", async () => {
@@ -461,7 +514,12 @@ describe("sendMessage queryOpts characterization", () => {
   });
 
   it("codex: api-key mode, direct-UI route, model, effort, sandbox", async () => {
-    updateAgentSettings({ codexAuthMode: "api-key", codexApiKey: " sk-test-1234 ", codexBaseUrl: " https://api.example/v1 ", codexSandboxMode: "workspace-write" } as never);
+    updateAgentSettings({
+      codexAuthMode: "api-key",
+      codexApiKey: " sk-test-1234 ",
+      codexBaseUrl: " https://api.example/v1 ",
+      codexSandboxMode: "workspace-write",
+    } as never);
     codexRouteState.next = {
       route: "codex",
       injectedOpenRouter: false,
@@ -474,7 +532,12 @@ describe("sendMessage queryOpts characterization", () => {
   });
 
   it("codex: OpenRouter-injected route", async () => {
-    updateAgentSettings({ codexUseOpenRouter: true, codexOpenRouterApiKey: "or-key-9876", codexOpenRouterBaseUrl: " https://or.example/api ", codexOpenRouterModel: "openai/gpt-5" } as never);
+    updateAgentSettings({
+      codexUseOpenRouter: true,
+      codexOpenRouterApiKey: "or-key-9876",
+      codexOpenRouterBaseUrl: " https://or.example/api ",
+      codexOpenRouterModel: "openai/gpt-5",
+    } as never);
     codexRouteState.next = { route: "openrouter", injectedOpenRouter: true, endpoint: "https://or.example/api" };
     expect(await turn({ provider: "codex" })).toMatchSnapshot();
   });

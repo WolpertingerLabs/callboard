@@ -74,7 +74,11 @@
  * elsewhere), which is what the scan reads; output styles with
  * `allowed-tools` pre-approved nothing.
  *
- * Decided once per session start, like the rest of the CLI's settings. The
+ * Recomputed before every CLI spawn ({@link policyAskContributor}, through
+ * #626's `ClaudeSpawner`): the first query, nudges, stream recoveries and
+ * model-switch continuations each start a process that rereads the folder, so
+ * each gets rules from the chat's live policy and the folder as it is then.
+ * Within one process the rules are fixed, like the rest of its settings. The
  * operator's own user-tier rules are treated like the repo's: the chat's
  * policy wins wherever it is not allow.
  */
@@ -86,6 +90,7 @@ import type { DefaultPermissions } from "shared/types/index.js";
 import { normalizePermissions } from "shared/types/index.js";
 import { categorizeClaudeTool } from "../agents/adapters/claude-code/permissionAdapter.js";
 import { decidePermission } from "../agents/permissions/ToolPermissionPolicy.js";
+import type { SpawnSettingsContributor } from "./claude-spawn-options.js";
 
 /** Claude Code built-ins callboard gates on a permission axis. All are current names (SDK `BUILTIN_TOOL_NAMES`). */
 export const CLAUDE_POLICY_TOOL_NAMES = [
@@ -128,7 +133,7 @@ function readSettings(
 ): { permissions?: Record<string, unknown>; hooks?: Record<string, unknown>; enabledPlugins?: Record<string, unknown>; unreadable?: true } | undefined {
   if (!existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { permissions?: unknown; hooks?: unknown; enabledPlugins?: unknown };
+    const parsed = JSON.parse(readSmallFile(file)) as { permissions?: unknown; hooks?: unknown; enabledPlugins?: unknown };
     const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : undefined);
     return { permissions: obj(parsed?.permissions), hooks: obj(parsed?.hooks), enabledPlugins: obj(parsed?.enabledPlugins) };
   } catch {
@@ -200,7 +205,7 @@ function pluginDeclaresPreToolUse(root: string): boolean {
   const fileDeclares = (file: string): boolean => {
     if (!existsSync(file)) return false;
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as { hooks?: unknown };
+      const parsed = JSON.parse(readSmallFile(file)) as { hooks?: unknown };
       return hasPreToolUse(parsed?.hooks ?? parsed);
     } catch {
       return true;
@@ -210,7 +215,7 @@ function pluginDeclaresPreToolUse(root: string): boolean {
   const manifest = join(root, ".claude-plugin", "plugin.json");
   if (!existsSync(manifest)) return false;
   try {
-    const hooks = (JSON.parse(readFileSync(manifest, "utf8")) as { hooks?: unknown }).hooks;
+    const hooks = (JSON.parse(readSmallFile(manifest)) as { hooks?: unknown }).hooks;
     if (hooks === undefined) return false;
     const paths = typeof hooks === "string" ? [hooks] : Array.isArray(hooks) ? hooks : null;
     if (paths) return paths.some((p) => typeof p !== "string" || fileDeclares(join(root, p)));
@@ -222,6 +227,21 @@ function pluginDeclaresPreToolUse(root: string): boolean {
 
 function claudeConfigDir(env: Record<string, string | undefined>): string {
   return env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+}
+
+/** Largest settings / manifest / hooks file read (the same bound H-02's scan uses). */
+const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * The text of a small regular file. Throws for anything else — a device
+ * (`/dev/zero` never ends), a FIFO (the open blocks), a folder, or a file over
+ * {@link MAX_JSON_FILE_BYTES} — so every caller's catch reads it as "could
+ * approve anything" (fail closed), before any read starts.
+ */
+function readSmallFile(file: string): string {
+  const st = statSync(file);
+  if (!st.isFile() || st.size > MAX_JSON_FILE_BYTES) throw new Error(`${file}: not a regular file of at most 4 MiB`);
+  return readFileSync(file, "utf8");
 }
 
 /** Upper bounds on the skill scan; past them it answers "yes" (fail closed). */
@@ -272,6 +292,8 @@ export function scanSkillAllowedTools(cwd: string, env: Record<string, string | 
   const check = (file: string): boolean => {
     if (++files > SKILL_SCAN_MAX_FILES) throw new ScanLimit();
     try {
+      // A FIFO would block the open, a device never end: only regular files are read.
+      if (!statSync(file).isFile()) return true;
       const fd = openSync(file, "r");
       try {
         const buf = Buffer.alloc(FRONTMATTER_READ_BYTES);
@@ -489,7 +511,7 @@ function pluginDeclaresCustomPaths(root: string): boolean {
   const manifest = join(root, ".claude-plugin", "plugin.json");
   if (!existsSync(manifest)) return false;
   try {
-    const parsed = JSON.parse(readFileSync(manifest, "utf8")) as Record<string, unknown>;
+    const parsed = JSON.parse(readSmallFile(manifest)) as Record<string, unknown>;
     return ["skills", "commands", "agents"].some((k) => parsed[k] !== undefined);
   } catch {
     return true;
@@ -522,24 +544,32 @@ export function policyAskRules(permissions: DefaultPermissions | null | undefine
   return [...new Set(rules)];
 }
 
-/** The flag-tier settings shape this file contributes to (`permissions.ask`); everything else is passed through. */
-export type FlagSettings = Record<string, unknown> & { permissions?: Record<string, unknown> & { ask?: string[] } };
+/** Live inputs the per-spawn contributor reads; every getter is called at spawn time. */
+export interface PolicyAskInputs {
+  /** The chat's effective permissions now. */
+  permissions: () => DefaultPermissions | null;
+  /** Plugin roots the session hands the CLI (`options.plugins`). */
+  pluginPaths: () => readonly string[];
+  /** SDK `options.hooks` (callboard's app-plugin hooks). */
+  sdkHooks: () => Record<string, unknown> | undefined;
+  /** Servers the session registers (`options.mcpServers`). */
+  mcpServerNames: () => readonly string[];
+}
 
 /**
- * Merge `askRules` into whatever flag-tier `settings` object the session
- * already builds (e.g. the H-02 repo lockdown), keeping every other key and any
- * `ask` rules already there. A new object; the input is not changed.
- *
- * It works on the settings OBJECT and must run before anything turns that
- * object into a `--settings` file path. Measured with the CLI: a missing
- * settings file makes it exit (fails closed), but invalid JSON there makes it
- * drop the whole layer (fails open). So whoever writes the file writes it
- * from the final object, after this merge, atomically. A string `settings`
- * here (a path) is refused rather than spread into garbage.
+ * The `permissions.ask` contribution for {@link ClaudeSpawner}: computed
+ * before EVERY CLI spawn (first query, nudges, recoveries, model-switch
+ * continuations) from the chat's live policy and the folder, user config and
+ * plugins as they are then. A skill, settings rule or hook the agent writes
+ * mid-run is therefore seen by the next process it starts.
  */
-export function withPolicyPermissionRules<T extends FlagSettings>(settings: T | undefined, askRules: readonly string[]): T & FlagSettings {
-  if (typeof settings === "string") throw new Error("withPolicyPermissionRules: settings is already a path; merge into the object before writing it");
-  const base = (settings ?? {}) as T;
-  const existing = Array.isArray(base.permissions?.ask) ? base.permissions.ask : [];
-  return { ...base, permissions: { ...(base.permissions ?? {}), ask: [...new Set([...existing, ...askRules])] } };
+export function policyAskContributor(inputs: PolicyAskInputs): SpawnSettingsContributor {
+  return {
+    name: "policy-ask",
+    contribute(ctx) {
+      if (ctx.providerKind !== "claude-code") return undefined;
+      const scan = scanSettingsAllowRules(ctx.cwd, ctx.env(), inputs.pluginPaths(), inputs.sdkHooks());
+      return { settings: { permissions: { ask: policyAskRules(inputs.permissions(), scan, inputs.mcpServerNames()) } } };
+    },
+  };
 }

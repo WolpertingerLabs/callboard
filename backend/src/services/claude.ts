@@ -24,7 +24,7 @@ import { getCallboardGateResolver, getToolCategorizer } from "../agents/permissi
 import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import { canvasOwnerChatId, setCanvasOwnerChatId } from "./canvas-service.js";
 import { guardSpecByPolicy, type PolicyAskMode } from "./permission-ceiling.js";
-import { policyAskRules, scanSettingsAllowRules, withPolicyPermissionRules, type FlagSettings } from "./claude-permission-rules.js";
+import { policyAskContributor } from "./claude-permission-rules.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
 import { chatFileService } from "./chat-file-service.js";
@@ -35,6 +35,8 @@ import type { StreamEvent, TaskListItem } from "shared/types/index.js";
 import { TASK_LIST_TOOLS, normalizePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, type PluginDescriptor } from "./claude-session-options.js";
+import type { RepoLockdownSettings } from "./repo-config-trust.js";
+import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
 import { buildCallboardToolsSpec, setCallboardMessageSender } from "./callboard-tools.js";
@@ -1120,8 +1122,15 @@ type SessionQueryOptions = {
   mcpServers?: Record<string, McpServerEntry>;
   allowedTools?: string[];
   hooks?: NonNullable<ReturnType<typeof buildHookOptions>>;
-  /** Flag-tier Claude Code settings (`--settings`); see claude-permission-rules.ts. */
-  settings?: FlagSettings;
+  /**
+   * Flag-tier Claude Code settings (`--settings`): the repo-config lockdown, see
+   * repo-config-trust.ts. Assembled as an object, then replaced by the path of a
+   * 0600 file just before the query loop (claude-settings-file.ts), so nothing
+   * in it reaches the CLI's argv.
+   */
+  settings?: RepoLockdownSettings | string;
+  /** `--strict-mcp-config`: only when a locked-down folder has an unreadable `.mcp.json` (repo-config-trust.ts). */
+  strictMcpConfig?: boolean;
   systemPrompt?: { type: "preset"; preset: "claude_code"; append: string };
   env: Record<string, string | undefined>;
   canUseTool: ReturnType<typeof buildCanUseTool>;
@@ -2177,25 +2186,44 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     },
   };
 
-  // Settings-file allow rules (user / project / local) are applied by the CLI
-  // before `canUseTool`, so a folder or the operator's own settings could
-  // approve a tool this chat's policy does not allow. Flag-tier `ask` rules
-  // send those calls to `canUseTool` instead. Merged into whatever `settings`
-  // object is already built, so other flag-tier settings compose with it.
-  // See claude-permission-rules.ts.
-  if (providerKind === "claude-code") {
-    const askRules = policyAskRules(
-      getDefaultPermissions(),
-      scanSettingsAllowRules(
-        folder,
-        queryOpts.options.env,
-        plugins.map((p) => p.path),
-        queryOpts.options.hooks as Record<string, unknown> | undefined,
-      ),
-      Object.keys(mcpServers),
-    );
-    queryOpts.options.settings = withPolicyPermissionRules(queryOpts.options.settings, askRules);
-  }
+  // H-02: the folder's own `.claude/settings*.json` hooks, statusLine,
+  // credential helpers and `env`, and its `.mcp.json` servers, act inside the
+  // CLI before canUseTool is ever asked. Unless Code execution is Allow and the
+  // `claudeProjectHooks` mode admits this folder, the flag tier locks them
+  // down (repo-config-trust.ts). Decided and built per CLI spawn, not per run,
+  // from live state: a nudge, recovery or model-switch continuation starts a
+  // new process that rereads the folder, which the agent may have written to
+  // in the meantime (claude-spawn-options.ts). Every `query()` below goes
+  // through `spawner.prepare`.
+  //
+  // H-01 (#628): settings-file allow rules, skills' `allowed-tools`, plugin
+  // and SDK PreToolUse hooks and the CLI's own in-folder approvals act before
+  // canUseTool too. The policy contributor emits flag-tier `permissions.ask`
+  // rules that send those calls back to canUseTool — recomputed per spawn as
+  // well, from the chat's live policy and the folder as it is now
+  // (claude-permission-rules.ts).
+  const spawner = new ClaudeSpawner(
+    {
+      providerKind,
+      cwd: folder,
+      env: () => queryOpts.options.env,
+      codeExecution: () => getDefaultPermissions()?.codeExecution,
+      mode: () => getAgentSettings().claudeProjectHooks,
+    },
+    [
+      repoConfigContributor,
+      policyAskContributor({
+        permissions: getDefaultPermissions,
+        pluginPaths: () => plugins.map((p) => p.path),
+        sdkHooks: () => queryOpts.options.hooks as Record<string, unknown> | undefined,
+        mcpServerNames: () => Object.keys(mcpServers),
+      }),
+    ],
+    (level, text) => log[level](text),
+  );
+  // Preflight: a folder we must refuse rejects sendMessage itself, before any
+  // run starts. Each spawn checks again.
+  spawner.check();
 
   // Per-harness extras (`options.codex` / `.pi`) — see
   // ./provider-session-options.ts. Each reads only the context it is handed.
@@ -2397,7 +2425,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // runner's harvest) fires only after the loop truly ends.
 
       while (true) {
-        const conversation = agentProvider.query(queryOpts);
+        // The only spawn site: options for this CLI process, from the folder as
+        // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
+        const conversation = agentProvider.query(spawner.prepare(queryOpts));
         // Hand this iteration's query to stopSession (via the registry's
         // closeQuery) so a stop kills the live provider run, not just the
         // stream we're draining here.
@@ -2995,6 +3025,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       heldPromptRef.current?.close();
       endHoldActivity();
       endComputerUseTurn();
+      // The last spawn's flag-settings file; every query of this run is over.
+      spawner.dispose();
       // A run that ended without the engine ever reporting a session (a
       // launch that failed, an option builder that threw) never delivered its
       // ride-along notices: put them back for the next turn. No-op once committed.

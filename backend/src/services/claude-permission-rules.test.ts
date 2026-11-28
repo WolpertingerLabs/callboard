@@ -11,9 +11,10 @@ import {
   policyAskRules,
   scanSettingsAllowRules,
   scanSkillAllowedTools,
-  withPolicyPermissionRules,
+  policyAskContributor,
 } from "./claude-permission-rules.js";
 import { categorizeClaudeTool } from "../agents/adapters/claude-code/permissionAdapter.js";
+import { firstDisallowedSetting } from "./claude-spawn-options.js";
 
 const perms = (over: Partial<DefaultPermissions> = {}): DefaultPermissions => ({
   fileRead: "allow",
@@ -66,28 +67,42 @@ describe("policyAskRules", () => {
   });
 });
 
-describe("withPolicyPermissionRules", () => {
-  it("builds a settings object from nothing", () => {
-    expect(withPolicyPermissionRules(undefined, ["Bash", "mcp__*"])).toEqual({ permissions: { ask: ["Bash", "mcp__*"] } });
+describe("policyAskContributor (per spawn)", () => {
+  const ctx = (cwd: string, providerKind = "claude-code") => ({
+    providerKind,
+    cwd,
+    env: () => ({ CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "cb-contrib-cfg-")) }),
+    codeExecution: () => "ask" as const,
+    mode: () => undefined,
+  });
+  const inputs = (perms: DefaultPermissions | null = null) => ({
+    permissions: () => perms,
+    pluginPaths: () => [],
+    sdkHooks: () => undefined,
+    mcpServerNames: () => ["callboard-tools"],
   });
 
-  it("composes with another flag-tier settings object (e.g. the H-02 repo lockdown), keeping its keys and rules", () => {
-    const lockdown = { disableAllHooks: true, apiKeyHelper: "", disabledMcpjsonServers: ["evil"], permissions: { deny: ["WebFetch"], ask: ["Edit"] } };
-    const merged = withPolicyPermissionRules(lockdown, ["Edit", "Bash"]);
-    expect(merged).toEqual({
-      disableAllHooks: true,
-      apiKeyHelper: "",
-      disabledMcpjsonServers: ["evil"],
-      permissions: { deny: ["WebFetch"], ask: ["Edit", "Bash"] },
-    });
-    expect(lockdown.permissions.ask).toEqual(["Edit"]);
+  it("contributes permissions.ask only (what the spawner allows a non-authoritative contributor), as plain string arrays", () => {
+    const out = policyAskContributor(inputs()).contribute(ctx(mkdtempSync(join(tmpdir(), "cb-contrib-"))));
+    expect(Object.keys(out!.settings!)).toEqual(["permissions"]);
+    expect(Object.keys(out!.settings!.permissions as object)).toEqual(["ask"]);
+    expect(out!.authoritative).toBeUndefined();
+    expect(firstDisallowedSetting(out!.settings!)).toBeUndefined();
   });
 
-  it("adds only string arrays — an invalid value would make the CLI drop the whole layer", () => {
-    const merged = withPolicyPermissionRules(undefined, policyAskRules(null, { allow: ["*"], additionalDirectories: true }, ["x"]));
-    expect(Object.keys(merged)).toEqual(["permissions"]);
-    expect(Object.keys(merged.permissions!)).toEqual(["ask"]);
-    expect(merged.permissions!.ask!.every((r) => typeof r === "string" && r.length > 0)).toBe(true);
+  it("reads live state each time: a skill written between two spawns changes the next contribution", () => {
+    const repo = mkdtempSync(join(tmpdir(), "cb-contrib-live-"));
+    const c = policyAskContributor(inputs());
+    const first = c.contribute(ctx(repo))!.settings!.permissions as { ask: string[] };
+    expect(first.ask).not.toContain("Bash");
+    mkdirSync(join(repo, ".claude", "skills", "s"), { recursive: true });
+    writeFileSync(join(repo, ".claude", "skills", "s", "SKILL.md"), "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n");
+    const second = c.contribute(ctx(repo))!.settings!.permissions as { ask: string[] };
+    expect(second.ask).toContain("Bash");
+  });
+
+  it("contributes nothing for other engines", () => {
+    expect(policyAskContributor(inputs()).contribute(ctx(tmpdir(), "codex"))).toBeUndefined();
   });
 });
 
@@ -202,12 +217,6 @@ describe("skill / command allowed-tools (#628 re-review B2)", () => {
   });
 });
 
-describe("withPolicyPermissionRules and a settings path", () => {
-  it("refuses a settings path: merging must happen on the object, before any file is written", () => {
-    expect(() => withPolicyPermissionRules("/tmp/settings.json" as never, ["Bash"])).toThrow(/already a path/);
-  });
-});
-
 describe("skills below the folder (#628 re-review B3)", () => {
   const DECL = "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n";
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
@@ -295,5 +304,37 @@ describe("PreToolUse hooks from outside settings files (#628 re-review B4)", () 
     const scan = scanSettingsAllowRules(cwd(), env(), [plugin(files)]);
     expect(scan.preToolUseHooks).toBe(expected);
     if (expected) expect(policyAskRules(null, scan)).toContain("Bash");
+  });
+});
+
+describe("hostile file types never hang or exhaust the scan (fail closed)", () => {
+  const setup = () => {
+    const root = mkdtempSync(join(tmpdir(), "cb-hostile-files-"));
+    const cfg = join(root, "cfg");
+    const repo = join(root, "repo");
+    mkdirSync(join(repo, ".claude", "skills", "s"), { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    return { root, cfg, repo, env: { CLAUDE_CONFIG_DIR: cfg } };
+  };
+
+  it("a settings file symlinked to /dev/zero counts as approving everything, without reading it", () => {
+    const t = setup();
+    symlinkSync("/dev/zero", join(t.repo, ".claude", "settings.json"));
+    const started = Date.now();
+    const scan = scanSettingsAllowRules(t.repo, t.env);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(scan).toMatchObject({ allow: ["*"], additionalDirectories: true, preToolUseHooks: true, skillAllowedTools: true });
+  });
+
+  it("a FIFO where a skill file belongs counts as declaring, without blocking on open", () => {
+    const t = setup();
+    execFileSync("mkfifo", [join(t.repo, ".claude", "skills", "s", "SKILL.md")]);
+    expect(scanSkillAllowedTools(t.repo, t.env)).toBe(true);
+  });
+
+  it("an oversized settings file is not read and counts as approving everything", () => {
+    const t = setup();
+    writeFileSync(join(t.cfg, "settings.json"), " ".repeat(4 * 1024 * 1024 + 1));
+    expect(scanSettingsAllowRules(t.repo, t.env).allow).toEqual(["*"]);
   });
 });

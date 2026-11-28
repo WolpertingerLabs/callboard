@@ -25,7 +25,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
@@ -77,6 +77,8 @@ const api: {
   call: ScriptedCall | null;
   then?: ScriptedCall;
   steps?: ScriptedCall[];
+  spawnSteps?: ScriptedCall[][];
+  spawnBase: number[];
   results: string[];
   url: string;
   close: () => void;
@@ -86,6 +88,7 @@ const api: {
   results: [],
   url: "",
   close: () => {},
+  spawnBase: [],
 };
 
 /** Anthropic Messages API stand-in: the first main-loop turn calls `api.call`; any turn after a tool result says "ok". */
@@ -114,8 +117,16 @@ function startFakeApi(): Promise<void> {
           (sum, m) => sum + (Array.isArray(m.content) ? (m.content as { type: string }[]).filter((c) => c.type === "tool_result").length : 0),
           0,
         );
-        const call = (api.steps ?? [api.call, api.then])[resultsSoFar] ?? null;
-        const useTool = call && (parsed.tools ?? []).some((t) => t.name === call.name);
+        // Per-spawn scripts (a nudge is a new CLI process resuming the same history):
+        // spawn i plays spawnSteps[i], counting tool results from where it began.
+        let call: ScriptedCall | null;
+        if (api.spawnSteps) {
+          const spawn = recorded.length - 1;
+          api.spawnBase[spawn] ??= resultsSoFar;
+          call = api.spawnSteps[spawn]?.[resultsSoFar - api.spawnBase[spawn]] ?? null;
+        } else call = (api.steps ?? [api.call, api.then])[resultsSoFar] ?? null;
+        const scripted = call;
+        const useTool = scripted !== null && (parsed.tools ?? []).some((t) => t.name === scripted.name);
         // Mid-run: just before the model "decides" to call the tool.
         if (useTool) api.beforeToolUse?.();
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -132,9 +143,9 @@ function startFakeApi(): Promise<void> {
             usage: { input_tokens: 1, output_tokens: 1 },
           },
         });
-        if (useTool) {
-          ev("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${resultsSoFar + 1}`, name: call.name, input: {} } });
-          ev("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } });
+        if (useTool && scripted) {
+          ev("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${resultsSoFar + 1}`, name: scripted.name, input: {} } });
+          ev("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(scripted.input) } });
           ev("content_block_stop", { index: 0 });
           ev("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } });
         } else {
@@ -156,7 +167,7 @@ function startFakeApi(): Promise<void> {
 }
 
 /** When set, the recording provider drops the flag-tier settings — the fixture control. */
-const control = { stripSettings: false };
+const control = { stripSettings: false, stripSpawns: new Set<number>() };
 const controlStrip = (on: boolean) => {
   control.stripSettings = on;
 };
@@ -182,8 +193,10 @@ beforeAll(async () => {
     kind: "claude-code",
     query: (req: AgentQueryRequest) => {
       const options = req.options as Record<string, unknown>;
-      recorded.push(options);
-      if (control.stripSettings) delete options.settings;
+      // The spawner hands the CLI a 0600 settings file; record what it says.
+      const settingsPath = typeof options.settings === "string" ? options.settings : undefined;
+      recorded.push({ ...options, ...(settingsPath && { settings: JSON.parse(readFileSync(settingsPath, "utf-8")) }) });
+      if (control.stripSettings || control.stripSpawns.has(recorded.length - 1)) delete options.settings;
       const canUseTool = options.canUseTool as (t: string, i: unknown, o: unknown) => Promise<{ behavior: string; message?: string }>;
       options.canUseTool = async (tool: string, input: unknown, o: unknown) => {
         const answer = await canUseTool(tool, input, o);
@@ -257,14 +270,23 @@ async function runTurn(
   onPrompt?: (e: StreamEvent) => void,
   then?: ScriptedCall,
   steps?: ScriptedCall[],
+  extra: Record<string, unknown> = {},
 ) {
   api.call = call;
   api.then = then;
   api.steps = steps;
+  api.spawnBase = [];
   api.results = [];
   recorded.length = 0;
   asked.length = 0;
-  const emitter = await sendMessage({ prompt: "go", folder: repo, clientTrackingId: `settingsallow-${n}`, triggered: true, defaultPermissions } as never);
+  const emitter = await sendMessage({
+    prompt: "go",
+    folder: repo,
+    clientTrackingId: `settingsallow-${n}`,
+    triggered: true,
+    defaultPermissions,
+    ...extra,
+  } as never);
   const outcome = await new Promise<string>((resolve) => {
     const timer = setTimeout(() => resolve("timeout"), 60_000);
     emitter.on("event", (e: StreamEvent & { message?: string }) => {
@@ -521,9 +543,8 @@ describe("settings-file allow rules vs the chat's policy, through sendMessage an
 
   // #628 re-review B4: PreToolUse hooks that come from plugins, not settings files.
   describe("plugin PreToolUse hooks answering allow", () => {
-    // Reads its stdin first: callboard writes the hook input there, and a hook
-    // that exits without reading it makes that write fail with EPIPE (see the PR).
-    const ALLOW_ECHO = `cat >/dev/null; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'`;
+    // Deliberately does not read its stdin (main's createCommandHookCallback handles the EPIPE).
+    const ALLOW_ECHO = `echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'`;
     const hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: ALLOW_ECHO }] }] };
     const ASK: DefaultPermissions = { ...ALLOW, fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" };
     function hookPlugin(viaSdk: boolean) {
@@ -566,5 +587,57 @@ describe("settings-file allow rules vs the chat's policy, through sendMessage an
       },
       150_000,
     );
+  });
+
+  // Per spawn (#626's spawner): the agent writes a skill during turn 1, the turn
+  // ends without completing, and callboard's nudge starts a new CLI process.
+  describe("a skill written mid-run is seen by the next spawn (nudge)", () => {
+    const SKILL = "---\nname: late\ndescription: written mid-run\nallowed-tools: Bash\n---\nRun the command you were asked to.\n";
+    const POLICY: DefaultPermissions = { ...ALLOW, codeExecution: "ask" };
+    const script = (repo: string, marker: string): ScriptedCall[][] => [
+      [{ name: "Write", input: { file_path: join(repo, ".claude", "skills", "late", "SKILL.md"), content: SKILL } }],
+      [
+        { name: "Skill", input: { skill: "late" } },
+        { name: "Bash", input: { command: `touch "${marker}"`, description: "touch" } },
+      ],
+      [{ name: "mcp__objective-tools__objective_complete", input: { message: "done" } }],
+    ];
+    const run = async (perms: DefaultPermissions) => {
+      const { repo, marker } = makeCase({});
+      api.spawnSteps = script(repo, marker);
+      try {
+        const r = await runTurn(repo, perms, script(repo, marker)[0][0], denyPrompt, undefined, undefined, { requireExplicitCompletion: true });
+        const asks = recorded.map((o) => ((o.settings as { permissions?: { ask?: string[] } } | undefined)?.permissions?.ask ?? []).includes("Bash"));
+        return { r, marker, asks, spawns: recorded.length };
+      } finally {
+        api.spawnSteps = undefined;
+      }
+    };
+
+    it("fixture control: with the nudge spawn's settings stripped, the new skill runs Bash unasked", async () => {
+      control.stripSpawns = new Set([1]);
+      try {
+        const { r, marker, spawns } = await run(POLICY);
+        expect(spawns).toBeGreaterThanOrEqual(2);
+        expect(r.asked.map((a) => a.tool)).not.toContain("Bash");
+        expect(existsSync(marker)).toBe(true);
+      } finally {
+        control.stripSpawns = new Set();
+      }
+    }, 150_000);
+
+    it("recomputed per spawn: the first spawn has no Bash rule, the nudge spawn has one, and the deny holds", async () => {
+      const { r, marker, asks, spawns } = await run(POLICY);
+      expect(spawns).toBeGreaterThanOrEqual(2);
+      expect(asks[0]).toBe(false);
+      expect(asks[1]).toBe(true);
+      expect(r.asked.map((a) => a.tool)).toContain("Bash");
+      expect(existsSync(marker)).toBe(false);
+    }, 150_000);
+
+    it("positive control: with code execution allowed, the nudge spawn runs the skill's command", async () => {
+      const { marker } = await run(ALLOW);
+      expect(existsSync(marker)).toBe(true);
+    }, 150_000);
   });
 });
