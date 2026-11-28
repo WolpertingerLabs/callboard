@@ -23,6 +23,7 @@ import { ToolPermissionPolicy, type PermissionCategory } from "../agents/permiss
 import { getCallboardGateResolver, getToolCategorizer } from "../agents/permissions/categorizers.js";
 import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey } from "../agents/permissions/callboardToolPolicy.js";
 import { guardSpecByPolicy, type PolicyAskMode } from "./permission-ceiling.js";
+import { policyAskRules, scanSettingsAllowRules, withPolicyPermissionRules, type FlagSettings } from "./claude-permission-rules.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
 import { chatFileService } from "./chat-file-service.js";
@@ -1115,6 +1116,8 @@ type SessionQueryOptions = {
   mcpServers?: Record<string, McpServerEntry>;
   allowedTools?: string[];
   hooks?: NonNullable<ReturnType<typeof buildHookOptions>>;
+  /** Flag-tier Claude Code settings (`--settings`); see claude-permission-rules.ts. */
+  settings?: FlagSettings;
   systemPrompt?: { type: "preset"; preset: "claude_code"; append: string };
   env: Record<string, string | undefined>;
   canUseTool: ReturnType<typeof buildCanUseTool>;
@@ -2102,6 +2105,17 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       },
     },
   };
+
+  // Settings-file allow rules (user / project / local) are applied by the CLI
+  // before `canUseTool`, so a folder or the operator's own settings could
+  // approve a tool this chat's policy does not allow. Flag-tier `ask` rules
+  // send those calls to `canUseTool` instead. Merged into whatever `settings`
+  // object is already built, so other flag-tier settings compose with it.
+  // See claude-permission-rules.ts.
+  if (providerKind === "claude-code") {
+    const askRules = policyAskRules(getDefaultPermissions(), scanSettingsAllowRules(folder, queryOpts.options.env), Object.keys(mcpServers));
+    queryOpts.options.settings = withPolicyPermissionRules(queryOpts.options.settings, askRules);
+  }
 
   // Per-harness extras (`options.codex` / `.pi`) — see
   // ./provider-session-options.ts. Each reads only the context it is handed.

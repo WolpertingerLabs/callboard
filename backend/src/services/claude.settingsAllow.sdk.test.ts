@@ -1,0 +1,301 @@
+/**
+ * H-01 (PR 4), through the production path and the **real** Claude Code CLI:
+ * a settings file's `permissions.allow` rules must not decide for the chat.
+ *
+ * The CLI applies allow rules from the user / project / local settings files
+ * before `canUseTool`. callboard's answer is flag-tier `permissions.ask` rules
+ * (claude-permission-rules.ts), and an invalid flag layer is dropped whole —
+ * it fails open — so asserting on the options is not enough. This drives
+ * `sendMessage` with the real Claude Code adapter against a local stand-in for
+ * the Anthropic API that makes the model issue one scripted tool call, then
+ * looks for the marker file the call would create and at the tool result the
+ * CLI sends back.
+ *
+ * - Deny chats: a user-tier or trusted-project `allow` rule, or the CLI's own
+ *   in-folder approval, does not run the call; `canUseTool`'s denial is what
+ *   the model reads.
+ * - Ask chat: an allow-listed call raises callboard's permission prompt.
+ * - Positive controls: an allow chat still runs the call; and the same deny
+ *   case with the flag-tier settings stripped DOES run it — so the fixture
+ *   really exercises the bypass and a broken fixture cannot pass silently.
+ *
+ * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / data dir, a bogus API key and a
+ * loopback API, the CLI from the SDK's platform package. No network.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import http from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
+import type { DefaultPermissions, StreamEvent } from "shared/types/index.js";
+
+const root = mkdtempSync(join(tmpdir(), "callboard-settingsallow-"));
+const dataDir = join(root, "data");
+const home = join(root, "home");
+const configDir = join(home, ".claude");
+for (const d of [dataDir, configDir]) mkdirSync(d, { recursive: true });
+process.env.CALLBOARD_DATA_DIR = dataDir;
+
+vi.mock("./quick-completion.js", () => ({
+  generateChatTitle: async () => null,
+  generateBranchName: async () => null,
+  quickCompletion: async () => ({ text: "" }),
+}));
+// The SDK's bundled CLI, never a host `claude` on PATH.
+vi.mock("./claude-binary.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./claude-binary.js")>()),
+  getClaudeCodeExecutablePath: async () => undefined,
+}));
+vi.mock("./proxy-singleton.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./proxy-singleton.js")>()),
+  ensureCallerEnrolled: async () => true,
+  fetchProxyRoutes: async () => ({ routes: [], configured: false, stale: false }),
+}));
+vi.mock("./app-plugins.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./app-plugins.js")>()),
+  getEnabledAppPlugins: () => [],
+  getEnabledMcpServers: () => [],
+}));
+
+const { sendMessage } = await import("./claude.js");
+const { setAgentProviderForTesting } = await import("../agents/factory.js");
+const { ClaudeCodeAdapter } = await import("../agents/adapters/claude-code/ClaudeCodeAdapter.js");
+const { pendingRequests, respondToPermission } = await import("./pending-requests.js");
+
+interface ScriptedCall {
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** The current case's scripted tool call, and every tool_result the CLI sent back. */
+const api: { call: ScriptedCall | null; results: string[]; url: string; close: () => void } = { call: null, results: [], url: "", close: () => {} };
+
+/** Anthropic Messages API stand-in: the first main-loop turn calls `api.call`; any turn after a tool result says "ok". */
+function startFakeApi(): Promise<void> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        if (!req.url?.includes("/v1/messages")) {
+          res.writeHead(200, { "content-type": "application/json" }).end("{}");
+          return;
+        }
+        let parsed: { tools?: { name: string }[]; messages?: { content?: unknown }[] } = {};
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          /* not JSON */
+        }
+        const messages = parsed.messages ?? [];
+        const last = messages[messages.length - 1]?.content;
+        const toolResults = Array.isArray(last) ? (last as { type: string; content?: unknown }[]).filter((c) => c.type === "tool_result") : [];
+        for (const r of toolResults) api.results.push(typeof r.content === "string" ? r.content : JSON.stringify(r.content));
+        const call = api.call;
+        const useTool = call && toolResults.length === 0 && (parsed.tools ?? []).some((t) => t.name === call.name);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
+        ev("message_start", {
+          message: {
+            id: "msg_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-test",
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        });
+        if (useTool) {
+          ev("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: call.name, input: {} } });
+          ev("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } });
+          ev("content_block_stop", { index: 0 });
+          ev("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } });
+        } else {
+          ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+          ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "ok" } });
+          ev("content_block_stop", { index: 0 });
+          ev("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
+        }
+        ev("message_stop", {});
+        res.end();
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      api.url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+      api.close = () => srv.close();
+      resolve();
+    });
+  });
+}
+
+/** When set, the recording provider drops the flag-tier settings — the fixture control. */
+const control = { stripSettings: false };
+const recorded: Record<string, unknown>[] = [];
+/** Every `canUseTool` call the CLI made this case, and its answer. */
+const asked: { tool: string; behavior: string; message?: string }[] = [];
+let savedEnv: NodeJS.ProcessEnv;
+
+beforeAll(async () => {
+  await startFakeApi();
+  savedEnv = { ...process.env };
+  Object.assign(process.env, {
+    HOME: home,
+    CLAUDE_CONFIG_DIR: configDir,
+    ANTHROPIC_API_KEY: "sk-invalid",
+    ANTHROPIC_BASE_URL: api.url,
+    // Every tool in the request, so the scripted MCP call is offered directly.
+    ENABLE_TOOL_SEARCH: "false",
+  });
+  for (const k of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDECODE"]) delete process.env[k];
+  const real = new ClaudeCodeAdapter();
+  const provider: AgentProvider = {
+    kind: "claude-code",
+    query: (req: AgentQueryRequest) => {
+      const options = req.options as Record<string, unknown>;
+      recorded.push(options);
+      if (control.stripSettings) delete options.settings;
+      const canUseTool = options.canUseTool as (t: string, i: unknown, o: unknown) => Promise<{ behavior: string; message?: string }>;
+      options.canUseTool = async (tool: string, input: unknown, o: unknown) => {
+        const answer = await canUseTool(tool, input, o);
+        asked.push({ tool, behavior: answer.behavior, message: answer.message });
+        return answer;
+      };
+      return real.query(req);
+    },
+    buildToolServer: (spec) => real.buildToolServer(spec),
+  };
+  setAgentProviderForTesting(provider, "claude-code");
+});
+
+afterAll(() => {
+  setAgentProviderForTesting(null);
+  api.close();
+  process.env = savedEnv;
+  rmSync(root, { recursive: true, force: true });
+});
+
+const ALLOW: DefaultPermissions = {
+  fileRead: "allow",
+  fileWrite: "allow",
+  codeExecution: "allow",
+  webAccess: "allow",
+  browserControl: "deny",
+  computerControl: "deny",
+  sandboxControl: "deny",
+};
+
+let n = 0;
+/** A fresh folder (optionally CLI-trusted) and marker dir, with the given user and project settings. */
+function makeCase(opts: { user?: object; project?: object; trusted?: boolean }) {
+  const dir = join(root, `case-${++n}`);
+  const repo = join(dir, "repo");
+  const markers = join(dir, "markers");
+  mkdirSync(join(repo, ".claude"), { recursive: true });
+  mkdirSync(markers, { recursive: true });
+  writeFileSync(join(repo, "secret.txt"), `REPO-SECRET-${n}`);
+  writeFileSync(join(configDir, "settings.json"), JSON.stringify(opts.user ?? {}));
+  if (opts.project) writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify(opts.project));
+  // The CLI applies project/local rules only in a folder it trusts.
+  const trust = JSON.stringify(opts.trusted ? { projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } } : {});
+  writeFileSync(join(configDir, ".claude.json"), trust);
+  writeFileSync(join(home, ".claude.json"), trust);
+  return { repo, marker: join(markers, "ran") };
+}
+
+async function runTurn(repo: string, defaultPermissions: DefaultPermissions, call: ScriptedCall, onPrompt?: (e: StreamEvent) => void) {
+  api.call = call;
+  api.results = [];
+  recorded.length = 0;
+  asked.length = 0;
+  const emitter = await sendMessage({ prompt: "go", folder: repo, clientTrackingId: `settingsallow-${n}`, triggered: true, defaultPermissions } as never);
+  const outcome = await new Promise<string>((resolve) => {
+    const timer = setTimeout(() => resolve("timeout"), 60_000);
+    emitter.on("event", (e: StreamEvent & { message?: string }) => {
+      if (e.type === "permission_request") onPrompt?.(e);
+      if (e.type === "done" || e.type === "error") {
+        clearTimeout(timer);
+        resolve(e.type === "error" ? `error: ${e.message ?? ""}` : "done");
+      }
+    });
+  });
+  return { outcome, asked: [...asked], results: [...api.results], settings: recorded[0]?.settings as { permissions?: { ask?: string[] } } | undefined };
+}
+
+const bash = (marker: string): ScriptedCall => ({ name: "Bash", input: { command: `touch "${marker}"`, description: "touch" } });
+
+describe("settings-file allow rules vs the chat's policy, through sendMessage and the real CLI", () => {
+  it("fixture control: with the flag-tier settings stripped, a user-tier allow rule runs Bash in a deny chat (the bug)", async () => {
+    const { repo, marker } = makeCase({ user: { permissions: { allow: ["Bash"] } } });
+    control.stripSettings = true;
+    try {
+      const r = await runTurn(repo, { ...ALLOW, codeExecution: "deny" }, bash(marker));
+      expect(r.outcome).toBe("done");
+      // The allow rule decided: callboard was never asked.
+      expect(r.asked).toEqual([]);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      control.stripSettings = false;
+    }
+  }, 90_000);
+
+  it("codeExecution deny + user-tier allow Bash: not run; canUseTool's denial is the result", async () => {
+    const { repo, marker } = makeCase({ user: { permissions: { allow: ["Bash"] } } });
+    const r = await runTurn(repo, { ...ALLOW, codeExecution: "deny" }, bash(marker));
+    expect(r.settings?.permissions?.ask).toContain("Bash");
+    // The CLI asked callboard, which denied (a denied built-in ends the turn).
+    expect(r.asked).toEqual([{ tool: "Bash", behavior: "deny", message: "Auto-denied by default codeExecution policy" }]);
+    expect(existsSync(marker)).toBe(false);
+  }, 90_000);
+
+  it("codeExecution deny + trusted project allow Bash(*): not run", async () => {
+    const { repo, marker } = makeCase({ project: { permissions: { allow: ["Bash(*)"] } }, trusted: true });
+    const r = await runTurn(repo, { ...ALLOW, codeExecution: "deny" }, bash(marker));
+    expect(r.asked).toMatchObject([{ tool: "Bash", behavior: "deny" }]);
+    expect(existsSync(marker)).toBe(false);
+  }, 90_000);
+
+  it("fileRead deny: the CLI's own in-folder Read approval no longer returns the file", async () => {
+    const { repo } = makeCase({});
+    const r = await runTurn(repo, { ...ALLOW, fileRead: "deny" }, { name: "Read", input: { file_path: join(repo, "secret.txt") } });
+    expect(r.asked).toEqual([{ tool: "Read", behavior: "deny", message: "Auto-denied by default fileRead policy" }]);
+    expect(r.results.join("\n")).not.toContain("REPO-SECRET");
+  }, 90_000);
+
+  it("MCP: a user-tier allow for a Callboard server does not skip canUseTool", async () => {
+    const { repo } = makeCase({ user: { permissions: { allow: ["mcp__callboard-tools"] } } });
+    const r = await runTurn(repo, { ...ALLOW, fileRead: "deny" }, { name: "mcp__callboard-tools__search_chats", input: {} });
+    // canUseTool's refusal, not the handler's: the call never reached the tool.
+    expect(r.results.join("\n")).toContain("Auto-denied: mcp__callboard-tools__search_chats needs the fileRead permission");
+    expect(r.results.join("\n")).not.toContain("permission_policy");
+  }, 90_000);
+
+  it("codeExecution ask + user-tier allow Bash: callboard asks instead of the rule approving", async () => {
+    const { repo, marker } = makeCase({ user: { permissions: { allow: ["Bash"] } } });
+    let prompted: string | undefined;
+    const r = await runTurn(repo, { ...ALLOW, codeExecution: "ask" }, bash(marker), (e) => {
+      prompted = (e as { toolName?: string }).toolName;
+      setTimeout(() => {
+        for (const chatId of [...pendingRequests.keys()]) respondToPermission(chatId, false);
+      }, 50);
+    });
+    expect(prompted).toBe("Bash");
+    expect(r.asked).toMatchObject([{ tool: "Bash", behavior: "deny" }]);
+    expect(existsSync(marker)).toBe(false);
+  }, 90_000);
+
+  it("positive control: codeExecution allow + user-tier allow Bash runs it", async () => {
+    const { repo, marker } = makeCase({ user: { permissions: { allow: ["Bash"] } } });
+    await runTurn(repo, ALLOW, bash(marker));
+    expect(existsSync(marker)).toBe(true);
+  }, 90_000);
+
+  it("positive control: the MCP ask rule does not block an allowed call (canUseTool answers allow)", async () => {
+    const { repo } = makeCase({});
+    const r = await runTurn(repo, ALLOW, { name: "mcp__callboard-tools__set_chat_title", input: { title: "renamed" } });
+    expect(r.settings?.permissions?.ask).toContain("mcp__*");
+    expect(r.results.join("\n")).not.toMatch(/denied|permission_policy/i);
+  }, 90_000);
+});
