@@ -69,11 +69,9 @@ export interface CodexProbeFailure {
 /** Collapse whitespace, drop control characters and cap the length of a CLI/OS message. */
 function trimProbeMessage(message: unknown): string {
   const text = typeof message === "string" ? message : String(message ?? "");
-  // eslint-disable-next-line no-control-regex
-  const flat = text
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  // eslint-disable-next-line no-control-regex -- stripping control characters is the point
+  const controls = /[\u0000-\u001f\u007f]+/g;
+  const flat = text.replace(controls, " ").replace(/\s+/g, " ").trim();
   return flat.length > 300 ? `${flat.slice(0, 299)}…` : flat;
 }
 
