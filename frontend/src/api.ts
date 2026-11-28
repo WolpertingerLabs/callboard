@@ -1514,7 +1514,16 @@ export interface RepoConfigStatus {
   trustRoot?: string;
   mode: "trusted" | "always" | "never";
   /** What executable config the folder defines (never run by this query). */
-  defines: { hookEvents: string[]; statusLine: boolean; helpers: string[]; mcpJsonServers: string[] };
+  defines: {
+    hookEvents: string[];
+    statusLine: boolean;
+    helpers: string[];
+    mcpJsonServers: string[];
+    /** Each `.mcp.json` the servers come from; `inParent` when it isn't in the folder itself. Absent from older daemons. */
+    mcpJsonSources?: { path: string; servers: string[]; inParent: boolean }[];
+  };
+  /** The operator's own `~/.claude` hooks and status line, off too whenever the decision is "not run". Absent from older daemons. */
+  userDefines?: { hookEvents: string[]; statusLine: boolean };
   /** Present when a codeExecution level was asked about. */
   decision?: { run: boolean; reason: RepoConfigReason; trustRoot?: string };
 }

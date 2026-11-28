@@ -155,7 +155,7 @@ export default function ChatPermissionsModal({
             provider={provider}
             {...(chatId && { review: { value: localReview, onChange: setLocalReview, parent: { available: hasParent || localReview.parentAnswers } } })}
           />
-          {folder && <RepoConfigNotice folder={folder} codeExecution={localPermissions.codeExecution} provider={provider} existingChat={!!chatId} />}
+          {folder && <RepoConfigNotice folder={folder} codeExecution={localPermissions.codeExecution} provider={provider} existingChat={!!chatId} inDialog />}
         </div>
 
         {/* Info text */}

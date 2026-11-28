@@ -13,6 +13,7 @@ import { errorMessage } from "../../utils/errorMessage";
 export default function TrustedFoldersList() {
   const [folders, setFolders] = useState<TrustedFolder[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -26,11 +27,14 @@ export default function TrustedFoldersList() {
 
   const remove = async (path: string) => {
     setError(null);
+    setRemoving(path);
     try {
       await untrustFolder(path);
       setFolders((prev) => (prev ?? []).filter((f) => f.path !== path));
     } catch (err) {
       setError(errorMessage(err, "Failed to stop trusting folder"));
+    } finally {
+      setRemoving(null);
     }
   };
 
@@ -52,7 +56,7 @@ export default function TrustedFoldersList() {
                 display: "flex",
                 alignItems: "center",
                 gap: 8,
-                padding: "4px 8px",
+                padding: "0 0 0 8px",
                 borderRadius: 4,
                 border: "1px solid var(--border)",
                 background: "var(--surface)",
@@ -65,9 +69,23 @@ export default function TrustedFoldersList() {
               <button
                 type="button"
                 onClick={() => void remove(f.path)}
+                disabled={removing !== null}
+                aria-busy={removing === f.path}
                 aria-label={`Stop trusting ${f.path}`}
                 title="Stop trusting"
-                style={{ background: "none", border: "none", cursor: "pointer", padding: 2, color: "var(--text-muted)", display: "flex" }}
+                style={{
+                  minWidth: 32,
+                  minHeight: 32,
+                  background: "none",
+                  border: "none",
+                  borderRadius: 4,
+                  cursor: removing !== null ? "default" : "pointer",
+                  opacity: removing === f.path ? 0.5 : 1,
+                  color: "var(--text-muted)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
               >
                 <X size={14} />
               </button>
@@ -75,7 +93,11 @@ export default function TrustedFoldersList() {
           ))}
         </ul>
       )}
-      {error && <div style={{ fontSize: 12, color: "var(--danger)", marginTop: 4 }}>{error}</div>}
+      {error && (
+        <div role="alert" style={{ fontSize: 12, color: "var(--danger)", marginTop: 4 }}>
+          {error}
+        </div>
+      )}
     </div>
   );
 }

@@ -625,7 +625,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
                   review={{ value: { modelReview, parentAnswers: false }, onChange: (next) => userSetModelReview(next.modelReview) }}
                 />
               )}
-              {displayPath && <RepoConfigNotice folder={displayPath} codeExecution={defaultPermissions.codeExecution} provider={provider} />}
+              {displayPath && <RepoConfigNotice folder={displayPath} codeExecution={defaultPermissions.codeExecution} provider={provider} debounceMs={300} />}
             </div>
 
             {/* Behavior Section — collapsible, default closed */}
