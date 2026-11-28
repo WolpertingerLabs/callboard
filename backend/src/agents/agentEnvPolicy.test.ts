@@ -1,9 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {
-  CALLBOARD_AGENT_ENV_EXCLUSIONS,
-  isExcludedAgentEnvKey,
-  sanitizeInheritedAgentEnv,
-} from "./agentEnvPolicy.js";
+import { CALLBOARD_AGENT_ENV_EXCLUSIONS, isExcludedAgentEnvKey, sanitizeInheritedAgentEnv } from "./agentEnvPolicy.js";
 
 describe("agentEnvPolicy", () => {
   it("excludes callboard/drawlatch server-internal vars", () => {
@@ -25,6 +21,17 @@ describe("agentEnvPolicy", () => {
     expect(isExcludedAgentEnvKey("DRAWLATCH_TUNNEL")).toBe(true);
     expect(isExcludedAgentEnvKey("DRAWLATCH_SOMETHING_NEW")).toBe(true);
     expect(isExcludedAgentEnvKey("EVENT_WATCHER_ANYTHING")).toBe(true);
+  });
+
+  it("excludes the Sandbox desktop endpoint and token, under their current and old names", () => {
+    for (const key of [
+      "CALLBOARD_SANDBOX_DESKTOP_TOKEN",
+      "CALLBOARD_SANDBOX_DESKTOP_TOKEN_FILE",
+      "CALLBOARD_SANDBOX_DESKTOP_URL",
+      "CALLBOARD_REMOTE_DESKTOP_TOKEN",
+    ]) {
+      expect(isExcludedAgentEnvKey(key)).toBe(true);
+    }
   });
 
   it("keeps vars the agent subprocess needs and generic host vars", () => {
