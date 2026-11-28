@@ -22,7 +22,7 @@ import type { StreamEvent, TaskListItem } from "shared/types/index.js";
 import { TASK_LIST_TOOLS, normalizePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, type PluginDescriptor } from "./claude-session-options.js";
-import { decideRepoConfig, definesAnything, repoLockdownSettings, scanRepoExecutableConfig, type RepoLockdownSettings } from "./repo-config-trust.js";
+import { decideRepoConfig, definesAnything, repoLockdownOptions, scanRepoExecutableConfig, type RepoLockdownSettings } from "./repo-config-trust.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
 import { buildCallboardToolsSpec, setCallboardMessageSender } from "./callboard-tools.js";
@@ -1034,6 +1034,8 @@ type SessionQueryOptions = {
   hooks?: NonNullable<ReturnType<typeof buildHookOptions>>;
   /** Flag-tier Claude Code settings (`--settings`): the repo-config lockdown, see repo-config-trust.ts. */
   settings?: RepoLockdownSettings;
+  /** `--strict-mcp-config`: only when a locked-down folder has an unreadable `.mcp.json` (repo-config-trust.ts). */
+  strictMcpConfig?: boolean;
   systemPrompt?: { type: "preset"; preset: "claude_code"; append: string };
   env: Record<string, string | undefined>;
   canUseTool: ReturnType<typeof buildCanUseTool>;
@@ -1910,7 +1912,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // `claudeProjectHooks` mode admits this folder, the flag tier turns them off.
   // Decided per session start, from the same effective permissions the tool
   // policy reads. See repo-config-trust.ts.
-  let repoSettings: RepoLockdownSettings | undefined;
+  let lockRepoConfig = false;
   if (providerKind === "claude-code") {
     const repoDecision = decideRepoConfig({
       cwd: folder,
@@ -1918,12 +1920,12 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       mode: agentSettings.claudeProjectHooks,
     });
     if (!repoDecision.run) {
-      repoSettings = repoLockdownSettings(folder, { ...process.env, ...getApiEnvOverrides(agentSettings) });
+      lockRepoConfig = true;
       const scan = scanRepoExecutableConfig(folder);
       if (definesAnything(scan)) {
         log.info(
           `Repository Claude config not run (${repoDecision.reason}) in ${folder}: hooks=[${scan.hookEvents.join(",")}] ` +
-            `statusLine=${scan.statusLine} helpers=[${scan.helpers.join(",")}] mcpJson=[${scan.mcpJsonServers.join(",")}]`,
+            `statusLine=${scan.statusLine} helpers=[${scan.helpers.join(",")}] mcpJson=[${scan.mcpJsonServers.join(",")}] env=[${scan.envKeys.join(",")}]`,
         );
       }
     }
@@ -1937,8 +1939,6 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       ...claudeExecutableOptions(claudeExecutable),
       ...(claudeCodeModel ? { model: claudeCodeModel } : {}),
       settingSources: ["user", "project", "local"],
-      // Repo-config lockdown (H-02), above; absent when the folder's config may run.
-      ...(repoSettings ? { settings: repoSettings } : {}),
       // Always explicit. Agent SDK ≥ 0.3.286 leaves an omitted mode to Claude
       // Code, which then takes `permissions.defaultMode` from the settings
       // loaded above: a repo committing `acceptEdits` ran Write/Edit without
@@ -1987,6 +1987,21 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       },
     },
   };
+
+  // Repo-config lockdown (H-02), decided above. Built from the finished
+  // `options.env`, because the repo's `env` keys are pinned to the values this
+  // CLI would otherwise see. Absent when the folder's config may run.
+  if (lockRepoConfig) {
+    const lockdown = repoLockdownOptions(folder, queryOpts.options.env);
+    queryOpts.options.settings = lockdown.settings;
+    if (lockdown.strictMcpConfig) {
+      queryOpts.options.strictMcpConfig = true;
+      log.warn(
+        `Unreadable .mcp.json (${lockdown.mcpJsonUnreadable.join(", ")}) for a locked-down session in ${folder}: ` +
+          `running with --strict-mcp-config, so no MCP servers from config files start in it`,
+      );
+    }
+  }
 
   // Per-harness extras (`options.codex` / `.pi`) — see
   // ./provider-session-options.ts. Each reads only the context it is handed.
