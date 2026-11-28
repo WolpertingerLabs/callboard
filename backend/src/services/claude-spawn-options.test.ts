@@ -80,7 +80,7 @@ describe("the lockdown wins every conflict (#626 re-review)", () => {
     ["a function", { x: () => 1 }],
     ["a class instance", { x: new Date() }],
     ["a null in an array", { disabledMcpjsonServers: ["a", null] }],
-    ["a hole in an array", { disabledMcpjsonServers: [, "a"] }],
+    ["a hole in an array", { disabledMcpjsonServers: Object.assign(new Array(2), { 1: "a" }) }],
   ])("%s from any contributor refuses the spawn (fail closed)", (_what, settings) => {
     for (const list of [
       [lockdown, { settings, source: 'the "bad" contributor' }],
