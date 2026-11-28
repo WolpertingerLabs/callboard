@@ -314,6 +314,8 @@ export interface RepoExecutableConfig {
   mcpJsonUnreadable: string[];
   /** Keys of the `env` blocks in `<cwd>/.claude/settings*.json`, ignored (pinned) in a locked-down session. */
   envKeys: string[];
+  /** Set when a repo settings file couldn't be parsed: the fixed keys pinned instead ({@link ENV_FAIL_CLOSED_KEYS}). */
+  envFallbackKeys: string[];
 }
 
 export interface McpJsonSource {
@@ -461,6 +463,7 @@ export function scanRepoExecutableConfig(cwd: string): RepoExecutableConfig {
     for (const key of REPO_HELPER_KEYS) if (typeof s[key] === "string" && (s[key] as string).trim() !== "") helpers.add(key);
   }
   const { sources, unreadable } = scanMcpJson(cwd);
+  const repoEnv = repoEnvKeys(cwd);
   return {
     hookEvents: [...hookEvents].sort(),
     statusLine,
@@ -468,7 +471,8 @@ export function scanRepoExecutableConfig(cwd: string): RepoExecutableConfig {
     mcpJsonServers: [...new Set(sources.flatMap((x) => x.servers))].sort(),
     mcpJsonSources: sources,
     mcpJsonUnreadable: unreadable,
-    envKeys: repoEnvKeys(cwd).keys,
+    envKeys: repoEnv.keys,
+    envFallbackKeys: repoEnv.unparsed ? [...ENV_FAIL_CLOSED_KEYS] : [],
   };
 }
 
@@ -481,8 +485,16 @@ function userConfigDir(env: Record<string, string | undefined>): string {
  * The operator's own user-tier hooks and status line, which a locked-down
  * session also turns off (`disableAllHooks` covers every tier). For display only.
  */
-export function scanUserHookConfig(env: Record<string, string | undefined> = process.env): { hookEvents: string[]; statusLine: boolean } {
-  const s = readJsonObject(join(userConfigDir(env), "settings.json")) ?? {};
+export function scanUserHookConfig(env: Record<string, string | undefined> = process.env): {
+  hookEvents: string[];
+  statusLine: boolean;
+  /** The user config dir the CLI reads (CLAUDE_CONFIG_DIR, else HOME/.claude), with HOME shown as `~`. */
+  configDir: string;
+} {
+  const dir = userConfigDir(env);
+  const s = readJsonObject(join(dir, "settings.json")) ?? {};
+  const home = env.HOME?.trim() || homedir();
+  const configDir = dir === home || dir.startsWith(home.endsWith(sep) ? home : home + sep) ? `~${dir.slice(home.length)}` : dir;
   const hookEvents =
     s.hooks && typeof s.hooks === "object" && !Array.isArray(s.hooks)
       ? Object.entries(s.hooks)
@@ -490,7 +502,7 @@ export function scanUserHookConfig(env: Record<string, string | undefined> = pro
           .map(([e]) => e)
           .sort()
       : [];
-  return { hookEvents, statusLine: Boolean(s.statusLine || s.subagentStatusLine) };
+  return { hookEvents, statusLine: Boolean(s.statusLine || s.subagentStatusLine), configDir };
 }
 
 export function definesAnything(scan: RepoExecutableConfig): boolean {

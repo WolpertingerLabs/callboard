@@ -183,6 +183,7 @@ describe("scanRepoExecutableConfig", () => {
       ],
       mcpJsonUnreadable: [],
       envKeys: [],
+      envFallbackKeys: [],
     });
   });
 
@@ -201,6 +202,7 @@ describe("scanRepoExecutableConfig", () => {
       mcpJsonSources: [],
       mcpJsonUnreadable: [join(cwd, ".mcp.json")],
       envKeys: [],
+      envFallbackKeys: [...trust.ENV_FAIL_CLOSED_KEYS], // settings.json is "{oops"
     });
     expect(scanRepoExecutableConfig(join(root, "scan", "missing")).hookEvents).toEqual([]);
   });
@@ -239,16 +241,17 @@ describe("repoLockdownSettings", () => {
 });
 
 describe("scanUserHookConfig", () => {
-  it("reports the user tier's hooks and status line, from CLAUDE_CONFIG_DIR or HOME/.claude", () => {
+  it("reports the user tier's hooks and status line, from CLAUDE_CONFIG_DIR or HOME/.claude, and where that is", () => {
     const cfg = dir("userhooks", ".claude");
     writeFileSync(
       join(cfg, "settings.json"),
       JSON.stringify({ hooks: { Stop: [{ hooks: [] }], PreToolUse: [{ hooks: [] }], Empty: [] }, statusLine: { type: "command", command: "x" } }),
     );
     const want = { hookEvents: ["PreToolUse", "Stop"], statusLine: true };
-    expect(trust.scanUserHookConfig({ HOME: join(root, "userhooks") })).toEqual(want);
-    expect(trust.scanUserHookConfig({ HOME: "/nowhere", CLAUDE_CONFIG_DIR: cfg })).toEqual(want);
-    expect(trust.scanUserHookConfig({ HOME: join(root, "no-such-home") })).toEqual({ hookEvents: [], statusLine: false });
+    expect(trust.scanUserHookConfig({ HOME: join(root, "userhooks") })).toEqual({ ...want, configDir: "~/.claude" });
+    expect(trust.scanUserHookConfig({ HOME: "/nowhere", CLAUDE_CONFIG_DIR: cfg })).toEqual({ ...want, configDir: cfg });
+    expect(trust.scanUserHookConfig({ HOME: root, CLAUDE_CONFIG_DIR: cfg })).toEqual({ ...want, configDir: "~/userhooks/.claude" });
+    expect(trust.scanUserHookConfig({ HOME: join(root, "no-such-home") })).toEqual({ hookEvents: [], statusLine: false, configDir: "~/.claude" });
   });
 });
 
@@ -388,5 +391,6 @@ describe("bounded reads (non-regular and oversized config files)", () => {
     const o = trust.repoLockdownOptions(cwd, { HOME: "/nowhere" });
     expect(o.refusal).toBeUndefined();
     expect(Object.keys(o.settings.env!).sort()).toEqual([...trust.ENV_FAIL_CLOSED_KEYS].sort());
+    expect(scanRepoExecutableConfig(cwd).envFallbackKeys).toEqual([...trust.ENV_FAIL_CLOSED_KEYS]);
   });
 });
