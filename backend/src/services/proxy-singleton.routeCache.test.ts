@@ -33,7 +33,7 @@ vi.mock("./local-daemon.js", () => ({
 }));
 
 // Key files are presence-checked before a client is built.
-vi.mock("fs", () => ({ existsSync: () => true, realpathSync: (p: string) => p }));
+vi.mock("fs", () => ({ existsSync: () => true, realpathSync: (p: string) => p, lstatSync: () => ({ isSymbolicLink: () => false }) }));
 
 const TTL_MS = 5 * 60 * 1000;
 

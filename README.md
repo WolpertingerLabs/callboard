@@ -273,9 +273,22 @@ Each agent gets:
 - **A workspace** at `~/.callboard/agent-workspaces/<alias>/`, seeded with `CLAUDE.md`, `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md`.
 - **Two-tier memory:** daily journals in `memory/YYYY-MM-DD.md`, plus a curated `MEMORY.md`. Every session preloads `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md`, `MEMORY.md`, today's journal and yesterday's journal. Yesterday's journal is capped by the **journal budget** on the Memory tab, which defaults to 16k tokens. A capped journal keeps its tail and includes a note telling the agent to read the full file.
 - **Permissions:** the four original axes default to allow, and Browser Use and Computer Use are denied.
-- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach.
+- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach. Only you can assign it, on the agent's Overview page, and only to a caller enrolled on this machine. Agent tools can't set or clear it, and exported or imported agents carry no caller, so an imported agent arrives unbound.
 
 Setting `enabled: false` turns off an agent's crons, triggers and sessions.
+
+**What an agent can and can't reach through others.** An agent's caller identity carries over to everything it starts:
+
+- A chat it starts with `start_chat_session` runs as the agent's caller, or with no proxy access if the agent has none. It never gets the default caller. The same holds for that chat's own children, its continuations, forks and reruns.
+- `continue_chat` from an agent can't drive a non-agent chat that runs as a different caller, such as one of your own chats.
+- A job an agent writes (`create_job`, or `update_job` on any job) can only run steps as that agent or with no agent. A step with no agent gets no caller. A sub-job it calls inherits that restriction. Your edits to a job in Settings → Jobs lift it.
+
+Some things remain by design or are open follow-ups:
+
+- One agent can steer another: `deploy_agent` and `talk_to_agent` run the target agent with its own caller, and `update_agent` can rewrite any agent's prompt and identity. Only bind sensitive callers to agents whose peers you trust.
+- An agent can spawn a job you wrote, and that job runs as you wrote it.
+- An agent's `agent.json` is trusted when a session starts. An agent with file-write access to `~/.callboard/agents/` can edit it directly, so keep that directory out of agents' write reach.
+- The caller rule works by setting `MCP_KEY_ALIAS` (to `-no-caller-` when the session has no caller), so it doesn't reach every MCP server. It doesn't cover stdio servers that read a different variable or set their own `MCP_CONFIG_DIR` or credentials, HTTP/SSE servers that send their own headers, or servers the Claude Code CLI loads from outside Callboard's app plugins that hard-code `MCP_KEY_ALIAS`. Only enable such servers where any agent may use them.
 
 ### Triggering agents
 

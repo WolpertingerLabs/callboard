@@ -21,6 +21,8 @@ import {
   loadRemoteConfig,
   saveRemoteConfig,
   getCallerKeysDir,
+  CALLER_ALIAS_REGEX,
+  NO_CALLER_ALIAS,
   type RemoteServerConfig,
   type CallerConfig,
 } from '../shared/config.js';
@@ -51,8 +53,11 @@ import { purgeCaller } from './vault/service.js';
 
 const log = createLogger('caller-bootstrap');
 
-/** Valid caller alias: starts with a letter/number, then letters/numbers/-/_. */
-export const CALLER_ALIAS_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+/**
+ * Valid caller alias, and the reserved "no caller" alias that can never be
+ * enrolled (both defined in shared/config.ts, where the channel client uses them).
+ */
+export { CALLER_ALIAS_REGEX, NO_CALLER_ALIAS };
 
 export interface CreateCallerOptions {
   /** Human-readable display name (defaults to the alias). */

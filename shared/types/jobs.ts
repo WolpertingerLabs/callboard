@@ -213,6 +213,31 @@ export interface JobDefinition {
   createdAt: string;
   updatedAt: string;
   createdBy?: { kind: "chat" | "agent" | "ui" | "api"; ref?: string };
+  /**
+   * Whose identity this job's sessions may run with, when it is not the
+   * operator's. Set by the job tools when an agent (or a chat pinned to an
+   * agent's drawlatch caller) creates or updates the job; absent for jobs the
+   * operator wrote. Never accepted from a create/update/import payload.
+   * See {@link JobPrincipal}.
+   */
+  principal?: JobPrincipal;
+}
+
+/**
+ * The restricted identity a job was authored under.
+ *
+ * - `agentAlias`: written by that agent. Steps may run as that agent or with
+ *   no agent; a no-agent step gets no drawlatch caller at all (never the
+ *   default one).
+ * - `proxyCaller` only: written by a non-agent chat pinned to that caller (a
+ *   child of an agent). No step may name an agent; no-agent steps run as that
+ *   caller (`""`: none).
+ *
+ * A sub-job run inherits its parent run's principal.
+ */
+export interface JobPrincipal {
+  agentAlias?: string;
+  proxyCaller?: string;
 }
 
 /**

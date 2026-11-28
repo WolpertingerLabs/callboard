@@ -187,6 +187,7 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting, setSessionProvidersForTesting } = await import("../agents/factory.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
 const { createAgent } = await import("./agent-file-service.js");
+const { NO_CALLER_ALIAS } = await import("@wolpertingerlabs/drawlatch/remote/caller-bootstrap");
 const { trustFolder, untrustFolder } = await import("./repo-config-trust.js");
 
 createAgent({ name: "Keyed", alias: "keyed-agent", description: "has a caller", createdAt: 1, mcpKeyAlias: "agent-caller" } as never);
@@ -493,6 +494,72 @@ describe("sendMessage queryOpts characterization", () => {
   it("claude-code: agent session without a caller alias", async () => {
     proxyState.defaultCaller = "default-caller"; // must NOT be borrowed by an agent
     expect(await turn({ agentAlias: "bare-agent" })).toMatchSnapshot();
+  });
+
+  it("claude-code: an agent cannot give itself a caller through update_agent (H-04)", async () => {
+    const { buildAgentToolsSpec } = await import("./agent-tools.js");
+    createAgent({ name: "Self", alias: "self-binder", description: "no caller", createdAt: 1 } as never);
+    const updateAgent = buildAgentToolsSpec("self-binder", undefined, {
+      getPermissions: () => ({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" }) as never,
+    }).tools.find((t) => t.name === "update_agent")!;
+    const result = await updateAgent.handler({ alias: "self-binder", mcpKeyAlias: "agent-caller" } as never);
+    expect(JSON.stringify(result)).toMatch(/operator-only/);
+    // The session the agent starts next gets no caller: no proxy, no MCP_KEY_ALIAS.
+    const t = await turn({ agentAlias: "self-binder" });
+    expect(JSON.stringify(t)).not.toContain("agent-caller");
+    expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
+  });
+
+  /**
+   * Every MCP_KEY_ALIAS the session would hand out — the subprocess env and
+   * each plugin stdio server, including one whose env never mentioned it
+   * (fake-missing) — is exactly `alias`.
+   */
+  function expectOnlyKeyAlias(t: unknown, alias: string): void {
+    const serialized = JSON.stringify(t);
+    const values = [...serialized.matchAll(/"MCP_KEY_ALIAS":"([^"]*)"/g)].map((m) => m[1]);
+    expect(new Set(values)).toEqual(new Set([alias]));
+    const options = (t as { request: { options: { env: Record<string, unknown>; mcpServers: Record<string, { env?: Record<string, string> }> } } }).request
+      .options;
+    expect(options.env.MCP_KEY_ALIAS).toBe(alias);
+    for (const name of ["fake-stdio", "fake-missing"]) {
+      if (pluginState.enabled) expect(options.mcpServers[name]?.env?.MCP_KEY_ALIAS).toBe(alias);
+    }
+  }
+
+  describe("a child's drawlatch identity follows the session that started it (#634)", () => {
+    // A default caller and a plugin server that declares its own
+    // MCP_KEY_ALIAS: the two ways a child could reach drawlatch unasked.
+    beforeEach(() => {
+      proxyState.defaultCaller = "default-caller";
+      pluginState.enabled = true;
+    });
+
+    it("a child of an unbound agent (pinned to no caller) has no proxy, and drawlatch's reserved no-caller alias everywhere, also after resume", async () => {
+      const first = await turn({ proxyCaller: "" });
+      for (const t of [first, await turn({ chatId: first.chatId, prompt: "again" })]) {
+        const serialized = JSON.stringify(t);
+        expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
+        expect(serialized).not.toContain("default-caller");
+        expect(serialized).not.toContain("plugin-default");
+        expect(serialized).not.toContain("mcp-proxy(");
+      }
+    });
+
+    it("a child of a bound agent inherits the agent's caller", async () => {
+      const t = await turn({ proxyCaller: "agent-caller" });
+      const serialized = JSON.stringify(t);
+      expectOnlyKeyAlias(t, "agent-caller");
+      expect(serialized).toContain("alias=agent-caller");
+      expect(serialized).not.toContain("default-caller");
+      expect(serialized).not.toContain("plugin-default");
+    });
+
+    it("a child of an operator chat is unchanged: the default caller and the plugin's own MCP_KEY_ALIAS", async () => {
+      const serialized = JSON.stringify(await turn({}));
+      expect(serialized).toContain("alias=default-caller");
+      expect(serialized).toContain('"MCP_KEY_ALIAS":"plugin-default"');
+    });
   });
 
   it("claude-code: resume recovers agentAlias and passes resume", async () => {

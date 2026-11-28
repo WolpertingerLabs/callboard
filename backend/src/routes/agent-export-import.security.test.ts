@@ -545,3 +545,34 @@ describe("multipart uploads with hostile field names", () => {
     }
   }, 40_000);
 });
+
+/**
+ * The caller binding names a drawlatch caller enrolled on this host and is
+ * operator-only, so it neither arrives with an import nor leaves in an export.
+ */
+describe("agent import/export: caller binding", () => {
+  const BINDING = { mcpKeyAlias: "privileged", mcpKeyAliasLocal: "privileged", mcpKeyAliasRemote: "privileged" };
+
+  it("an imported agent arrives unbound", async () => {
+    const zip = new AdmZip();
+    zip.addFile("agent.json", Buffer.from(JSON.stringify({ name: "Probe", alias: "probe", description: "d", ...BINDING })));
+    const res = await upload(zip.toBuffer());
+    expect(res.status).toBe(201);
+    const stored = JSON.parse(readFileSync(join(DATA, "agents", "probe", "agent.json"), "utf8"));
+    for (const key of Object.keys(BINDING)) expect(stored).not.toHaveProperty(key);
+    expect((res.body as { agent?: Record<string, unknown> }).agent).not.toHaveProperty("mcpKeyAliasLocal");
+  });
+
+  it("an export carries no binding fields, and keeps the rest of agent.json", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(
+      join(DATA, "agents", "probe", "agent.json"),
+      JSON.stringify({ name: "Probe", alias: "probe", description: "d", createdAt: 5, role: "r", ...BINDING }),
+    );
+    const res = await fetch(`${server.origin}/api/agents/probe/export`);
+    expect(res.status).toBe(200);
+    const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
+    const exported = JSON.parse(zip.readAsText("agent.json"));
+    expect(exported).toEqual({ name: "Probe", alias: "probe", description: "d", createdAt: 5, role: "r" });
+  });
+});

@@ -24,7 +24,7 @@ import { agentExportImportRouter } from "./agent-export-import.js";
 import { cancelAllJobsForAgent, scheduleJob } from "../services/cron-scheduler.js";
 import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs.js";
 import { appendActivity } from "../services/agent-activity.js";
-import { resolveAgentKeyAlias, routeKeyAliasForPersist } from "../services/agent-settings.js";
+import { assertCallerAssignable, CallerNotAssignableError, resolveAgentKeyAlias, routeKeyAliasForPersist } from "../services/agent-settings.js";
 
 export const agentsRouter = Router();
 
@@ -270,8 +270,20 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
     ...(journalTokenBudget !== undefined && { journalTokenBudget }),
   };
 
-  // Route mcpKeyAlias to the correct per-mode field and strip before persist
+  // Route mcpKeyAlias to the correct per-mode field and strip before persist.
+  // This route is the only writer of the caller binding (operator-only; see
+  // assertCallerAssignable), so it only accepts an enrolled caller, a clear,
+  // or the agent's current binding unchanged.
   if (mcpKeyAlias !== undefined) {
+    try {
+      assertCallerAssignable(existing, mcpKeyAlias);
+    } catch (error) {
+      if (error instanceof CallerNotAssignableError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      throw error;
+    }
     updated = routeKeyAliasForPersist(updated, mcpKeyAlias);
   } else {
     // Even if mcpKeyAlias wasn't sent, strip the transient field from persisted config

@@ -99,6 +99,9 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "fake-missing": {
           "args": [],
           "command": "no-such-mcp-server",
+          "env": {
+            "MCP_KEY_ALIAS": "agent-caller",
+          },
         },
         "fake-stdio": {
           "args": [
@@ -174,6 +177,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: Agent "bare-agent" has no caller alias assigned — proxy tools not injected",
+    "debug: Set MCP_KEY_ALIAS="-no-caller-" for agent=bare-agent",
     "info: Injected Callboard agent tools for agent="bare-agent" (spec.name=callboard, 35 tools)",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
@@ -225,6 +229,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
         "HOME": "/nonexistent/queryopts-home",
         "INHERITED_PLAIN": "kept",
+        "MCP_KEY_ALIAS": "-no-caller-",
         "PATH": "<data>/bin",
       },
       "maxTurns": 200,

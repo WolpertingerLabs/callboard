@@ -170,6 +170,10 @@ export function inheritedChatFields(meta: Record<string, any>): Record<string, u
     // never chose as an answerer.
     ...(meta.modelReview === true && { modelReview: true }),
     ...(meta.agentAlias && { agentAlias: meta.agentAlias }),
+    // The drawlatch identity pin of a chat started from an agent's context
+    // (session-caller.ts) carries over like the agent alias: a fork of it must
+    // not fall back to the default caller.
+    ...(!meta.agentAlias && typeof meta.proxyCaller === "string" && { proxyCaller: meta.proxyCaller }),
     ...(meta.lastBranch && { lastBranch: meta.lastBranch }),
     // No gitTrail: a fork is a new child conversation and starts its own trail
     // with its first turn. (A supersede — compress, rerun, continue — carries

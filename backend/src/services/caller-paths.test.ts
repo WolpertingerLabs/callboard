@@ -102,6 +102,21 @@ describe("caller-paths", () => {
     expect(() => callerKeysDir(DEFAULT_MCP_LOCAL_DIR, "linked")).toThrow(InvalidCallerAliasError);
   });
 
+  it("refuses any symlink, including a dangling one and one pointing inside the root", () => {
+    symlinkSync(join(tmpRoot, "does-not-exist"), join(keysDir, "callers", "dangling"));
+    symlinkSync(join(keysDir, "callers", "ok-sibling"), join(keysDir, "callers", "inside-link"));
+    mkdirSync(join(keysDir, "callers", "ok-sibling"));
+    mkdirSync(join(eventsDir, "ok-caller"), { recursive: true });
+    symlinkSync(join(tmpRoot, "nowhere"), join(eventsDir, "ok-caller", "dangling-src"));
+    expect(() => callerKeysDir(DEFAULT_MCP_LOCAL_DIR, "dangling")).toThrow(/symlink/);
+    expect(() => callerKeysDir(DEFAULT_MCP_LOCAL_DIR, "inside-link")).toThrow(/symlink/);
+    expect(() => connectionChildDir(join(eventsDir, "ok-caller"), "dangling-src")).toThrow(/symlink/);
+    const before = snapshot(tmpRoot);
+    expect(appendEvent({ id: 2, receivedAt: "t", callerAlias: "ok-caller", source: "dangling-src", eventType: "e", data: {} })).toBeNull();
+    expect(snapshot(tmpRoot)).toEqual(before);
+    expect(existsSync(join(tmpRoot, "nowhere"))).toBe(false);
+  });
+
   it("accepts a well-formed alias", () => {
     expect(callerKeysDir(DEFAULT_MCP_LOCAL_DIR, "ok-caller")).toBe(join(keysDir, "callers", "ok-caller"));
   });
