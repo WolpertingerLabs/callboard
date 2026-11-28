@@ -34,6 +34,7 @@ import { cancelHeldDelivery } from "../services/held-message-dispatcher.js";
 import { listPendingForParent } from "../services/session-callbacks.js";
 import type { ChatActivityResponse } from "shared/types/index.js";
 import { chatFileService } from "../services/chat-file-service.js";
+import { isValidAlias } from "../services/agent-file-service.js";
 
 const log = createLogger("stream");
 
@@ -145,6 +146,9 @@ streamRouter.post("/new/message", async (req, res) => {
     `POST /new/message — folder=${folder}, promptLen=${rawPrompt?.length || 0}, images=${imageIds?.length || 0}, plugins=${activePlugins?.length || 0}, branchConfig=${JSON.stringify(branchConfig || null)}`,
   );
   if (!folder) return res.status(400).json({ error: "folder is required" });
+  // agentAlias is joined into agent data and workspace paths downstream; refuse
+  // a malformed one here, before anything is created for the chat.
+  if (agentAlias && !isValidAlias(agentAlias)) return res.status(400).json({ error: "Invalid agent alias" });
   const prompt: string = rawPrompt || "";
   if (nothingToSend(prompt, imageIds)) return res.status(400).json(NOTHING_TO_SEND);
   // Validate the optional browser context before branch/workspace/adoption,

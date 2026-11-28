@@ -16,6 +16,7 @@ import { getProxy, isProxyConfigured, fetchProxyRoutes } from "../services/proxy
 import { getAllEvents, getEvents, listEventSources } from "../services/event-log.js";
 import { createLogger } from "../utils/logger.js";
 import { parseIntParam } from "../utils/query-params.js";
+import { isSafePathSegment, isValidCallerAlias } from "../services/caller-paths.js";
 
 const log = createLogger("proxy-routes");
 
@@ -24,6 +25,11 @@ export const proxyRouter = Router();
 /** GET /api/proxy/routes?alias=X — list available proxy routes (connections) */
 proxyRouter.get("/routes", async (req: Request, res: Response): Promise<void> => {
   const alias = req.query.alias as string | undefined;
+  // A caller alias names a key directory; refuse a malformed one outright.
+  if (alias !== undefined && alias !== "" && !isValidCallerAlias(alias)) {
+    res.status(400).json({ error: "Invalid caller alias" });
+    return;
+  }
 
   if (!alias || !isProxyConfigured()) {
     res.json({ routes: [], configured: !alias ? false : isProxyConfigured() });
@@ -51,6 +57,11 @@ proxyRouter.get("/routes", async (req: Request, res: Response): Promise<void> =>
 /** GET /api/proxy/ingestors?alias=X — list ingestor statuses (event sources) */
 proxyRouter.get("/ingestors", async (req: Request, res: Response): Promise<void> => {
   const alias = req.query.alias as string | undefined;
+  // A caller alias names a key directory; refuse a malformed one outright.
+  if (alias !== undefined && alias !== "" && !isValidCallerAlias(alias)) {
+    res.status(400).json({ error: "Invalid caller alias" });
+    return;
+  }
 
   if (!alias || !isProxyConfigured()) {
     res.json({ ingestors: [], configured: !alias ? false : isProxyConfigured() });
@@ -80,6 +91,10 @@ proxyRouter.get("/events", (req: Request, res: Response): void => {
     res.status(400).json({ error: "Missing required query parameter: caller" });
     return;
   }
+  if (!isValidCallerAlias(caller)) {
+    res.status(400).json({ error: "Invalid caller alias" });
+    return;
+  }
   const limit = parseIntParam(req.query.limit, { default: 100, min: 0 });
   const offset = parseIntParam(req.query.offset, { default: 0, min: 0 });
 
@@ -95,7 +110,15 @@ proxyRouter.get("/events/:source", (req: Request, res: Response): void => {
     res.status(400).json({ error: "Missing required query parameter: caller" });
     return;
   }
+  if (!isValidCallerAlias(caller)) {
+    res.status(400).json({ error: "Invalid caller alias" });
+    return;
+  }
   const source = req.params.source as string;
+  if (!isSafePathSegment(source)) {
+    res.status(400).json({ error: "Invalid connection alias" });
+    return;
+  }
   const limit = parseIntParam(req.query.limit, { default: 100, min: 0 });
   const offset = parseIntParam(req.query.offset, { default: 0, min: 0 });
   const instanceId = req.query.instance_id as string | undefined;

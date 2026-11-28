@@ -28,6 +28,7 @@ import {
   scrubSecretsDeep,
   compileSecretScrubber,
   signerOnlySecretNames,
+  isDaemonSignedRoute,
   substitutableSecrets,
   templateSecrets,
   withheldSecretValues,
@@ -926,36 +927,38 @@ function assertMaySelfManage(
 }
 
 /**
- * OAuth2 connections are operator-only on the agent path, whatever
- * `selfManage` says. Their credentials are shared by name (every caller's
- * `google` connection reads GOOGLE_OAUTH_REFRESH_TOKEN, and a custom
- * connector may read the same names), so an agent that could enable one more
- * OAuth2 connection would inherit the caller's credentials at that
- * connection's scopes, and one that could set an oauth2 credential could swap
- * in its own grant.
+ * Daemon-signed connections (OAuth2 and AWS SigV4, built-in or custom; every
+ * DAEMON_SIGNERS entry in shared/config.ts) are operator-only for enabling on
+ * the agent path, whatever `selfManage` says. Their credentials are shared by
+ * name (every caller's `google` connection reads GOOGLE_OAUTH_REFRESH_TOKEN,
+ * `aws` reads AWS_ACCESS_KEY_ID, and a custom connector may read the same
+ * names), so an agent that could enable one more such connection would
+ * inherit the caller's credentials on that connection's allowlist and scopes,
+ * not the narrower ones the operator configured them for.
  *
  * A composed base template (`google`) has no `oauth2` block of its own: its
- * route is composed per caller at resolve time. It counts as OAuth2 here, in
- * either auth mode, whatever the caller has selected (invariant 2 in
+ * route is composed per caller at resolve time. It counts as daemon-signed
+ * here, in either auth mode, whatever the caller has selected (invariant 2 in
  * plans/google-unified.md).
  */
-function oauth2Connection(config: RemoteServerConfig, alias: string): Route | undefined {
+function daemonSignedConnection(config: RemoteServerConfig, alias: string): Route | undefined {
   const custom = (config.connectors ?? []).find((c) => c.alias === alias);
-  if (custom) return custom.oauth2 ? custom : undefined;
+  if (custom) return isDaemonSignedRoute(custom) ? custom : undefined;
   try {
+    // isDaemonSignedRoute counts any composed base without composing
+    // anything: nothing that could throw here may turn the refusal into an
+    // allow. (An alias that fails to load was already refused as unknown.)
     const route = loadConnection(alias);
-    // Any composed base counts, without composing anything: nothing that
-    // could throw here may turn the refusal into an allow.
-    if (route.composed !== undefined) return route;
-    return route.oauth2 ? route : undefined;
+    return isDaemonSignedRoute(route) ? route : undefined;
   } catch {
     return undefined;
   }
 }
 
 /**
- * Names an agent may not set: for every connection that signs or mints with
- * daemon-held credentials (OAuth2, AWS SigV4), built-in or custom, each
+ * Names an agent may not set: for every daemon-signed connection (a
+ * DAEMON_SIGNERS entry in shared/config.ts: OAuth2, AWS SigV4), built-in or
+ * custom, each
  * signer-only secret key plus every `${VAR}` its value refers to. The second
  * part matters for a custom connector whose key and variable differ
  * (`secrets: { RT: "${ACME_REFRESH}" }`): set_secrets writes variables, so
@@ -972,7 +975,7 @@ function signingCredentialNames(config: RemoteServerConfig): Set<string> {
     } catch {
       continue; // listConnectionTemplates() already loaded it; nothing to add
     }
-    if (route.oauth2 || route.awsSigV4) routes.push(route);
+    if (isDaemonSignedRoute(route)) routes.push(route);
     // A composed base: both auth modes' credentials, for every caller
     // (invariant 2). Outside the try: if composing failed, refusing every
     // set_secrets is the safe outcome, not dropping these names.
@@ -994,11 +997,12 @@ function assertAgentMayEnable(
   connection: string,
   context: ToolContext,
 ) {
-  if (context.origin === 'admin' || !oauth2Connection(config, connection)) return;
+  if (context.origin === 'admin' || !daemonSignedConnection(config, connection)) return;
   throw new Error(
-    `set_connection_enabled cannot enable "${connection}" from the agent: it is an OAuth2 ` +
-      'connection, whose tokens drawlatch mints from operator-held credentials. Ask the ' +
-      'operator to enable it (drawlatch dashboard or remote.config.json). Disabling is allowed.',
+    `set_connection_enabled cannot enable "${connection}" from the agent: it is a ` +
+      'daemon-signed connection (OAuth2 or AWS SigV4) that drawlatch authenticates with ' +
+      'operator-held credentials. Ask the operator to enable it (drawlatch dashboard or ' +
+      'remote.config.json). Disabling is allowed.',
   );
 }
 
@@ -2087,10 +2091,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
         hasIngestor: t.hasIngestor,
         ...(t.ingestorType !== undefined && { ingestorType: t.ingestorType }),
         allowedEndpoints: t.allowedEndpoints,
-        // OAuth2 (names only). The agent can't enable these itself.
+        // OAuth2 (names only).
         ...(t.auth !== undefined && { auth: t.auth }),
-        // Composed per caller by the operator (`google`); also operator-only.
+        // Composed per caller by the operator (`google`).
         ...(t.composed !== undefined && { composed: t.composed }),
+        // Daemon-signed (OAuth2, AWS SigV4, or a composed base): the agent can't
+        // enable it itself, whatever selfManageable says (assertAgentMayEnable).
+        operatorOnly: daemonSignedConnection(config, t.alias) !== undefined,
         enabled: enabledSet.has(t.alias),
         requiredSecretsSet,
         optionalSecretsSet,
@@ -2164,8 +2171,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
   set_secrets: (input: Record<string, unknown>, _routes: ResolvedRoute[], context: ToolContext) => {
     const secrets = input.secrets as Record<string, string> | undefined;
 
-    if (!secrets || typeof secrets !== 'object') {
+    if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) {
       throw new Error('Required: secrets (Record<string, string>)');
+    }
+    for (const [name, value] of Object.entries(secrets as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        throw new Error(`secrets.${name} must be a string (empty string deletes it)`);
+      }
     }
 
     const config = loadRemoteConfig();

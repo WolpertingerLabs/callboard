@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import dotenv from 'dotenv';
 
 import { loadRemoteConfig, saveRemoteConfig, type RemoteServerConfig } from '../shared/config.js';
 import { dispatchTool, type ToolContext } from './tool-dispatch.js';
@@ -118,6 +119,33 @@ describe('selfManage lock on set_connection_enabled / set_secrets', () => {
     }[];
     expect(legacy.every((t) => t.selfManageable)).toBe(true);
   });
+
+  it('refuses a non-string secret value with a clear error', async () => {
+    await expect(
+      dispatchTool('set_secrets', { secrets: { GITHUB_TOKEN: 42 } }, [], ctx('open', 'agent')),
+    ).rejects.toThrow('secrets.GITHUB_TOKEN must be a string');
+    expect(loadRemoteConfig().callers.open.env).toBeUndefined();
+  });
+
+  it('keeps an agent-set multiline secret as one .env key across later writes', async () => {
+    const value = 'line one\nOPEN_EXTRA=x\nline three';
+    await dispatchTool(
+      'set_secrets',
+      { secrets: { GITHUB_TOKEN: value } },
+      [],
+      ctx('open', 'agent'),
+    );
+    await dispatchTool(
+      'set_secrets',
+      { secrets: { NOTION_API_KEY: 'n' } },
+      [],
+      ctx('open', 'agent'),
+    );
+    const env = dotenv.parse(fs.readFileSync(path.join(dir, '.env'), 'utf-8'));
+    expect(env).toEqual({ OPEN_GITHUB_TOKEN: value, OPEN_NOTION_API_KEY: 'n' });
+    delete process.env.OPEN_GITHUB_TOKEN;
+    delete process.env.OPEN_NOTION_API_KEY;
+  });
 });
 
 // ── OAuth2 connections are operator-only on the agent path ─────────────────
@@ -197,7 +225,7 @@ describe('OAuth2 connections and credentials on the agent path', () => {
             [],
             ctx(caller, origin),
           ),
-        ).rejects.toThrow(/cannot enable .* OAuth2 connection/);
+        ).rejects.toThrow(/cannot enable .* daemon-signed connection/);
       }
       expect(loadRemoteConfig().callers[caller].connections).toEqual(before);
     },
@@ -441,4 +469,135 @@ describe('set_secrets refuses the variables behind signing credentials', () => {
       'TEAM_AWS_KEY',
     ]);
   });
+});
+
+// ── AWS SigV4 connections are operator-only on the agent path ──────────────
+
+describe('AWS SigV4 connections on the agent path', () => {
+  let dir: string;
+  const stub = { stopOne: () => Promise.resolve({ success: true }) } as unknown as IngestorManager;
+  const ctx = (callerAlias: string, origin?: 'agent' | 'admin'): ToolContext => ({
+    callerAlias,
+    ingestorManager: stub,
+    refreshRoutes: () => undefined,
+    ...(origin && { origin }),
+  });
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-sigv4-agent-'));
+    process.env.MCP_CONFIG_DIR = dir;
+    saveRemoteConfig({
+      host: '127.0.0.1',
+      port: 0,
+      rateLimitPerMinute: 60,
+      connectors: [
+        {
+          // A narrow connector the operator configured the AWS keys for.
+          alias: 'sts-only',
+          allowedEndpoints: ['https://sts.amazonaws.com/**'],
+          awsSigV4: {},
+          secrets: {
+            AWS_ACCESS_KEY_ID: '${AWS_ACCESS_KEY_ID}',
+            AWS_SECRET_ACCESS_KEY: '${AWS_SECRET_ACCESS_KEY}',
+          },
+        },
+        {
+          alias: 'sigv4-custom',
+          allowedEndpoints: ['https://*.amazonaws.com/**'],
+          awsSigV4: { service: 's3', region: 'us-east-1' },
+          secrets: {
+            AWS_ACCESS_KEY_ID: '${AWS_ACCESS_KEY_ID}',
+            AWS_SECRET_ACCESS_KEY: '${AWS_SECRET_ACCESS_KEY}',
+          },
+        },
+      ],
+      callers: {
+        open: { connections: ['sts-only'], selfManage: true },
+        legacy: { connections: ['sts-only'] },
+      },
+    });
+  });
+
+  afterEach(() => {
+    delete process.env.MCP_CONFIG_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['open', 'aws'],
+    ['open', 'sigv4-custom'],
+    ['legacy', 'aws'],
+    ['legacy', 'sigv4-custom'],
+  ])('refuses to enable SigV4 connection for caller %s: %s', async (caller, connection) => {
+    for (const origin of ['agent', undefined] as const) {
+      await expect(
+        dispatchTool(
+          'set_connection_enabled',
+          { connection, enabled: true },
+          [],
+          ctx(caller, origin),
+        ),
+      ).rejects.toThrow(
+        new RegExp(
+          `cannot enable "${connection}" from the agent: it is a daemon-signed connection`,
+        ),
+      );
+    }
+    expect(loadRemoteConfig().callers[caller].connections).toEqual(['sts-only']);
+  });
+
+  it('refuses even a no-op re-enable of an already enabled SigV4 connection', async () => {
+    await expect(
+      dispatchTool(
+        'set_connection_enabled',
+        { connection: 'sts-only', enabled: true },
+        [],
+        ctx('open', 'agent'),
+      ),
+    ).rejects.toThrow(/daemon-signed connection/);
+  });
+
+  it('still lets the agent disable a SigV4 connection', async () => {
+    await dispatchTool(
+      'set_connection_enabled',
+      { connection: 'sts-only', enabled: false },
+      [],
+      ctx('open', 'agent'),
+    );
+    expect(loadRemoteConfig().callers.open.connections).toEqual([]);
+  });
+
+  it('marks daemon-signed templates operatorOnly in list_connection_templates', async () => {
+    const list = (await dispatchTool(
+      'list_connection_templates',
+      {},
+      [],
+      ctx('open', 'agent'),
+    )) as { alias: string; operatorOnly: boolean; selfManageable: boolean }[];
+    const byAlias = new Map(list.map((t) => [t.alias, t]));
+    expect(byAlias.get('aws')?.operatorOnly).toBe(true);
+    expect(byAlias.get('google')?.operatorOnly).toBe(true);
+    expect(byAlias.get('github')?.operatorOnly).toBe(false);
+    expect(byAlias.get('aws')?.selfManageable).toBe(true);
+  });
+
+  it('lets the admin origin enable aws', async () => {
+    await dispatchTool(
+      'set_connection_enabled',
+      { connection: 'aws', enabled: true },
+      [],
+      ctx('open', 'admin'),
+    );
+    expect(loadRemoteConfig().callers.open.connections).toEqual(['sts-only', 'aws']);
+  });
+
+  it.each(['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'])(
+    'refuses set_secrets on %s from the agent',
+    async (name) => {
+      await expect(
+        dispatchTool('set_secrets', { secrets: { [name]: 'x' } }, [], ctx('open', 'agent')),
+      ).rejects.toThrow(new RegExp(`cannot set or delete ${name}`));
+      expect(loadRemoteConfig().callers.open.env).toBeUndefined();
+    },
+  );
 });
