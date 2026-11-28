@@ -31,9 +31,17 @@
  * be a {@link SpawnSettingsContributor}, so it is recomputed per spawn too.
  * Contributions merge in list order: plain-object values merge one level deep
  * (so two contributors' `env` or `permissions` combine), arrays concatenate
- * without duplicates, anything else is replaced by the later contributor. A
- * `refusal` from any contributor stops the spawn. The merged object reaches the
- * CLI only as the path of a 0600 file (`claude-settings-file.ts`), never inline.
+ * without duplicates, anything else is replaced by the later contributor,
+ * **except** that an `authoritative` contribution (the H-02 lockdown) is
+ * applied after all others, wherever it sits in the list: none of its keys,
+ * nor any key inside its `env`, can be changed by another contributor, so
+ * nothing can turn hooks back on, set a helper or replace an env pin. Every
+ * contribution, and the merged result, must be plain JSON (strings, finite
+ * numbers, booleans, arrays and plain objects of those): a `null` or
+ * `undefined` anywhere makes the CLI drop the whole flag layer, which fails
+ * open, so such a value refuses the spawn instead. A `refusal` from any
+ * contributor stops the spawn. The merged object reaches the CLI only as the
+ * path of a 0600 file (`claude-settings-file.ts`), never inline.
  */
 import type { PermissionLevel } from "shared/types/index.js";
 import { writeClaudeSettingsFile, type ClaudeSettingsFile } from "./claude-settings-file.js";
@@ -59,6 +67,10 @@ export interface SpawnContribution {
   refusal?: string;
   /** Log lines (level, text) about what this contribution withheld. */
   notes?: { level: "info" | "warn"; text: string }[];
+  /** Applied after every other contribution, so its settings win every conflict. Set by the H-02 lockdown. */
+  authoritative?: boolean;
+  /** Who contributed this, for error messages. Filled in by {@link ClaudeSpawner}. */
+  source?: string;
 }
 
 export interface SpawnSettingsContributor {
@@ -93,6 +105,7 @@ export const repoConfigContributor: SpawnSettingsContributor = {
       });
     }
     return {
+      authoritative: true,
       settings: lockdown.settings as unknown as Record<string, unknown>,
       ...(lockdown.strictMcpConfig && { strictMcpConfig: true }),
       ...(lockdown.refusal && { refusal: lockdown.refusal }),
@@ -105,24 +118,62 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Merge contributions in order; see the module comment for the rules. */
+/**
+ * The path of the first value in `v` that isn't plain JSON (see the module
+ * comment), or undefined when it all is.
+ */
+export function firstNonJsonValue(v: unknown, path: string): string | undefined {
+  if (typeof v === "string" || typeof v === "boolean") return undefined;
+  if (typeof v === "number") return Number.isFinite(v) ? undefined : path;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const bad = i in v ? firstNonJsonValue(v[i], `${path}[${i}]`) : `${path}[${i}]`;
+      if (bad) return bad;
+    }
+    return undefined;
+  }
+  if (isPlainObject(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v))) {
+    for (const [k, x] of Object.entries(v)) {
+      const bad = firstNonJsonValue(x, `${path}.${k}`);
+      if (bad) return bad;
+    }
+    return undefined;
+  }
+  return path; // null, undefined, a function, a symbol, a bigint, a class instance…
+}
+
+function mergeInto(settings: Record<string, unknown>, add: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(add)) {
+    const prev = settings[k];
+    if (isPlainObject(prev) && isPlainObject(v)) settings[k] = { ...prev, ...v };
+    else if (Array.isArray(prev) && Array.isArray(v)) settings[k] = [...new Set([...prev, ...v])];
+    else settings[k] = v;
+  }
+}
+
+/** Merge contributions; see the module comment for the rules. */
 export function mergeContributions(list: (SpawnContribution | undefined)[]): Required<Pick<SpawnContribution, "notes">> & SpawnContribution {
   const settings: Record<string, unknown> = {};
   let strict = false;
   let refusal: string | undefined;
   const notes: NonNullable<SpawnContribution["notes"]> = [];
-  for (const c of list) {
-    if (!c) continue;
+  const present = list.filter((c): c is SpawnContribution => !!c);
+  // Authoritative contributions (the lockdown) last, so they win every conflict.
+  const ordered = [...present.filter((c) => !c.authoritative), ...present.filter((c) => c.authoritative)];
+  for (const c of ordered) {
     if (c.refusal && !refusal) refusal = c.refusal;
     if (c.strictMcpConfig) strict = true;
     notes.push(...(c.notes ?? []));
-    for (const [k, v] of Object.entries(c.settings ?? {})) {
-      const prev = settings[k];
-      if (isPlainObject(prev) && isPlainObject(v)) settings[k] = { ...prev, ...v };
-      else if (Array.isArray(prev) && Array.isArray(v)) settings[k] = [...new Set([...prev, ...v])];
-      else settings[k] = v;
+    if (c.settings === undefined) continue;
+    const bad = firstNonJsonValue(c.settings, "settings");
+    if (bad) {
+      refusal ??= `Refusing to start Claude Code: ${c.source ?? "a settings contributor"} produced an invalid value at ${bad} (null, undefined or not JSON), which would make Claude Code ignore every flag setting.`;
+      continue;
     }
+    mergeInto(settings, c.settings);
   }
+  const badMerged = firstNonJsonValue(settings, "settings");
+  if (badMerged) refusal ??= `Refusing to start Claude Code: the merged flag settings have an invalid value at ${badMerged}.`;
   return {
     ...(Object.keys(settings).length > 0 && { settings }),
     ...(strict && { strictMcpConfig: true }),
@@ -150,7 +201,12 @@ export class ClaudeSpawner {
 
   /** The merged contribution for the folder as it is now. Throws a refusal. Writes nothing. */
   check(): SpawnContribution {
-    const merged = mergeContributions(this.contributors.map((c) => c.contribute(this.ctx)));
+    const merged = mergeContributions(
+      this.contributors.map((c) => {
+        const out = c.contribute(this.ctx);
+        return out && { ...out, source: `the "${c.name}" contributor` };
+      }),
+    );
     if (merged.refusal) throw new Error(merged.refusal);
     return merged;
   }
