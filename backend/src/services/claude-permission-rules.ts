@@ -60,9 +60,11 @@
  * did not pre-approve Bash in the cases measured.
  *
  * Skills below the folder count too: the CLI discovers
- * `sub/.claude/skills` once the model touches a file in `sub/`, skipping only
- * what git ignores (measured: also inside `.git`, and in `node_modules` unless
- * git ignores it). Outside git, or past the walk's bounds, the answer is "yes".
+ * `sub/.claude/skills` once the model touches a file in `sub/`, skipping it
+ * only when git ignores the folder that holds `.claude` (`sub/`) — ignoring
+ * the skill files (`*.md`), `.claude/` or `skills/` does not stop it (all
+ * measured). It also looks inside `.git`, and in `node_modules` unless git
+ * ignores it. Outside git, or past the walk's bounds, the answer is "yes".
  * PreToolUse hooks count wherever they come from: settings files, SDK
  * `options.hooks` (callboard's app-plugin hooks), a plugin's
  * `hooks/hooks.json` or its manifest's `hooks`.
@@ -424,16 +426,30 @@ function descendantClaudeDirs(cwd: string): string[] {
     return [...found];
   }
 
-  let listing: string;
-  try {
-    listing = execFileSync("git", ["-C", cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--stage"], {
-      encoding: "utf8",
-      timeout: GIT_LIST_TIMEOUT_MS,
-      maxBuffer: 256 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    throw new ScanLimit();
+  const gitList = (args: string[]): string => {
+    try {
+      return execFileSync("git", ["-C", cwd, "ls-files", "-z", ...args], {
+        encoding: "utf8",
+        timeout: GIT_LIST_TIMEOUT_MS,
+        maxBuffer: 256 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      throw new ScanLimit();
+    }
+  };
+  const listing = gitList(["--cached", "--others", "--exclude-standard", "--stage"]);
+  // The CLI skips a nested `.claude` only when the folder that HOLDS it is
+  // ignored, not when the skill file or `.claude` itself is (measured: a
+  // `.gitignore` of `*.md`, `.claude/` or `**/skills/` did not stop it). So
+  // ignored entries count too, unless the ignored part ends above `.claude`:
+  // `--directory` collapses an ignored folder to one `dir/` entry, and an
+  // entry with a `.claude` segment means that `.claude` folder is reachable.
+  for (const rel of gitList(["--others", "--ignored", "--exclude-standard", "--directory"]).split("\0")) {
+    if (!rel) continue;
+    const parts = rel.replace(/\/$/, "").split("/");
+    const at = parts.indexOf(".claude");
+    if (at > 0) found.add(join(cwd, ...parts.slice(0, at + 1)));
   }
   for (const record of listing.split("\0")) {
     if (!record) continue;

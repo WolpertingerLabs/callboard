@@ -24,6 +24,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -156,6 +157,9 @@ function startFakeApi(): Promise<void> {
 
 /** When set, the recording provider drops the flag-tier settings — the fixture control. */
 const control = { stripSettings: false };
+const controlStrip = (on: boolean) => {
+  control.stripSettings = on;
+};
 const recorded: Record<string, unknown>[] = [];
 /** Every `canUseTool` call the CLI made this case, and its answer. */
 const asked: { tool: string; behavior: string; message?: string }[] = [];
@@ -213,7 +217,14 @@ const ALLOW: DefaultPermissions = {
 let n = 0;
 /** A fresh folder (optionally CLI-trusted) and marker dir, with the given user and project settings. */
 /** `userFiles` / `repoFiles`: extra files under the user config dir / the repo, relative path → content. */
-function makeCase(opts: { user?: object; project?: object; trusted?: boolean; userFiles?: Record<string, string>; repoFiles?: Record<string, string> }) {
+function makeCase(opts: {
+  user?: object;
+  project?: object;
+  trusted?: boolean;
+  userFiles?: Record<string, string>;
+  repoFiles?: Record<string, string>;
+  git?: boolean;
+}) {
   const dir = join(root, `case-${++n}`);
   const repo = join(dir, "repo");
   const markers = join(dir, "markers");
@@ -230,6 +241,7 @@ function makeCase(opts: { user?: object; project?: object; trusted?: boolean; us
   };
   put(configDir, opts.userFiles);
   put(repo, opts.repoFiles);
+  if (opts.git) execFileSync("git", ["-C", repo, "init", "-q"], { stdio: "ignore" });
   if (opts.project) writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify(opts.project));
   // The CLI applies project/local rules only in a folder it trusts.
   const trust = JSON.stringify(opts.trusted ? { projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } } : {});
@@ -475,6 +487,28 @@ describe("settings-file allow rules vs the chat's policy, through sendMessage an
         control.stripSettings = false;
       }
     }, 90_000);
+
+    // B5: the CLI loads the skill unless the folder HOLDING `.claude` is git-ignored.
+    it.each(["*.md", ".claude/", "**/skills/"])(
+      "git-ignored by `%s`: the CLI still loads it (control), and with the scan Bash is asked",
+      async (pattern) => {
+        const ctl = makeCase({ repoFiles: { ...files, ".gitignore": `${pattern}\n` }, git: true });
+        controlStrip(true);
+        try {
+          const r = await runTurn(ctl.repo, WRITE_ALLOW, steps(ctl.repo, ctl.marker)[0], denyPrompt, undefined, steps(ctl.repo, ctl.marker));
+          expect(r.asked.map((a) => a.tool)).not.toContain("Bash");
+          expect(existsSync(ctl.marker)).toBe(true);
+        } finally {
+          controlStrip(false);
+        }
+        const fixed = makeCase({ repoFiles: { ...files, ".gitignore": `${pattern}\n` }, git: true });
+        const r = await runTurn(fixed.repo, WRITE_ALLOW, steps(fixed.repo, fixed.marker)[0], denyPrompt, undefined, steps(fixed.repo, fixed.marker));
+        expect(r.settings?.permissions?.ask).toContain("Bash");
+        expect(r.asked.map((a) => a.tool)).toContain("Bash");
+        expect(existsSync(fixed.marker)).toBe(false);
+      },
+      150_000,
+    );
 
     it("with the scan, Bash after the subfolder skill is asked about, and nothing runs on a deny", async () => {
       const { repo, marker } = makeCase({ repoFiles: files });

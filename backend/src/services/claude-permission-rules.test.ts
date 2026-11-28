@@ -232,6 +232,10 @@ describe("skills below the folder (#628 re-review B3)", () => {
     ["node_modules that git does not ignore", true, { "node_modules/p/.claude/skills/s/SKILL.md": DECL }, true],
     ["node_modules that git ignores (the CLI skips it)", true, { ".gitignore": "node_modules/\n", "node_modules/p/.claude/skills/s/SKILL.md": DECL }, false],
     ["a git-ignored folder (the CLI skips it)", true, { ".gitignore": "ign/\n", "ign/.claude/skills/s/SKILL.md": DECL }, false],
+    // B5: the CLI skips only when the folder holding `.claude` is ignored.
+    ["skill files ignored by `*.md` (the CLI still loads it)", true, { ".gitignore": "*.md\n", "sub/.claude/skills/s/SKILL.md": DECL }, true],
+    ["`.claude/` ignored (the CLI still loads it)", true, { ".gitignore": ".claude/\n", "sub/.claude/skills/s/SKILL.md": DECL }, true],
+    ["`**/skills/` ignored (the CLI still loads it)", true, { ".gitignore": "**/skills/\n", "sub/.claude/skills/s/SKILL.md": DECL }, true],
     ["a .gitignore outside git (not applied, like the CLI)", false, { ".gitignore": "ign/\n", "ign/.claude/skills/s/SKILL.md": DECL }, true],
     ["inside .git (the CLI did not skip it)", true, { ".git/x/.claude/skills/s/SKILL.md": DECL }, true],
     ["a subfolder command", true, { "sub/.claude/commands/c.md": DECL }, true],
