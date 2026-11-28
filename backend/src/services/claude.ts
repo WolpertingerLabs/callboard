@@ -650,6 +650,8 @@ export interface AskChainContext {
   pendingCategories?: readonly PermissionCategory[];
   /** A PreToolUse hook asked: straight to the human, no reviewer or parent. */
   skipAnswerers?: boolean;
+  /** Called with the prompt's `requestId` once it is parked for the human (not on an answer by the reviewer, or a refusal). */
+  onParked?: (requestId: string) => void;
 }
 
 /**
@@ -822,6 +824,7 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
 
     return new Promise<PermissionResult>((resolve) => {
       const requestId = randomUUID();
+      ctx.onParked?.(requestId);
       if (toolName === "AskUserQuestion") {
         emitter.emit("event", {
           type: "user_question",
@@ -1785,23 +1788,51 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // says "ask" asks from inside its handler, through the same chain
   // (reviewer → parent → human prompt) `canUseTool` uses on the other
   // engines. The call is held open meanwhile, so the prompt is withdrawn at
-  // CODEX_ASK_DEADLINE_MS, before Codex's own tool timeout, and when the run
-  // is aborted. `reviewHooks` is read per ask, so `.audit` assigned below
-  // still applies.
+  // CODEX_ASK_DEADLINE_MS, before Codex's own tool timeout, when Codex cancels
+  // the call, and when the run is stopped. `reviewHooks` is read per ask, so
+  // `.audit` assigned below still applies.
+  //
+  // One difference from Claude Code: a human "deny" there ends the turn
+  // (`interrupt: true`). Codex has no way for a tool to end its turn, so here
+  // the model reads the refusal and carries on — it may ask again.
   const codexAskChain = buildAskChain(emitter, () => trackingId, reviewHooks);
   const codexAsk: PolicyAskMode = async (qualifiedName, input, { category, pending, signal }) => {
     const deadline = AbortSignal.timeout(CODEX_ASK_DEADLINE_MS);
+    const stopped = () => abortController.signal.aborted;
+    const cancelled = () => signal?.aborted === true;
+    if (stopped()) return { behavior: "deny", message: "the run was stopped" };
+    if (cancelled()) return { behavior: "deny", message: "the call was cancelled before it could be approved" };
     const combined = AbortSignal.any([abortController.signal, deadline, ...(signal ? [signal] : [])]);
-    if (combined.aborted) return { behavior: "deny", message: "the run was stopped" };
-    const result = await codexAskChain(qualifiedName, input, { signal: combined, category, pendingCategories: pending });
+    let parked: string | undefined;
+    const result = await codexAskChain(qualifiedName, input, {
+      signal: combined,
+      category,
+      pendingCategories: pending,
+      onParked: (requestId) => {
+        parked = requestId;
+      },
+    });
     if (result.behavior === "allow") return { behavior: "allow" };
-    if (deadline.aborted) {
-      return {
-        behavior: "deny",
-        message: `the permission prompt was not answered within ${Math.round(CODEX_ASK_DEADLINE_MS / 60_000)} minutes; ask again once the user is back`,
-      };
+    // Withdrawn rather than answered: say why, and take the card down — the
+    // tab would otherwise keep a dead Allow/Deny card up for the rest of the
+    // turn (Claude Code's withdrawals coincide with the run ending, which
+    // clears it; these happen mid-turn).
+    const withdrawn = combined.aborted
+      ? stopped()
+        ? "the run was stopped while the permission prompt was open"
+        : cancelled()
+          ? "the call was cancelled while waiting for approval"
+          : `the permission prompt was not answered within ${Math.round(CODEX_ASK_DEADLINE_MS / 60_000)} minutes; ask again once the user is back`
+      : undefined;
+    if (withdrawn && parked) {
+      emitter.emit("event", {
+        type: "tool_result",
+        content: "",
+        toolName: qualifiedName,
+        promptResolved: { requestId: parked, allowed: false, message: `Withdrawn: ${withdrawn}` },
+      } as StreamEvent);
     }
-    return { behavior: "deny", message: result.message };
+    return { behavior: "deny", message: withdrawn ?? result.message };
   };
 
   // Exact `mcp__<key>__<tool>` names of Callboard tools that are ungated for
@@ -1832,7 +1863,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     noServer?: string,
   ): void => {
     try {
-      const spec = guardSpecByPolicy(buildSpec(), key, { getPermissions: getDefaultPermissions, onAsk: providerKind === "codex" ? codexAsk : "harness", gateContext });
+      const spec = guardSpecByPolicy(buildSpec(), key, {
+        getPermissions: getDefaultPermissions,
+        onAsk: providerKind === "codex" ? codexAsk : "harness",
+        gateContext,
+      });
       const server = agentProvider.buildToolServer(spec);
       if (server) {
         mcpServers[key] = server as McpServerEntry;
