@@ -2332,13 +2332,15 @@ export default function ApiSettings() {
                 onChange={(e) => setField("codexSandboxMode", e.target.value as typeof codexSandboxMode)}
                 style={{ ...inputStyle, fontFamily: "inherit", cursor: "pointer" }}
               >
-                <option value="read-only">read-only — no writes or command execution</option>
-                <option value="workspace-write">workspace-write — edit files in the working dir</option>
-                <option value="danger-full-access">danger-full-access — unrestricted (use with care)</option>
+                <option value="read-only">read-only: commands can run, but can&apos;t write files or use the network</option>
+                <option value="workspace-write">workspace-write: commands can run and edit files in the working directory</option>
+                <option value="danger-full-access">danger-full-access: no sandbox. No limit beyond each chat&apos;s permissions</option>
               </select>
               <div style={helpStyle}>
-                Per-chat permission toggles further constrain this when a session starts. <code style={{ fontSize: 11 }}>danger-full-access</code> lets the
-                agent run any command without approval.
+                The most access any Codex chat gets. Each chat runs at the stricter of this and its own permissions. Codex can&apos;t ask before each of its
+                built-in actions, so in a chat whose Code execution is Ask or Deny, Codex&apos;s built-in shell is off, and in one whose Web access isn&apos;t
+                Allow, Codex&apos;s network and web search are off. Callboard&apos;s own tools still ask. Full access needs File write, Code execution and Web
+                access all set to Allow. workspace-write also lets Codex write to the temp directory and to any writable_roots in your Codex config.
               </div>
             </div>
 

@@ -29,10 +29,9 @@
  *   caller, per axis; browser, computer and sandbox use are always denied ({@link capPermissions}).
  * - `continue_chat` — refused when the target is looser than the caller on any
  *   axis ({@link axesAboveCeiling}).
- * - Codex targets of both — refused when an explicit `codexSandboxMode`
- *   setting is looser than the sandbox tier the capped permissions map to,
- *   because that setting overrides the permission-derived tier
- *   ({@link codexSandboxRefusal}).
+ * - Codex targets of both need no extra check: the global `codexSandboxMode`
+ *   setting only caps the tier a chat's permissions map to, for every Codex
+ *   turn (`resolveCodexPolicy`, agents/adapters/codex/permissionAdapter.ts).
  * - Tools that create, schedule or start unattended allow-all work (job
  *   create/update/spawn/retry/resume, and approving a job's approval gate; on agent sessions also talk_to_agent,
  *   deploy_agent, cron jobs, triggers, create/update_agent) — refused unless the
@@ -45,12 +44,9 @@
  *   and talk_to_agent targets still run `unattendedPermissions()`. An allow-all
  *   caller passes every check above, so their behaviour is unchanged.
  * - Indirect influence on later allow-all runs through content they later read.
- * - The global Codex sandbox setting for a chat's own session (separate finding).
  */
-import type { SandboxMode } from "@openai/codex-sdk";
 import type { DefaultPermissions, PermissionLevel } from "shared/types/index.js";
 import { normalizePermissions } from "shared/types/index.js";
-import { resolveSandboxMode } from "../agents/adapters/codex/permissionAdapter.js";
 import { jsonResult } from "../agents/ports/tools.js";
 import type { AnyToolDefinition, ToolCallResult, ToolServerSpec } from "../agents/ports/tools.js";
 import { callboardToolGate, decideGate, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
@@ -95,29 +91,6 @@ export function axesAboveCeiling(target: DefaultPermissions | null | undefined, 
   const cap = normalizePermissions(ceiling);
   const have = normalizePermissions(target);
   return AXES.filter((axis) => RANK[have[axis]] > RANK[cap[axis]]);
-}
-
-const SANDBOX_RANK: Record<SandboxMode, number> = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
-
-/**
- * Why a Codex session under `permissions` must not be started, or `null`.
- *
- * Codex has no per-call hook: permissions collapse onto a sandbox tier at
- * thread start, and an explicit `codexSandboxMode` setting replaces the
- * permission-derived tier outright (optionsAdapter `resolveSandboxAndApproval`).
- * So when that setting is looser than the tier `permissions` map to — e.g.
- * `danger-full-access` while the capped `codeExecution` is "ask" — the capped
- * child would still get a full shell.
- */
-export function codexSandboxRefusal(permissions: DefaultPermissions, explicitSandbox: SandboxMode | undefined): string | null {
-  if (!explicitSandbox) return null;
-  const implied = resolveSandboxMode(normalizePermissions(permissions));
-  if (SANDBOX_RANK[explicitSandbox] <= SANDBOX_RANK[implied]) return null;
-  return (
-    `The Codex sandbox setting codexSandboxMode="${explicitSandbox}" (Settings → Codex) overrides per-chat permissions, and is looser than the ` +
-    `"${implied}" sandbox this session's permissions allow (fileWrite=${permissions.fileWrite}, codeExecution=${permissions.codeExecution}). ` +
-    "Refused so it cannot run with more access than this chat has. Use another provider, or ask the user."
-  );
 }
 
 /**

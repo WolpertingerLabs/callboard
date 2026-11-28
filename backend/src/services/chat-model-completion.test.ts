@@ -25,7 +25,12 @@ const route = vi.hoisted(() => ({ value: { route: "codex", injectedOpenRouter: f
 vi.mock("./codex-execution-route.js", () => ({ resolveCodexExecutionRoute: async () => route.value }));
 vi.mock("./claude-binary.js", () => ({ getClaudeCodeExecutablePath: async () => undefined }));
 vi.mock("./provider-session-options.js", () => ({
-  buildCodexExtras: async (ctx: any) => ({ model: ctx.chatModel, permissions: ctx.getDefaultPermissions(), sandboxMode: "danger-full-access" }),
+  buildCodexExtras: async (ctx: any) => ({
+    model: ctx.chatModel,
+    permissions: ctx.getDefaultPermissions(),
+    sandboxMode: "danger-full-access",
+    developerInstructions: "NOTE",
+  }),
   buildPiExtras: async () => ({}),
 }));
 
@@ -72,6 +77,8 @@ describe("runChatModelCompletion", () => {
     expect(codex).toMatchObject({ model: "gpt-5.5", permissions: { fileRead: "deny", codeExecution: "deny" }, lockdown: { mcpServerNames: ["github"] } });
     // A global sandbox setting never reaches the tool-less run.
     expect(codex).not.toHaveProperty("sandboxMode");
+    // Nor does the chat permission note: the user's own developer_instructions stand.
+    expect(codex).not.toHaveProperty("developerInstructions");
     expect(deleted).toEqual(["rollout-1"]);
   });
 

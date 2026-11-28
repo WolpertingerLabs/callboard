@@ -10,8 +10,9 @@
  * written under.
  */
 import type { GateContext } from "../agents/permissions/callboardToolPolicy.js";
-import type { AgentSettings, DefaultPermissions, EffortLevel } from "shared/types/index.js";
+import { normalizePermissions, type AgentSettings, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
+import { codexPolicyNote } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
@@ -105,14 +106,18 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // Per-chat reasoning effort, read back out of metadata — maps onto Codex's
   // modelReasoningEffort in the optionsAdapter.
   const chatEffort = ctx.chatEffort;
-  // Permissions collapse onto Codex's sandbox + approval policy at thread
-  // start (Codex has no per-call canUseTool hook). Surface them so the
-  // optionsAdapter can derive the sandbox tier when no explicit one is set.
-  const permissions = getDefaultPermissions() ?? undefined;
+  // Permissions decide Codex's sandbox tier, approval policy, network, web
+  // search and shell for each turn (Codex has no per-call canUseTool hook).
+  // Always present: an absent record reads as "ask" on every axis, so the
+  // run never falls back to the user's own config.toml defaults.
+  const permissions = normalizePermissions(getDefaultPermissions());
   // Third-party MCP servers are left out of the thread unless this same
   // snapshot allows code execution (translateCodexOptions decides from
   // `codex.permissions` below); say which, so the model can tell the user.
   const withheldNote = codexAllowsExternalMcp(permissions) ? undefined : withheldMcpServersNote(ctx.externalMcpServerNames ?? []);
+  // What the policy turned off in Codex and which permission turns it back on.
+  const policyNote = codexPolicyNote(permissions, agentSettings.codexSandboxMode);
+  const notes = [policyNote, withheldNote].filter(Boolean).join("\n\n") || undefined;
   // Which `codex` binary this chat spawns. `undefined` — the answer for every
   // chat before Phase 4, and still the default — leaves the SDK to resolve the
   // platform binary nested under `@openai/codex-sdk`. A configured override
@@ -138,14 +143,14 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       directUiPolicy: codexRoute.directUiPolicy,
     }),
     reasoningRoute: reasoningTarget.route === "openrouter" ? "openrouter" : reasoningTarget.route === "codex" ? "native" : "unknown",
-    ...(permissions && { permissions }),
-    ...developerInstructionsFor(codexRoute, ctx.additionalInstructions, withheldNote, trackingId),
+    permissions,
+    ...developerInstructionsFor(codexRoute, ctx.additionalInstructions, notes, trackingId),
   };
   log.info(
     `Codex chat config — trackingId=${trackingId}, authMode=${useOpenRouter ? "openrouter" : subscriptionViaOpenRouter ? "subscription+openrouter" : authMode}, ` +
       `model=${requestedModel ?? "(default)"}, effort=${chatEffort ?? "(default)"}, ` +
       `binary=${codexBinary ?? "(bundled)"}, ` +
-      `sandbox=${agentSettings.codexSandboxMode ?? "(permission-derived)"}, ` +
+      `cap=${agentSettings.codexSandboxMode ?? "(none)"}, ` +
       `codexHome=${agentSettings.codexHome?.trim() || "~/.codex"}` +
       `${useOpenRouter ? `, orBaseUrl=${agentSettings.codexOpenRouterBaseUrl?.trim() || "(default)"}` : ""}` +
       `${useOpenRouter && agentSettings.codexOpenRouterApiKey ? `, orKeyTail=…${agentSettings.codexOpenRouterApiKey.trim().slice(-4)}` : ""}` +
@@ -185,7 +190,7 @@ export function codexDeveloperInstructionsFor(route: CodexExecutionRoute, additi
 }
 
 /**
- * The aside instruction (`primary`) and the omitted-servers note (`note`)
+ * The aside instruction (`primary`) and the policy / omitted-servers notes (`note`)
  * through {@link codexDeveloperInstructionsFor}. If both together would be too
  * large, the note is dropped first: it is the one that must never cost the
  * other its place.

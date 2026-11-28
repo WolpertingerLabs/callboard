@@ -9,8 +9,9 @@ import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from 
  * provider consumes. The Codex adapter reads the same shape — the fields with a
  * Codex equivalent map across (`cwd` → `workingDirectory` + `skipGitRepoCheck`,
  * `systemPrompt` → a temp `model_instructions_file`, `model`, `resume` →
- * `resumeThread`), DefaultPermissions collapse onto `sandboxMode` +
- * `approvalPolicy` (see {@link mapPermissionsToCodex}), and Codex-specific
+ * `resumeThread`), DefaultPermissions decide the sandbox tier, approval
+ * policy, network, web search and the shell feature flags (see
+ * {@link resolveCodexPolicy}), and Codex-specific
  * settings ride in via the `codex` sub-object ({@link CodexOptionsExtras}) that
  * claude.ts populates for Codex chats (auth mode, api key/base url, model,
  * explicit sandbox override, permissions).
@@ -34,9 +35,9 @@ import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from 
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ApprovalMode, CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
+import type { CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
-import { defaultApprovalForSandbox, hasAnyAsk, mapPermissionsToCodex } from "./permissionAdapter.js";
+import { resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
 import { CODEX_TOOL_IDENTITY_NOTE, isCodexToolServerHandle, type CodexMcpServerConfig, type CodexToolServerHandle } from "./toolAdapter.js";
 import { OPENROUTER_CODEX_BASE_URL } from "../../../services/agent-settings.js";
 import { createLogger } from "../../../utils/logger.js";
@@ -121,17 +122,16 @@ export interface CodexOptionsExtras {
   /** Default model, e.g. "gpt-6.2-sol". Overrides a top-level `options.model`. */
   model?: string;
   /**
-   * Explicit Codex sandbox tier from the `codexSandboxMode` setting. When set it
-   * OVERRIDES the permission-derived sandbox ({@link resolveSandboxAndApproval}) —
-   * a user who picks a tier in Settings gets exactly that tier; approval policy
-   * still honors any "ask" in {@link permissions}.
+   * The global `codexSandboxMode` setting: a CAP, not an override. The chat
+   * runs at the stricter of this and the tier its {@link permissions} allow
+   * ({@link resolveCodexPolicy}); unset ⇒ no extra cap.
    */
   sandboxMode?: SandboxMode;
   /**
-   * callboard's default permissions for this chat. Mapped onto Codex's
-   * `sandboxMode` + `approvalPolicy` (Codex has no per-call `canUseTool` hook —
-   * permissions are decided once at thread start). Omitted ⇒ leave both unset so
-   * the Codex CLI applies its own defaults.
+   * callboard's default permissions for this chat, mapped onto Codex's sandbox,
+   * approval, network, web-search and feature settings for each turn (Codex has
+   * no per-call `canUseTool` hook). Omitted ⇒ read as "ask" on every axis
+   * ({@link resolveCodexPolicy} normalises it), never the CLI's own defaults.
    */
   permissions?: DefaultPermissions;
   /**
@@ -485,35 +485,11 @@ export function buildCodexEnv(optionsEnv: ClaudeShapedOptions["env"]): Record<st
 }
 
 /**
- * Resolve the Codex `sandboxMode` + `approvalPolicy` from the extras:
- *  - explicit `sandboxMode` setting wins over the permission-derived tier, but an
- *    "ask" anywhere in `permissions` still forces `approvalPolicy: on-request`;
- *  - `permissions` alone → {@link mapPermissionsToCodex};
- *  - neither → both left unset so the CLI applies its own defaults.
+ * The Codex policy for these extras: the chat's permissions (absent ⇒ all
+ * "ask") capped by the global sandbox setting. See {@link resolveCodexPolicy}.
  */
-export function resolveSandboxAndApproval(extras: CodexOptionsExtras): {
-  sandboxMode?: SandboxMode;
-  approvalPolicy?: ApprovalMode;
-} {
-  const { permissions, sandboxMode: explicit } = extras;
-  if (!permissions && !explicit) return {};
-
-  if (permissions) {
-    const mapped = mapPermissionsToCodex(permissions);
-    if (!explicit) return mapped;
-    // Explicit tier overrides the sandbox; approval follows the explicit tier
-    // unless an "ask" pins it to on-request.
-    const approvalPolicy = hasAnyAsk(permissions) ? "on-request" : defaultApprovalForSandbox(explicit);
-    return { sandboxMode: explicit, approvalPolicy };
-  }
-
-  // Explicit tier with no permission context: pair it with the tier's default
-  // approval policy. (`explicit` is necessarily set here — the no-perms/no-tier
-  // case returned above — but narrow it for the type checker.)
-  if (explicit) {
-    return { sandboxMode: explicit, approvalPolicy: defaultApprovalForSandbox(explicit) };
-  }
-  return {};
+export function resolveSandboxAndApproval(extras: CodexOptionsExtras): CodexPolicy {
+  return resolveCodexPolicy(extras.permissions, extras.sandboxMode);
 }
 
 /**
@@ -582,6 +558,12 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     // SDK ThreadOptions omit it; CLI config passthrough emits reasoning.effort.
     ...((extras.useOpenRouter || extras.reasoningRoute === "openrouter") && reasoningEffort === "none" ? { model_reasoning_effort: "none" } : {}),
   };
+  // ── permissions → Codex policy ───────────────────────────────────
+  // Decided for every turn (fresh or resumed): the tier, approval policy,
+  // network, web search, the approvals reviewer and the shell feature flags.
+  // Merged here, before the lockdown block, so lockdown still wins.
+  const policy = resolveSandboxAndApproval(extras);
+  codexOpts.config = { ...codexOpts.config, ...policy.config };
   // ── OpenRouter endpoint routing ──────────────────────────────────
   // Inject a custom config.toml model provider so the native Codex harness
   // talks to OpenRouter. wire_api MUST be "responses" (Codex dropped the legacy
@@ -718,9 +700,9 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   // ── thread options (cwd, model, sandbox/approval) ────────────────
   // `skipGitRepoCheck` is always on so Codex runs in non-repo dirs like the
   // other providers (spike §2.1: it's a ThreadOption, not a CodexOption).
-  const { sandboxMode, approvalPolicy } = extras.lockdown
-    ? { sandboxMode: "read-only" as const, approvalPolicy: "never" as const }
-    : resolveSandboxAndApproval(extras);
+  const { sandboxMode, approvalPolicy, networkAccessEnabled, webSearchMode } = extras.lockdown
+    ? { sandboxMode: "read-only" as const, approvalPolicy: "never" as const, networkAccessEnabled: false as const, webSearchMode: "disabled" as const }
+    : policy;
   // `none` isn't a Codex effort tier (it only governs summary visibility above);
   // every other EffortLevel maps 1:1 onto Codex's ModelReasoningEffort.
   const modelReasoningEffort = reasoningEffort && reasoningEffort !== "none" ? (reasoningEffort as ModelReasoningEffort) : undefined;
@@ -730,6 +712,8 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     ...(model && { model }),
     ...(sandboxMode && { sandboxMode }),
     ...(approvalPolicy && { approvalPolicy }),
+    ...(networkAccessEnabled !== undefined && { networkAccessEnabled }),
+    ...(webSearchMode && { webSearchMode }),
     ...(modelReasoningEffort && { modelReasoningEffort }),
   };
 
@@ -737,7 +721,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     `translateCodexOptions — authMode=${authMode}, resume=${resumeId ?? "none"}, ` +
       `cwd=${cwd ?? "(default)"}, model=${model ?? "(default)"}, ` +
       `binary=${pathOverride ?? "(bundled)"}, ` +
-      `sandbox=${sandboxMode ?? "(default)"}, approval=${approvalPolicy ?? "(default)"}, ` +
+      `sandbox=${sandboxMode}, approval=${approvalPolicy}, network=${networkAccessEnabled ?? "(config)"}, webSearch=${webSearchMode ?? "(config)"}, ` +
       `reasoningEffort=${reasoningEffort ?? "(default)"}, ` +
       `instructions=${instructionsFilePath ? `${instructions?.length}chars` : "(none)"}, ` +
       `mcpServers=${mcpServersConfig ? Object.keys(mcpServersConfig).join(",") : "(none)"}, ` +

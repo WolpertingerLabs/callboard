@@ -1,100 +1,157 @@
 /**
- * Permission translation: callboard {@link DefaultPermissions} → Codex
- * `sandboxMode` + `approvalPolicy`.
+ * Permission translation: callboard {@link DefaultPermissions} (plus the global
+ * `codexSandboxMode` setting) → the Codex settings for one turn.
  *
  * Claude and OpenRouter gate tools *per call* (a `canUseTool` callback fires for
- * each invocation). Codex has no such hook — it decides what the agent may do up
- * front via two coarse `ThreadOptions` knobs, set once when the thread starts.
- * (Callboard's own tools are the exception: they run in callboard's process,
- * so their handlers check the chat's policy per call and raise the same
- * permission prompt as the other engines — `guardSpecByPolicy`,
- * services/permission-ceiling.ts.) The knobs:
+ * each invocation). Codex, run through `codex exec` as the SDK does, has no
+ * such hook and no approval channel: codex-cli 0.172.0 refuses command, patch
+ * and permission approvals in exec mode, and the SDK's event stream has no
+ * approval event. `approval_policy = "on-request"` therefore never puts a
+ * question to the user; an escalation out of the sandbox is simply rejected
+ * (and `"untrusted"` is no longer accepted by the CLI at all). Callboard's own
+ * tools are the exception: they run in callboard's process, so their handlers
+ * check the chat's policy per call and raise the same permission prompt as the
+ * other engines (`guardSpecByPolicy`, services/permission-ceiling.ts).
  *
- *  - **`sandboxMode`** — the filesystem/exec sandbox the `codex exec` subprocess
- *    runs under (`read-only` | `workspace-write` | `danger-full-access`).
- *  - **`approvalPolicy`** — when the agent must pause and ask before escalating
- *    out of the sandbox (`never` | `on-request` | …). callboard only emits the
- *    two the mapping needs: `never` (run unattended) and `on-request` (Codex
- *    surfaces an approval request the user answers).
+ * So for Codex's built-in tools an axis that would "ask" is enforced as
+ * "deny", the one reading that never lets the model do something the user
+ * wanted to be asked about first:
  *
- * So a fine-grained four-axis permission set collapses onto two axes. The
- * mapping (from `plans/codex-adapter-job.md` Step 5, "Permissions →
- * sandbox/approval"):
+ * | Setting                                        | Rule                                                                  |
+ * | ---------------------------------------------- | --------------------------------------------------------------------- |
+ * | `sandboxMode`                                  | stricter of the permission ceiling ({@link resolveSandboxMode}) and the global setting |
+ * | `approvalPolicy`                               | `never` only at `danger-full-access` with no "ask"; else `on-request` |
+ * | `approvals_reviewer`                           | always `"user"`, so no automated reviewer approves an escalation      |
+ * | `features.shell_tool`, `features.unified_exec` | off unless `codeExecution` is allow                                   |
+ * | `networkAccessEnabled`                         | `false` unless `webAccess` is allow (never forced to `true`)          |
+ * | `webSearchMode`                                | `"disabled"` unless `webAccess` is allow                              |
  *
- * | callboard permissions                | sandboxMode          | approvalPolicy |
- * | ------------------------------------ | -------------------- | -------------- |
- * | all deny / read-only                 | `read-only`          | `on-request`   |
- * | fileWrite allow                      | `workspace-write`    | `on-request`   |
- * | codeExecution + fileWrite allow      | `danger-full-access` | `never`        |
- * | any "ask"                            | (as above)           | `on-request`   |
- * | all allow                            | (as above)           | `never`        |
+ * Every Codex tier lets commands run (`read-only` only blocks writes and
+ * network), so the tier alone can't keep a shell from a chat that doesn't
+ * allow code execution: the shell tools are switched off by feature flag.
+ * Codex applies all of these per `codex exec` invocation, and a resumed thread
+ * runs under the resume's settings, so they are recomputed for every turn of
+ * every session kind.
  *
- * sandboxMode is driven purely by what is allowed *outright* (an "ask" is not an
- * "allow", so it doesn't widen the sandbox — Codex requests approval to escalate
- * instead). approvalPolicy is `never` only at the fully-permissive
- * `danger-full-access` tier with no "ask" anywhere; everything else is
- * `on-request` so the user stays in the loop.
+ * Absent or malformed permissions are normalised first
+ * ({@link normalizePermissions}): every built-in axis reads as "ask", so they
+ * get the most restricted result, never the user's own `config.toml` defaults.
  *
- * @see plans/codex-adapter-job.md (Step 5 options-perms)
+ * `browserControl`, `computerControl` and `sandboxControl` don't affect the
+ * tier: the managed `cu_*` tools are gated by the computer-use service, whose
+ * `ComputerUseHost.authorize` re-reads the chat's policy on every call.
+ *
  * @see shared/types/permissions.ts (DefaultPermissions)
  */
-import type { ApprovalMode, SandboxMode } from "@openai/codex-sdk";
-import type { DefaultPermissions, PermissionLevel } from "shared/types/index.js";
+import type { ApprovalMode, SandboxMode, WebSearchMode } from "@openai/codex-sdk";
+import { normalizePermissions, type DefaultPermissions, type PermissionLevel } from "shared/types/index.js";
 
-/** Codex permission knobs derived from callboard's {@link DefaultPermissions}. */
-export interface CodexPermissionMapping {
-  sandboxMode: SandboxMode;
-  approvalPolicy: ApprovalMode;
+/** Codex sandbox tiers from strictest to loosest. */
+export const SANDBOX_RANK: Readonly<Record<SandboxMode, number>> = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
+
+/** The stricter of `tier` and `cap`; an absent or unknown cap leaves `tier` as it is. */
+export function stricterTier(tier: SandboxMode, cap: SandboxMode | undefined): SandboxMode {
+  if (!cap || !Object.hasOwn(SANDBOX_RANK, cap)) return tier;
+  return SANDBOX_RANK[cap] < SANDBOX_RANK[tier] ? cap : tier;
 }
 
 /** True when any built-in axis asks.
  *
- * `browserControl`, `computerControl` and `sandboxControl` are deliberately absent from this and
- * from the sandbox mapping: Codex has no per-call hook, so the adapter cannot enforce those axes
- * at all. The managed `cu_*` tools are gated solely by the computer-use
- * service — `ComputerUseHost.authorize` re-reads the chat's policy on every
- * call and `computerUseScopeError` denies a `deny` axis before any driver is
- * touched (each target checked against its own axis). It must not widen the sandbox or duplicate the service's scoped
- * human approval here. */
+ * `browserControl`, `computerControl` and `sandboxControl` are deliberately absent: the managed
+ * `cu_*` tools are gated solely by the computer-use service (`ComputerUseHost.authorize`, which
+ * denies a `deny` axis before any driver is touched), so they don't change Codex's approval policy. */
 export function hasAnyAsk(perms: DefaultPermissions): boolean {
   const levels: PermissionLevel[] = [perms.fileRead, perms.fileWrite, perms.codeExecution, perms.webAccess];
   return levels.some((level) => level === "ask");
 }
 
 /**
- * Resolve the sandbox tier from what the permission set allows *outright*:
- *  - write **and** exec allowed → `danger-full-access` (no sandbox)
- *  - write allowed only         → `workspace-write` (writes confined to the cwd)
- *  - otherwise                  → `read-only`
- *
- * Exec without write never reaches `danger-full-access` — there is no Codex
- * sandbox tier for "run commands but don't touch files", so it stays
- * `read-only` and escalates through approval.
+ * The loosest tier the permission set allows *outright* (an "ask" is not an
+ * "allow"):
+ *  - write, exec **and** web allowed → `danger-full-access` (no sandbox, so network too)
+ *  - write allowed                   → `workspace-write` (writes confined to the cwd)
+ *  - otherwise                       → `read-only`
  */
 export function resolveSandboxMode(perms: DefaultPermissions): SandboxMode {
   const writeAllowed = perms.fileWrite === "allow";
-  const execAllowed = perms.codeExecution === "allow";
-  if (writeAllowed && execAllowed) return "danger-full-access";
+  if (writeAllowed && perms.codeExecution === "allow" && perms.webAccess === "allow") return "danger-full-access";
   if (writeAllowed) return "workspace-write";
   return "read-only";
 }
 
 /**
- * The approval policy paired with a sandbox tier when no axis is "ask":
- * `danger-full-access` runs unattended (`never`); the confined tiers keep
- * `on-request` so the user can approve escalations out of the sandbox.
+ * Codex features that give the model a shell. Off unless the chat's
+ * `codeExecution` is allow. Every name here is also in the options adapter's
+ * `LOCKDOWN_FEATURES` (a test checks), so the two lists stay in step.
  */
-export function defaultApprovalForSandbox(sandboxMode: SandboxMode): ApprovalMode {
-  return sandboxMode === "danger-full-access" ? "never" : "on-request";
+export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
+
+/** Everything {@link resolveCodexPolicy} decides for one Codex turn. */
+export interface CodexPolicy {
+  sandboxMode: SandboxMode;
+  approvalPolicy: ApprovalMode;
+  /** `false` when web access isn't allow; absent ⇒ left to the tier and the user's config. */
+  networkAccessEnabled?: false;
+  /** `"disabled"` when web access isn't allow; absent ⇒ left to the user's config. */
+  webSearchMode?: WebSearchMode;
+  /** `--config` entries: `approvals_reviewer` and the `features.*` flags. */
+  config: Record<string, boolean | string>;
 }
 
 /**
- * Map callboard's {@link DefaultPermissions} onto Codex's `sandboxMode` +
- * `approvalPolicy`. Any "ask" forces `on-request` regardless of tier; otherwise
- * the policy follows the sandbox tier ({@link defaultApprovalForSandbox}).
+ * Resolve every Codex setting a chat's permissions decide, capped by the
+ * global `codexSandboxMode` setting (which can only narrow). See the module
+ * header for the rules.
  */
-export function mapPermissionsToCodex(perms: DefaultPermissions): CodexPermissionMapping {
-  const sandboxMode = resolveSandboxMode(perms);
-  const approvalPolicy = hasAnyAsk(perms) ? "on-request" : defaultApprovalForSandbox(sandboxMode);
-  return { sandboxMode, approvalPolicy };
+export function resolveCodexPolicy(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): CodexPolicy {
+  const perms = normalizePermissions(permissions);
+  const sandboxMode = stricterTier(resolveSandboxMode(perms), globalCap);
+  const approvalPolicy: ApprovalMode = sandboxMode === "danger-full-access" && !hasAnyAsk(perms) ? "never" : "on-request";
+
+  const config: Record<string, boolean | string> = { approvals_reviewer: "user" };
+  if (perms.codeExecution !== "allow") {
+    for (const feature of EXEC_FEATURES) config[`features.${feature}`] = false;
+  }
+
+  const webAllowed = perms.webAccess === "allow";
+  return {
+    sandboxMode,
+    approvalPolicy,
+    ...(!webAllowed && { networkAccessEnabled: false as const, webSearchMode: "disabled" as const }),
+    config,
+  };
+}
+
+/**
+ * The developer-instruction note naming what this chat's permissions turned
+ * off in Codex and which permission turns each back on, so the model can tell
+ * the user rather than just report a missing tool. `undefined` when nothing
+ * is off.
+ */
+export function codexPolicyNote(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): string | undefined {
+  const perms = normalizePermissions(permissions);
+  const off: string[] = [];
+  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution)");
+  if (perms.fileWrite !== "allow") off.push("Codex's own file edits are blocked (File write)");
+  if (perms.webAccess !== "allow") off.push("you have no network access or web search (Web access)");
+  // The global setting can only lower the tier when File write is Allow (else
+  // the tier is already read-only), so this never repeats the File write item.
+  const tier = stricterTier(resolveSandboxMode(perms), globalCap);
+  const capLine =
+    tier === resolveSandboxMode(perms)
+      ? undefined
+      : tier === "read-only"
+        ? "Codex's own file edits are blocked by Callboard's global Codex sandbox setting (read-only), even though this chat's File write is Allow."
+        : `Callboard's global Codex sandbox setting limits this chat to the "${tier}" sandbox: edits only inside the working directory (plus the temp directory and any writable_roots in the user's Codex config), and no network unless that config allows it.`;
+  const parts = [
+    ...(off.length > 0
+      ? [
+          "Callboard cannot ask the user before each of Codex's built-in actions, so in this chat a permission that is not Allow acts as Deny: " +
+            `${off.join("; ")}. If the user needs one of these, tell them to set that permission to Allow for this chat. ` +
+            "Callboard's own tools are unaffected and still ask when their permission is Ask.",
+        ]
+      : []),
+    ...(capLine ? [`${capLine} If the user needs more, tell them the setting is in Settings → API → Codex.`] : []),
+  ];
+  return parts.length > 0 ? parts.join(" ") : undefined;
 }
