@@ -194,6 +194,17 @@ describe("codexPolicyNote", () => {
     expect(codexPolicyNote(null)).toBe(codexPolicyNote(ALL_ASK));
   });
 
+  it("names the global setting when it lowers the tier, alongside the permission items", () => {
+    const note = codexPolicyNote({ ...ALLOW_ALL, codeExecution: "ask" }, "read-only")!;
+    expect(note).toContain("no shell (Code execution)");
+    expect(note).toContain("file edits are blocked by Callboard's global Codex sandbox setting (read-only)");
+    expect(note).not.toContain("(File write)");
+    // File write not Allow: the tier is read-only anyway, so the cap adds nothing.
+    expect(codexPolicyNote(ALL_ASK, "read-only")).not.toContain("global Codex sandbox setting");
+    // A cap no lower than the permission tier says nothing either.
+    expect(codexPolicyNote({ ...ALLOW_ALL, codeExecution: "ask" }, "workspace-write")).not.toContain("global Codex sandbox setting");
+  });
+
   it("names the global setting when it is all that narrows an allow-all chat", () => {
     expect(codexPolicyNote(ALLOW_ALL, "workspace-write")).toContain('"workspace-write"');
   });
