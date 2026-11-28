@@ -82,6 +82,9 @@ export const AGENT_UNATTENDED_TOOLS = [
   "update_agent",
 ] as const;
 
+const INVALID_ALIAS_RESULT =
+  "Error: Invalid agent alias. Aliases are 2-64 characters: lowercase letters, numbers, hyphens, underscores, starting with a letter or number.";
+
 /**
  * Build a tool-server spec scoped to a specific agent.
  * The agentAlias is baked into the closure so scoped tools (cron jobs, activity)
@@ -136,6 +139,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // 1. Validate target agent exists
+            if (!isValidAlias(args.targetAlias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const targetConfig = getAgent(args.targetAlias);
             if (!targetConfig) {
               return textResult(`Agent "${args.targetAlias}" not found`);
@@ -269,6 +275,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // 1. Validate target agent exists
+            if (!isValidAlias(args.targetAlias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const targetConfig = getAgent(args.targetAlias);
             if (!targetConfig) {
               return textResult(`Agent "${args.targetAlias}" not found`);
@@ -782,6 +791,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // Check agent exists
+            if (!isValidAlias(args.alias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const existing = getAgent(args.alias);
             if (!existing) {
               return textResult(`Error: Agent "${args.alias}" not found`);
