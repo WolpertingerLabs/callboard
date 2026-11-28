@@ -601,7 +601,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'list_connection_templates',
-  'List all available connection templates (built-in + custom). Returns template metadata, which connections are enabled for this caller, and which secrets are configured (boolean only, never values).',
+  'List the built-in connection templates (custom connectors are not listed). Returns template metadata, which connections are enabled for this caller, and which secrets are configured (boolean only, never values). operatorOnly: true marks a daemon-signed connection (OAuth2 or AWS SigV4) that only the operator can enable; custom daemon-signed connectors are operator-only too. selfManageable says whether set_connection_enabled / set_secrets work for this caller at all.',
   { _: z.string().optional().describe('unused') },
   async () => {
     try {
@@ -630,7 +630,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'set_connection_enabled',
-  'Enable or disable a connection for the authenticated caller. When disabling, any running ingestors for the connection are stopped. Refused when the operator has disabled self-management for this caller (selfManageable: false in list_connection_templates). Enabling an OAuth2 connection (auth.type "oauth2" in list_connection_templates) is always refused: only the operator can enable those. Disabling one is allowed.',
+  'Enable or disable a connection for the authenticated caller. When disabling, any running ingestors for the connection are stopped. Refused when the operator has disabled self-management for this caller (selfManageable: false in list_connection_templates). Enabling a daemon-signed connection (OAuth2 or AWS SigV4, e.g. "google" and "aws"; operatorOnly: true in list_connection_templates) is always refused, even if it is already enabled: only the operator can enable those. Disabling one is allowed.',
   {
     connection: z.string().describe('Connection alias (e.g., "github", "discord-bot")'),
     enabled: z.boolean().describe('Whether to enable (true) or disable (false) the connection'),
