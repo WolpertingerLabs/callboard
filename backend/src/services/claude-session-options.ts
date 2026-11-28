@@ -15,6 +15,8 @@ import type { HookEvent, HookCallbackMatcher, HookCallback, HookInput, HookJSONO
 import { getPluginsForDirectory, type Plugin } from "./plugins.js";
 import { getEnabledAppPlugins, getEnabledMcpServers } from "./app-plugins.js";
 import { customSkillsService, CUSTOM_SKILLS_PLUGIN_NAME } from "./custom-skills-service.js";
+import { appPluginInScope, scopedAppPlugins } from "./space-agent-scope.js";
+import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { createLogger } from "../utils/logger.js";
 
 // Same module label as claude.ts so these lines read exactly as before the move.
@@ -61,7 +63,7 @@ export function buildPluginOptions(folder: string, activePluginIds?: string[], s
     // A space's agent scope is an allowlist over the app-wide set: a plugin it
     // does not name stays off in that space's chats (per-directory plugins the
     // user ticked for this chat are an explicit choice and are not filtered).
-    const appPlugins = getEnabledAppPlugins().filter((p) => !scope?.plugins || scope.plugins.includes(p.id));
+    const appPlugins = scopedAppPlugins(scope);
     for (const appPlugin of appPlugins) {
       // Deduplicate: per-directory plugins take precedence
       if (!includedNames.has(appPlugin.manifest.name)) {
@@ -225,7 +227,7 @@ export function buildMcpServerOptions(
   try {
     // Same allowlist as buildPluginOptions: a plugin the space's scope leaves
     // out contributes no MCP servers either (e.g. Slack off in "Personal").
-    const mcpServers = getEnabledMcpServers().filter((server) => !scope?.plugins || scope.plugins.includes(server.sourcePluginId));
+    const mcpServers = getEnabledMcpServers().filter((server) => appPluginInScope(scope, server.sourcePluginId));
     if (mcpServers.length === 0) return undefined;
 
     // Build a map of plugin ID → plugin path for resolving MCP server paths
@@ -281,40 +283,134 @@ export function buildMcpServerOptions(
 }
 
 /**
- * Create a HookCallback that executes a shell command.
- * Receives HookInput as JSON on stdin, expects HookJSONOutput as JSON on stdout.
+ * The environment a plugin hook command runs with: the same filtered daemon
+ * environment the agent's own CLI inherits (`sanitizeInheritedAgentEnv`, so no
+ * callboard or drawlatch secrets), plus the two variables Claude Code gives a
+ * plugin hook. Nothing is added on top: no API overrides and no resolved MCP
+ * server env, so a hook never sees more than the agent itself could.
  */
-function createCommandHookCallback(command: string, pluginPath: string, hookTimeout?: number, hookAskOverride?: { reason: string }): HookCallback {
+export function hookEnv(pluginPath: string, cwd: string): NodeJS.ProcessEnv {
+  const env = sanitizeInheritedAgentEnv(process.env);
+  delete env.CLAUDECODE;
+  return { ...env, CLAUDE_PLUGIN_ROOT: pluginPath, CLAUDE_PROJECT_DIR: cwd };
+}
+
+/** Where a plugin hook comes from, for log lines and errors (never the command text). */
+interface HookSource {
+  plugin: string;
+  event: string;
+}
+
+/**
+ * What exit code 2 means, as in Claude Code: block the action the event
+ * guards, with stderr as the reason.
+ */
+function blockingOutput(event: string, stderr: string): HookJSONOutput {
+  const reason = stderr.trim() || "Blocked by a plugin hook";
+  if (event === "PreToolUse") {
+    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
+  }
+  if (event === "PermissionRequest") {
+    return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: reason } } };
+  }
+  return { decision: "block", reason };
+}
+
+/**
+ * Create a HookCallback that executes a shell command in the chat's folder.
+ * Receives HookInput as JSON on stdin; stdout may carry HookJSONOutput.
+ *
+ * - Exit 0: a JSON object on stdout is the hook's output; empty or plain-text
+ *   stdout is no decision (`{}`), as in Claude Code.
+ * - Exit 2: blocks (see `blockingOutput`).
+ * - Anything else (another exit code, a spawn error, a timeout, an abort, or
+ *   stdout that looks like JSON but isn't an object) throws. The SDK then
+ *   applies the matcher's `onFailure`: by default a warning and the action
+ *   goes ahead; with `"block"` the action is blocked.
+ */
+function createCommandHookCallback(
+  command: string,
+  pluginPath: string,
+  cwd: string,
+  source: HookSource,
+  hookTimeout?: number,
+  hookAskOverride?: { reason: string },
+): HookCallback {
+  const label = `${source.plugin}/${source.event}`;
   return async (input: HookInput, toolUseId: string | undefined, { signal }: { signal: AbortSignal }) => {
-    return new Promise<HookJSONOutput>((resolvePromise) => {
+    return new Promise<HookJSONOutput>((resolvePromise, rejectPromise) => {
+      // The exec callback and the abort listener can both fire: settle once.
+      let settled = false;
+      const succeed = (output: HookJSONOutput) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(output);
+      };
+      const fail = (reason: string) => {
+        if (settled) return;
+        settled = true;
+        log.warn(`Plugin hook ${label} failed: ${reason}`);
+        rejectPromise(new Error(`Plugin hook ${label} ${reason}`));
+      };
+
+      if (signal.aborted) {
+        fail("was aborted");
+        return;
+      }
       const timeout = (hookTimeout ?? 60) * 1000;
-      const child = execFile("bash", ["-c", command], { timeout, env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginPath } }, (error, stdout) => {
+      const child = execFile("bash", ["-c", command], { cwd, env: hookEnv(pluginPath, cwd), timeout }, (error, stdout, stderr) => {
         if (error) {
-          log.warn(`Hook command failed: ${command} — ${error.message}`);
-          resolvePromise({ continue: true });
+          const code = (error as { code?: unknown }).code;
+          if (code === 2) {
+            succeed(blockingOutput(source.event, String(stderr)));
+            return;
+          }
+          if (signal.aborted) fail("was aborted");
+          else if ((error as { killed?: boolean }).killed) fail(`timed out or was killed (${(error as { signal?: string }).signal ?? "no signal"})`);
+          else if (typeof code === "number") fail(`exited with code ${code}`);
+          else fail(`could not run (${typeof code === "string" ? code : error.message})`);
           return;
         }
-        try {
-          const result = JSON.parse(stdout.trim());
-          // When a hook returns permissionDecision "ask", stash the reason
-          // so canUseTool can skip auto-approval and prompt the user.
-          if (hookAskOverride && result?.hookSpecificOutput?.permissionDecision === "ask") {
-            hookAskOverride.reason = result.hookSpecificOutput.permissionDecisionReason || "Hook requested user approval";
-          }
-          resolvePromise(result);
-        } catch {
-          log.warn(`Hook command returned non-JSON output: ${command} — ${stdout.slice(0, 200)}`);
-          resolvePromise({ continue: true });
+        const out = String(stdout).trim();
+        if (!out.startsWith("{")) {
+          succeed({});
+          return;
         }
+        let result: unknown;
+        try {
+          result = JSON.parse(out);
+        } catch {
+          fail("returned malformed output");
+          return;
+        }
+        if (!result || typeof result !== "object" || Array.isArray(result)) {
+          fail("returned malformed output");
+          return;
+        }
+        const output = result as HookJSONOutput & { hookSpecificOutput?: { permissionDecision?: unknown; permissionDecisionReason?: unknown } };
+        // When a hook returns permissionDecision "ask", stash the reason
+        // so canUseTool can skip auto-approval and prompt the user.
+        if (hookAskOverride && output.hookSpecificOutput?.permissionDecision === "ask") {
+          const reason = output.hookSpecificOutput.permissionDecisionReason;
+          hookAskOverride.reason = typeof reason === "string" && reason ? reason : "Hook requested user approval";
+        }
+        succeed(output);
       });
 
-      signal.addEventListener("abort", () => child.kill(), { once: true });
+      signal.addEventListener(
+        "abort",
+        () => {
+          child.kill();
+          fail("was aborted");
+        },
+        { once: true },
+      );
 
       if (child.stdin) {
         // A hook that exits without reading its input (`touch marker`, `exit 0`)
         // closes the pipe under this write. Without a listener that EPIPE is an
         // uncaught exception in the daemon; the exit itself is handled above.
-        child.stdin.on("error", (err) => log.debug(`Hook stdin closed early: ${command} — ${err.message}`));
+        child.stdin.on("error", (err) => log.debug(`Hook stdin closed early: ${label} — ${err.message}`));
         child.stdin.write(JSON.stringify({ ...input, tool_use_id: toolUseId }));
         child.stdin.end();
       }
@@ -322,43 +418,77 @@ function createCommandHookCallback(command: string, pluginPath: string, hookTime
   };
 }
 
+/** A matcher's `onFailure`, as the SDK takes it. An unrecognised value fails closed, like the SDK's own check. */
+function matcherOnFailure(value: unknown, label: string): "continue" | "block" | undefined {
+  if (value === undefined) return undefined;
+  if (value === "continue" || value === "block") return value;
+  log.warn(`Plugin hook matcher ${label} has an unrecognised onFailure ${JSON.stringify(value)}; treating it as "block"`);
+  return "block";
+}
+
+export interface HookOptionsInput {
+  /** The chat's space scope: only plugins it admits contribute hooks (as for descriptors and MCP servers). */
+  scope?: SpaceAgentScope;
+  /** The chat's folder: hook commands run there, and get it as `CLAUDE_PROJECT_DIR`. */
+  cwd: string;
+  /** Shared with canUseTool: a PreToolUse hook's "ask" stashes its reason here. */
+  hookAskOverride?: { reason: string };
+}
+
 /**
- * Build SDK hooks from all enabled plugins' hook configurations.
- * Merges hooks across plugins by event type, resolving ${CLAUDE_PLUGIN_ROOT} in commands.
+ * Build SDK hooks from the hook configurations of the enabled app plugins in
+ * the chat's space scope. Merges hooks across plugins by event type,
+ * resolving ${CLAUDE_PLUGIN_ROOT} in commands.
  */
-export function buildHookOptions(hookAskOverride?: { reason: string }): Partial<Record<HookEvent, HookCallbackMatcher[]>> | undefined {
+export function buildHookOptions(opts: HookOptionsInput): Partial<Record<HookEvent, HookCallbackMatcher[]>> | undefined {
   try {
-    const appPlugins = getEnabledAppPlugins();
+    const appPlugins = scopedAppPlugins(opts.scope);
     const mergedHooks: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {};
     let hookCount = 0;
 
     for (const plugin of appPlugins) {
       if (!plugin.hooksConfig?.hooks) continue;
+      const pluginName = plugin.manifest?.name ?? plugin.id;
 
       for (const [eventName, matchers] of Object.entries(plugin.hooksConfig.hooks)) {
         if (!Array.isArray(matchers)) continue;
 
         const hookEvent = eventName as HookEvent;
-        if (!mergedHooks[hookEvent]) {
-          mergedHooks[hookEvent] = [];
-        }
+        const label = `${pluginName}/${eventName}`;
 
-        for (const matcher of matchers) {
+        for (const matcher of matchers as unknown[]) {
+          // One malformed matcher must not drop every other plugin's hooks.
+          if (!matcher || typeof matcher !== "object" || !Array.isArray((matcher as { hooks?: unknown }).hooks)) {
+            log.warn(`Skipping a malformed hook matcher in ${label}`);
+            continue;
+          }
+          const m = matcher as { matcher?: string; hooks: { type?: unknown; command?: unknown; timeout?: number }[]; timeout?: number; onFailure?: unknown };
           const callbacks: HookCallback[] = [];
 
-          for (const hookEntry of matcher.hooks) {
-            if (hookEntry.type === "command" && hookEntry.command) {
+          for (const hookEntry of m.hooks) {
+            if (hookEntry && hookEntry.type === "command" && typeof hookEntry.command === "string" && hookEntry.command) {
               const resolvedCommand = hookEntry.command.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, plugin.pluginPath);
-              callbacks.push(createCommandHookCallback(resolvedCommand, plugin.pluginPath, hookEntry.timeout ?? matcher.timeout, hookAskOverride));
+              callbacks.push(
+                createCommandHookCallback(
+                  resolvedCommand,
+                  plugin.pluginPath,
+                  opts.cwd,
+                  { plugin: pluginName, event: eventName },
+                  hookEntry.timeout ?? m.timeout,
+                  opts.hookAskOverride,
+                ),
+              );
               hookCount++;
             }
           }
 
           if (callbacks.length > 0) {
-            mergedHooks[hookEvent]!.push({
-              matcher: matcher.matcher,
+            const onFailure = matcherOnFailure(m.onFailure, label);
+            (mergedHooks[hookEvent] ??= []).push({
+              matcher: m.matcher,
               hooks: callbacks,
-              timeout: matcher.timeout,
+              timeout: m.timeout,
+              ...(onFailure && { onFailure }),
             });
           }
         }
