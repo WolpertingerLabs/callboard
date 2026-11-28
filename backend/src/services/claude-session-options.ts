@@ -303,6 +303,10 @@ function createCommandHookCallback(command: string, pluginPath: string, hookTime
       signal.addEventListener("abort", () => child.kill(), { once: true });
 
       if (child.stdin) {
+        // A hook that exits without reading its input (`touch marker`, `exit 0`)
+        // closes the pipe under this write. Without a listener that EPIPE is an
+        // uncaught exception in the daemon; the exit itself is handled above.
+        child.stdin.on("error", (err) => log.debug(`Hook stdin closed early: ${command} — ${err.message}`));
         child.stdin.write(JSON.stringify({ ...input, tool_use_id: toolUseId }));
         child.stdin.end();
       }
