@@ -120,6 +120,13 @@ describe('selfManage lock on set_connection_enabled / set_secrets', () => {
     expect(legacy.every((t) => t.selfManageable)).toBe(true);
   });
 
+  it('refuses a non-string secret value with a clear error', async () => {
+    await expect(
+      dispatchTool('set_secrets', { secrets: { GITHUB_TOKEN: 42 } }, [], ctx('open', 'agent')),
+    ).rejects.toThrow('secrets.GITHUB_TOKEN must be a string');
+    expect(loadRemoteConfig().callers.open.env).toBeUndefined();
+  });
+
   it('keeps an agent-set multiline secret as one .env key across later writes', async () => {
     const value = 'line one\nOPEN_EXTRA=x\nline three';
     await dispatchTool(

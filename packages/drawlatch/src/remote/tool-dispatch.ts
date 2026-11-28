@@ -2168,8 +2168,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
   set_secrets: (input: Record<string, unknown>, _routes: ResolvedRoute[], context: ToolContext) => {
     const secrets = input.secrets as Record<string, string> | undefined;
 
-    if (!secrets || typeof secrets !== 'object') {
+    if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) {
       throw new Error('Required: secrets (Record<string, string>)');
+    }
+    for (const [name, value] of Object.entries(secrets as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        throw new Error(`secrets.${name} must be a string (empty string deletes it)`);
+      }
     }
 
     const config = loadRemoteConfig();

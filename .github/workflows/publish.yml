@@ -203,21 +203,30 @@ jobs:
       # Callboard must not reach npm before the drawlatch it pins can be
       # installed from there. Always runs in a real run, including a re-run
       # whose Publish drawlatch step skipped; CALLBOARD_SKIP_REGISTRY_CHECK has
-      # no effect on deps:check:registry. A fresh publish can 404 for a little
-      # while, so retry for about two minutes. A dry run checks only when
-      # drawlatch's action is "skip" (it is already on npm): one that would
-      # publish drawlatch (every normal release) can't, since drawlatch isn't
-      # on npm yet, and one that only packs ("pack") publishes nothing, and
-      # drawlatch may not be on npm then either.
+      # no effect on deps:check:registry.
+      #
+      # npm processes a publish asynchronously: `npm publish` gets a 202 ("being
+      # processed and may take a few minutes") and the version exists nowhere
+      # until processing ends, about two minutes for 1.0.0-alpha.69, which
+      # outlasted the old two-minute budget. So poll for about ten minutes. The
+      # check reads the registry's uncached per-version endpoint, so the CDN's
+      # cached packument (up to five more minutes stale) doesn't add to that.
+      # If it still times out, "Re-run failed jobs" finishes the release.
+      #
+      # A dry run checks only when drawlatch's action is "skip" (it is already
+      # on npm): one that would publish drawlatch (every normal release) can't,
+      # since drawlatch isn't on npm yet, and one that only packs ("pack")
+      # publishes nothing, and drawlatch may not be on npm then either.
       - name: Verify drawlatch is on npm
         if: ${{ !inputs.dry_run || needs.build.outputs.drawlatch_action == 'skip' }}
+        timeout-minutes: 15
         run: |
-          for i in $(seq 1 12); do
+          for i in $(seq 1 60); do
             if npm run --silent deps:check:registry; then exit 0; fi
-            echo "Attempt $i/12 failed; retrying in 10s"
+            echo "Attempt $i/60 failed; retrying in 10s"
             sleep 10
           done
-          echo "::error::the drawlatch version callboard pins is still not installable from npm. Not publishing callboard."
+          echo "::error::the drawlatch version callboard pins is still not on npm after about ten minutes. Not publishing callboard. Once it appears, use \"Re-run failed jobs\" to finish the release."
           exit 1
 
       # "pack" (a dry run the real run would refuse, e.g. an already-released

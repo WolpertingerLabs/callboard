@@ -9,6 +9,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 
 import { loadEnvFile, serializeEnv, setEnvVars, setCallerSecrets } from './env-utils.js';
+import { updateEnvFile } from '../auth/env-writer.js';
 import type { RemoteServerConfig } from './config.js';
 
 let dir: string;
@@ -48,6 +49,8 @@ const VALUES: [string, string][] = [
   ['multiline with two quote kinds', 'it\'s "quoted"\nline two'],
   ['trailing backslash', 'ends\\'],
   ['quote characters only', `'"\``],
+  ['multiline with all three quote characters', 'a\'b"c`d\ne'],
+  ['astral character', 'emoji \u{1F600} ok'],
 ];
 
 describe('setEnvVars round-trips through dotenv', () => {
@@ -66,7 +69,7 @@ describe('setEnvVars rejects what .env cannot hold', () => {
     ['NUL', 'a\0b'],
     ['escape', 'a\x1bb'],
     ['DEL', 'a\x7fb'],
-    ['multiline with all three quote characters', 'a\'b"c`d\ne'],
+    ['multiline with all three quote characters and a literal \\n', 'a\'b"c`d\\n\ne'],
   ])('%s, leaving the file unchanged', (_label, value) => {
     setEnvVars({ DL_TEST_A: 'kept' });
     const before = fs.readFileSync(envFile());
@@ -127,6 +130,99 @@ describe('setEnvVars deletion and file handling', () => {
     expect(loadEnvFile()).toEqual(before);
     setEnvVars({ DL_TEST_A: 'x' });
     expect(parsed()).toEqual({ ...before, DL_TEST_A: 'x' });
+  });
+});
+
+describe('files written by an older drawlatch', () => {
+  // The old writer escaped `\` and `"` inside double quotes, which dotenv never
+  // unescapes: `C:\\repo` reads back with a CR (dotenv expands `\r`), and
+  // `\"` keeps its backslash. Those values must be carried through as they read
+  // today, not re-validated, so later writes keep working.
+  const legacy = [
+    'OLD_PATH="C:\\repo"',
+    'OLD_QUOTE="say \\"hi\\""',
+    'OLD_NL="one\\ntwo"',
+    'export OLD_EXPORT=exported',
+    'OLD_COLON: colon',
+    'OLD_DUP=first',
+    'OLD_DUP=second',
+    '',
+  ].join('\n');
+  const before = dotenv.parse(legacy);
+
+  beforeEach(() => {
+    fs.writeFileSync(path.join(dir, '.env'), legacy, { mode: 0o600 });
+  });
+
+  afterEach(() => {
+    for (const k of ['ALICE_NEW', 'AUTH_PASSWORD_HASH', 'AUTH_PASSWORD_SALT']) {
+      Reflect.deleteProperty(process.env, k);
+    }
+  });
+
+  it('really holds a value the new writer would refuse to set', () => {
+    expect(before.OLD_PATH).toContain('\r');
+    expect(() => setEnvVars({ DL_TEST_A: before.OLD_PATH })).toThrow(/control character/);
+  });
+
+  it('keeps every existing value through set_secrets and a password change', () => {
+    const cfg: RemoteServerConfig = {
+      host: '127.0.0.1',
+      port: 0,
+      callers: { alice: { connections: [] } },
+      rateLimitPerMinute: 60,
+    };
+    setCallerSecrets({ NEW: 'fresh' }, 'alice', cfg);
+    expect(parsed()).toEqual({ ...before, ALICE_NEW: 'fresh' });
+
+    updateEnvFile({ AUTH_PASSWORD_HASH: 'h', AUTH_PASSWORD_SALT: 's' });
+    expect(parsed()).toEqual({
+      ...before,
+      ALICE_NEW: 'fresh',
+      AUTH_PASSWORD_HASH: 'h',
+      AUTH_PASSWORD_SALT: 's',
+    });
+
+    // Deleting a legacy key, and a later write, keep the rest.
+    setEnvVars({ OLD_DUP: '' });
+    const { OLD_DUP: _dup, ...rest } = before;
+    expect(parsed()).toEqual({
+      ...rest,
+      ALICE_NEW: 'fresh',
+      AUTH_PASSWORD_HASH: 'h',
+      AUTH_PASSWORD_SALT: 's',
+    });
+  });
+
+  it('still refuses a bad new value next to legacy entries', () => {
+    const raw = fs.readFileSync(path.join(dir, '.env'));
+    expect(() => setEnvVars({ DL_TEST_A: 'bad\rvalue' })).toThrow(/DL_TEST_A/);
+    expect(fs.readFileSync(path.join(dir, '.env')).equals(raw)).toBe(true);
+  });
+});
+
+describe('value types and encoding', () => {
+  it.each([
+    ['a lone high surrogate', 'a\uD800b'],
+    ['a lone low surrogate', 'a\uDC00b'],
+    ['a reversed pair', '\uDC00\uD800'],
+  ])('rejects %s', (_label, value) => {
+    expect(() => setEnvVars({ DL_TEST_A: value })).toThrow(/not well-formed Unicode/);
+    expect(fs.existsSync(path.join(dir, '.env'))).toBe(false);
+  });
+
+  it.each([[42], [true], [null], [{ a: 1 }]])('rejects the non-string value %j', (value) => {
+    expect(() => setEnvVars({ DL_TEST_A: value as unknown as string })).toThrow(/must be a string/);
+    const cfg: RemoteServerConfig = {
+      host: '127.0.0.1',
+      port: 0,
+      callers: { alice: { connections: [] } },
+      rateLimitPerMinute: 60,
+    };
+    expect(() => setCallerSecrets({ ONE: value as unknown as string }, 'alice', cfg)).toThrow(
+      /Secret "ONE" must be a string/,
+    );
+    expect(fs.existsSync(path.join(dir, '.env'))).toBe(false);
   });
 });
 
