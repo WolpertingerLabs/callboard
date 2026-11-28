@@ -996,10 +996,42 @@ export function loadProxyConfig(): ProxyConfig {
   return config;
 }
 
+/** Valid caller alias: starts with a letter/number, then letters/numbers/-/_. */
+export const CALLER_ALIAS_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+/**
+ * Reserved `MCP_KEY_ALIAS` value meaning "this session has no caller". A host
+ * (callboard) sets it for a session that must get no proxy identity, rather
+ * than leaving the variable unset (which falls back to "default"). It fails
+ * {@link CALLER_ALIAS_REGEX}, so no caller can ever be enrolled under it, and
+ * the channel client refuses it instead of falling back.
+ */
+export const NO_CALLER_ALIAS = '-no-caller-';
+
+/**
+ * The alias a channel may authenticate as, or a thrown error: never a
+ * fallback. Refuses {@link NO_CALLER_ALIAS} and anything else that fails
+ * {@link CALLER_ALIAS_REGEX} (it is joined into a key path).
+ */
+export function assertUsableCallerAlias(alias: string): string {
+  if (alias === NO_CALLER_ALIAS) {
+    throw new Error(
+      `No caller: MCP_KEY_ALIAS is "${NO_CALLER_ALIAS}", so this session has no proxy identity`,
+    );
+  }
+  if (!CALLER_ALIAS_REGEX.test(alias)) {
+    throw new Error(
+      `Invalid caller alias ${JSON.stringify(alias)}: must start with a letter or number and contain only letters, numbers, hyphens, and underscores`,
+    );
+  }
+  return alias;
+}
+
 /**
  * Resolve the caller key alias for the MCP proxy.
  *
- * Resolution: MCP_KEY_ALIAS env var > "default"
+ * Resolution: MCP_KEY_ALIAS env var > "default". An empty or unset variable
+ * means "default"; a host that wants no caller sets {@link NO_CALLER_ALIAS}.
  */
 export function resolveCallerKeyAlias(): string {
   // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- intentionally coerces empty string

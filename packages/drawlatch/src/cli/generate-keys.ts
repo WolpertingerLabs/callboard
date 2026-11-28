@@ -19,7 +19,12 @@ import {
   fingerprint,
   extractPublicKeys,
 } from '../shared/crypto/index.js';
-import { getCallerKeysDir, getServerKeysDir, getConfigDir } from '../shared/config.js';
+import {
+  getCallerKeysDir,
+  getServerKeysDir,
+  getConfigDir,
+  CALLER_ALIAS_REGEX,
+} from '../shared/config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -93,6 +98,12 @@ fs.mkdirSync(getConfigDir(), { recursive: true, mode: 0o700 });
 
 if (args[0] === 'caller') {
   const alias = args[1] && !args[1].startsWith('-') ? args[1] : 'default';
+  if (!CALLER_ALIAS_REGEX.test(alias)) {
+    console.error(
+      `Invalid caller alias "${alias}": must start with a letter or number and contain only letters, numbers, hyphens, and underscores`,
+    );
+    process.exit(1);
+  }
   generateAndSave(path.join(getCallerKeysDir(), alias), `caller — alias "${alias}"`);
 } else if (args[0] === 'server') {
   generateAndSave(getServerKeysDir(), 'server');

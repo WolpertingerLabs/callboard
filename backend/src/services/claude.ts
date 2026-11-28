@@ -57,6 +57,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
@@ -2031,36 +2032,23 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     };
   }
 
-  // Use the agent's MCP key alias for proxy identity.
-  // When an agent has mcpKeyAlias set, inject MCP_KEY_ALIAS into each MCP server's
-  // env and into the subprocess env so the drawlatch plugin uses the correct
-  // caller key identity (keys/callers/<alias>/).
-  // A restricted session (agent or pinned) must not reach drawlatch as a plugin
-  // server's own MCP_KEY_ALIAS either: point it at the session's caller, or
-  // drop the server when the session has none.
-  if (opts.agentAlias || pinnedCaller) {
-    for (const serverName of Object.keys(mcpServers)) {
-      const server = mcpServers[serverName];
-      if (!proxyKeyAlias && server.env && "MCP_KEY_ALIAS" in server.env) {
-        delete mcpServers[serverName];
-        log.info(`Dropped MCP server "${serverName}": it declares MCP_KEY_ALIAS and this session has no caller`);
-      } else if (pinnedCaller && server.env && "MCP_KEY_ALIAS" in server.env) {
-        server.env = { ...server.env, MCP_KEY_ALIAS: proxyKeyAlias! };
-      }
+  // A restricted session (agent or pinned) reaches drawlatch only as its own
+  // caller. Every stdio MCP server (plugin servers; whether or not its env
+  // mentions MCP_KEY_ALIAS) and the subprocess env below get MCP_KEY_ALIAS set
+  // to that caller, or to drawlatch's reserved NO_CALLER_ALIAS when it has
+  // none: drawlatch refuses that alias rather than falling back to "default",
+  // and no caller can be enrolled under it. The entries are kept, not
+  // dropped, so the CLI doesn't load the plugin's own .mcp.json copy instead.
+  const sessionKeyAlias = opts.agentAlias || pinnedCaller ? (proxyKeyAlias ?? NO_CALLER_ALIAS) : undefined;
+  if (sessionKeyAlias) {
+    for (const name of Object.keys(mcpOpts?.mcpServers ?? {})) {
+      const server = mcpServers[name] as (McpServerEntry & { command?: unknown }) | undefined;
+      if (server && server.command !== undefined) server.env = { ...server.env, MCP_KEY_ALIAS: sessionKeyAlias };
     }
+    log.debug(`Set MCP_KEY_ALIAS="${sessionKeyAlias}" for ${opts.agentAlias ? `agent=${opts.agentAlias}` : "pinned session"}`);
   }
   if (opts.agentAlias) {
     const agentAlias = opts.agentAlias;
-    if (agentMcpKeyAlias) {
-      // Override MCP_KEY_ALIAS in each MCP server's env that declares it
-      for (const serverName of Object.keys(mcpServers)) {
-        const server = mcpServers[serverName];
-        if (server.env && "MCP_KEY_ALIAS" in server.env) {
-          server.env = { ...server.env, MCP_KEY_ALIAS: agentMcpKeyAlias };
-        }
-      }
-      log.debug(`Set MCP_KEY_ALIAS="${agentMcpKeyAlias}" for agent=${agentAlias}`);
-    }
 
     inject(
       "callboard",
@@ -2192,7 +2180,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         // Propagate agent's MCP key alias so CLI-level re-resolution of ${MCP_KEY_ALIAS}
         // in .mcp.json templates also picks up the correct identity. A restricted
         // session (agent or pinned) gets exactly its own caller, or none.
-        ...((opts.agentAlias || pinnedCaller) && { MCP_KEY_ALIAS: proxyKeyAlias }),
+        ...(sessionKeyAlias && { MCP_KEY_ALIAS: sessionKeyAlias }),
         // Remove CLAUDECODE to prevent "cannot be launched inside another Claude Code session" errors
         // when the backend was started from within a Claude Code session
         CLAUDECODE: undefined,
