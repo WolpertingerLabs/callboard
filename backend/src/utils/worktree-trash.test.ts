@@ -14,7 +14,7 @@
  * asserting it needs an EXDEV to be reachable.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -85,6 +85,36 @@ describe("quarantineDirectory", () => {
     expect(existsSync(join(first.trashPath, ".env"))).toBe(true);
     expect(existsSync(join(second.trashPath, ".env"))).toBe(true);
   });
+
+  // The checkout's own `.callboard-trash.json` can be a link to anything the
+  // daemon can write. Positive control first: a plain write through each link
+  // does reach the target, so the second half is a real "absent".
+  for (const kind of ["symlink", "hard link"] as const) {
+    it(`replaces a planted ${kind} at the manifest name instead of writing through it`, () => {
+      const outside = join(root, `outside-${kind.replace(" ", "-")}.txt`);
+      writeFileSync(outside, "ORIGINAL\n");
+      const plant = (dir: string) =>
+        kind === "symlink" ? symlinkSync(outside, join(dir, TRASH_MANIFEST_FILE)) : linkSync(outside, join(dir, TRASH_MANIFEST_FILE));
+
+      const control = makeSource(`src-control-${kind.replace(" ", "-")}`);
+      plant(control);
+      writeFileSync(join(control, TRASH_MANIFEST_FILE), "WRITTEN THROUGH\n");
+      expect(readFileSync(outside, "utf8")).toBe("WRITTEN THROUGH\n");
+      writeFileSync(outside, "ORIGINAL\n");
+
+      const source = makeSource(`src-${kind.replace(" ", "-")}`);
+      plant(source);
+      const result = quarantineDirectory(source, { entryPrefix: "ws-link", manifest: manifestFor("ws-link", source) });
+      expect(result).toMatchObject({ ok: true, manifestWritten: true });
+      if (!result.ok) return;
+      expect(readFileSync(outside, "utf8")).toBe("ORIGINAL\n");
+      const entry = join(result.trashPath, TRASH_MANIFEST_FILE);
+      expect(lstatSync(entry).isFile()).toBe(true);
+      expect(JSON.parse(readFileSync(entry, "utf8")).workspaceId).toBe("ws-link");
+      // No temp file left behind.
+      expect(readdirSync(result.trashPath).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    });
+  }
 
   it("refuses a source that is not there", () => {
     const result = quarantineDirectory(join(root, "no-such-dir"), { entryPrefix: "ws-x", manifest: manifestFor("ws-x", "n") });

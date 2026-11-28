@@ -90,8 +90,8 @@ interface BranchesBody {
 
 type Layer = { route?: { path: string; methods: Record<string, boolean>; stack: { handle: (req: Request, res: Response) => void }[] } };
 
-const branchesHandler = (gitRouter as unknown as { stack: Layer[] }).stack.find((layer) => layer.route?.path === "/branches" && layer.route.methods.get)!
-  .route!.stack[0].handle;
+const branchesHandler = (gitRouter as unknown as { stack: Layer[] }).stack.find((layer) => layer.route?.path === "/branches" && layer.route.methods.get)!.route!
+  .stack[0].handle;
 
 function listBranches(folder: string): Promise<{ code: number; body: BranchesBody }> {
   return new Promise((resolve) => {
@@ -230,7 +230,10 @@ describe("GET /api/git/branches when git gives no answer", () => {
     const dir = join(gitRoot, `shim-${shims++}`);
     mkdirSync(dir);
     const misbehave = how === "die" ? "kill -TERM $$" : "exec sleep 30";
-    writeFileSync(join(dir, "git"), `#!/bin/bash\nif [ "$1" = "${subcommand}" ]; then ${misbehave}; fi\nexec ${realGit} "$@"\n`);
+    writeFileSync(
+      join(dir, "git"),
+      `#!/bin/bash\na=("$@"); i=0; while [ "\${a[$i]}" = "-c" ]; do i=$((i+2)); done\nif [ "\${a[$i]}" = "${subcommand}" ]; then ${misbehave}; fi\nexec ${realGit} "$@"\n`,
+    );
     chmodSync(join(dir, "git"), 0o755);
     const path = process.env.PATH;
     process.env.PATH = `${dir}:${path}`;

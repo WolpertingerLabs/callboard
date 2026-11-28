@@ -34,9 +34,7 @@ import type { NotifiableChannel } from "shared";
 import { captureWorktreeWorkspace } from "./workspace-store.js";
 import { startActivity, endActivity, openOrContinueWatch, closeWatch, exhaustWatch } from "./chat-activity.js";
 import type { ConditionWatch, DefaultPermissions, PermissionReviewSettings, UiAgentProviderKind } from "shared/types/index.js";
-import { normalizePermissions } from "shared/types/index.js";
-import { axesAboveCeiling, capPermissions, codexSandboxRefusal } from "./permission-ceiling.js";
-import { getAgentSettings } from "./agent-settings.js";
+import { axesAboveCeiling, capPermissions } from "./permission-ceiling.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { buildModelAliasTools } from "./model-alias-tools.js";
 import { buildWorkspaceTools } from "./workspace-tools.js";
@@ -703,10 +701,6 @@ export function buildCallboardToolsSpec(
             // child either, since reviewer approval is authority the caller's
             // own asks may not have.
             const childModelReview = opts?.getReviewSettings?.().modelReview === true;
-            if (providerModel.provider === "codex") {
-              const refusal = codexSandboxRefusal(childPermissions, getAgentSettings().codexSandboxMode);
-              if (refusal) return jsonResult({ ok: false, error: "codex_sandbox_exceeds_ceiling", permissions: childPermissions, message: refusal });
-            }
 
             // Resolve effective folder based on branch configuration
             const branchResult = await resolveBranch({
@@ -1118,14 +1112,6 @@ export function buildCallboardToolsSpec(
                   `Chat "${args.chatId}" runs with a different connection-proxy identity than this chat, so continuing it from here would let this chat ` +
                   "act as that identity. Ask the user to continue it.",
               });
-            }
-            // A Codex target runs under the explicit sandbox setting whatever
-            // its stored permissions say, so what must fit is the setting
-            // against the CALLER. (A target looser than the caller was
-            // already refused above.)
-            if (targetMeta.provider === "codex") {
-              const refusal = codexSandboxRefusal(normalizePermissions(callerPermissions), getAgentSettings().codexSandboxMode);
-              if (refusal) return jsonResult({ ok: false, error: "codex_sandbox_exceeds_ceiling", chatId: args.chatId, message: refusal });
             }
 
             const sendMessage = getSendMessage();

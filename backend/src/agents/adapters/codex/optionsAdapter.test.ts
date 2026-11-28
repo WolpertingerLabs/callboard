@@ -10,8 +10,10 @@
  * Tests that exercise `writeInstructionsFile` reap the temp dir afterward so the
  * suite leaves nothing under os.tmpdir().
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Codex } from "@openai/codex-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Captures the adapter's warn lines; the rest of the logger is inert.
@@ -345,60 +347,137 @@ function perms(overrides: Partial<DefaultPermissions> = {}): DefaultPermissions 
   };
 }
 
+const ALL_ASK = perms({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" });
+const ALLOW_ALL = perms({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" });
+const SHELL_OFF = { "features.shell_tool": false, "features.unified_exec": false };
+
 describe("resolveSandboxAndApproval", () => {
-  it("neither permissions nor explicit sandbox → empty (CLI defaults apply)", () => {
-    expect(resolveSandboxAndApproval({})).toEqual({});
+  it("absent permissions resolve as all ask, not the CLI's defaults", () => {
+    expect(resolveSandboxAndApproval({})).toEqual(resolveSandboxAndApproval({ permissions: ALL_ASK }));
+    expect(resolveSandboxAndApproval({})).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "on-request" });
   });
 
-  it("permissions only → the permission-mapped tier", () => {
-    expect(resolveSandboxAndApproval({ permissions: perms({ fileWrite: "allow" }) })).toEqual({
+  it("the global setting is a cap: it narrows the permission tier but never widens it", () => {
+    expect(resolveSandboxAndApproval({ sandboxMode: "danger-full-access", permissions: perms({ fileRead: "allow" }) }).sandboxMode).toBe("read-only");
+    expect(resolveSandboxAndApproval({ sandboxMode: "workspace-write", permissions: ALL_ASK }).sandboxMode).toBe("read-only");
+    expect(resolveSandboxAndApproval({ sandboxMode: "workspace-write", permissions: ALLOW_ALL })).toMatchObject({
       sandboxMode: "workspace-write",
       approvalPolicy: "on-request",
     });
-  });
-
-  it("explicit sandbox only → tier + its default approval", () => {
-    expect(resolveSandboxAndApproval({ sandboxMode: "danger-full-access" })).toEqual({
-      sandboxMode: "danger-full-access",
-      approvalPolicy: "never",
-    });
-    expect(resolveSandboxAndApproval({ sandboxMode: "read-only" })).toEqual({
-      sandboxMode: "read-only",
-      approvalPolicy: "on-request",
-    });
-  });
-
-  it("explicit sandbox overrides the permission-derived tier", () => {
-    // permissions alone would yield read-only, but the user forced workspace-write.
-    expect(resolveSandboxAndApproval({ sandboxMode: "workspace-write", permissions: perms() })).toEqual({
-      sandboxMode: "workspace-write",
-      approvalPolicy: "on-request",
-    });
-  });
-
-  it("an 'ask' pins approval to on-request even when the explicit tier is danger-full-access", () => {
-    expect(
-      resolveSandboxAndApproval({
-        sandboxMode: "danger-full-access",
-        permissions: perms({ fileWrite: "ask" }),
-      }),
-    ).toEqual({ sandboxMode: "danger-full-access", approvalPolicy: "on-request" });
   });
 });
 
-describe("translateCodexOptions — sandbox/approval threaded into ThreadOptions", () => {
-  it("permission-derived sandbox + approval land on threadOptions", () => {
-    const { threadOptions } = translateCodexOptions({
-      codex: { permissions: perms({ fileWrite: "allow", codeExecution: "allow" }) },
-    });
-    expect(threadOptions.sandboxMode).toBe("danger-full-access");
-    expect(threadOptions.approvalPolicy).toBe("never");
+describe("translateCodexOptions — permission policy threaded into the run", () => {
+  it("read allow, everything else deny, under a global danger-full-access → read-only, no shell, on-request", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { sandboxMode: "danger-full-access", permissions: perms({ fileRead: "allow" }) } });
+    expect(threadOptions).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "on-request", networkAccessEnabled: false, webSearchMode: "disabled" });
+    expect(codexOpts.config).toMatchObject({ ...SHELL_OFF, approvals_reviewer: "user" });
   });
 
-  it("no permissions/sandbox → neither set (CLI default)", () => {
-    const { threadOptions } = translateCodexOptions({});
-    expect(threadOptions.sandboxMode).toBeUndefined();
-    expect(threadOptions.approvalPolicy).toBeUndefined();
+  it("write + exec allow with web deny → workspace-write with network and web search off", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({
+      codex: { permissions: perms({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow" }) },
+    });
+    expect(threadOptions).toMatchObject({
+      sandboxMode: "workspace-write",
+      approvalPolicy: "on-request",
+      networkAccessEnabled: false,
+      webSearchMode: "disabled",
+    });
+    expect(codexOpts.config?.["features.shell_tool"]).toBeUndefined();
+  });
+
+  it("write allow, exec deny → workspace-write, but the shell is off inside the tier", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { permissions: perms({ fileRead: "allow", fileWrite: "allow" }) } });
+    expect(threadOptions.sandboxMode).toBe("workspace-write");
+    expect(codexOpts.config).toMatchObject(SHELL_OFF);
+  });
+
+  it.each([undefined, "read-only", "workspace-write", "danger-full-access"] as const)("all ask under global %s → read-only with the shell off", (cap) => {
+    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { permissions: ALL_ASK, ...(cap && { sandboxMode: cap }) } });
+    expect(threadOptions).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "on-request", networkAccessEnabled: false, webSearchMode: "disabled" });
+    expect(codexOpts.config).toMatchObject({ ...SHELL_OFF, approvals_reviewer: "user" });
+  });
+
+  it("allow-all → full access, never, and no feature or network overrides", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { permissions: ALLOW_ALL } });
+    expect(threadOptions).toMatchObject({ sandboxMode: "danger-full-access", approvalPolicy: "never" });
+    expect(threadOptions).not.toHaveProperty("networkAccessEnabled");
+    expect(threadOptions).not.toHaveProperty("webSearchMode");
+    expect(codexOpts.config?.["features.shell_tool"]).toBeUndefined();
+    expect(codexOpts.config?.approvals_reviewer).toBe("user");
+  });
+
+  it("no extras at all → the all-ask result, not the CLI's own defaults", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({});
+    expect(threadOptions).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "on-request", networkAccessEnabled: false, webSearchMode: "disabled" });
+    expect(codexOpts.config).toMatchObject({ ...SHELL_OFF, approvals_reviewer: "user" });
+  });
+
+  it("a resume gets exactly the settings of a fresh start", () => {
+    for (const permissions of [ALL_ASK, perms({ fileRead: "allow", fileWrite: "allow" }), ALLOW_ALL]) {
+      const fresh = translateCodexOptions({ cwd: "/w", codex: { permissions, sandboxMode: "danger-full-access" } });
+      const resumed = translateCodexOptions({ cwd: "/w", resume: "thread-1", codex: { permissions, sandboxMode: "danger-full-access" } });
+      expect(resumed.resumeId).toBe("thread-1");
+      expect(resumed.threadOptions).toEqual(fresh.threadOptions);
+      expect(resumed.codexOpts).toEqual(fresh.codexOpts);
+    }
+  });
+});
+
+describe("translateCodexOptions — command line the SDK builds", () => {
+  // A stand-in `codex` binary that records its argv and ends the turn, so the
+  // SDK's real argument builder is what's checked — including on a resume.
+  const fakeDirs: string[] = [];
+  afterEach(() => {
+    for (const dir of fakeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function argvFor(options: Record<string, unknown>): Promise<string[]> {
+    const dir = mkdtempSync(join(tmpdir(), "codex-argv-"));
+    fakeDirs.push(dir);
+    const out = join(dir, "argv.json");
+    const bin = join(dir, "codex");
+    writeFileSync(
+      bin,
+      `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)));\n` +
+        `process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "t" }) + "\\n" + JSON.stringify({ type: "turn.completed", usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } }) + "\\n");\n`,
+    );
+    chmodSync(bin, 0o755);
+    const t = translateCodexOptions(options);
+    const codex = new Codex({ ...t.codexOpts, codexPathOverride: bin, env: { PATH: process.env.PATH ?? "" } });
+    const thread = t.resumeId ? codex.resumeThread(t.resumeId, t.threadOptions) : codex.startThread(t.threadOptions);
+    await thread.run("hi");
+    return JSON.parse(readFileSync(out, "utf-8")) as string[];
+  }
+
+  function configValues(argv: string[]): string[] {
+    return argv.flatMap((arg, i) => (argv[i - 1] === "--config" ? [arg] : []));
+  }
+
+  it("a resumed all-ask chat under a global danger-full-access runs read-only, with no shell, network or web search", async () => {
+    const argv = await argvFor({ cwd: tmpdir(), resume: "thread-9", codex: { permissions: ALL_ASK, sandboxMode: "danger-full-access" } });
+    expect(argv.slice(argv.indexOf("--sandbox"), argv.indexOf("--sandbox") + 2)).toEqual(["--sandbox", "read-only"]);
+    expect(argv).toContain("resume");
+    const config = configValues(argv);
+    expect(config).toEqual(
+      expect.arrayContaining([
+        'approval_policy="on-request"',
+        'approvals_reviewer="user"',
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "sandbox_workspace_write.network_access=false",
+        'web_search="disabled"',
+      ]),
+    );
+  });
+
+  it("an allow-all chat runs with full access and no feature overrides", async () => {
+    const argv = await argvFor({ cwd: tmpdir(), codex: { permissions: ALLOW_ALL } });
+    expect(argv).toEqual(expect.arrayContaining(["--sandbox", "danger-full-access"]));
+    const config = configValues(argv);
+    expect(config).toEqual(expect.arrayContaining(['approval_policy="never"', 'approvals_reviewer="user"']));
+    expect(config.some((c) => c.startsWith("features.shell_tool") || c.startsWith("sandbox_workspace_write") || c.startsWith("web_search"))).toBe(false);
   });
 });
 

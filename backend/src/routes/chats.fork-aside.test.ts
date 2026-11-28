@@ -165,6 +165,7 @@ vi.mock("../services/image-storage.js", async (importOriginal) => ({
 }));
 
 const { chatsRouter } = await import("./chats.js");
+const { resolveCodexPolicy } = await import("../agents/adapters/codex/permissionAdapter.js");
 
 const forkHandler = (chatsRouter as any).stack.find((layer: any) => layer.route?.path === "/:id/fork" && layer.route.methods.post).route.stack[0].handle as (
   req: Request,
@@ -385,25 +386,25 @@ describe("POST /api/chats/:id/fork kind aside", () => {
       sandboxControl: "deny",
     };
 
-    it("refuses a Read only Codex aside under workspace-write, writing nothing", async () => {
+    it("starts a Read only Codex aside under workspace-write; its Codex settings follow its own permissions", async () => {
       setParent({ defaultPermissions: loose });
       settings.codexSandboxMode = "workspace-write";
       const res = await aside({ provider: "codex", readOnly: true, prompt: "why?" });
-      expect(res.code).toBe(400);
-      expect(res.meta.code).toBe("codex_sandbox_exceeds_ceiling");
-      expect(res.meta.error).toMatch(/codexSandboxMode="workspace-write"/);
-      expect(calls.seedSession).toHaveLength(0);
-      expect(calls.createChat).toHaveLength(0);
-      expect(turns.calls).toHaveLength(0);
+      expect(res.code).toBe(201);
+      const policy = resolveCodexPolicy(res.meta.defaultPermissions, "workspace-write");
+      expect(policy.sandboxMode).toBe("read-only");
+      expect(policy.config).toMatchObject({ "features.shell_tool": false });
     });
 
-    it("refuses any Codex aside the setting would loosen, Read only or not", async () => {
+    it("starts a Codex aside the setting is looser than, capped by its own permissions", async () => {
       setParent({ defaultPermissions: { ...loose, codeExecution: "ask" } });
       settings.codexSandboxMode = "danger-full-access";
-      expect((await aside({ provider: "codex" })).code).toBe(400);
+      const res = await aside({ provider: "codex" });
+      expect(res.code).toBe(201);
+      expect(resolveCodexPolicy(res.meta.defaultPermissions, "danger-full-access").sandboxMode).toBe("workspace-write");
     });
 
-    it("allows a Read only Codex aside with no explicit sandbox mode, or one that fits", async () => {
+    it("allows a Read only Codex aside with no explicit sandbox mode, or a read-only one", async () => {
       setParent({ defaultPermissions: loose });
       const plain = await aside({ provider: "codex", readOnly: true });
       expect(plain.code).toBe(201);
@@ -417,17 +418,16 @@ describe("POST /api/chats/:id/fork kind aside", () => {
       expect((await aside({ readOnly: true })).code).toBe(201);
     });
 
-    it("refuses when the parent is tightened during the request, removing the written session", async () => {
+    it("writes the parent's tightened permissions when it changes during the request", async () => {
       setParent({ defaultPermissions: loose, provider: "codex" });
       settings.codexSandboxMode = "workspace-write";
-      // Fits at first (allow-all → full access ≥ workspace-write); the parent then drops to ask.
-      effortContexts.mockImplementationOnce(() => setParent({ defaultPermissions: { ...loose, fileWrite: "ask", codeExecution: "ask" }, provider: "codex" }));
+      const tighter = { ...loose, fileWrite: "ask", codeExecution: "ask" };
+      effortContexts.mockImplementationOnce(() => setParent({ defaultPermissions: tighter, provider: "codex" }));
       const res = await aside();
-      expect(res.code).toBe(400);
-      expect(res.meta.code).toBe("codex_sandbox_exceeds_ceiling");
-      expect(calls.seedSession).toHaveLength(1);
-      expect(calls.deleted).toEqual([(calls.seedSession[0]![1] as { newSessionId: string }).newSessionId]);
-      expect(calls.createChat).toHaveLength(0);
+      expect(res.code).toBe(201);
+      expect(res.meta.defaultPermissions).toEqual(tighter);
+      expect(calls.deleted).toEqual([]);
+      expect(resolveCodexPolicy(res.meta.defaultPermissions, "workspace-write").sandboxMode).toBe("read-only");
     });
   });
 

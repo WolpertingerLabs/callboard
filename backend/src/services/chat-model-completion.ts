@@ -32,8 +32,8 @@
  *  - claude-code: no tools at all (`tools: []`, no allowed tools, no settings
  *    sources, so no user MCP servers, hooks or plugins).
  *  - codex: Codex has no per-call hook, so permissions only pick a sandbox at
- *    thread start — and a global `codexSandboxMode` setting would override
- *    them. The run uses the adapter's `lockdown` mode instead: sandbox forced
+ *    thread start, and its built-in tools can't be asked about per call. The
+ *    run uses the adapter's `lockdown` mode instead: sandbox forced
  *    to `read-only` with approval `never` regardless of settings, the
  *    tool-carrying feature flags off (shell, apps, plugins, multi-agent,
  *    browser/computer use, …), web search disabled, and every MCP server in
@@ -195,10 +195,12 @@ async function addHarnessOptions(
       throw new ChatModelCompletionError("Could not read the Codex configuration, so its MCP servers could not be switched off for the summary run");
     }
     const codex = await buildCodexExtras({ ...ctx, codexRoute });
-    // The global sandbox setting must not reach a tool-less run; lockdown
-    // forces read-only/never in the adapter, and the explicit tier is dropped
-    // here too so nothing downstream reads it.
+    // Lockdown forces read-only/never in the adapter whatever the global
+    // sandbox cap says; the cap is dropped here too so nothing downstream reads
+    // it. The permission note is for chats, not a one-shot summary: dropping
+    // it leaves the user's own developer_instructions as they were.
     delete codex.sandboxMode;
+    delete codex.developerInstructions;
     options.codex = { ...codex, permissions: DENY_ALL, lockdown: { mcpServerNames: codexRoute.mcpServerNames } };
   }
   if (provider === "pi") options.pi = await buildPiExtras({ ...ctx, resumeSessionId: undefined, chatId: undefined });

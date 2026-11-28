@@ -42,7 +42,21 @@
  * @see plans/workspace-object.md — "Removal is quarantine, not deletion"
  */
 import type { Dirent } from "fs";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { randomBytes } from "crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from "fs";
 import { dirname, join } from "path";
 import { clearProjectDirFolderCache, DATA_DIR } from "./paths.js";
 import { createLogger } from "./logger.js";
@@ -105,9 +119,7 @@ export type QuarantineFailure =
   /** `rename(2)` itself failed. Nothing was moved. */
   | "move-failed";
 
-export type QuarantineResult =
-  | { ok: true; trashPath: string; manifestWritten: boolean }
-  | { ok: false; code: QuarantineFailure; error: string };
+export type QuarantineResult = { ok: true; trashPath: string; manifestWritten: boolean } | { ok: false; code: QuarantineFailure; error: string };
 
 export interface QuarantineOptions {
   /** Defaults to {@link trashRoot}. A parameter so tests can force EXDEV. */
@@ -222,7 +234,7 @@ export function quarantineDirectory(source: string, opts: QuarantineOptions): Qu
   };
   let manifestWritten = true;
   try {
-    writeFileSync(join(trashPath, TRASH_MANIFEST_FILE), JSON.stringify(manifest, null, 2));
+    writeManifestNoFollow(trashPath, JSON.stringify(manifest, null, 2));
   } catch (err: any) {
     // Not a failure of the quarantine — the directory is safe. It just becomes
     // un-sweepable, which is the conservative direction.
@@ -232,6 +244,32 @@ export function quarantineDirectory(source: string, opts: QuarantineOptions): Qu
 
   log.info(`Quarantined ${source} → ${trashPath}`);
   return { ok: true, trashPath, manifestWritten };
+}
+
+/**
+ * Write the manifest into a directory whose contents were, until a moment ago,
+ * somebody's checkout. A `.callboard-trash.json` may already be there — a
+ * tracked file, a symlink or a hard link to something outside the trash — and
+ * writing through it would land the daemon's bytes wherever it points.
+ *
+ * So the bytes go to a fresh temp name (`O_EXCL|O_NOFOLLOW`: never an existing
+ * entry, never through a link), then `rename(2)` replaces the directory entry
+ * itself. Whatever stood at the manifest's name is unlinked, not written to.
+ */
+function writeManifestNoFollow(dir: string, content: string): void {
+  const tmp = join(dir, `${TRASH_MANIFEST_FILE}.${randomBytes(8).toString("hex")}.tmp`);
+  const fd = openSync(tmp, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    try {
+      writeSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, join(dir, TRASH_MANIFEST_FILE));
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 export interface TrashSweepResult {

@@ -47,6 +47,7 @@ const { buildCallboardToolsSpec, setCallboardMessageSender } = await import("./c
 const { countPending, markChildComplete, getReadyForParent } = await import("./session-callbacks.js");
 const { listActivities, __resetActivityState } = await import("./chat-activity.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
+const { resolveCodexPolicy } = await import("../agents/adapters/codex/permissionAdapter.js");
 import type { ToolDefinition } from "../agents/ports/tools.js";
 import type { DefaultPermissions } from "shared/types/index.js";
 
@@ -250,7 +251,7 @@ describe("continue_chat permission ceiling", () => {
   });
 });
 
-/** A Codex target runs under an explicit `codexSandboxMode`, not its stored permissions. */
+/** The global `codexSandboxMode` only caps a Codex target's stored permissions; it never widens them. */
 describe("continue_chat — Codex target under an explicit sandbox setting", () => {
   const UNATTENDED: DefaultPermissions = {
     fileRead: "allow",
@@ -267,16 +268,18 @@ describe("continue_chat — Codex target under an explicit sandbox setting", () 
     updateAgentSettings({ codexSandboxMode: undefined });
   });
 
-  it("refuses continuing a capped Codex chat when codexSandboxMode is danger-full-access", async () => {
+  it("continues a capped Codex chat under danger-full-access: the setting only caps its permission tier", async () => {
     existingChatMeta = { provider: "codex", defaultPermissions: ASK_EXEC };
     updateAgentSettings({ codexSandboxMode: "danger-full-access" });
     const sender = stubSender();
 
     const result = payload(await continueChat(() => ASK_EXEC).handler({ chatId: CHILD_CHAT_ID, prompt: "carry on" }));
 
-    expect(result).toMatchObject({ ok: false, error: "codex_sandbox_exceeds_ceiling", chatId: CHILD_CHAT_ID });
-    expect(result.message).toContain("codexSandboxMode");
-    expect(sender.calls).toHaveLength(0);
+    expect(result).toMatchObject({ status: "continued" });
+    expect(sender.calls).toHaveLength(1);
+    const policy = resolveCodexPolicy(ASK_EXEC, "danger-full-access");
+    expect(policy.sandboxMode).toBe("workspace-write");
+    expect(policy.config).toMatchObject({ "features.shell_tool": false });
   });
 
   it("lets an allow-all caller continue an allow-all Codex chat under it", async () => {

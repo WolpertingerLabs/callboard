@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type { DefaultPermissions } from "shared/types/index.js";
-import { axesAboveCeiling, capPermissions, codexSandboxRefusal, guardSpecByPolicy, guardUnattendedTools, parentApprovalRefusal } from "./permission-ceiling.js";
+import { axesAboveCeiling, capPermissions, guardSpecByPolicy, guardUnattendedTools, parentApprovalRefusal } from "./permission-ceiling.js";
 import { defineTool, textResult } from "../agents/ports/tools.js";
 import { z } from "zod";
 import type { ToolCallResult } from "../agents/ports/tools.js";
@@ -83,23 +83,6 @@ describe("axesAboveCeiling", () => {
   it("treats a target with no permissions as ask-everything", () => {
     expect(axesAboveCeiling(null, ALL_ASK)).toEqual([]);
     expect(axesAboveCeiling(null, { ...ALL_ASK, fileRead: "deny" })).toEqual(["fileRead"]);
-  });
-});
-
-describe("codexSandboxRefusal", () => {
-  it("allows anything when no explicit sandbox is set", () => {
-    expect(codexSandboxRefusal(ALL_ASK, undefined)).toBeNull();
-  });
-
-  it("refuses an explicit tier looser than the one the permissions map to", () => {
-    expect(codexSandboxRefusal({ ...unattendedPermissions(), codeExecution: "ask" }, "danger-full-access")).toContain("codexSandboxMode");
-    expect(codexSandboxRefusal(ALL_ASK, "workspace-write")).toContain('"read-only"');
-  });
-
-  it("accepts an explicit tier at or under the mapped one", () => {
-    expect(codexSandboxRefusal(unattendedPermissions(), "danger-full-access")).toBeNull();
-    expect(codexSandboxRefusal({ ...unattendedPermissions(), codeExecution: "ask" }, "workspace-write")).toBeNull();
-    expect(codexSandboxRefusal(ALL_ASK, "read-only")).toBeNull();
   });
 });
 
