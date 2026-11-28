@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import dotenv from 'dotenv';
 
 import { hashPassword, verifyPassword, generateSalt } from './password.js';
 import { updateEnvFile } from './env-writer.js';
@@ -501,6 +502,18 @@ describe('env-writer', () => {
     const content = readFileSync(join(tmpDataDir, '.env'), 'utf-8');
     expect(content).not.toContain('AUTH_PASSWORD=');
     expect(content).toContain('AUTH_PASSWORD_HASH=h2');
+  });
+
+  it('sets the top-level key, not a look-alike line inside a multiline value', () => {
+    const envFile = join(tmpDataDir, '.env');
+    const multiline = 'first\nAUTH_PASSWORD_HASH=inner\nlast';
+    writeFileSync(envFile, `OTHER_SECRET="${multiline}"\n`, { mode: 0o600 });
+    updateEnvFile({ AUTH_PASSWORD_HASH: 'real', AUTH_PASSWORD_SALT: 's' });
+    expect(dotenv.parse(readFileSync(envFile, 'utf-8'))).toEqual({
+      OTHER_SECRET: multiline,
+      AUTH_PASSWORD_HASH: 'real',
+      AUTH_PASSWORD_SALT: 's',
+    });
   });
 });
 
