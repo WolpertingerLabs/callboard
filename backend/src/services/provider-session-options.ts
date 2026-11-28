@@ -11,7 +11,7 @@
  */
 import type { GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import type { AgentSettings, DefaultPermissions, EffortLevel } from "shared/types/index.js";
-import type { CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
+import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
@@ -42,6 +42,12 @@ export interface ProviderOptionsContext {
    * never through `model_instructions_file`, which replaces Codex's base prompt.
    */
   additionalInstructions?: string;
+  /**
+   * Names of the enabled third-party MCP servers (not Callboard's own). Codex
+   * leaves them out unless the chat allows code execution, and the model is
+   * told which ones and why (`withheldMcpServersNote`).
+   */
+  externalMcpServerNames?: readonly string[];
   /** Session facts for Callboard tool gates (pi's pass 1 uses the same object as pass 2). */
   gateContext?: GateContext;
 }
@@ -103,6 +109,10 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // start (Codex has no per-call canUseTool hook). Surface them so the
   // optionsAdapter can derive the sandbox tier when no explicit one is set.
   const permissions = getDefaultPermissions() ?? undefined;
+  // Third-party MCP servers are left out of the thread unless this same
+  // snapshot allows code execution (translateCodexOptions decides from
+  // `codex.permissions` below); say which, so the model can tell the user.
+  const withheldNote = codexAllowsExternalMcp(permissions) ? undefined : withheldMcpServersNote(ctx.externalMcpServerNames ?? []);
   // Which `codex` binary this chat spawns. `undefined` — the answer for every
   // chat before Phase 4, and still the default — leaves the SDK to resolve the
   // platform binary nested under `@openai/codex-sdk`. A configured override
@@ -129,7 +139,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
     }),
     reasoningRoute: reasoningTarget.route === "openrouter" ? "openrouter" : reasoningTarget.route === "codex" ? "native" : "unknown",
     ...(permissions && { permissions }),
-    ...(ctx.additionalInstructions && codexDeveloperInstructionsFor(codexRoute, ctx.additionalInstructions, trackingId)),
+    ...developerInstructionsFor(codexRoute, ctx.additionalInstructions, withheldNote, trackingId),
   };
   log.info(
     `Codex chat config — trackingId=${trackingId}, authMode=${useOpenRouter ? "openrouter" : subscriptionViaOpenRouter ? "subscription+openrouter" : authMode}, ` +
@@ -172,6 +182,25 @@ export function codexDeveloperInstructionsFor(route: CodexExecutionRoute, additi
     return {};
   }
   return { developerInstructions: merged };
+}
+
+/**
+ * The aside instruction (`primary`) and the omitted-servers note (`note`)
+ * through {@link codexDeveloperInstructionsFor}. If both together would be too
+ * large, the note is dropped first: it is the one that must never cost the
+ * other its place.
+ */
+function developerInstructionsFor(
+  route: CodexExecutionRoute,
+  primary: string | undefined,
+  note: string | undefined,
+  trackingId: string,
+): { developerInstructions?: string } {
+  const both = [primary, note].filter(Boolean).join("\n\n");
+  if (!both) return {};
+  const merged = codexDeveloperInstructionsFor(route, both, trackingId);
+  if (merged.developerInstructions !== undefined || !note || !primary) return merged;
+  return codexDeveloperInstructionsFor(route, primary, trackingId);
 }
 
 /** Largest merged `developer_instructions` sent as a `-c` override (well under Linux's 128 KiB per-argument limit). */
