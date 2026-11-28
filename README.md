@@ -288,6 +288,7 @@ Some things remain by design or are open follow-ups:
 - One agent can steer another: `deploy_agent` and `talk_to_agent` run the target agent with its own caller, and `update_agent` can rewrite any agent's prompt and identity. Only bind sensitive callers to agents whose peers you trust.
 - An agent can spawn a job you wrote, and that job runs as you wrote it.
 - An agent's `agent.json` is trusted when a session starts. An agent with file-write access to `~/.callboard/agents/` can edit it directly, so keep that directory out of agents' write reach.
+- The caller rule works by setting `MCP_KEY_ALIAS` (to `-no-caller-` when the session has no caller), so it doesn't reach every MCP server. It doesn't cover stdio servers that read a different variable or set their own `MCP_CONFIG_DIR` or credentials, HTTP/SSE servers that send their own headers, or servers the Claude Code CLI loads from outside Callboard's app plugins that hard-code `MCP_KEY_ALIAS`. Only enable such servers where any agent may use them.
 
 ### Triggering agents
 
