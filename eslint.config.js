@@ -79,6 +79,7 @@ export default tseslint.config(
         // Node 22+ globals used by bin/callboard.js
         fetch: "readonly",
         AbortController: "readonly",
+        AbortSignal: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
       },

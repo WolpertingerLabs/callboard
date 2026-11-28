@@ -80,9 +80,10 @@ const gateEverything: ToolCategorizer = (name) => (isComputerControlToolName(nam
  * The registry. Exhaustive by type: omitting a kind will not compile.
  *
  * `codex` is deliberately NOT given a real name map. Codex has no per-call
- * `canUseTool` hook — its permissions collapse onto `sandboxMode` +
- * `approvalPolicy` fixed at thread start (`adapters/codex/optionsAdapter.ts`),
- * a single pass with nothing to disagree with. `services/claude.ts` builds a
+ * `canUseTool` hook — its permissions become the sandbox tier, approval
+ * policy, network, web search and built-in feature flags of each turn
+ * (`resolveCodexPolicy`, `adapters/codex/permissionAdapter.ts`), decided once
+ * per turn with nothing to disagree with. `services/claude.ts` builds a
  * `ToolPermissionPolicy` unconditionally, so this entry exists and is
  * unreachable; writing a Codex tool table would imply a gate that does not
  * exist. (Callboard's own tools on Codex are gated in their handlers, from the

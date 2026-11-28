@@ -186,22 +186,37 @@ export function codexPolicyNote(permissions: DefaultPermissions | null | undefin
   if (perms.fileWrite !== "allow") off.push("Codex's own file edits are blocked (File write)");
   if (perms.webAccess !== "allow") off.push("you have no network access or web search (Web access)");
   if (perms.fileRead !== "allow") off.push("Codex's image viewer is off (File read)");
-  // The browser and desktop lines are always listed when the note is sent,
-  // but alone they only earn a note when the user meant to allow that
-  // control: with the axis on Deny there is nothing to explain.
   const browserOff = !codexBrowserAllowed(perms);
-  const native = [
-    ...(browserOff ? ["Codex's own browser tools are off (they need both Browser control and Web access)"] : []),
-    "Codex's native desktop control is always off; for the desktop use Callboard's computer-use tools, which a human enables (Computer control)",
+  // The browser line alone only earns a note when the user meant to allow
+  // that control: with Browser control on Deny there is nothing to explain.
+  const permissionPart = off.length > 0 || (browserOff && perms.browserControl !== "deny");
+  if (browserOff) off.push("Codex's own browser tools are off (they need both Browser control and Web access)");
+
+  // The global setting can only lower the tier when File write is Allow (else
+  // the tier is already read-only), so this never repeats the File write item.
+  const tier = stricterTier(resolveSandboxMode(perms), globalCap);
+  const capLine =
+    tier === resolveSandboxMode(perms)
+      ? undefined
+      : tier === "read-only"
+        ? "Codex's own file edits are blocked by Callboard's global Codex sandbox setting (read-only), even though this chat's File write is Allow."
+        : `Callboard's global Codex sandbox setting limits this chat to the "${tier}" sandbox: edits only inside the working directory (plus the temp directory and any writable_roots in the user's Codex config), and no network unless that config allows it.`;
+
+  const parts = [
+    ...(permissionPart
+      ? [
+          "Callboard cannot ask the user before each of Codex's built-in actions, so in this chat a permission that is not Allow acts as Deny: " +
+            `${off.join("; ")}. If the user needs one of these, tell them to set that permission to Allow for this chat. ` +
+            "Callboard's own tools are unaffected and still ask when their permission is Ask.",
+        ]
+      : []),
+    // Not a permission the user can change: Codex's native desktop control is
+    // always off (see BUILTIN_FEATURE_GATES). Said with the permission items,
+    // or when the user allowed or asked for desktop control.
+    ...(permissionPart || perms.computerControl !== "deny"
+      ? ["Codex's native desktop control is always off in Callboard; desktop control goes through Callboard's own computer-use tools, which a human enables."]
+      : []),
+    ...(capLine ? [`${capLine} If the user needs more, tell them the setting is in Settings → API → Codex.`] : []),
   ];
-  const needed = off.length > 0 || (browserOff && perms.browserControl !== "deny") || perms.computerControl !== "deny";
-  if (!needed) {
-    if (stricterTier(resolveSandboxMode(perms), globalCap) === resolveSandboxMode(perms)) return undefined;
-    return `Callboard's Codex sandbox setting limits this chat to the "${globalCap}" sandbox. If the user needs more, tell them it is in Settings → API → Codex.`;
-  }
-  return (
-    "Callboard cannot ask the user before each of Codex's built-in actions, so in this chat a permission that is not Allow acts as Deny: " +
-    `${[...off, ...native].join("; ")}. If the user needs one of these, tell them to set that permission to Allow for this chat. ` +
-    "Callboard's own tools are unaffected and still ask when their permission is Ask."
-  );
+  return parts.length > 0 ? parts.join(" ") : undefined;
 }

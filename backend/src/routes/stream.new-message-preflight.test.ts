@@ -87,3 +87,20 @@ describe("POST /new/message on a retired harness", () => {
     expect(response.json?.error).toBe("folder does not exist");
   });
 });
+
+/** agentAlias is joined into agent data and workspace paths downstream. */
+describe("POST /new/message agentAlias", () => {
+  it.each(["../../x", "a/../b", "Upper", 42])("refuses a malformed agentAlias %s with a 400 before anything else", async (agentAlias) => {
+    const response = await post({ folder: "/definitely/not/a/folder", agentAlias, effort: "high" });
+    expect(response.status).toBe(400);
+    expect(response.json?.error).toBe("Invalid agent alias");
+    expect(validateEffort).not.toHaveBeenCalled();
+  });
+
+  it("lets a well-formed (or absent) agentAlias through to the next preflight", async () => {
+    for (const agentAlias of ["my-agent", "", undefined]) {
+      const response = await post({ folder: "/definitely/not/a/folder", agentAlias });
+      expect(response.json?.error).toBe("folder does not exist");
+    }
+  });
+});

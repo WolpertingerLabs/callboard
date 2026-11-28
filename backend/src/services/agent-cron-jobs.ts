@@ -1,20 +1,18 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { DATA_DIR } from "../utils/paths.js";
+import { getAgentDataDir } from "./agent-file-service.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob } from "shared";
 
 const log = createLogger("agent-cron-jobs");
 
-const AGENTS_DIR = join(DATA_DIR, "agents");
-
 function cronJobsPath(alias: string): string {
-  return join(AGENTS_DIR, alias, "cron-jobs.json");
+  return join(getAgentDataDir(alias), "cron-jobs.json");
 }
 
 function ensureAgentDir(alias: string): void {
-  const dir = join(AGENTS_DIR, alias);
+  const dir = getAgentDataDir(alias);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }

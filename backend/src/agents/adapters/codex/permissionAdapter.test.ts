@@ -269,13 +269,30 @@ describe("codexPolicyNote", () => {
   });
 
   it("an allow-all chat that wants the desktop or browser is told why Codex's own are off", () => {
-    expect(codexPolicyNote({ ...ALLOW_ALL, computerControl: "allow" })).toContain("Callboard's computer-use tools");
+    const desktop = codexPolicyNote({ ...ALLOW_ALL, computerControl: "allow" })!;
+    expect(desktop).toContain("Callboard's own computer-use tools");
+    // Native desktop is always off: nothing tells the model to have the user set Computer control to Allow.
+    expect(desktop).not.toContain("Computer control");
+    expect(desktop).not.toContain("set that permission to Allow");
+    // The cap line isn't lost when the desktop line is the only other one.
+    expect(codexPolicyNote({ ...ALLOW_ALL, computerControl: "allow" }, "workspace-write")).toContain('"workspace-write" sandbox');
     expect(codexPolicyNote({ ...ALLOW_ALL, browserControl: "allow", webAccess: "allow" })).toBeUndefined();
     expect(codexPolicyNote({ ...ALLOW_ALL, browserControl: "ask" })).toContain("browser tools are off");
   });
 
   it("absent permissions get the all-ask note", () => {
     expect(codexPolicyNote(null)).toBe(codexPolicyNote(ALL_ASK));
+  });
+
+  it("names the global setting when it lowers the tier, alongside the permission items", () => {
+    const note = codexPolicyNote({ ...ALLOW_ALL, codeExecution: "ask" }, "read-only")!;
+    expect(note).toContain("no shell (Code execution)");
+    expect(note).toContain("file edits are blocked by Callboard's global Codex sandbox setting (read-only)");
+    expect(note).not.toContain("(File write)");
+    // File write not Allow: the tier is read-only anyway, so the cap adds nothing.
+    expect(codexPolicyNote(ALL_ASK, "read-only")).not.toContain("global Codex sandbox setting");
+    // A cap no lower than the permission tier says nothing either.
+    expect(codexPolicyNote({ ...ALLOW_ALL, codeExecution: "ask" }, "workspace-write")).not.toContain("global Codex sandbox setting");
   });
 
   it("names the global setting when it is all that narrows an allow-all chat", () => {

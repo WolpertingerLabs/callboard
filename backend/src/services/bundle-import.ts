@@ -24,6 +24,7 @@ import crypto from "node:crypto";
 import { mkdirSync } from "fs";
 import { join } from "path";
 import { CALLER_ALIAS_REGEX } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
+import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { fingerprint, deserializePublicKeys } from "@wolpertingerlabs/drawlatch/shared/crypto";
 import type { CallerBundleV1, BundleEncryption } from "@wolpertingerlabs/drawlatch/remote/admin-types";
 import { getRemoteMcpConfigDir } from "./agent-settings.js";
@@ -208,7 +209,15 @@ export function importBundle(raw: unknown, passphrase?: string): ImportResult {
 
   // Write the caller keypair (0600 private / 0644 public) and the server's
   // public keys (0644), each atomically.
-  const callerDir = join(configDir, "keys", "callers", meta.alias);
+  // inspectBundle already checked the alias format; this adds containment
+  // (a symlink at keys/callers/<alias> must not redirect the private keys).
+  let callerDir: string;
+  try {
+    callerDir = callerKeysDir(configDir, meta.alias);
+  } catch (error) {
+    if (error instanceof InvalidCallerAliasError) throw new BundleImportError(`Invalid bundle: ${error.message}`);
+    throw error;
+  }
   const serverDir = join(configDir, "keys", "server");
   mkdirSync(callerDir, { recursive: true, mode: 0o700 });
   mkdirSync(serverDir, { recursive: true, mode: 0o700 });

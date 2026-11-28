@@ -1,6 +1,7 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { writeFileSync, existsSync, mkdirSync } from 'node:fs';
 
 import { getConfigDir, getEnvFilePath } from '../shared/config.js';
+import { writeEnvUpdates } from '../shared/env-utils.js';
 
 /** Ensure the daemon's config dir and .env file exist before reading/writing. */
 function ensureEnvFile(): void {
@@ -13,46 +14,12 @@ function ensureEnvFile(): void {
 
 /**
  * Read the current .env file, update or add the specified key/value pairs,
- * and write back with mode 0o600. Keys in `keysToRemove` are deleted entirely.
+ * and replace it atomically (0600 for a new file). Keys in `keysToRemove` are
+ * deleted entirely. Goes through the same dotenv-checked writer as secrets
+ * (`writeEnvUpdates`), so comments in the file are not kept. Does not touch
+ * process.env.
  */
 export function updateEnvFile(updates: Record<string, string>, keysToRemove: string[] = []): void {
   ensureEnvFile();
-  const envFile = getEnvFilePath();
-
-  const content = readFileSync(envFile, 'utf-8');
-  const lines = content.split('\n');
-  const updatedKeys = new Set<string>();
-  const result: string[] = [];
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    const shouldRemove = keysToRemove.some((key) => {
-      return trimmed.startsWith(`${key}=`) || trimmed === `${key}=`;
-    });
-    if (shouldRemove) continue;
-
-    let replaced = false;
-    for (const [key, value] of Object.entries(updates)) {
-      if (trimmed.startsWith(`${key}=`) || trimmed === `${key}=`) {
-        result.push(`${key}=${value}`);
-        updatedKeys.add(key);
-        replaced = true;
-        break;
-      }
-    }
-    if (!replaced) result.push(line);
-  }
-
-  for (const [key, value] of Object.entries(updates)) {
-    if (!updatedKeys.has(key)) {
-      let insertIdx = result.length;
-      while (insertIdx > 0 && result[insertIdx - 1].trim() === '') {
-        insertIdx--;
-      }
-      result.splice(insertIdx, 0, `${key}=${value}`);
-    }
-  }
-
-  writeFileSync(envFile, result.join('\n'), { mode: 0o600 });
+  writeEnvUpdates(updates, keysToRemove);
 }
