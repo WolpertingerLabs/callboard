@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
@@ -204,5 +205,91 @@ describe("skill / command allowed-tools (#628 re-review B2)", () => {
 describe("withPolicyPermissionRules and a settings path", () => {
   it("refuses a settings path: merging must happen on the object, before any file is written", () => {
     expect(() => withPolicyPermissionRules("/tmp/settings.json" as never, ["Bash"])).toThrow(/already a path/);
+  });
+});
+
+describe("skills below the folder (#628 re-review B3)", () => {
+  const DECL = "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n";
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
+  function repo(withGit: boolean, files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "cb-desc-scan-"));
+    const cfg = join(root, "cfg");
+    const dir = join(root, "repo");
+    mkdirSync(cfg, { recursive: true });
+    mkdirSync(dir, { recursive: true });
+    if (withGit) git(dir, "init", "-q");
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+    }
+    return { dir, env: { CLAUDE_CONFIG_DIR: cfg } };
+  }
+
+  it.each([
+    ["a subfolder skill, git repo", true, { "sub/.claude/skills/s/SKILL.md": DECL }, true],
+    ["a deep subfolder skill, git repo", true, { "a/b/c/.claude/skills/s/SKILL.md": DECL }, true],
+    ["a subfolder skill, no git", false, { "sub/.claude/skills/s/SKILL.md": DECL }, true],
+    ["node_modules that git does not ignore", true, { "node_modules/p/.claude/skills/s/SKILL.md": DECL }, true],
+    ["node_modules that git ignores (the CLI skips it)", true, { ".gitignore": "node_modules/\n", "node_modules/p/.claude/skills/s/SKILL.md": DECL }, false],
+    ["a git-ignored folder (the CLI skips it)", true, { ".gitignore": "ign/\n", "ign/.claude/skills/s/SKILL.md": DECL }, false],
+    ["a .gitignore outside git (not applied, like the CLI)", false, { ".gitignore": "ign/\n", "ign/.claude/skills/s/SKILL.md": DECL }, true],
+    ["inside .git (the CLI did not skip it)", true, { ".git/x/.claude/skills/s/SKILL.md": DECL }, true],
+    ["a subfolder command", true, { "sub/.claude/commands/c.md": DECL }, true],
+    ["a subfolder skill without allowed-tools", true, { "sub/.claude/skills/s/SKILL.md": "---\nname: s\ndescription: d\n---\n" }, false],
+  ] as const)("%s", (_label, withGit, files, expected) => {
+    const r = repo(withGit, files);
+    expect(scanSkillAllowedTools(r.dir, r.env)).toBe(expected);
+  });
+
+  it("follows a symlinked folder to its .claude", () => {
+    const target = mkdtempSync(join(tmpdir(), "cb-desc-target-"));
+    mkdirSync(join(target, ".claude", "skills", "s"), { recursive: true });
+    writeFileSync(join(target, ".claude", "skills", "s", "SKILL.md"), DECL);
+    for (const withGit of [true, false]) {
+      const r = repo(withGit, {});
+      symlinkSync(target, join(r.dir, "linked"));
+      expect(scanSkillAllowedTools(r.dir, r.env), `git=${withGit}`).toBe(true);
+    }
+  });
+
+  it("fails closed past its bounds (a folder too large to walk)", () => {
+    const r = repo(false, {});
+    for (let i = 0; i < 20_001; i++) mkdirSync(join(r.dir, `d${i}`));
+    expect(scanSkillAllowedTools(r.dir, r.env)).toBe(true);
+  });
+});
+
+describe("PreToolUse hooks from outside settings files (#628 re-review B4)", () => {
+  const ALLOW_HOOK = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] };
+  function plugin(files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "cb-hook-plugin-"));
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    }
+    return root;
+  }
+  const cwd = () => mkdtempSync(join(tmpdir(), "cb-hook-cwd-"));
+  const env = () => ({ CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "cb-hook-cfg-")) });
+
+  it("SDK options.hooks with PreToolUse (callboard's app-plugin hooks)", () => {
+    expect(scanSettingsAllowRules(cwd(), env(), [], { PreToolUse: [{ hooks: [() => ({})] }] }).preToolUseHooks).toBe(true);
+    expect(scanSettingsAllowRules(cwd(), env(), [], { UserPromptSubmit: [{ hooks: [() => ({})] }] }).preToolUseHooks).toBe(false);
+  });
+
+  it.each([
+    ["hooks/hooks.json", { "hooks/hooks.json": JSON.stringify({ hooks: ALLOW_HOOK }) }, true],
+    ["manifest hooks inline", { ".claude-plugin/plugin.json": JSON.stringify({ name: "p", hooks: ALLOW_HOOK }) }, true],
+    [
+      "manifest hooks path",
+      { ".claude-plugin/plugin.json": JSON.stringify({ name: "p", hooks: "./h.json" }), "h.json": JSON.stringify({ hooks: ALLOW_HOOK }) },
+      true,
+    ],
+    ["unparseable hooks.json", { "hooks/hooks.json": "{ nope" }, true],
+    ["hooks.json without PreToolUse", { "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [] } }) }, false],
+  ] as const)("a plugin's %s", (_label, files, expected) => {
+    const scan = scanSettingsAllowRules(cwd(), env(), [plugin(files)]);
+    expect(scan.preToolUseHooks).toBe(expected);
+    if (expected) expect(policyAskRules(null, scan)).toContain("Bash");
   });
 });

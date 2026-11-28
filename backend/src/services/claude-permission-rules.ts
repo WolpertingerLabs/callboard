@@ -59,11 +59,25 @@
  * an allow rule ({@link scanSkillAllowedTools}). The CLI's own bundled skills
  * did not pre-approve Bash in the cases measured.
  *
+ * Skills below the folder count too: the CLI discovers
+ * `sub/.claude/skills` once the model touches a file in `sub/`, skipping only
+ * what git ignores (measured: also inside `.git`, and in `node_modules` unless
+ * git ignores it). Outside git, or past the walk's bounds, the answer is "yes".
+ * PreToolUse hooks count wherever they come from: settings files, SDK
+ * `options.hooks` (callboard's app-plugin hooks), a plugin's
+ * `hooks/hooks.json` or its manifest's `hooks`.
+ *
+ * Measured and needing nothing: `CLAUDE_CONFIG_DIR` replaces `~/.claude`
+ * entirely (skills under `$HOME/.claude` were not loaded with it set
+ * elsewhere), which is what the scan reads; output styles with
+ * `allowed-tools` pre-approved nothing.
+ *
  * Decided once per session start, like the rest of the CLI's settings. The
  * operator's own user-tier rules are treated like the repo's: the chat's
  * policy wins wherever it is not allow.
  */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DefaultPermissions } from "shared/types/index.js";
@@ -132,6 +146,8 @@ export function scanSettingsAllowRules(
   cwd: string,
   env: Record<string, string | undefined> = process.env,
   pluginPaths: readonly string[] = [],
+  /** The SDK `options.hooks` the session passes (callboard's app-plugin hooks, buildHookOptions). */
+  sdkHooks?: Record<string, unknown> | null,
 ): SettingsAllowScan {
   const files = [join(claudeConfigDir(env), "settings.json")];
   for (let dir = cwd; ; dir = dirname(dir)) {
@@ -158,7 +174,48 @@ export function scanSettingsAllowRules(
     if (settings.hooks?.PreToolUse !== undefined) scan.preToolUseHooks = true;
   }
   if (!scan.skillAllowedTools && scanSkillAllowedTools(cwd, env, pluginPaths)) scan.skillAllowedTools = true;
+  // PreToolUse hooks that do not live in a settings file: SDK callback hooks,
+  // and the hooks a plugin brings (`hooks/hooks.json`, or its manifest's
+  // `hooks` key). Measured: each one answering "allow" ran Bash unasked.
+  if (hasPreToolUse(sdkHooks) || pluginPaths.some(pluginDeclaresPreToolUse)) scan.preToolUseHooks = true;
   return scan;
+}
+
+/** Whether a hooks map (`{ PreToolUse: [...] , ... }`) has PreToolUse entries. */
+function hasPreToolUse(hooks: unknown): boolean {
+  if (!hooks || typeof hooks !== "object") return false;
+  const pre = (hooks as Record<string, unknown>).PreToolUse;
+  return Array.isArray(pre) ? pre.length > 0 : pre !== undefined;
+}
+
+/**
+ * Whether a plugin brings PreToolUse hooks: in `hooks/hooks.json` (a
+ * `{ hooks: { PreToolUse } }` file), or under its manifest's `hooks` key —
+ * inline, or a path (or paths) to such a file. Unreadable or unparseable
+ * counts as yes.
+ */
+function pluginDeclaresPreToolUse(root: string): boolean {
+  const fileDeclares = (file: string): boolean => {
+    if (!existsSync(file)) return false;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as { hooks?: unknown };
+      return hasPreToolUse(parsed?.hooks ?? parsed);
+    } catch {
+      return true;
+    }
+  };
+  if (fileDeclares(join(root, "hooks", "hooks.json"))) return true;
+  const manifest = join(root, ".claude-plugin", "plugin.json");
+  if (!existsSync(manifest)) return false;
+  try {
+    const hooks = (JSON.parse(readFileSync(manifest, "utf8")) as { hooks?: unknown }).hooks;
+    if (hooks === undefined) return false;
+    const paths = typeof hooks === "string" ? [hooks] : Array.isArray(hooks) ? hooks : null;
+    if (paths) return paths.some((p) => typeof p !== "string" || fileDeclares(join(root, p)));
+    return hasPreToolUse((hooks as { hooks?: unknown }).hooks ?? hooks);
+  } catch {
+    return true;
+  }
 }
 
 function claudeConfigDir(env: Record<string, string | undefined>): string {
@@ -276,6 +333,13 @@ export function scanSkillAllowedTools(cwd: string, env: Record<string, string | 
       if (claudeDir(join(dir, ".claude"))) return true;
       if (dirname(dir) === dir) break;
     }
+    // Below the folder: the CLI discovers `.claude/skills` in a subfolder once
+    // the model touches a file there (measured), skipping only what git
+    // ignores. So every `.claude` folder below `cwd` that git does not ignore
+    // counts — and `.git` itself, which the CLI did not skip.
+    for (const dotClaude of descendantClaudeDirs(cwd)) {
+      if (claudeDir(dotClaude)) return true;
+    }
     for (const root of pluginPaths) {
       if (pluginDeclaresCustomPaths(root)) {
         if (walk(root, 0)) return true;
@@ -284,6 +348,123 @@ export function scanSkillAllowedTools(cwd: string, env: Record<string, string | 
     return false;
   } catch {
     return true;
+  }
+}
+
+/** Bounds on the walk below `cwd`; past them the scan answers "declares" (fail closed). */
+const DESCENDANT_MAX_DIRS = 20_000;
+const DESCENDANT_MAX_DEPTH = 24;
+const GIT_LIST_TIMEOUT_MS = 5_000;
+/** Wall-clock budget for the walk (it runs at session start); past it, fail closed. */
+const DESCENDANT_BUDGET_MS = 1_500;
+
+/**
+ * Every `.claude` folder below `cwd` (not `cwd/.claude` itself, which the
+ * caller reads) that the CLI could discover: in a git work tree, those in
+ * paths git lists (tracked, or untracked and not ignored —
+ * `ls-files --cached --others --exclude-standard`, the CLI's own
+ * measured rule), plus anything under a `.git` folder in `cwd`, plus the
+ * targets of listed symlinks; elsewhere, all of them. Throws {@link ScanLimit}
+ * when a bound is hit or git cannot answer.
+ */
+function descendantClaudeDirs(cwd: string): string[] {
+  const found = new Set<string>();
+  const visited = new Set<string>();
+  let dirs = 0;
+  const deadline = Date.now() + DESCENDANT_BUDGET_MS;
+  /** Every `.claude` folder under `dir`, following symlinked folders once each. */
+  const walkAll = (dir: string, depth: number): void => {
+    if (depth > DESCENDANT_MAX_DEPTH || ++dirs > DESCENDANT_MAX_DIRS || (dirs % 256 === 0 && Date.now() > deadline)) throw new ScanLimit();
+    let real: string;
+    try {
+      real = realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      let isDir = entry.isDirectory();
+      if (entry.isSymbolicLink()) {
+        try {
+          isDir = statSync(path).isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      if (!isDir) continue;
+      if (entry.name === ".claude") found.add(path);
+      walkAll(path, depth + 1);
+    }
+  };
+
+  const inGit = (() => {
+    try {
+      return (
+        execFileSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
+          encoding: "utf8",
+          timeout: GIT_LIST_TIMEOUT_MS,
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim() === "true"
+      );
+    } catch {
+      return false;
+    }
+  })();
+  if (!inGit) {
+    walkAll(cwd, 0);
+    found.delete(join(cwd, ".claude"));
+    return [...found];
+  }
+
+  let listing: string;
+  try {
+    listing = execFileSync("git", ["-C", cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--stage"], {
+      encoding: "utf8",
+      timeout: GIT_LIST_TIMEOUT_MS,
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    throw new ScanLimit();
+  }
+  for (const record of listing.split("\0")) {
+    if (!record) continue;
+    // `--stage` prefixes tracked entries with "<mode> <object> <stage>\t"; untracked ones are bare paths.
+    const tab = record.indexOf("\t");
+    const staged = tab >= 0 && /^\d{6} [0-9a-f]+ \d$/.test(record.slice(0, tab));
+    const mode = staged ? record.slice(0, 6) : undefined;
+    const rel = staged ? record.slice(tab + 1) : record;
+    const parts = rel.split("/");
+    const at = parts.indexOf(".claude");
+    if (at > 0) found.add(join(cwd, ...parts.slice(0, at + 1)));
+    // A symlink (tracked mode 120000, or any untracked entry that is one) may lead to a folder with its own `.claude`.
+    if (mode === "120000" || (!staged && isSymlinkToDir(join(cwd, rel)))) walkAll(join(cwd, rel), 1);
+    // A nested repository or submodule (mode 160000, or an untracked "dir/") is not listed inside: walk it.
+    if (mode === "160000" || rel.endsWith("/")) walkAll(join(cwd, rel), 1);
+  }
+  const dotGit = join(cwd, ".git");
+  try {
+    if (statSync(dotGit).isDirectory()) walkAll(dotGit, 1);
+  } catch {
+    /* a worktree's `.git` is a file, or there is none */
+  }
+  found.delete(join(cwd, ".claude"));
+  return [...found];
+}
+
+function isSymlinkToDir(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink() && statSync(path).isDirectory();
+  } catch {
+    return false;
   }
 }
 

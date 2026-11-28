@@ -131,9 +131,14 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       "settings": {
         "permissions": {
           "ask": [
+            "Read",
+            "Glob",
+            "Grep",
             "Write",
             "Edit",
             "NotebookEdit",
+            "Bash",
+            "PowerShell",
             "Monitor",
             "WebFetch",
             "WebSearch",
@@ -799,6 +804,8 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
             "Write",
             "Edit",
             "NotebookEdit",
+            "Bash",
+            "PowerShell",
             "Monitor",
             "WebFetch",
             "WebSearch",
