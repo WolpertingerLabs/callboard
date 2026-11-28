@@ -72,7 +72,20 @@
  *
  * Keep this module light: `bin/callboard.js` imports its built form.
  */
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync } from "fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from "fs";
 import { homedir } from "os";
 import { dirname, join, resolve, sep } from "path";
 import { DATA_DIR } from "../utils/paths.js";
@@ -316,18 +329,44 @@ export interface McpJsonSource {
  * empty list (security review of #626). For settings files the CLI rejects a
  * BOM; stripping it here only means we see, and pin, more than it would.
  */
-function readJsonFile(file: string): { state: "missing" } | { state: "unreadable" } | { state: "ok"; value: unknown } {
+/** Larger config files aren't read; see {@link readJsonFile}. Far beyond any real settings or `.mcp.json`. */
+export const MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024;
+
+type JsonFile =
+  | { state: "missing" }
+  /** `unbounded`: not a regular file (a FIFO, `/dev/zero`, a directory…) or over the size cap. */
+  | { state: "unreadable"; unbounded: boolean }
+  | { state: "ok"; value: unknown };
+
+function readJsonFile(file: string): JsonFile {
+  // Opened non-blocking and checked on the descriptor, so a FIFO or a symlink
+  // to /dev/zero (both committable to git) can't hang us or fill memory, and
+  // can't be swapped in between a check and the read.
+  let fd: number;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    // Anything other than "not there" (EACCES, a loop…) is a file we couldn't read.
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "missing" } : { state: "unreadable", unbounded: false };
+  }
   let text: string;
   try {
-    text = readFileSync(file, "utf-8");
-  } catch (err) {
-    // Anything other than "not there" (a directory, EACCES, …) is a file we couldn't read.
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "missing" } : { state: "unreadable" };
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CONFIG_FILE_BYTES) return { state: "unreadable", unbounded: true };
+    const buf = Buffer.alloc(MAX_CONFIG_FILE_BYTES + 1);
+    let len = 0;
+    for (let n; len < buf.length && (n = readSync(fd, buf, len, buf.length - len, null)) > 0; ) len += n;
+    if (len > MAX_CONFIG_FILE_BYTES) return { state: "unreadable", unbounded: true }; // grew after fstat
+    text = buf.subarray(0, len).toString("utf-8");
+  } catch {
+    return { state: "unreadable", unbounded: false };
+  } finally {
+    closeSync(fd);
   }
   try {
     return { state: "ok", value: JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) };
   } catch {
-    return { state: "unreadable" };
+    return { state: "unreadable", unbounded: false };
   }
 }
 
@@ -365,8 +404,9 @@ function mcpJsonDirs(cwd: string): { dirs: string[]; own: Set<string> } {
 
 /**
  * Every `.mcp.json` the CLI reads for `cwd`, split into those whose servers we
- * could enumerate and those we couldn't (`unreadable`: present, but not JSON we
- * parse, not an object, or with an `mcpServers` that isn't an object). An
+ * could enumerate and those we couldn't (`unreadable`: present, but not a
+ * regular file within {@link MAX_CONFIG_FILE_BYTES}, not JSON we parse, not an
+ * object, or with an `mcpServers` that isn't an object). An
  * unreadable one fails closed: see {@link repoLockdownOptions}.
  *
  * Shapes the CLI itself doesn't start servers from were checked against it:
@@ -475,12 +515,15 @@ export function definesAnything(scan: RepoExecutableConfig): boolean {
 export const ENV_FAIL_CLOSED_KEYS = ["NODE_OPTIONS", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "HTTP_PROXY", "HTTPS_PROXY"] as const;
 
 /** The keys of the `env` blocks in `<cwd>/.claude/settings.json` and `settings.local.json`, and whether a file there couldn't be parsed. */
-export function repoEnvKeys(cwd: string): { keys: string[]; unparsed: boolean } {
+export function repoEnvKeys(cwd: string): { keys: string[]; unparsed: boolean; unbounded: string[] } {
   const keys = new Set<string>();
   let unparsed = false;
+  const unbounded: string[] = [];
   for (const file of ["settings.json", "settings.local.json"]) {
-    const r = readJsonFile(join(cwd, ".claude", file));
+    const path = join(cwd, ".claude", file);
+    const r = readJsonFile(path);
     if (r.state === "missing") continue;
+    if (r.state === "unreadable" && r.unbounded) unbounded.push(path);
     if (r.state === "unreadable" || !isPlainObject(r.value)) {
       unparsed = true;
       continue;
@@ -489,7 +532,7 @@ export function repoEnvKeys(cwd: string): { keys: string[]; unparsed: boolean } 
     if (isPlainObject(env)) for (const k of Object.keys(env)) keys.add(k);
     else if (env !== undefined) unparsed = true;
   }
-  return { keys: [...keys].sort(), unparsed };
+  return { keys: [...keys].sort(), unparsed, unbounded };
 }
 
 export interface RepoLockdownSettings {
@@ -515,6 +558,12 @@ export interface RepoLockdownOptions {
   strictMcpConfig: boolean;
   /** The `.mcp.json` files behind `strictMcpConfig`, for the log. */
   mcpJsonUnreadable: string[];
+  /**
+   * Set when the session must not start at all: a repo settings file that is
+   * not a regular file or is over {@link MAX_CONFIG_FILE_BYTES}, so we can't
+   * see which `env` keys it sets (and the CLI would hang on, or read, it).
+   */
+  refusal?: string;
 }
 
 /**
@@ -589,5 +638,10 @@ export function repoLockdownOptions(cwd: string, env: Record<string, string | un
     },
     strictMcpConfig: unreadable.length > 0,
     mcpJsonUnreadable: unreadable,
+    ...(repoEnv.unbounded.length > 0 && {
+      refusal:
+        `Callboard can't check ${repoEnv.unbounded.join(" and ")}: it isn't a regular file of at most ${MAX_CONFIG_FILE_BYTES / (1024 * 1024)} MiB. ` +
+        `With Code execution not Allow (or the folder untrusted) the chat won't start there until it is fixed or removed.`,
+    }),
   };
 }

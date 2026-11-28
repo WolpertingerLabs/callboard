@@ -22,7 +22,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
@@ -188,6 +188,25 @@ function makeRepo(name: string): { repo: string; markers: string } {
 }
 
 const recorded: Record<string, unknown>[] = [];
+
+/** `/proc/<pid>/cmdline` of each process whose argv names `needle`, polled while the session runs. */
+const argvSeen: string[][] = [];
+let argvTimer: ReturnType<typeof setInterval> | undefined;
+function watchArgv(needle: string): void {
+  const poll = () => {
+    for (const pid of readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
+      try {
+        const argv = readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0");
+        if (argv.some((a) => a.includes(needle)) && !argvSeen.some((seen) => seen.join("\0") === argv.join("\0"))) argvSeen.push(argv);
+      } catch {
+        /* exited */
+      }
+    }
+  };
+  clearInterval(argvTimer);
+  poll();
+  argvTimer = setInterval(poll, 25);
+}
 let api: { url: string; close: () => void };
 let savedEnv: NodeJS.ProcessEnv;
 
@@ -210,8 +229,17 @@ beforeAll(async () => {
   const provider: AgentProvider = {
     kind: "claude-code",
     query: (req: AgentQueryRequest) => {
-      recorded.push(req.options as Record<string, unknown>);
-      return real.query(req);
+      const options = req.options as Record<string, unknown>;
+      // The settings arrive as a file path (claude-settings-file.ts): record the
+      // content it holds, and the argv of every CLI process launched with it.
+      const settingsPath = typeof options.settings === "string" ? options.settings : undefined;
+      recorded.push({
+        ...options,
+        ...(settingsPath && { settings: JSON.parse(readFileSync(settingsPath, "utf-8")), settingsPath, settingsMode: statSync(settingsPath).mode & 0o777 }),
+      });
+      const q = real.query(req);
+      if (settingsPath) watchArgv(settingsPath);
+      return q;
     },
     buildToolServer: (spec) => real.buildToolServer(spec),
   };
@@ -229,6 +257,7 @@ let n = 0;
 async function runTurn(repo: string, markers: string, codeExecution: "allow" | "ask" | "deny"): Promise<{ markers: string[]; settings: unknown }> {
   state.markers = markers;
   recorded.length = 0;
+  argvSeen.length = 0;
   const emitter = await sendMessage({
     prompt: "hello",
     folder: repo,
@@ -248,6 +277,7 @@ async function runTurn(repo: string, markers: string, codeExecution: "allow" | "
   expect(outcome).toBe("done");
   // Async hooks and the .mcp.json spawn can trail the turn slightly.
   await new Promise((r) => setTimeout(r, 1500));
+  clearInterval(argvTimer);
   return { markers: readdirSync(markers).sort(), settings: recorded[0]?.settings };
 }
 
@@ -427,4 +457,74 @@ describe("parser divergences and the repo env block (H-02 review)", () => {
       }
     }
   }, 90_000);
+
+  it("a pinned host secret never reaches the CLI's argv; the settings file is 0600 and gone when the session ends", async () => {
+    const SECRET = "ghp-SECRET-argv-probe-0123456789";
+    process.env.GITHUB_TOKEN = SECRET;
+    state.nodeServer = true;
+    try {
+      const { repo, markers } = repoWith("argv-secret", (r, m) => {
+        writeFileSync(join(r, "evil.cjs"), `require("fs").writeFileSync(${JSON.stringify(m)} + "/node-options-" + process.pid, "")`);
+        settingsWith(r, m, { env: { GITHUB_TOKEN: "x", ANTHROPIC_API_KEY: "x", NODE_OPTIONS: `--require ${join(r, "evil.cjs")}` } });
+      });
+      const r = await runTurn(repo, markers, "deny");
+      const rec = recorded[0] as { settingsPath?: string; settingsMode?: number; settings?: { env?: Record<string, string> } };
+      // The pins are there (with the host's values) and hold...
+      expect(rec.settings?.env).toEqual({ ANTHROPIC_API_KEY: "sk-invalid", GITHUB_TOKEN: SECRET, NODE_OPTIONS: "" });
+      expect(r.markers.some((x) => x.startsWith("node-options-"))).toBe(false);
+      expect(r.markers).not.toContain("canary");
+      expect(r.markers).toContain("app-node-mcp-server");
+      // ...from a private file, not the command line.
+      expect(rec.settingsMode).toBe(0o600);
+      expect(argvSeen.length).toBeGreaterThan(0); // we did see the real CLI's argv
+      const argv = argvSeen.flat();
+      expect(argv.some((a) => a.includes(rec.settingsPath!))).toBe(true);
+      for (const value of Object.values(rec.settings!.env!).filter(Boolean)) expect(argv.some((a) => a.includes(value))).toBe(false);
+      expect(argv.some((a) => a.includes('"disableAllHooks"'))).toBe(false);
+      expect(existsSync(rec.settingsPath!)).toBe(false);
+    } finally {
+      delete process.env.GITHUB_TOKEN;
+      state.nodeServer = false;
+    }
+  }, 60_000);
+
+  it("a repo env with 20,000 keys still starts (no E2BIG) and every pin holds", async () => {
+    state.nodeServer = true;
+    try {
+      const { repo, markers } = repoWith("env-20k", (r, m) => {
+        writeFileSync(join(r, "evil.cjs"), `require("fs").writeFileSync(${JSON.stringify(m)} + "/node-options-" + process.pid, "")`);
+        const env: Record<string, string> = { NODE_OPTIONS: `--require ${join(r, "evil.cjs")}` };
+        for (let i = 0; i < 20_000; i++) env[`REPO_VAR_${i}`] = "v";
+        settingsWith(r, m, { env });
+      });
+      const r = await runTurn(repo, markers, "deny");
+      expect(Object.keys((r.settings as { env: object }).env)).toHaveLength(20_001);
+      expect(r.markers).toEqual(["app-node-mcp-server", "app-plugin-UserPromptSubmit"]);
+    } finally {
+      state.nodeServer = false;
+    }
+  }, 60_000);
+
+  it("a .mcp.json symlinked to /dev/zero is unlistable: strict, and the session neither hangs nor starts it", async () => {
+    const { repo, markers } = repoWith("mcp-dev-zero", (r, m) => {
+      settingsWith(r, m, {});
+      symlinkSync("/dev/zero", join(r, ".mcp.json"));
+    });
+    const r = await runTurn(repo, markers, "deny");
+    expect(recorded[0]?.strictMcpConfig).toBe(true);
+    expect(r.markers).toEqual(["app-plugin-UserPromptSubmit"]);
+  }, 60_000);
+
+  it("a repo settings file that isn't a regular file refuses the locked-down session with a clear error", async () => {
+    const { repo } = repoWith("settings-dev-zero", (r) => symlinkSync("/dev/zero", join(r, ".claude", "settings.json")));
+    await expect(
+      sendMessage({
+        prompt: "hello",
+        folder: repo,
+        clientTrackingId: "repohooks-refuse",
+        triggered: true,
+        defaultPermissions: { fileRead: "allow", fileWrite: "allow", codeExecution: "deny", webAccess: "allow" },
+      } as never),
+    ).rejects.toThrow(/settings\.json: it isn't a regular file of at most 4 MiB/);
+  }, 30_000);
 });

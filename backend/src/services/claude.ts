@@ -35,6 +35,7 @@ import { TASK_LIST_TOOLS, normalizePermissions, normalizeReviewSettings, appendA
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, type PluginDescriptor } from "./claude-session-options.js";
 import { decideRepoConfig, definesAnything, repoLockdownOptions, scanRepoExecutableConfig, type RepoLockdownSettings } from "./repo-config-trust.js";
+import { writeClaudeSettingsFile, type ClaudeSettingsFile } from "./claude-settings-file.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
 import { buildCallboardToolsSpec, setCallboardMessageSender } from "./callboard-tools.js";
@@ -1112,8 +1113,13 @@ type SessionQueryOptions = {
   mcpServers?: Record<string, McpServerEntry>;
   allowedTools?: string[];
   hooks?: NonNullable<ReturnType<typeof buildHookOptions>>;
-  /** Flag-tier Claude Code settings (`--settings`): the repo-config lockdown, see repo-config-trust.ts. */
-  settings?: RepoLockdownSettings;
+  /**
+   * Flag-tier Claude Code settings (`--settings`): the repo-config lockdown, see
+   * repo-config-trust.ts. Assembled as an object, then replaced by the path of a
+   * 0600 file just before the query loop (claude-settings-file.ts), so nothing
+   * in it reaches the CLI's argv.
+   */
+  settings?: RepoLockdownSettings | string;
   /** `--strict-mcp-config`: only when a locked-down folder has an unreadable `.mcp.json` (repo-config-trust.ts). */
   strictMcpConfig?: boolean;
   systemPrompt?: { type: "preset"; preset: "claude_code"; append: string };
@@ -2198,6 +2204,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // CLI would otherwise see. Absent when the folder's config may run.
   if (lockRepoConfig) {
     const lockdown = repoLockdownOptions(folder, queryOpts.options.env);
+    if (lockdown.refusal) throw new Error(lockdown.refusal);
     queryOpts.options.settings = lockdown.settings;
     if (lockdown.strictMcpConfig) {
       queryOpts.options.strictMcpConfig = true;
@@ -2248,6 +2255,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     queryOpts.prompt = effectivePrompt;
   }
 
+  let settingsFile: ClaudeSettingsFile | undefined;
   (async () => {
     try {
       // Inject proxy connections listing into system prompt before starting the
@@ -2404,6 +2412,16 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // same registry entry, so the UI sees one continuous run and
       // session_stopped (which drives onComplete callbacks and the job
       // runner's harvest) fires only after the loop truly ends.
+
+      // Last step of option assembly: whatever ended up in `options.settings`
+      // (the H-02 lockdown, and anything later merged into the same object)
+      // goes to a 0600 file and the CLI gets its path. Inline, the SDK would put
+      // it on the command line, where any local user can read it, and the
+      // lockdown pins host secrets the repo names. Deleted in the finally below.
+      if (queryOpts.options.settings && typeof queryOpts.options.settings === "object") {
+        settingsFile = writeClaudeSettingsFile(queryOpts.options.settings);
+        queryOpts.options.settings = settingsFile.path;
+      }
 
       while (true) {
         const conversation = agentProvider.query(queryOpts);
@@ -3004,6 +3022,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       heldPromptRef.current?.close();
       endHoldActivity();
       endComputerUseTurn();
+      // The session's flag-settings file (above); every query of this run is over.
+      settingsFile?.dispose();
       // A run that ended without the engine ever reporting a session (a
       // launch that failed, an option builder that threw) never delivered its
       // ride-along notices: put them back for the next turn. No-op once committed.
