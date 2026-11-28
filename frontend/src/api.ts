@@ -1504,6 +1504,63 @@ export async function clearFolderCache(): Promise<void> {
   await requestVoid("/folders/clear-cache", { method: "POST", error: "Failed to clear folder cache" });
 }
 
+// ── Repository Claude config trust (H-02; backend services/repo-config-trust.ts) ──
+
+export type RepoConfigReason = "trusted" | "always" | "code-execution-not-allowed" | "untrusted-folder" | "setting-never";
+
+export interface RepoConfigStatus {
+  folder: string;
+  trusted: boolean;
+  trustRoot?: string;
+  mode: "trusted" | "always" | "never";
+  /** What executable config the folder defines (never run by this query). */
+  defines: {
+    hookEvents: string[];
+    statusLine: boolean;
+    helpers: string[];
+    mcpJsonServers: string[];
+    /** Each `.mcp.json` the servers come from; `inParent` when it isn't in the folder itself. Absent from older daemons. */
+    mcpJsonSources?: { path: string; servers: string[]; inParent: boolean }[];
+    /** `.mcp.json` files present but not readable: the session then starts no MCP servers from config files. Absent from older daemons. */
+    mcpJsonUnreadable?: string[];
+    /** Variables the folder's settings `env` sets, which a locked-down session ignores. Absent from older daemons. */
+    envKeys?: string[];
+    /** When a repo settings file couldn't be parsed: the fixed variables pinned instead. Absent from older daemons. */
+    envFallbackKeys?: string[];
+  };
+  /** The operator's own `~/.claude` hooks and status line, off too whenever the decision is "not run". Absent from older daemons. */
+  userDefines?: {
+    hookEvents: string[];
+    statusLine: boolean;
+    /** The user config dir the CLI reads, `~`-abbreviated. Absent from older daemons. */ configDir?: string;
+  };
+  /** Present when a codeExecution level was asked about. */
+  decision?: { run: boolean; reason: RepoConfigReason; trustRoot?: string };
+}
+
+export interface TrustedFolder {
+  path: string;
+  addedAt: string;
+}
+
+export async function getRepoConfigStatus(folder: string, codeExecution?: "allow" | "ask" | "deny", signal?: AbortSignal): Promise<RepoConfigStatus> {
+  const params = new URLSearchParams({ folder });
+  if (codeExecution) params.set("codeExecution", codeExecution);
+  return request(`/folders/repo-config?${params}`, { error: "Failed to read the folder's Claude config", signal });
+}
+
+export async function listTrustedFolders(): Promise<TrustedFolder[]> {
+  return requestField("/folders/trusted", "folders", { error: "Failed to list trusted folders" });
+}
+
+export async function trustFolder(folder: string): Promise<TrustedFolder> {
+  return requestField("/folders/trust", "folder", { method: "POST", json: { folder }, error: "Failed to trust folder" });
+}
+
+export async function untrustFolder(folder: string): Promise<void> {
+  await requestVoid("/folders/trust", { method: "DELETE", json: { folder }, error: "Failed to stop trusting folder" });
+}
+
 // App-wide Plugins & MCP Servers API functions
 
 export async function getAppPlugins(): Promise<AppPluginsData> {
