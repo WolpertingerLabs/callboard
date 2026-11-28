@@ -19,6 +19,7 @@ import { ProxyClient } from "./proxy-client.js";
 import { getAgentSettings, discoverKeyAliases, getActiveMcpConfigDir, getRemoteMcpConfigDir } from "./agent-settings.js";
 import { getLocalDaemonUrl, startLocalDaemon, stopLocalDaemon } from "./local-daemon.js";
 import { createLogger } from "../utils/logger.js";
+import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import type { ConnectionTestResult } from "shared/types/proxy.js";
 
 const log = createLogger("proxy-manager");
@@ -54,7 +55,14 @@ function resolveEndpointUrl(): string {
  * active-mode dir). Returns null if the key files don't exist.
  */
 function resolveKeyPaths(alias: string, configDir: string = getActiveMcpConfigDir()): { keysDir: string; serverKeysDir: string } | null {
-  const keysDir = join(configDir, "keys", "callers", alias);
+  let keysDir: string;
+  try {
+    keysDir = callerKeysDir(configDir, alias);
+  } catch (error) {
+    if (!(error instanceof InvalidCallerAliasError)) throw error;
+    log.warn(`Refusing caller alias ${JSON.stringify(alias)}: ${error.message}`);
+    return null;
+  }
   const serverKeysDir = join(configDir, "keys", "server");
 
   if (

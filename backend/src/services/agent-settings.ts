@@ -35,6 +35,7 @@ import { DATA_DIR, ensureDataDir, DEFAULT_MCP_LOCAL_DIR, DEFAULT_MCP_REMOTE_DIR,
 import { BINARY_OVERRIDE_PHRASING, checkBinaryPath, type BinaryPathCheck } from "../utils/binary-path.js";
 import { createLogger } from "../utils/logger.js";
 import { listAgents } from "./agent-file-service.js";
+import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { getLatestAnthropicRoleModels } from "./openrouter-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 
@@ -907,17 +908,17 @@ export function discoverKeyAliases(overrideProxyMode?: "local" | "remote"): KeyA
   const results: KeyAliasInfo[] = [];
 
   // Scan keys/callers/ for enrolled caller identities.
-  const callerKeysDir = join(configDir, "keys", "callers");
-  if (existsSync(callerKeysDir)) {
+  const callersRoot = join(configDir, "keys", "callers");
+  if (existsSync(callersRoot)) {
     try {
-      const entries = readdirSync(callerKeysDir, { withFileTypes: true });
+      const entries = readdirSync(callersRoot, { withFileTypes: true });
       for (const e of entries) {
         if (e.isDirectory() && !seen.has(e.name)) {
           seen.add(e.name);
           results.push({
             alias: e.name,
-            hasSigningPub: existsSync(join(callerKeysDir, e.name, "signing.pub.pem")),
-            hasExchangePub: existsSync(join(callerKeysDir, e.name, "exchange.pub.pem")),
+            hasSigningPub: existsSync(join(callersRoot, e.name, "signing.pub.pem")),
+            hasExchangePub: existsSync(join(callersRoot, e.name, "exchange.pub.pem")),
           });
         }
       }
@@ -1098,8 +1099,8 @@ export function setDefaultCaller(alias: string | null, overrideMode?: "local" | 
  * import time. Returns null if the keys are missing or unparseable.
  */
 function getCallerFingerprint(alias: string, mode: "local" | "remote"): string | null {
-  const callerDir = join(getMcpConfigDirForMode(mode), "keys", "callers", alias);
   try {
+    const callerDir = callerKeysDir(getMcpConfigDirForMode(mode), alias);
     const signing = readFileSync(join(callerDir, "signing.pub.pem"), "utf-8");
     const exchange = readFileSync(join(callerDir, "exchange.pub.pem"), "utf-8");
     return fingerprint(deserializePublicKeys({ signing, exchange }));
@@ -1154,7 +1155,14 @@ export function deleteEnrolledCaller(alias: string, overrideMode?: "local" | "re
   const { proxyMode } = loadSettings();
   const mode = overrideMode ?? (proxyMode === "remote" ? "remote" : "local");
 
-  const callerDir = join(getMcpConfigDirForMode(mode), "keys", "callers", alias);
+  let callerDir: string;
+  try {
+    callerDir = callerKeysDir(getMcpConfigDirForMode(mode), alias);
+  } catch (error) {
+    if (!(error instanceof InvalidCallerAliasError)) throw error;
+    log.warn(`Refusing to delete caller ${JSON.stringify(alias)}: ${error.message}`);
+    return { status: "not_found" };
+  }
   if (!existsSync(callerDir)) {
     return { status: "not_found" };
   }

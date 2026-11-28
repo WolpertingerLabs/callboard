@@ -16,7 +16,16 @@ import { z } from "zod";
 import { defineTool, jsonResult, textResult } from "../agents/ports/tools.js";
 import { withActivity } from "./chat-activity.js";
 import type { ToolServerSpec } from "../agents/ports/tools.js";
-import { listAgents, getAgent, createAgent, agentExists, isValidAlias, ensureAgentWorkspaceDir, getAgentWorkspacePath } from "./agent-file-service.js";
+import {
+  listAgents,
+  getAgent,
+  createAgent,
+  agentExists,
+  isValidAlias,
+  ensureAgentWorkspaceDir,
+  getAgentWorkspacePath,
+  provisionAgent,
+} from "./agent-file-service.js";
 import { scaffoldWorkspace, compileSystemPrompt } from "./claude-compiler.js";
 import { executeAgent } from "./agent-executor.js";
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
@@ -739,12 +748,9 @@ export function buildAgentToolsSpec(
               ...(args.tone && { tone: args.tone.trim() }),
             };
 
-            // Persist agent config
-            createAgent(config);
-
-            // Ensure workspace directory exists and scaffold initial files
-            const workspacePath = ensureAgentWorkspaceDir(config.alias);
-            scaffoldWorkspace(workspacePath);
+            // Persist the config and a scaffolded workspace, all or nothing;
+            // every path is checked before the first write.
+            const workspacePath = provisionAgent(config, scaffoldWorkspace);
 
             log.info(`Agent ${agentAlias} created new agent: ${config.alias}`);
             appendActivity(agentAlias, {

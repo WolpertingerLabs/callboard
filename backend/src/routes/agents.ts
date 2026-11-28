@@ -12,6 +12,7 @@ import {
   ensureAgentWorkspaceDir,
   InvalidAgentAliasError,
   getAgentDataDir,
+  provisionAgent,
 } from "../services/agent-file-service.js";
 import { compileSystemPrompt, scaffoldWorkspace } from "../services/claude-compiler.js";
 import { agentWorkspaceRouter } from "./agent-workspace.js";
@@ -139,14 +140,15 @@ agentsRouter.post("/", (req: Request, res: Response): void => {
     ...(tone && { tone: tone.trim() }),
   };
 
-  createAgent(config);
+  // Config, workspace (scaffolded) and default cron jobs (e.g., heartbeat),
+  // all or nothing; every path is checked before the first write.
+  let defaultJobs: ReturnType<typeof ensureDefaultCronJobs> = [];
+  const workspacePath = provisionAgent(config, (workspace) => {
+    scaffoldWorkspace(workspace);
+    defaultJobs = ensureDefaultCronJobs(config.alias);
+  });
 
-  // Ensure workspace directory exists and scaffold initial files
-  const workspacePath = ensureAgentWorkspaceDir(config.alias);
-  scaffoldWorkspace(workspacePath);
-
-  // Create default cron jobs (e.g., heartbeat) and schedule them
-  const defaultJobs = ensureDefaultCronJobs(config.alias);
+  // Schedule only once the agent exists in full
   for (const job of defaultJobs) {
     if (job.status === "active") {
       scheduleJob(config.alias, job);

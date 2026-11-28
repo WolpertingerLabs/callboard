@@ -129,13 +129,56 @@ export function listAgents(): AgentConfig[] {
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const config = getAgent(entry.name);
+    // One unreadable agent.json must not hide every other agent (or stop the
+    // scheduler and event watcher, which start from this list).
+    let config: AgentConfig | undefined;
+    try {
+      config = getAgent(entry.name);
+    } catch (error) {
+      log.warn(`Skipping agent "${entry.name}": could not read its agent.json: ${(error as Error).message}`);
+      continue;
+    }
     if (config) agents.push(config);
   }
 
   // Sort by creation time, newest first
   agents.sort((a, b) => b.createdAt - a.createdAt);
   return agents;
+}
+
+/**
+ * Create a new agent: its config, its workspace directory, and whatever
+ * `setup` adds (scaffold files, default cron jobs). All or nothing:
+ *
+ * - both the data and the workspace path are resolved through the alias guard
+ *   before anything is written, so a refused path (e.g. a symlink already
+ *   planted at the workspace path) leaves no half-made agent behind;
+ * - if writing the config, creating the workspace or `setup` throws, the data
+ *   dir is removed, and so is the workspace dir if this call created it.
+ *
+ * Throws `InvalidAgentAliasError` for a refused alias, or whatever failed.
+ * Returns the workspace path.
+ */
+export function provisionAgent(config: AgentConfig, setup?: (workspacePath: string) => void): string {
+  const dataDir = getAgentDataDir(config.alias);
+  const workspacePath = getAgentWorkspacePath(config.alias);
+  const dataDirExisted = existsSync(dataDir);
+  const workspaceExisted = existsSync(workspacePath);
+  try {
+    createAgent(config);
+    ensureAgentWorkspaceDir(config.alias);
+    setup?.(workspacePath);
+    return workspacePath;
+  } catch (error) {
+    try {
+      if (dataDirExisted) rmSync(join(dataDir, "agent.json"), { force: true });
+      else rmSync(dataDir, { recursive: true, force: true });
+      if (!workspaceExisted) rmSync(workspacePath, { recursive: true, force: true });
+    } catch (rollbackError) {
+      log.error(`Could not roll back partial agent "${config.alias}": ${(rollbackError as Error).message}`);
+    }
+    throw error;
+  }
 }
 
 /**
