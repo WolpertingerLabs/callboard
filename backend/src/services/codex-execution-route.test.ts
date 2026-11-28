@@ -12,6 +12,10 @@ import {
   safeApiRoot,
 } from "./codex-execution-route.js";
 import { translateCodexOptions } from "../agents/adapters/codex/optionsAdapter.js";
+import { skipWithoutCodexCli } from "../__tests__/codex-cli.js";
+
+// The installed-CLI cases need a runnable Codex; without one they skip.
+const noCli = skipWithoutCodexCli("codex-execution-route.test.ts");
 let home: string;
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "cb-route-"));
@@ -24,7 +28,7 @@ afterEach(async () => {
 const config = (body: string) => writeFile(join(home, "config.toml"), body);
 const MARKER = "FAKESECRET-636";
 
-describe("installed Codex effective config/read", () => {
+describe.skipIf(noCli)("installed Codex effective config/read", () => {
   it("ignores inactive tables/comments and keeps native none summary-only", async () => {
     await config(
       `model_provider='openai'\n# https://openrouter.ai/api/v1\n[model_providers.unused]\nname='Unused'\nbase_url='https://openrouter.ai/api/v1'\nwire_api='responses'\n`,
@@ -214,7 +218,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   expect(result.defaultModel).toBeUndefined();
 });
 
-describe("developer_instructions from the effective config", () => {
+describe.skipIf(noCli)("developer_instructions from the effective config", () => {
   it("reads the user's value as the CLI merges it, project layer included, and null when none is set", async () => {
     await config(`developer_instructions = "USER RULES"\n`);
     expect((await resolveCodexExecutionRoute({ codexHome: home }, home)).developerInstructions).toBe("USER RULES");
@@ -248,7 +252,7 @@ describe("codexMcpServerNames", () => {
   });
 });
 
-describe("probe failures are recorded for an actionable refusal", () => {
+describe.skipIf(noCli)("probe failures from the installed CLI", () => {
   it("records the real CLI's config error by structure only", async () => {
     await config("model = 5\n");
     const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
@@ -271,7 +275,9 @@ describe("probe failures are recorded for an actionable refusal", () => {
     },
     20_000,
   );
+});
 
+describe("probe failures are recorded for an actionable refusal", () => {
   it("records an executable that can't start", async () => {
     const broken = join(home, "broken-codex");
     await writeFile(broken, `#!${process.execPath}\nprocess.exit(3);\n`, { mode: 0o700 });

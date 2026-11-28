@@ -11,6 +11,10 @@ import type { AgentSettings } from "shared";
 import { canSplitCodexUiTools, codexUiAliasPresence, resolveCodexExecutionRoute } from "../../../services/codex-execution-route.js";
 import { translateCodexOptions } from "./optionsAdapter.js";
 import { buildCodexToolServer, type CodexToolServerHandle } from "./toolAdapter.js";
+import { skipWithoutCodexCli } from "../../../__tests__/codex-cli.js";
+
+// These read the real CLI's effective config; without a runnable CLI they skip.
+const noCli = skipWithoutCodexCli("directUiPolicy.test.ts");
 
 const require = createRequire(import.meta.url);
 const cli = join(dirname(require.resolve("@openai/codex/package.json")), "bin", "codex.js");
@@ -150,7 +154,7 @@ const ALLOW_ALL = {
   sandboxControl: "allow",
 } as const;
 
-describe("native config/read never widens availability or escapes approvals", () => {
+describe.skipIf(noCli)("native config/read never widens availability or escapes approvals", () => {
   it.each([
     ["deny list", 'disabled_tools=["render_file","set_chat_title"]'],
     ["allow list", 'enabled_tools=["read_canvas"]'],
@@ -266,7 +270,7 @@ const aliasCases = (["callboard-ui", "callboard_ui"] as const).flatMap((alias) =
     (["native", "fallback", "configured-alternate", "injected-alternate"] as const).map((route) => ({ alias, transport, route })),
   ),
 );
-describe("native reserved alias merge semantics — SDK-captured arguments", () => {
+describe.skipIf(noCli)("native reserved alias merge semantics — SDK-captured arguments", () => {
   it.each(aliasCases)(
     "$alias / $transport / $route: disables without touching transport/env/policy",
     async ({ alias, transport, route: mode }) => {
@@ -349,7 +353,7 @@ describe("native reserved alias merge semantics — SDK-captured arguments", () 
   });
 });
 
-describe("the user's own Codex-config MCP servers (code execution not Allow)", () => {
+describe.skipIf(noCli)("the user's own Codex-config MCP servers (code execution not Allow)", () => {
   const ask = { ...ALLOW_ALL, codeExecution: "ask" } as const;
   const userServer = `[mcp_servers.user-db]\ncommand=${JSON.stringify(process.execPath)}\nargs=["--version"]\n`;
   const listed = (overrides: string[]) =>

@@ -11,6 +11,18 @@ vi.mock("./reasoning-capabilities.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./reasoning-capabilities.js")>()),
   assertStoredReasoningEffort: validate,
 }));
+// The Codex config probe spawns the real CLI, which needs a Codex install and
+// a CODEX_HOME (CI has neither). A readable config with no MCP servers: these
+// tests are about chat metadata, not the probe.
+vi.mock("./codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => ({
+    route: "codex",
+    injectedOpenRouter: false,
+    uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+    mcpServerNames: [],
+  }),
+}));
 vi.mock("./quick-completion.js", () => ({
   generateChatTitle: async () => null,
   generateBranchName: async () => null,

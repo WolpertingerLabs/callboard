@@ -5,11 +5,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 vi.mock("./agent-settings.js", () => ({ OPENROUTER_CODEX_BASE_URL: "http://127.0.0.1:1" }));
 import { translateCodexOptions } from "../agents/adapters/codex/optionsAdapter.js";
+import { skipWithoutCodexCli } from "../__tests__/codex-cli.js";
 
 // Codex's managed sandbox explicitly denies loopback listeners. Keep this as a
 // real wire test everywhere sockets are available; skip only in that declared
 // environment rather than turning an expected EPERM into an unhandled error.
-it.skipIf(process.env.CODEX_SANDBOX_NETWORK_DISABLED === "1")(
+// It also drives the real Codex CLI, so it skips without a runnable one.
+it.skipIf(process.env.CODEX_SANDBOX_NETWORK_DISABLED === "1" || skipWithoutCodexCli("codex-reasoning-wire.test.ts"))(
   "Codex config passthrough sends actual OpenRouter none/max",
   async () => {
     const requests: unknown[] = [];
