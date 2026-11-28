@@ -39,6 +39,26 @@ vi.mock("./proxy-singleton.js", async (importOriginal) => ({
   ensureCallerEnrolled: async () => true,
   getProxy: () => ({ callTool: proxyCallTool }),
 }));
+// A short Codex ask deadline, so the deadline path is testable.
+vi.mock("../agents/adapters/codex/toolAdapter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/adapters/codex/toolAdapter.js")>()),
+  CODEX_ASK_DEADLINE_MS: 2_000,
+}));
+// The model reviewer, scripted per test (off unless a chat turns modelReview on).
+const reviewer = vi.hoisted(() => ({ verdict: { verdict: "escalate", reason: "unset" } as { verdict: string; reason: string } }));
+vi.mock("./permission-review.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./permission-review.js")>()),
+  reviewToolCall: async () => reviewer.verdict,
+}));
+// Codex turns: no CLI probe, no catalog lookups.
+vi.mock("./codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => ({ route: "codex", injectedOpenRouter: false }),
+}));
+vi.mock("./reasoning-capabilities.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./reasoning-capabilities.js")>()),
+  assertStoredReasoningEffort: async () => undefined,
+}));
 vi.mock("./agent-settings.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./agent-settings.js")>()),
   resolveDefaultCaller: () => "default-caller",
@@ -58,7 +78,9 @@ type CanUseTool = (
 
 let sessionCounter = 0;
 
-function recordingProvider() {
+/** `hold`: the turn stays open (no `result`) until `release()` — for stopping a run mid-ask. */
+function recordingProvider(hold = false) {
+  const control = { release: () => {} };
   const requests: AgentQueryRequest[] = [];
   const specs = new Map<string, ToolServerSpec>();
   const sessionId = `mcp-policy-${++sessionCounter}`;
@@ -76,12 +98,21 @@ function recordingProvider() {
       const queued: AgentEvent[] = [
         { type: "session_started", sessionId },
         { type: "text", content: "ok" },
-        { type: "result", status: "success" },
       ];
+      if (hold) {
+        control.release = () => {
+          queued.push({ type: "result", status: "success" });
+          ended = true;
+          nudge();
+        };
+      } else {
+        queued.push({ type: "result", status: "success" });
+      }
       void (async () => {
         for await (const _message of req.prompt as AsyncIterable<unknown>) {
           // drain
         }
+        if (hold) return; // a held turn ends only on release() or close()
         ended = true;
         nudge();
       })();
@@ -109,7 +140,7 @@ function recordingProvider() {
       return { mock: spec.name };
     },
   };
-  return { provider, requests, specs, sessionId };
+  return { provider, requests, specs, sessionId, control };
 }
 
 const ALLOW: DefaultPermissions = {
@@ -123,13 +154,23 @@ const ALLOW: DefaultPermissions = {
 };
 
 /** One finished turn of a new chat under `defaultPermissions`. */
-async function chat(defaultPermissions: DefaultPermissions) {
-  const ctrl = recordingProvider();
-  setAgentProviderForTesting(ctrl.provider, "claude-code");
-  const emitter = await sendMessage({ prompt: "hello", folder: workDir, defaultPermissions } as never);
+async function chat(
+  defaultPermissions: DefaultPermissions,
+  provider: "claude-code" | "codex" = "claude-code",
+  opts: { hold?: boolean; extra?: Record<string, unknown> } = {},
+) {
+  const ctrl = recordingProvider(opts.hold);
+  setAgentProviderForTesting(ctrl.provider, provider);
+  const emitter = await sendMessage({
+    prompt: "hello",
+    folder: workDir,
+    defaultPermissions,
+    ...(provider === "codex" && { provider }),
+    ...opts.extra,
+  } as never);
   const events: StreamEvent[] = [];
   emitter.on("event", (e: StreamEvent) => events.push(e));
-  await new Promise<void>((resolve, reject) => {
+  const finished = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("session did not finish within 15s")), 15_000);
     emitter.on("event", (e: StreamEvent) => {
       if (e.type === "done" || e.type === "error") {
@@ -138,14 +179,16 @@ async function chat(defaultPermissions: DefaultPermissions) {
       }
     });
   });
+  if (opts.hold) await vi.waitFor(() => expect(chatFileService.getChatBySessionId(ctrl.sessionId)).toBeTruthy());
+  else await finished;
   const options = ctrl.requests[0].options as { canUseTool: CanUseTool; allowedTools?: string[]; mcpServers?: Record<string, unknown> };
   const tool = (server: string, name: string) => {
     const found = ctrl.specs.get(server)?.tools.find((t) => t.name === name);
     if (!found) throw new Error(`no ${server}/${name} registered`);
-    return (args: Record<string, unknown>) => found.handler(args) as Promise<ToolCallResult>;
+    return (args: Record<string, unknown>, context?: { signal?: AbortSignal }) => found.handler(args, context) as Promise<ToolCallResult>;
   };
   const ask = (name: string, input: Record<string, unknown>) => options.canUseTool(name, input, { signal: new AbortController().signal });
-  return { options, tool, ask, events, sessionId: ctrl.sessionId };
+  return { options, tool, ask, events, sessionId: ctrl.sessionId, release: () => ctrl.control.release(), finished };
 }
 
 const resultJson = (r: ToolCallResult) => JSON.parse((r.content[0] as { text: string }).text);
@@ -267,6 +310,53 @@ describe("the policy is live during a new chat's first session", () => {
   });
 });
 
+describe("Codex: no per-call hook, so the handler asks", () => {
+  it("a gated tool under ask raises the same permission_request, and the handler waits for the answer", async () => {
+    const c = await chat({ ...ALLOW, fileRead: "ask" }, "codex");
+    const call = c.tool("callboard-tools", "save_storage_item")({ key: "codex-k", name: "n", source_path: secretFile, create_key: true });
+    await vi.waitFor(() => expect(c.events.some((e) => e.type === "permission_request")).toBe(true));
+    const request = c.events.find((e) => e.type === "permission_request") as StreamEvent & { toolName?: string };
+    expect(request.toolName).toBe("mcp__callboard-tools__save_storage_item");
+    // Nothing has run while the prompt is up.
+    expect(filesContaining(dataDir, SECRET)).toEqual([]);
+    const { respondToPermission } = await import("./pending-requests.js");
+    expect(respondToPermission(c.sessionId, false).ok).toBe(true);
+    expect(resultJson(await call)).toMatchObject({ error: "permission_policy", category: "fileRead" });
+    expect(filesContaining(dataDir, SECRET)).toEqual([]);
+  });
+
+  it("approving the prompt runs the call once", async () => {
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex");
+    const marker = `CODEX-OK-${Date.now()}`;
+    const call = c.tool("callboard-tools", "save_storage_item")({ key: "codex-ok", name: "n", content: marker, create_key: true });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    const { respondToPermission } = await import("./pending-requests.js");
+    expect(respondToPermission(c.sessionId, true).ok).toBe(true);
+    expect(resultJson(await call).error).toBeUndefined();
+    expect(filesContaining(dataDir, marker).length).toBeGreaterThan(0);
+  });
+
+  it("a cancelled call withdraws its prompt and is refused", async () => {
+    const c = await chat({ ...ALLOW, webAccess: "ask" }, "codex");
+    // Codex cancelling the MCP call (its own tool timeout, or the turn ending)
+    // aborts the handler's signal.
+    const controller = new AbortController();
+    const call = c.tool("mcp-proxy", "secure_request")({ method: "GET", url: "https://example.com" }, { signal: controller.signal });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    controller.abort();
+    expect(resultJson(await call)).toMatchObject({ error: "permission_policy" });
+    expect(pendingRequests.has(c.sessionId)).toBe(false);
+    expect(proxyCallTool).not.toHaveBeenCalled();
+  });
+
+  it("deny is enforced without a prompt", async () => {
+    const c = await chat({ ...ALLOW, codeExecution: "deny" }, "codex");
+    expect(resultJson(await c.tool("mcp-proxy", "vault_get")({ name: "x" }))).toMatchObject({ error: "permission_policy" });
+    expect(c.events.some((e) => e.type === "permission_request")).toBe(false);
+    expect(proxyCallTool).not.toHaveBeenCalled();
+  });
+});
+
 describe("a configured server using a reserved Callboard name (#623 review)", () => {
   it("is dropped, and a Callboard name on a server this session did not inject is not decided from Callboard's table", async () => {
     // `callboard` is injected only in agent sessions; a plugin server of that
@@ -323,5 +413,120 @@ describe("update_canvas ownership (#623 review)", () => {
       category: "fileWrite",
     });
     expect(filesContaining(join(dataDir), "pwned")).toEqual([]);
+  });
+});
+
+describe("Codex ask: withdrawals, the busy slot and the automated answerers (#624 review)", () => {
+  const { respondToPermission: respond } = { respondToPermission: undefined as unknown };
+  void respond;
+  const resolvedFor = (c: { events: StreamEvent[] }, requestId: string) =>
+    c.events.find((e) => (e as { promptResolved?: { requestId: string } }).promptResolved?.requestId === requestId) as
+      | (StreamEvent & { promptResolved: { allowed: boolean; message: string } })
+      | undefined;
+  const requestIdOf = (c: { events: StreamEvent[] }) => (c.events.find((e) => e.type === "permission_request") as { requestId: string }).requestId;
+
+  it("deadline: an unanswered prompt is withdrawn, the card is taken down, and the call refused", async () => {
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex");
+    const call = c.tool("callboard-tools", "create_storage_key")({ key: "late" });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    const requestId = requestIdOf(c);
+    const result = resultJson(await call);
+    expect(result).toMatchObject({ error: "permission_policy" });
+    expect(result.message).toMatch(/not answered within/);
+    expect(pendingRequests.has(c.sessionId)).toBe(false);
+    expect(resolvedFor(c, requestId)?.promptResolved).toMatchObject({
+      allowed: false,
+      message: expect.stringMatching(/^Withdrawn: the permission prompt was not answered/),
+    });
+    // A late approval can no longer apply.
+    const { respondToPermission } = await import("./pending-requests.js");
+    expect(respondToPermission(c.sessionId, true, undefined, undefined, requestId).ok).toBe(false);
+  }, 15_000);
+
+  it("a call cancelled by Codex mid-ask takes the card down too", async () => {
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex");
+    const controller = new AbortController();
+    const call = c.tool("callboard-tools", "create_storage_key")({ key: "cancel" }, { signal: controller.signal });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    const requestId = requestIdOf(c);
+    controller.abort();
+    expect(resultJson(await call).message).toMatch(/cancelled while waiting for approval/);
+    expect(resolvedFor(c, requestId)?.promptResolved.allowed).toBe(false);
+  });
+
+  it("a call already cancelled when it arrives is refused as cancelled, not as a stopped run, and nothing is parked", async () => {
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex");
+    const controller = new AbortController();
+    controller.abort();
+    const result = resultJson(await c.tool("callboard-tools", "create_storage_key")({ key: "pre" }, { signal: controller.signal }));
+    expect(result.message).toMatch(/cancelled before it could be approved/);
+    expect(result.message).not.toMatch(/run was stopped/);
+    expect(c.events.some((e) => e.type === "permission_request")).toBe(false);
+  });
+
+  it("stopping the run mid-ask withdraws the prompt", async () => {
+    const { stopSession } = await import("./claude.js");
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex", { hold: true });
+    const call = c.tool("callboard-tools", "create_storage_key")({ key: "stop" });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    const requestId = requestIdOf(c);
+    const { sessionRegistry } = await import("./session-registry.js");
+    const key = [c.sessionId, chatFileService.getChatBySessionId(c.sessionId)!.id].find((k) => sessionRegistry.get(k));
+    expect(key, "the held session is registered").toBeDefined();
+    expect(stopSession(key!)).toBe(true);
+    expect(resultJson(await call).message).toMatch(/run was stopped while the permission prompt was open/);
+    expect(pendingRequests.has(c.sessionId)).toBe(false);
+    expect(resolvedFor(c, requestId)?.promptResolved.allowed).toBe(false);
+    c.release();
+  });
+
+  it("slot busy: a second gated call while one is pending is refused at once; the first can still be answered and runs once", async () => {
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex");
+    const first = c.tool("callboard-tools", "create_storage_key")({ key: "busy-1" });
+    await vi.waitFor(() => expect(pendingRequests.has(c.sessionId)).toBe(true));
+    const second = resultJson(await c.tool("callboard-tools", "create_storage_key")({ key: "busy-2" }));
+    expect(second).toMatchObject({ error: "permission_policy" });
+    expect(second.message).toMatch(/already being asked/);
+    const { respondToPermission } = await import("./pending-requests.js");
+    expect(respondToPermission(c.sessionId, true).ok).toBe(true);
+    expect(resultJson(await first).error).toBeUndefined();
+    expect(filesContaining(dataDir, "busy-1").length).toBeGreaterThan(0);
+    expect(filesContaining(dataDir, "busy-2")).toEqual([]);
+  });
+
+  it("the model reviewer answers a Codex prompt: approve runs it unprompted, deny refuses it", async () => {
+    try {
+      reviewer.verdict = { verdict: "approve", reason: "fine" };
+      const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex", { extra: { modelReview: true } });
+      expect(resultJson(await c.tool("callboard-tools", "create_storage_key")({ key: "reviewed-ok" })).error).toBeUndefined();
+      expect(c.events.some((e) => e.type === "permission_request")).toBe(false);
+
+      reviewer.verdict = { verdict: "deny", reason: "not this" };
+      const d = await chat({ ...ALLOW, fileWrite: "ask" }, "codex", { extra: { modelReview: true } });
+      const denied = resultJson(await d.tool("callboard-tools", "create_storage_key")({ key: "reviewed-no" }));
+      expect(denied).toMatchObject({ error: "permission_policy" });
+      expect(denied.message).toMatch(/Denied by the model safety reviewer: not this/);
+    } finally {
+      reviewer.verdict = { verdict: "escalate", reason: "unset" };
+    }
+  });
+
+  it("a parent chat answers its Codex child's prompt", async () => {
+    const parent = await chat(ALLOW);
+    const parentId = chatFileService.getChatBySessionId(parent.sessionId)!.id;
+    const c = await chat({ ...ALLOW, fileWrite: "ask" }, "codex", { extra: { parentChatId: parentId, parentAnswers: true } });
+    const call = c.tool("callboard-tools", "create_storage_key")({ key: "parent-ok" });
+    await vi.waitFor(() => expect(pendingRequests.get(c.sessionId)?.offeredToParent).toBe(parentId));
+    const { respondAsParent } = await import("./parent-answers.js");
+    const answer = respondAsParent({
+      callerChatId: parentId,
+      callerPermissions: ALLOW,
+      chatId: c.sessionId,
+      requestId: requestIdOf(c),
+      allow: true,
+      reason: "go",
+    });
+    expect(answer).toMatchObject({ ok: true });
+    expect(resultJson(await call).error).toBeUndefined();
   });
 });
