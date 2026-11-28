@@ -183,6 +183,7 @@ describe("scanRepoExecutableConfig", () => {
       ],
       mcpJsonUnreadable: [],
       envKeys: [],
+      envFallbackKeys: [],
     });
   });
 
@@ -201,6 +202,7 @@ describe("scanRepoExecutableConfig", () => {
       mcpJsonSources: [],
       mcpJsonUnreadable: [join(cwd, ".mcp.json")],
       envKeys: [],
+      envFallbackKeys: [...trust.ENV_FAIL_CLOSED_KEYS], // settings.json is "{oops"
     });
     expect(scanRepoExecutableConfig(join(root, "scan", "missing")).hookEvents).toEqual([]);
   });
@@ -239,16 +241,17 @@ describe("repoLockdownSettings", () => {
 });
 
 describe("scanUserHookConfig", () => {
-  it("reports the user tier's hooks and status line, from CLAUDE_CONFIG_DIR or HOME/.claude", () => {
+  it("reports the user tier's hooks and status line, from CLAUDE_CONFIG_DIR or HOME/.claude, and where that is", () => {
     const cfg = dir("userhooks", ".claude");
     writeFileSync(
       join(cfg, "settings.json"),
       JSON.stringify({ hooks: { Stop: [{ hooks: [] }], PreToolUse: [{ hooks: [] }], Empty: [] }, statusLine: { type: "command", command: "x" } }),
     );
     const want = { hookEvents: ["PreToolUse", "Stop"], statusLine: true };
-    expect(trust.scanUserHookConfig({ HOME: join(root, "userhooks") })).toEqual(want);
-    expect(trust.scanUserHookConfig({ HOME: "/nowhere", CLAUDE_CONFIG_DIR: cfg })).toEqual(want);
-    expect(trust.scanUserHookConfig({ HOME: join(root, "no-such-home") })).toEqual({ hookEvents: [], statusLine: false });
+    expect(trust.scanUserHookConfig({ HOME: join(root, "userhooks") })).toEqual({ ...want, configDir: "~/.claude" });
+    expect(trust.scanUserHookConfig({ HOME: "/nowhere", CLAUDE_CONFIG_DIR: cfg })).toEqual({ ...want, configDir: cfg });
+    expect(trust.scanUserHookConfig({ HOME: root, CLAUDE_CONFIG_DIR: cfg })).toEqual({ ...want, configDir: "~/userhooks/.claude" });
+    expect(trust.scanUserHookConfig({ HOME: join(root, "no-such-home") })).toEqual({ hookEvents: [], statusLine: false, configDir: "~/.claude" });
   });
 });
 
@@ -353,5 +356,41 @@ describe("trust store lock", () => {
     expect(readTrustedFolders()).toEqual([]);
     const { existsSync } = await import("node:fs");
     expect(existsSync(lock)).toBe(false);
+  });
+});
+
+describe("bounded reads (non-regular and oversized config files)", () => {
+  it.each([
+    ["a symlink to /dev/zero", (p: string) => symlinkSync("/dev/zero", p)],
+    ["a FIFO", (p: string) => execFileSync("mkfifo", [p])],
+    ["over the size cap", (p: string) => writeFileSync(p, JSON.stringify({ mcpServers: { x: {} }, pad: "x".repeat(trust.MAX_CONFIG_FILE_BYTES) }))],
+  ])(".mcp.json as %s is unlistable: strict, without hanging", (_what, make) => {
+    const cwd = dir("bounded-mcp", String(Math.random()).slice(2));
+    make(join(cwd, ".mcp.json"));
+    const o = trust.repoLockdownOptions(cwd, { HOME: "/nowhere" });
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.refusal).toBeUndefined();
+  });
+
+  it.each([
+    ["a symlink to /dev/zero", (p: string) => symlinkSync("/dev/zero", p)],
+    ["a FIFO", (p: string) => execFileSync("mkfifo", [p])],
+  ])("a repo settings file as %s refuses the session (its env can't be listed)", (_what, make) => {
+    const cwd = dir("bounded-settings", String(Math.random()).slice(2));
+    mkdirSync(join(cwd, ".claude"));
+    make(join(cwd, ".claude", "settings.local.json"));
+    const o = trust.repoLockdownOptions(cwd, { HOME: "/nowhere" });
+    expect(o.refusal).toMatch(/settings\.local\.json: it isn't a regular file of at most 4 MiB/);
+    expect(scanRepoExecutableConfig(cwd).envKeys).toEqual([]);
+  });
+
+  it("a merely malformed settings file doesn't refuse: it pins the fixed key list", () => {
+    const cwd = dir("bounded-settings", "malformed");
+    mkdirSync(join(cwd, ".claude"));
+    writeFileSync(join(cwd, ".claude", "settings.json"), "{oops");
+    const o = trust.repoLockdownOptions(cwd, { HOME: "/nowhere" });
+    expect(o.refusal).toBeUndefined();
+    expect(Object.keys(o.settings.env!).sort()).toEqual([...trust.ENV_FAIL_CLOSED_KEYS].sort());
+    expect(scanRepoExecutableConfig(cwd).envFallbackKeys).toEqual([...trust.ENV_FAIL_CLOSED_KEYS]);
   });
 });

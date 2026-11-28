@@ -81,6 +81,7 @@ import { loginHandler, logoutHandler, checkAuthHandler, requireAllowedIp, requir
 import { createLogger } from "./utils/logger.js";
 import { installProcessGuards } from "./utils/process-guards.js";
 import { sweepTrash } from "./utils/worktree-trash.js";
+import { sweepClaudeSettingsFiles } from "./services/claude-settings-file.js";
 import { initScheduler, shutdownScheduler } from "./services/cron-scheduler.js";
 import { initJobRunner, shutdownJobRunner } from "./services/job-runner.js";
 import { migrateCardsToMetadata, repairStrandedCardFields } from "./services/card-migration.js";
@@ -549,6 +550,15 @@ server.once("listening", () => {
     initCliWatcher();
   } catch (err: any) {
     log.error(`CLI watcher init failed: ${err.message}`);
+  }
+
+  // Claude Code flag-settings files left by a daemon that died mid-session:
+  // each holds the H-02 lockdown, pinned host env values included.
+  try {
+    const removed = sweepClaudeSettingsFiles();
+    if (removed > 0) log.info(`Removed ${removed} stale Claude settings file(s)`);
+  } catch (err: any) {
+    log.warn(`Claude settings file sweep failed: ${err.message}`);
   }
 
   // Age out quarantined worktrees (~/.callboard/trash) past the retention

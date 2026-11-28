@@ -27,9 +27,9 @@
  * Harness: the recording provider from `claude.binaryOverrides.test.ts`.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import type { AgentEvent } from "../agents/ports/events.js";
 import type { AgentProvider, AgentQuery, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
@@ -216,6 +216,14 @@ function normalize(value: unknown, path: string[] = []): unknown {
   for (const [k, v] of Object.entries(obj)) {
     if (path.length === 1 && path[0] === "options" && k === "env") {
       out.env = normalizeEnv(v as Record<string, string | undefined>);
+    } else if (path.length === 1 && path[0] === "options" && k === "settings" && typeof v === "string") {
+      // The flag settings reach the CLI as a file path (claude-settings-file.ts).
+      // Read it while the session is live, so the snapshot still pins the
+      // content, and pin that it is private.
+      const mode = statSync(v).mode & 0o777;
+      const dirMode = statSync(dirname(v)).mode & 0o777;
+      out.settingsFile = `<data>/run/claude-settings/<file> mode=${mode.toString(8)} dir=${dirMode.toString(8)}`;
+      out.settings = normalize(JSON.parse(readFileSync(v, "utf-8")), [...path, k]);
     } else {
       out[k] = normalize(v, [...path, k]);
     }

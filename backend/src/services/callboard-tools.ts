@@ -221,6 +221,13 @@ export function buildCallboardToolsSpec(
      * `independent` spawn is filed into. Absent means unscoped — every space.
      */
     getSpace?: () => string;
+    /**
+     * Canvas ownership (an `update_canvas` of someone else's canvas is a
+     * write — callboardToolPolicy.ts). `getOwnerChatId` is the calling chat's
+     * record id, once it has one; `onCreated` hears every canvas created here,
+     * so the session can treat it as its own before that record exists.
+     */
+    canvasOwnership?: { getOwnerChatId: () => string | undefined; onCreated: (canvasId: string) => void };
   },
 ): ToolServerSpec {
   /**
@@ -346,14 +353,17 @@ export function buildCallboardToolsSpec(
           caption: z.string().optional().describe("Optional caption shown below the rendered content"),
         },
         async (args) => {
+          const ownerChatId = opts?.canvasOwnership?.getOwnerChatId();
           const result = createCanvas({
             name: args.name,
             content: args.content,
             file_path: args.file_path,
             content_type: args.content_type,
+            ...(ownerChatId && { ownerChatId }),
           });
 
           if (result.error) return error(result.error);
+          opts?.canvasOwnership?.onCreated(result.result!.canvas_id);
 
           return jsonResult({
             type: "render_canvas",

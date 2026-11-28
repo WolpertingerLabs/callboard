@@ -44,7 +44,9 @@
  *    escalation path but the whole permission surface.
  *  - **claude-code** — one pass. The SDK calls `canUseTool`; nothing else
  *    decides.
- *  - **codex** — no passes at all; see below.
+ *  - **codex** — no harness pass; see below. Callboard's own tools are decided
+ *    in their handlers instead (`guardSpecByPolicy`), which ask through the
+ *    same chain `buildCanUseTool` uses, so there is one decision per call.
  *  - **mock** — no passes; it is a scripted event emitter.
  *
  * (The retired ACP harness was the first two-pass adapter, and the rule was
@@ -54,7 +56,8 @@
  */
 import { isComputerControlToolName } from "./computerControl.js";
 import type { AgentProviderKind } from "../ports/AgentProvider.js";
-import type { PermissionCategory } from "./ToolPermissionPolicy.js";
+import type { CallboardGateResolver, PermissionCategory } from "./ToolPermissionPolicy.js";
+import { callboardToolGateByBareName, claudeCallboardGate, type CallboardGateSession } from "./callboardToolPolicy.js";
 import { categorizeClaudeTool } from "../adapters/claude-code/permissionAdapter.js";
 import { categorizePiToolName } from "../adapters/pi/permissionAdapter.js";
 
@@ -82,7 +85,8 @@ const gateEverything: ToolCategorizer = (name) => (isComputerControlToolName(nam
  * a single pass with nothing to disagree with. `services/claude.ts` builds a
  * `ToolPermissionPolicy` unconditionally, so this entry exists and is
  * unreachable; writing a Codex tool table would imply a gate that does not
- * exist. Changing Codex's permission path is explicitly out of scope.
+ * exist. (Callboard's own tools on Codex are gated in their handlers, from the
+ * shared table in `callboardToolPolicy.ts` — not through this registry.)
  *
  * `mock` gets Claude's map because the mock provider stands in for the
  * Claude-shaped SDK in tests. It never invokes `canUseTool` either.
@@ -102,4 +106,30 @@ export const TOOL_CATEGORIZERS: Record<AgentProviderKind, ToolCategorizer> = {
  */
 export function getToolCategorizer(kind: AgentProviderKind): ToolCategorizer {
   return TOOL_CATEGORIZERS[kind];
+}
+
+/**
+ * Provider kind → resolver from the name a tool call arrives under to its
+ * Callboard gate (`callboardToolPolicy.ts`). Exhaustive for the same reason
+ * as {@link TOOL_CATEGORIZERS}.
+ *
+ * - `claude-code` / `mock` see `mcp__<server>__<tool>`.
+ * - `pi` sees Callboard's `customTools` bare. Both of pi's passes run this
+ *   same resolver over the same `(toolName, input)`.
+ * - `codex` has no per-call harness gate: its Callboard tools are decided by
+ *   the handler-side guard (`guardSpecByPolicy`), which asks through
+ *   `buildAskChain` itself, so nothing reaches here.
+ */
+export const CALLBOARD_GATE_RESOLVERS: Record<AgentProviderKind, (session: CallboardGateSession) => CallboardGateResolver> = {
+  "claude-code": (session) => (name, input) => claudeCallboardGate(name, input, session),
+  // pi's Callboard tools are only ever the injected specs' `customTools` (pi
+  // has no MCP client), so a bare name cannot belong to anyone else.
+  pi: (session) => (name, input) => callboardToolGateByBareName(name, input, session.ctx),
+  codex: () => () => undefined,
+  mock: (session) => (name, input) => claudeCallboardGate(name, input, session),
+};
+
+/** The resolver for a provider kind, bound to one session's injected servers and context. */
+export function getCallboardGateResolver(kind: AgentProviderKind, session: CallboardGateSession = {}): CallboardGateResolver {
+  return CALLBOARD_GATE_RESOLVERS[kind](session);
 }
