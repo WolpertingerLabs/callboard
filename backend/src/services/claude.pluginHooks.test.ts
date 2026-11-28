@@ -27,6 +27,7 @@ const { buildHookOptions } = await import("./claude-session-options.js");
 const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { MockAgentProvider } = await import("../agents/adapters/mock/MockAgentProvider.js");
 const { createSpace } = await import("./space-store.js");
+const { sanitizeInheritedAgentEnv } = await import("../agents/agentEnvPolicy.js");
 
 type Matcher = { matcher?: string; hooks: { type: string; command?: string; timeout?: number }[]; timeout?: number; onFailure?: unknown };
 type PluginSpec = { id: string; hooks?: Record<string, Matcher[]> };
@@ -146,9 +147,15 @@ function firstHook(hooks: Record<string, Matcher[]>, event = "PreToolUse", hookA
 
 describe("hook command environment and folder", () => {
   it("runs in the chat folder without daemon secrets", async () => {
-    const saved = { AUTH_PASSWORD_HASH: process.env.AUTH_PASSWORD_HASH, DRAWLATCH_PORT: process.env.DRAWLATCH_PORT };
-    process.env.AUTH_PASSWORD_HASH = "secret-hash-value";
-    process.env.DRAWLATCH_PORT = "9999";
+    const planted = {
+      AUTH_PASSWORD_HASH: "secret-hash-value",
+      DRAWLATCH_PORT: "9999",
+      CALLBOARD_SANDBOX_DESKTOP_TOKEN: "sandbox-desktop-token-value",
+      // Not on the agent list: the hook env's CALLBOARD_ prefix rule is what keeps it out.
+      CALLBOARD_SOME_FUTURE_SETTING: "future",
+    };
+    const saved = Object.fromEntries(Object.keys(planted).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, planted);
     try {
       const { call } = firstHook(
         preToolUse(`node -e 'process.stdout.write(JSON.stringify({ systemMessage: JSON.stringify({ env: process.env, cwd: process.cwd() }) }))'`),
@@ -159,6 +166,10 @@ describe("hook command environment and folder", () => {
       expect(seen.env.AUTH_PASSWORD_HASH).toBeUndefined();
       expect(seen.env.DRAWLATCH_PORT).toBeUndefined();
       expect(seen.env.CALLBOARD_DATA_DIR).toBeUndefined();
+      expect(seen.env.CALLBOARD_SANDBOX_DESKTOP_TOKEN).toBeUndefined();
+      expect(seen.env.CALLBOARD_SOME_FUTURE_SETTING).toBeUndefined();
+      expect(Object.keys(seen.env).filter((k) => k.startsWith("CALLBOARD_"))).toEqual([]);
+      expect(sanitizeInheritedAgentEnv(process.env).CALLBOARD_SOME_FUTURE_SETTING).toBe("future");
       expect(seen.env.CLAUDECODE).toBeUndefined();
       expect(seen.env.CLAUDE_PLUGIN_ROOT).toBe(join(pluginRoot, "solo"));
       expect(seen.env.CLAUDE_PROJECT_DIR).toBe(workDir);

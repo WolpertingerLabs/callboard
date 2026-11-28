@@ -283,14 +283,25 @@ export function buildMcpServerOptions(
 }
 
 /**
+ * `CALLBOARD_*` variables a hook command may still see. Empty: nothing a hook
+ * needs is a callboard variable. A hook gets the plugin and project paths below.
+ */
+const HOOK_ENV_CALLBOARD_ALLOWLIST: ReadonlySet<string> = new Set<string>();
+
+/**
  * The environment a plugin hook command runs with: the same filtered daemon
  * environment the agent's own CLI inherits (`sanitizeInheritedAgentEnv`, so no
- * callboard or drawlatch secrets), plus the two variables Claude Code gives a
- * plugin hook. Nothing is added on top: no API overrides and no resolved MCP
- * server env, so a hook never sees more than the agent itself could.
+ * callboard or drawlatch secrets), minus every `CALLBOARD_*` variable not on
+ * {@link HOOK_ENV_CALLBOARD_ALLOWLIST} (so a callboard variable added later is
+ * out of hooks by default), plus the two variables Claude Code gives a plugin
+ * hook. Nothing is added on top: no API overrides and no resolved MCP server
+ * env, so a hook never sees more than the agent itself could.
  */
 export function hookEnv(pluginPath: string, cwd: string): NodeJS.ProcessEnv {
   const env = sanitizeInheritedAgentEnv(process.env);
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("CALLBOARD_") && !HOOK_ENV_CALLBOARD_ALLOWLIST.has(key)) delete env[key];
+  }
   delete env.CLAUDECODE;
   return { ...env, CLAUDE_PLUGIN_ROOT: pluginPath, CLAUDE_PROJECT_DIR: cwd };
 }
