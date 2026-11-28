@@ -1,26 +1,21 @@
 import { appendFileSync, readFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { DATA_DIR } from "../utils/paths.js";
+import { getAgentDataDir } from "./agent-file-service.js";
 import type { ActivityEntry } from "shared";
 
-const AGENTS_DIR = join(DATA_DIR, "agents");
-
 function activityPath(alias: string): string {
-  return join(AGENTS_DIR, alias, "activity.jsonl");
+  return join(getAgentDataDir(alias), "activity.jsonl");
 }
 
 function ensureAgentDir(alias: string): void {
-  const dir = join(AGENTS_DIR, alias);
+  const dir = getAgentDataDir(alias);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
 }
 
-export function appendActivity(
-  alias: string,
-  entry: Omit<ActivityEntry, "id" | "timestamp">,
-): ActivityEntry {
+export function appendActivity(alias: string, entry: Omit<ActivityEntry, "id" | "timestamp">): ActivityEntry {
   ensureAgentDir(alias);
   const full: ActivityEntry = {
     ...entry,

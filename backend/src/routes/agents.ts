@@ -1,6 +1,5 @@
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
-import { existsSync, rmSync } from "fs";
 import type { AgentConfig } from "shared";
 import {
   createAgent,
@@ -11,6 +10,9 @@ import {
   isValidAlias,
   getAgentWorkspacePath,
   ensureAgentWorkspaceDir,
+  InvalidAgentAliasError,
+  getAgentDataDir,
+  provisionAgent,
 } from "../services/agent-file-service.js";
 import { compileSystemPrompt, scaffoldWorkspace } from "../services/claude-compiler.js";
 import { agentWorkspaceRouter } from "./agent-workspace.js";
@@ -45,6 +47,23 @@ function requireAgent(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+/**
+ * First gate on every `/:alias` route, top-level ones included: a malformed
+ * first path segment is a 400 before any handler (or sub-router, or the
+ * export route) sees it. `import` is itself a well-formed alias, so
+ * `POST /import` passes through. The containment check proper lives in
+ * agent-file-service; this just keeps bad input from reaching it.
+ */
+function validateAliasParam(req: Request, res: Response, next: NextFunction): void {
+  if (!isValidAlias(req.params.alias)) {
+    res.status(400).json({ error: "Invalid agent alias" });
+    return;
+  }
+  next();
+}
+
+agentsRouter.use("/:alias", validateAliasParam);
+
 // Mount sub-routers for agent operational data
 agentsRouter.use("/:alias/workspace", requireAgent, agentWorkspaceRouter);
 agentsRouter.use("/:alias/memory", requireAgent, agentMemoryRouter);
@@ -62,7 +81,15 @@ function withWorkspacePath(agent: AgentConfig): AgentConfig & { workspacePath: s
 }
 
 agentsRouter.get("/", (_req: Request, res: Response): void => {
-  const agents = listAgents().map(withWorkspacePath);
+  // One agent whose workspace the alias guard refuses must not hide the rest.
+  const agents = listAgents().flatMap((agent) => {
+    try {
+      return [withWorkspacePath(agent)];
+    } catch (error) {
+      if (error instanceof InvalidAgentAliasError) return [];
+      throw error;
+    }
+  });
   res.json({ agents });
 });
 
@@ -113,14 +140,15 @@ agentsRouter.post("/", (req: Request, res: Response): void => {
     ...(tone && { tone: tone.trim() }),
   };
 
-  createAgent(config);
+  // Config, workspace (scaffolded) and default cron jobs (e.g., heartbeat),
+  // all or nothing; every path is checked before the first write.
+  let defaultJobs: ReturnType<typeof ensureDefaultCronJobs> = [];
+  const workspacePath = provisionAgent(config, (workspace) => {
+    scaffoldWorkspace(workspace);
+    defaultJobs = ensureDefaultCronJobs(config.alias);
+  });
 
-  // Ensure workspace directory exists and scaffold initial files
-  const workspacePath = ensureAgentWorkspaceDir(config.alias);
-  scaffoldWorkspace(workspacePath);
-
-  // Create default cron jobs (e.g., heartbeat) and schedule them
-  const defaultJobs = ensureDefaultCronJobs(config.alias);
+  // Schedule only once the agent exists in full
   for (const job of defaultJobs) {
     if (job.status === "active") {
       scheduleJob(config.alias, job);
@@ -190,6 +218,9 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
     res.status(404).json({ error: "Agent not found" });
     return;
   }
+
+  // Refuse a workspace the alias guard rejects before writing anything.
+  getAgentWorkspacePath(alias);
 
   const {
     name,
@@ -276,6 +307,9 @@ agentsRouter.patch("/:alias/toggle", (req: Request, res: Response): void => {
     return;
   }
 
+  // Refuse a workspace the alias guard rejects before writing anything.
+  getAgentWorkspacePath(alias);
+
   const { enabled } = req.body as { enabled: boolean };
   if (typeof enabled !== "boolean") {
     res.status(400).json({ error: "enabled must be a boolean" });
@@ -313,21 +347,31 @@ agentsRouter.patch("/:alias/toggle", (req: Request, res: Response): void => {
 agentsRouter.delete("/:alias", (req: Request, res: Response): void => {
   const alias = req.params.alias as string;
 
-  // Cancel all cron jobs before deleting
-  cancelAllJobsForAgent(alias);
+  // Resolve both directories through the alias guard before anything else, so
+  // a refused path (400 via the error mapper below) changes nothing.
+  getAgentDataDir(alias);
+  getAgentWorkspacePath(alias);
 
-  const deleted = deleteAgent(alias);
-
-  if (!deleted) {
+  if (!agentExists(alias)) {
     res.status(404).json({ error: "Agent not found" });
     return;
   }
 
-  // Clean up workspace directory
-  const workspacePath = getAgentWorkspacePath(alias);
-  if (existsSync(workspacePath)) {
-    rmSync(workspacePath, { recursive: true, force: true });
-  }
+  // Cancel all cron jobs before deleting
+  cancelAllJobsForAgent(alias);
+
+  // Removes the data dir and the workspace dir
+  deleteAgent(alias);
 
   res.json({ ok: true });
+});
+
+// An alias that passed the format check but whose directory is refused by the
+// containment check (a symlink, or resolving outside its root) is still a 400.
+agentsRouter.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+  if (err instanceof InvalidAgentAliasError) {
+    res.status(400).json({ error: "Invalid agent alias" });
+    return;
+  }
+  next(err);
 });

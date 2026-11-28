@@ -1762,7 +1762,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // The readable error a deny-ended turn was given, for when the SDK then
   // rethrows the same diagnostic as an exception (catch block below).
   let deniedTurnEndDetail: string | undefined;
-  const hookOpts = buildHookOptions(hookAskOverride);
+  const hookOpts = buildHookOptions({ scope: space?.agentScope, cwd: folder, hookAskOverride });
 
   // Build MCP servers map: start with configured servers, add Callboard agent tools if this is an agent session
   const mcpServers: Record<string, McpServerEntry> = mcpOpts ? { ...mcpOpts.mcpServers } : {};
@@ -2643,11 +2643,16 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
 
                 // Log chat activity for agent sessions
                 if (initialMetadata.agentAlias) {
-                  appendActivity(initialMetadata.agentAlias as string, {
-                    type: "chat",
-                    message: "Chat session started",
-                    metadata: { chatId: sessionId },
-                  });
+                  // A stored alias the agent path guard refuses must not abort the turn.
+                  try {
+                    appendActivity(initialMetadata.agentAlias as string, {
+                      type: "chat",
+                      message: "Chat session started",
+                      metadata: { chatId: sessionId },
+                    });
+                  } catch (err) {
+                    log.warn(`Could not record activity for agent ${JSON.stringify(initialMetadata.agentAlias)}: ${(err as Error).message}`);
+                  }
                 }
 
                 // Generate a title for new manual (non-triggered) chats
