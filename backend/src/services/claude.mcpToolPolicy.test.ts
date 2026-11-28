@@ -437,8 +437,6 @@ describe("update_canvas ownership (#623 review)", () => {
 });
 
 describe("Codex ask: withdrawals, the busy slot and the automated answerers (#624 review)", () => {
-  const { respondToPermission: respond } = { respondToPermission: undefined as unknown };
-  void respond;
   const resolvedFor = (c: { events: StreamEvent[] }, requestId: string) =>
     c.events.find((e) => (e as { promptResolved?: { requestId: string } }).promptResolved?.requestId === requestId) as
       | (StreamEvent & { promptResolved: { allowed: boolean; message: string } })

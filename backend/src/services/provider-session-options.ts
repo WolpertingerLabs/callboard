@@ -113,7 +113,6 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // snapshot allows code execution (translateCodexOptions decides from
   // `codex.permissions` below); say which, so the model can tell the user.
   const withheldNote = codexAllowsExternalMcp(permissions) ? undefined : withheldMcpServersNote(ctx.externalMcpServerNames ?? []);
-  const addition = [ctx.additionalInstructions, withheldNote].filter(Boolean).join("\n\n") || undefined;
   // Which `codex` binary this chat spawns. `undefined` — the answer for every
   // chat before Phase 4, and still the default — leaves the SDK to resolve the
   // platform binary nested under `@openai/codex-sdk`. A configured override
@@ -140,7 +139,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
     }),
     reasoningRoute: reasoningTarget.route === "openrouter" ? "openrouter" : reasoningTarget.route === "codex" ? "native" : "unknown",
     ...(permissions && { permissions }),
-    ...(addition && codexDeveloperInstructionsFor(codexRoute, addition, trackingId)),
+    ...developerInstructionsFor(codexRoute, ctx.additionalInstructions, withheldNote, trackingId),
   };
   log.info(
     `Codex chat config — trackingId=${trackingId}, authMode=${useOpenRouter ? "openrouter" : subscriptionViaOpenRouter ? "subscription+openrouter" : authMode}, ` +
@@ -183,6 +182,25 @@ export function codexDeveloperInstructionsFor(route: CodexExecutionRoute, additi
     return {};
   }
   return { developerInstructions: merged };
+}
+
+/**
+ * The aside instruction (`primary`) and the omitted-servers note (`note`)
+ * through {@link codexDeveloperInstructionsFor}. If both together would be too
+ * large, the note is dropped first: it is the one that must never cost the
+ * other its place.
+ */
+function developerInstructionsFor(
+  route: CodexExecutionRoute,
+  primary: string | undefined,
+  note: string | undefined,
+  trackingId: string,
+): { developerInstructions?: string } {
+  const both = [primary, note].filter(Boolean).join("\n\n");
+  if (!both) return {};
+  const merged = codexDeveloperInstructionsFor(route, both, trackingId);
+  if (merged.developerInstructions !== undefined || !note || !primary) return merged;
+  return codexDeveloperInstructionsFor(route, primary, trackingId);
 }
 
 /** Largest merged `developer_instructions` sent as a `-c` override (well under Linux's 128 KiB per-argument limit). */

@@ -365,6 +365,11 @@ export function collectCodexMcpServers(
   return { ...(Object.keys(config).length > 0 ? { config } : {}), handles };
 }
 
+/** Server names quoted in {@link withheldMcpServersNote}; anything else is only counted. */
+const SAFE_SERVER_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
+/** At most this many names are listed; the rest are counted. Keeps the note under ~2 KiB. */
+const MAX_NAMED_SERVERS = 20;
+
 /** Whether a Codex chat under `permissions` is given third-party MCP servers — see {@link withholdExternalMcpServers}. */
 export function codexAllowsExternalMcp(permissions: DefaultPermissions | null | undefined): boolean {
   return permissions?.codeExecution === "allow";
@@ -377,8 +382,20 @@ export function codexAllowsExternalMcp(permissions: DefaultPermissions | null | 
  */
 export function withheldMcpServersNote(withheld: readonly string[]): string | undefined {
   if (withheld.length === 0) return undefined;
+  // Server names come from plugin `.mcp.json` files — arbitrary text that
+  // would otherwise be pasted into the model's developer instructions. Only
+  // plain identifiers are named, quoted, and at most MAX_NAMED of them, so
+  // the note stays small whatever the plugins say.
+  const unique = [...new Set(withheld)];
+  const plain = unique.filter((name) => SAFE_SERVER_NAME.test(name));
+  const named = plain.slice(0, MAX_NAMED_SERVERS);
+  const others = unique.length - named.length;
+  const parts = [
+    ...(named.length > 0 ? [named.map((name) => `"${name}"`).join(", ")] : []),
+    ...(others > 0 ? [`${others} other server${others === 1 ? "" : "s"}${named.length < plain.length ? "" : " with unusual names"}`] : []),
+  ];
   return (
-    `These MCP servers are enabled in Callboard but are not available in this chat: ${withheld.join(", ")}. ` +
+    `These MCP servers are enabled in Callboard but are not available in this chat: ${parts.join(", and ")}. ` +
     "Callboard cannot ask before each of their tool calls on Codex, so it only offers them when the chat's Code execution permission is Allow. " +
     "If the user asks for one of them, tell them that."
   );
