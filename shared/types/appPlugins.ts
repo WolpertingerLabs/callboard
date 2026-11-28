@@ -41,6 +41,12 @@ export interface PluginHookMatcher {
   matcher?: string;
   hooks: PluginHookEntry[];
   timeout?: number;
+  /**
+   * What a failed hook (an error, a timeout, malformed output) does: carry on
+   * with a warning (`"continue"`, the default) or block the action the event
+   * guards (`"block"`). The agent SDK's own matcher option, passed through.
+   */
+  onFailure?: "continue" | "block";
 }
 
 /** Parsed hooks.json content for a plugin */

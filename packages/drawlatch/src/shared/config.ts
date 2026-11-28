@@ -139,30 +139,64 @@ interface WithholdingRouteFields {
   withheldSecrets?: readonly string[];
 }
 
+/** The route fields that make a route daemon-signed (see DAEMON_SIGNERS). */
+type DaemonSignerFields = Pick<WithholdingRouteFields, 'awsSigV4' | 'oauth2'>;
+
 /**
- * Tier 1: secret names only drawlatch's own auth machinery may read.
+ * Every auth mode that signs or mints with daemon-held credentials, keyed by
+ * the route field that turns it on, with the secret names it consumes.
  *
  *   - AWS SigV4: the signing credentials.
  *   - OAuth2: every `secretRefs` entry (client ID, client secret, refresh
  *     token). Only the token manager reads them; the minted access token is
  *     what reaches the upstream.
  *
- * A new auth mode that consumes credentials daemon-side (signing, token
- * minting) adds its names here; everything else (header resolution, caller
- * substitution, body scrubbing, list_routes) picks them up automatically.
+ * A new auth mode of that kind must be added here. That alone makes its
+ * credentials tier 1 (signerOnlySecretNames: header resolution, caller
+ * substitution, body scrubbing and list_routes pick them up), makes them
+ * unsettable from the agent, and makes the connection operator-only for
+ * enabling from the agent (isDaemonSignedRoute).
  */
-export function signerOnlySecretNames(route: {
-  awsSigV4?: AwsSigV4Config;
-  oauth2?: Pick<OAuth2Config, 'secretRefs'>;
-}): Set<string> {
+const DAEMON_SIGNERS: Record<
+  keyof DaemonSignerFields,
+  (route: DaemonSignerFields) => Iterable<string>
+> = {
+  awsSigV4: () => AWS_SIGV4_CREDENTIAL_SECRETS,
+  oauth2: (route) =>
+    route.oauth2
+      ? Object.values(route.oauth2.secretRefs).filter(
+          (name): name is string => typeof name === 'string',
+        )
+      : [],
+};
+
+const DAEMON_SIGNER_FIELDS = Object.keys(DAEMON_SIGNERS) as (keyof DaemonSignerFields)[];
+
+/**
+ * Tier 1: secret names only drawlatch's own auth machinery may read, from
+ * every DAEMON_SIGNERS entry the route turns on.
+ */
+export function signerOnlySecretNames(route: DaemonSignerFields): Set<string> {
   const names = new Set<string>();
-  if (route.awsSigV4) for (const name of AWS_SIGV4_CREDENTIAL_SECRETS) names.add(name);
-  if (route.oauth2) {
-    for (const name of Object.values(route.oauth2.secretRefs)) {
-      if (typeof name === 'string' && name) names.add(name);
+  for (const field of DAEMON_SIGNER_FIELDS) {
+    if (route[field] === undefined) continue;
+    for (const name of DAEMON_SIGNERS[field](route)) {
+      if (name) names.add(name);
     }
   }
   return names;
+}
+
+/**
+ * True if the route authenticates with daemon-held credentials: it turns on a
+ * DAEMON_SIGNERS entry, or it is a composed base (`google`), whose route is
+ * composed per caller into an OAuth2 route and counts whatever the caller has
+ * selected. Such a connection is operator-only for enabling from the agent.
+ */
+export function isDaemonSignedRoute(route: DaemonSignerFields & { composed?: string }): boolean {
+  return (
+    route.composed !== undefined || DAEMON_SIGNER_FIELDS.some((field) => route[field] !== undefined)
+  );
 }
 
 /** `${NAME}` references in a set of strings. */
