@@ -242,8 +242,44 @@ describe("unreadable .mcp.json and repo env", () => {
     render(<RepoConfigNotice folder="/repo" codeExecution="deny" />);
     const text = (await screen.findByTestId("repo-config-notice")).textContent!;
     expect(text).toMatch(/an MCP config Callboard can't read \(\/repo\/\.mcp\.json\) and environment variables \(NODE_OPTIONS\)/);
-    expect(text).toMatch(/won't run or apply them/);
+    expect(text).toMatch(/won't use or apply them/);
     expect(text).toMatch(/No MCP servers from config files \(including your own\) will start in this chat/);
+  });
+});
+
+describe("wording (#627 nits)", () => {
+  const D = { hookEvents: [], statusLine: false, helpers: [], mcpJsonServers: [], mcpJsonSources: [] };
+  it.each([
+    [{ ...D, mcpJsonUnreadable: ["/r/.mcp.json"] }, "use it"],
+    [{ ...D, envKeys: ["A"] }, "apply it"],
+    [{ ...D, envKeys: ["A"], mcpJsonUnreadable: ["/r/.mcp.json"] }, "use or apply them"],
+    [{ ...D, hookEvents: ["SessionStart"] }, "run it"],
+    [{ ...D, hookEvents: ["SessionStart"], helpers: ["apiKeyHelper"] }, "run them"],
+    [{ ...D, hookEvents: ["SessionStart"], envKeys: ["A"] }, "run or apply them"],
+    [{ ...D, envFallbackKeys: ["NODE_OPTIONS"] }, "apply it"],
+  ])("%j → won't %s", async (defines, phrase) => {
+    const { withheldPhrase } = await import("./RepoConfigNotice");
+    expect(withheldPhrase(defines)).toBe(phrase);
+  });
+
+  it("names the user config dir the daemon resolved (CLAUDE_CONFIG_DIR)", async () => {
+    answers["/repo"] = status("/repo", {
+      userDefines: { hookEvents: ["Stop"], statusLine: false, configDir: "/etc/claude-conf" },
+      decision: { run: false, reason: "code-execution-not-allowed" },
+    });
+    render(<RepoConfigNotice folder="/repo" codeExecution="deny" />);
+    expect((await screen.findByTestId("repo-config-notice")).textContent).toMatch(/Your own \/etc\/claude-conf hooks \(Stop\) are off for this chat too/);
+  });
+
+  it("says which variables are held when the repo settings can't be read", async () => {
+    answers["/repo"] = status("/repo", {
+      defines: { ...NOTHING, envFallbackKeys: ["NODE_OPTIONS", "ANTHROPIC_BASE_URL"] },
+      decision: { run: false, reason: "code-execution-not-allowed" },
+    });
+    render(<RepoConfigNotice folder="/repo" codeExecution="deny" />);
+    const text = (await screen.findByTestId("repo-config-notice")).textContent!;
+    expect(text).toMatch(/defines a \.claude settings file Callboard can't read\. Callboard won't apply it because/);
+    expect(text).toMatch(/Callboard holds NODE_OPTIONS, ANTHROPIC_BASE_URL at their usual values in this chat/);
   });
 });
 

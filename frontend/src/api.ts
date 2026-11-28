@@ -1525,9 +1525,15 @@ export interface RepoConfigStatus {
     mcpJsonUnreadable?: string[];
     /** Variables the folder's settings `env` sets, which a locked-down session ignores. Absent from older daemons. */
     envKeys?: string[];
+    /** When a repo settings file couldn't be parsed: the fixed variables pinned instead. Absent from older daemons. */
+    envFallbackKeys?: string[];
   };
   /** The operator's own `~/.claude` hooks and status line, off too whenever the decision is "not run". Absent from older daemons. */
-  userDefines?: { hookEvents: string[]; statusLine: boolean };
+  userDefines?: {
+    hookEvents: string[];
+    statusLine: boolean;
+    /** The user config dir the CLI reads, `~`-abbreviated. Absent from older daemons. */ configDir?: string;
+  };
   /** Present when a codeExecution level was asked about. */
   decision?: { run: boolean; reason: RepoConfigReason; trustRoot?: string };
 }

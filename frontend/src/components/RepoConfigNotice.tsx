@@ -7,7 +7,7 @@
  *
  * A quieter variant covers the other side effect of the lockdown: when the
  * folder defines nothing but the session still won't run folder config, the
- * operator's own `~/.claude` hooks are off too, and that is said if they have any.
+ * operator's own hooks (`~/.claude`, or CLAUDE_CONFIG_DIR) are off too, and that is said if they have any.
  *
  * Keyed on the folder (the chat's cwd), never on a workspace: trust is about
  * what is in the directory. A status is shown only for the exact folder and
@@ -61,6 +61,7 @@ export function describeDefines(d: Defines): string {
   }
   for (const path of d.mcpJsonUnreadable ?? []) parts.push(`an MCP config Callboard can't read (${path})`);
   if (d.envKeys && d.envKeys.length > 0) parts.push(`environment variables (${d.envKeys.join(", ")})`);
+  if (d.envFallbackKeys && d.envFallbackKeys.length > 0) parts.push("a .claude settings file Callboard can't read");
   return joinProse(parts);
 }
 
@@ -71,8 +72,31 @@ function definesAnything(d: Defines): boolean {
     d.helpers.length > 0 ||
     d.mcpJsonServers.length > 0 ||
     (d.mcpJsonUnreadable?.length ?? 0) > 0 ||
-    (d.envKeys?.length ?? 0) > 0
+    (d.envKeys?.length ?? 0) > 0 ||
+    (d.envFallbackKeys?.length ?? 0) > 0
   );
+}
+
+/**
+ * What Callboard won't do with what the folder defines, agreeing in number:
+ * "run them" (commands), "apply it" (env alone), "use it" (an unreadable MCP
+ * config alone), "run or apply them" (both kinds).
+ */
+export function withheldPhrase(d: Defines): string {
+  const runnable = d.hookEvents.length > 0 || d.statusLine || d.helpers.length > 0 || (d.mcpJsonSources?.length ?? (d.mcpJsonServers.length > 0 ? 1 : 0)) > 0;
+  const env = (d.envKeys?.length ?? 0) > 0 || (d.envFallbackKeys?.length ?? 0) > 0;
+  const unreadable = (d.mcpJsonUnreadable?.length ?? 0) > 0;
+  const count =
+    (d.hookEvents.length > 0 ? 1 : 0) +
+    (d.statusLine ? 1 : 0) +
+    (d.helpers.length > 0 ? 1 : 0) +
+    (d.mcpJsonSources?.length ?? (d.mcpJsonServers.length > 0 ? 1 : 0)) +
+    (d.mcpJsonUnreadable?.length ?? 0) +
+    ((d.envKeys?.length ?? 0) > 0 ? 1 : 0) +
+    ((d.envFallbackKeys?.length ?? 0) > 0 ? 1 : 0);
+  const pronoun = count === 1 ? "it" : "them";
+  const verb = runnable && env ? "run or apply" : runnable ? "run" : env && unreadable ? "use or apply" : env ? "apply" : "use";
+  return `${verb} ${pronoun}`;
 }
 
 /** "Your own ~/.claude hooks (Stop) and status line". */
@@ -158,6 +182,8 @@ export default function RepoConfigNotice({ folder, codeExecution, provider, exis
   const reason = status.decision.reason;
   const reasonText = REASON_TEXT[reason] ?? reason;
   const user = status.userDefines;
+  // Where the operator's own settings live: CLAUDE_CONFIG_DIR when set (the daemon resolves it).
+  const userDir = user?.configDir ?? "~/.claude";
   const userAny = !!user && (user.hookEvents.length > 0 || user.statusLine);
   const nextMessage = existingChat ? " Changes apply from the next message." : "";
 
@@ -179,7 +205,7 @@ export default function RepoConfigNotice({ folder, codeExecution, provider, exis
       >
         <Info size={13} style={{ flexShrink: 0, marginTop: 2 }} />
         <span>
-          Your own <code>~/.claude</code> {describeUserHooks(user)} won&apos;t run in this chat, because {reasonText}: Claude Code turns all settings hooks off
+          Your own <code>{userDir}</code> {describeUserHooks(user)} won&apos;t run in this chat, because {reasonText}: Claude Code turns all settings hooks off
           together.{nextMessage}
         </span>
       </div>
@@ -225,13 +251,15 @@ export default function RepoConfigNotice({ folder, codeExecution, provider, exis
       <div style={{ flex: 1, minWidth: 0 }}>
         <div>
           {anyFromParent ? "This folder (or a parent folder) defines" : "This folder’s own Claude config defines"} {describeDefines(status.defines)}. Callboard
-          won&apos;t {status.defines.envKeys?.length ? "run or apply" : "run"} them because {reasonText}.
+          won&apos;t {withheldPhrase(status.defines)} because {reasonText}.
+          {(status.defines.envFallbackKeys?.length ?? 0) > 0 &&
+            ` Because that file can't be read, Callboard holds ${status.defines.envFallbackKeys!.join(", ")} at their usual values in this chat.`}
           {(status.defines.mcpJsonUnreadable?.length ?? 0) > 0 && " No MCP servers from config files (including your own) will start in this chat."}
           {user ? (
             userAny && (
               <>
                 {" "}
-                Your own <code>~/.claude</code> {describeUserHooks(user)} are off for this chat too.
+                Your own <code>{userDir}</code> {describeUserHooks(user)} are off for this chat too.
               </>
             )
           ) : (
