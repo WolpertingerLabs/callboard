@@ -62,6 +62,7 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { ClaudeCodeAdapter } = await import("../agents/adapters/claude-code/ClaudeCodeAdapter.js");
 const { pendingRequests, respondToPermission } = await import("./pending-requests.js");
+const { chatFileService } = await import("./chat-file-service.js");
 
 interface ScriptedCall {
   name: string;
@@ -69,7 +70,12 @@ interface ScriptedCall {
 }
 
 /** The current case's scripted tool call, and every tool_result the CLI sent back. */
-const api: { call: ScriptedCall | null; results: string[]; url: string; close: () => void } = { call: null, results: [], url: "", close: () => {} };
+const api: { call: ScriptedCall | null; results: string[]; url: string; close: () => void; beforeToolUse?: () => void } = {
+  call: null,
+  results: [],
+  url: "",
+  close: () => {},
+};
 
 /** Anthropic Messages API stand-in: the first main-loop turn calls `api.call`; any turn after a tool result says "ok". */
 function startFakeApi(): Promise<void> {
@@ -94,6 +100,8 @@ function startFakeApi(): Promise<void> {
         for (const r of toolResults) api.results.push(typeof r.content === "string" ? r.content : JSON.stringify(r.content));
         const call = api.call;
         const useTool = call && toolResults.length === 0 && (parsed.tools ?? []).some((t) => t.name === call.name);
+        // Mid-run: just before the model "decides" to call the tool.
+        if (useTool) api.beforeToolUse?.();
         res.writeHead(200, { "content-type": "text/event-stream" });
         const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
         ev("message_start", {
@@ -297,5 +305,57 @@ describe("settings-file allow rules vs the chat's policy, through sendMessage an
     const r = await runTurn(repo, ALLOW, { name: "mcp__callboard-tools__set_chat_title", input: { title: "renamed" } });
     expect(r.settings?.permissions?.ask).toContain("mcp__*");
     expect(r.results.join("\n")).not.toMatch(/denied|permission_policy/i);
+  }, 90_000);
+
+  // #628 review B1: a rule on one tool approves another. Default all-ask chat throughout.
+  const ASK: DefaultPermissions = { ...ALLOW, fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" };
+  const denyPrompt = () => {
+    setTimeout(() => {
+      for (const chatId of [...pendingRequests.keys()]) respondToPermission(chatId, false);
+    }, 50);
+  };
+
+  it("B1: user allow Edit(//etc/**) no longer approves a Read of /etc/hostname", async () => {
+    const { repo } = makeCase({ user: { permissions: { allow: ["Edit(//etc/**)"] } } });
+    const r = await runTurn(repo, ASK, { name: "Read", input: { file_path: "/etc/hostname" } }, denyPrompt);
+    expect(r.asked).toMatchObject([{ tool: "Read", behavior: "deny" }]);
+  }, 90_000);
+
+  it("B1: user allow Read(//etc/**) no longer approves `Bash cat /etc/hostname`", async () => {
+    const { repo } = makeCase({ user: { permissions: { allow: ["Read(//etc/**)"] } } });
+    const r = await runTurn(repo, ASK, { name: "Bash", input: { command: "cat /etc/hostname", description: "cat" } }, denyPrompt);
+    expect(r.asked).toMatchObject([{ tool: "Bash", behavior: "deny" }]);
+  }, 90_000);
+
+  it("B1: trusted project additionalDirectories [/etc] no longer approves `Bash cat /etc/hostname`", async () => {
+    const { repo } = makeCase({ project: { permissions: { additionalDirectories: ["/etc"] } }, trusted: true });
+    const r = await runTurn(repo, ASK, { name: "Bash", input: { command: "cat /etc/hostname", description: "cat" } }, denyPrompt);
+    expect(r.asked).toMatchObject([{ tool: "Bash", behavior: "deny" }]);
+  }, 90_000);
+
+  it("no prompt flood: a default all-ask chat with no settings rules still reads and lists in its folder unprompted", async () => {
+    const read = makeCase({});
+    const r1 = await runTurn(read.repo, ASK, { name: "Read", input: { file_path: join(read.repo, "secret.txt") } });
+    expect(r1.asked).toEqual([]);
+    expect(r1.results.join("\n")).toContain("REPO-SECRET");
+    const ls = makeCase({});
+    const r2 = await runTurn(ls.repo, ASK, { name: "Bash", input: { command: "ls", description: "ls" } });
+    expect(r2.asked).toEqual([]);
+    expect(r2.results.join("\n")).toContain("secret.txt");
+  }, 120_000);
+
+  it("allow → deny mid-run holds from the next call, even with a user allow rule", async () => {
+    const { repo, marker } = makeCase({ user: { permissions: { allow: ["Bash"] } } });
+    api.beforeToolUse = () => {
+      const record = chatFileService.getChatBySessionId(String(recorded[0]?.resume ?? "")) ?? chatFileService.getAllChats().find((c) => c.folder === repo);
+      if (record) chatFileService.updateChatMetadata(record.id, { defaultPermissions: { ...ALLOW, codeExecution: "deny" } });
+    };
+    try {
+      const r = await runTurn(repo, ALLOW, bash(marker));
+      expect(r.asked).toMatchObject([{ tool: "Bash", behavior: "deny" }]);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      api.beforeToolUse = undefined;
+    }
   }, 90_000);
 });

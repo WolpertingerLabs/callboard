@@ -12,14 +12,20 @@
  *   `mcp__<server>` / `mcp__<server>__*`, and for
  *   `permissions.additionalDirectories` (a Read of a listed directory skips
  *   `canUseTool`).
+ * - Rules reach across tools: `allow: ["Edit(//etc/**)"]` approves a Read of
+ *   `/etc/hostname`, and `allow: ["Read(//etc/**)"]` or `additionalDirectories:
+ *   ["/etc"]` approves `Bash cat /etc/hostname`. So no attempt is made to
+ *   work out which tools a rule covers: any rule at all counts.
  * - The CLI also approves some calls by itself, with no rule at all: Read/Glob/
  *   Grep inside the working directory, and read-only Bash there (`ls`, `cat`).
- *   That too skipped `canUseTool`, so a chat's deny did not hold for them.
+ * - PreToolUse hooks returning `allow` skip `canUseTool` too, for a tool with
+ *   no ask rule.
  * - A flag-tier `permissions.allow: []` changes nothing (rule lists merge).
  * - A flag-tier `permissions.ask` rule wins over every allow rule, whatever its
- *   source or specificity, and over the CLI's own approvals: the call reaches
- *   `canUseTool`, which decides from the chat's live policy. With `canUseTool`
- *   answering allow, the call runs (the positive control).
+ *   source or specificity, over hook allows, and over the CLI's own approvals:
+ *   the call reaches `canUseTool`, which decides from the chat's live policy.
+ *   With `canUseTool` answering allow, the call runs (the positive control),
+ *   and measured no slower than the CLI approving it itself.
  * - An invalid value anywhere in the flag layer drops the whole layer — it
  *   fails open — so only plain string arrays are ever added here, and the
  *   real-CLI test proves the layer took effect.
@@ -27,21 +33,24 @@
  * So the rules are `ask`, never `deny`: one decision point, `canUseTool`, whose
  * answers (and messages) are the policy's.
  *
- * Which tools get one:
- * - **Every MCP tool** (`mcp__*`, and each known server by name). The CLI asks
- *   for MCP calls unless a rule allows them, and every MCP name has a non-null
- *   policy decision (Callboard's table, `codeExecution` for third-party,
- *   `computerControl`), so this costs no extra prompt: an ungated Callboard
- *   tool is answered "allow" at once.
- * - Built-ins on an axis the chat **denies**: all of them, so the CLI's own
- *   in-folder approvals stop too.
- * - Built-ins on an axis the chat **asks** about: the ones the CLI prompts for
- *   anyway (no change unless a rule allowed them). The ones it approves by
- *   itself in the folder (Read, Glob, Grep, Bash, PowerShell) only when a
- *   settings file allow-lists them, or — for the read tools — lists
- *   `additionalDirectories`; otherwise every in-folder read of a default
- *   all-ask chat would prompt.
- * - Axes the chat **allows**: none. Allow rules agree with the policy there.
+ * Which tools get one: **all of them** — every MCP tool (`mcp__*`, and each
+ * known server by name) and every gated built-in, on every axis, allow
+ * included. On an allowed axis `canUseTool` answers at once, so that costs no
+ * prompt, and a mid-run change to deny holds from the next call.
+ *
+ * One exception, so a default all-ask chat is not flooded with prompts: on an
+ * axis the chat **asks** about, the tools the CLI approves by itself inside the
+ * folder (Read, Glob, Grep, Bash, PowerShell) get no rule — their in-folder
+ * reads and read-only commands stay unprompted, as they always were — unless
+ * ANY settings file defines an allow rule, `additionalDirectories` or a
+ * PreToolUse hook. Then they get rules too, since what those reach cannot be
+ * told from their text.
+ *
+ * Not covered: a tool with no ask rule — the CLI built-ins callboard does not
+ * gate (Agent, TodoWrite, Skill, …) — is still approved by an allow rule or a
+ * PreToolUse hook answering "allow", without `canUseTool`. Once H-02 (#626)
+ * is in, folder and user hooks run only in chats whose Code execution is
+ * Allow, so for hooks this is limited to those chats.
  *
  * Decided once per session start, like the rest of the CLI's settings. The
  * operator's own user-tier rules are treated like the repo's: the chat's
@@ -72,23 +81,27 @@ export const CLAUDE_POLICY_TOOL_NAMES = [
 
 /** Built-ins the CLI approves by itself inside the working directory (measured: Read; `ls`/`cat` for Bash). */
 const CLI_SELF_APPROVED = new Set(["Read", "Glob", "Grep", "Bash", "PowerShell"]);
-const READ_TOOLS = new Set(["Read", "Glob", "Grep"]);
 
-/** What the session's settings files allow-list, as far as permission rules go. */
+/** What the session's settings files define that can approve a call without `canUseTool`. */
 export interface SettingsAllowScan {
   /** Every `permissions.allow` entry found. */
   allow: string[];
   /** Whether any file lists `permissions.additionalDirectories`. */
   additionalDirectories: boolean;
+  /** Whether any file defines a `PreToolUse` hook (one may answer "allow"). */
+  preToolUseHooks?: boolean;
 }
 
-function readPermissions(file: string): { allow?: unknown; additionalDirectories?: unknown } | undefined {
+/** `{ permissions, hooks }` of a settings file, or `undefined` when it is absent. An unreadable file counts as defining everything. */
+function readSettings(file: string): { permissions?: Record<string, unknown>; hooks?: Record<string, unknown>; unreadable?: true } | undefined {
   if (!existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { permissions?: unknown };
-    return parsed && typeof parsed.permissions === "object" && parsed.permissions ? (parsed.permissions as Record<string, unknown>) : undefined;
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { permissions?: unknown; hooks?: unknown };
+    const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : undefined);
+    return { permissions: obj(parsed?.permissions), hooks: obj(parsed?.hooks) };
   } catch {
-    return undefined;
+    // The CLI may read it differently (or it may be fixed mid-session); the safe reading is "it could allow anything".
+    return { unreadable: true };
   }
 }
 
@@ -105,20 +118,27 @@ export function scanSettingsAllowRules(cwd: string, env: Record<string, string |
     files.push(join(dir, ".claude", "settings.json"), join(dir, ".claude", "settings.local.json"));
     if (dirname(dir) === dir) break;
   }
-  const scan: SettingsAllowScan = { allow: [], additionalDirectories: false };
+  const scan: SettingsAllowScan = { allow: [], additionalDirectories: false, preToolUseHooks: false };
   for (const file of files) {
-    const perms = readPermissions(file);
-    if (!perms) continue;
-    if (Array.isArray(perms.allow)) scan.allow.push(...perms.allow.filter((r): r is string => typeof r === "string"));
-    if (Array.isArray(perms.additionalDirectories) && perms.additionalDirectories.length > 0) scan.additionalDirectories = true;
+    const settings = readSettings(file);
+    if (!settings) continue;
+    if (settings.unreadable) {
+      scan.allow.push("*");
+      scan.additionalDirectories = true;
+      scan.preToolUseHooks = true;
+      continue;
+    }
+    const perms = settings.permissions;
+    if (Array.isArray(perms?.allow)) scan.allow.push(...perms.allow.filter((r): r is string => typeof r === "string"));
+    if (Array.isArray(perms?.additionalDirectories) && perms.additionalDirectories.length > 0) scan.additionalDirectories = true;
+    if (settings.hooks?.PreToolUse !== undefined) scan.preToolUseHooks = true;
   }
   return scan;
 }
 
-/** Whether an allow rule could cover `tool`: its bare name, a `Tool(…)` specifier, or a wildcard. */
-function ruleNames(rule: string, tool: string): boolean {
-  const r = rule.trim();
-  return r === tool || r.startsWith(`${tool}(`) || r === "*" || r.startsWith("*(");
+/** Whether any settings source could approve a call without `canUseTool` — then no tool keeps the in-folder exception. */
+function settingsCanApprove(scan: SettingsAllowScan): boolean {
+  return scan.allow.length > 0 || scan.additionalDirectories || scan.preToolUseHooks === true;
 }
 
 /**
@@ -128,14 +148,13 @@ function ruleNames(rule: string, tool: string): boolean {
  */
 export function policyAskRules(permissions: DefaultPermissions | null | undefined, scan: SettingsAllowScan, mcpServerNames: readonly string[] = []): string[] {
   const perms = normalizePermissions(permissions);
+  const keepInFolderException = !settingsCanApprove(scan);
   const rules: string[] = [];
   for (const tool of CLAUDE_POLICY_TOOL_NAMES) {
     const decision = decidePermission(categorizeClaudeTool(tool), perms);
-    if (decision === "allow") continue;
-    if (decision === "ask" && CLI_SELF_APPROVED.has(tool)) {
-      const allowListed = scan.allow.some((r) => ruleNames(r, tool)) || (READ_TOOLS.has(tool) && scan.additionalDirectories);
-      if (!allowListed) continue;
-    }
+    // The one exception (see the header): on an ask axis, with nothing in the
+    // settings that could approve calls, leave the CLI's own in-folder approvals.
+    if (decision === "ask" && CLI_SELF_APPROVED.has(tool) && keepInFolderException) continue;
     rules.push(tool);
   }
   rules.push("mcp__*");

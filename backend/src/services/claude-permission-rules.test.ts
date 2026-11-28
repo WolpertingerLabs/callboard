@@ -29,40 +29,32 @@ describe("CLAUDE_POLICY_TOOL_NAMES", () => {
 });
 
 describe("policyAskRules", () => {
-  it("all allow: only the MCP rules", () => {
-    expect(policyAskRules(perms(), NONE, ["callboard-tools", "github"])).toEqual(["mcp__*", "mcp__callboard-tools", "mcp__github"]);
+  const EVERY: string[] = [...CLAUDE_POLICY_TOOL_NAMES];
+  const PROMPTED_ANYWAY = ["Write", "Edit", "NotebookEdit", "Monitor", "WebFetch", "WebSearch"];
+
+  it("all allow: every gated built-in and every MCP tool — canUseTool answers at once, and a mid-run deny holds", () => {
+    expect(policyAskRules(perms(), NONE, ["callboard-tools", "github"])).toEqual([...EVERY, "mcp__*", "mcp__callboard-tools", "mcp__github"]);
   });
 
-  it("a denied axis: every tool on it, the CLI's in-folder approvals included", () => {
-    expect(policyAskRules(perms({ codeExecution: "deny" }), NONE)).toEqual(["NotebookEdit", "Bash", "PowerShell", "Monitor", "mcp__*"]);
-    expect(policyAskRules(perms({ fileRead: "deny" }), NONE)).toEqual(["Read", "Glob", "Grep", "mcp__*"]);
+  it("a denied axis: every tool, the CLI's in-folder approvals included", () => {
+    expect(policyAskRules(perms({ codeExecution: "deny" }), NONE)).toEqual([...EVERY, "mcp__*"]);
+    expect(policyAskRules(perms({ fileRead: "deny" }), NONE)).toEqual([...EVERY, "mcp__*"]);
   });
 
-  it("an asked axis: the tools the CLI prompts for anyway, not the ones it approves in the folder", () => {
-    expect(policyAskRules(perms({ codeExecution: "ask", fileRead: "ask", webAccess: "ask" }), NONE)).toEqual([
-      "NotebookEdit",
-      "Monitor",
-      "WebFetch",
-      "WebSearch",
-      "mcp__*",
-    ]);
+  it("an asked axis with nothing in the settings: the CLI keeps its in-folder approvals (no prompt flood)", () => {
+    expect(policyAskRules(null, NONE)).toEqual([...PROMPTED_ANYWAY, "mcp__*"]);
+    expect(policyAskRules(perms({ fileRead: "ask" }), NONE)).toEqual(EVERY.filter((t) => !["Read", "Glob", "Grep"].includes(t)).concat("mcp__*"));
   });
 
-  it("an asked axis: a settings allow rule for a self-approved tool adds it", () => {
-    const scan = { allow: ["Bash(npm test:*)", "Read"], additionalDirectories: false };
-    expect(policyAskRules(perms({ codeExecution: "ask", fileRead: "ask" }), scan)).toEqual(["Read", "NotebookEdit", "Bash", "Monitor", "mcp__*"]);
-  });
-
-  it("an asked fileRead: additionalDirectories adds the read tools", () => {
-    expect(policyAskRules(perms({ fileRead: "ask" }), { allow: [], additionalDirectories: true })).toEqual(["Read", "Glob", "Grep", "mcp__*"]);
-  });
-
-  it("a wildcard allow rule counts as naming every tool", () => {
-    expect(policyAskRules(perms({ codeExecution: "ask" }), { allow: ["*"], additionalDirectories: false })).toContain("Bash");
-  });
-
-  it("no permissions at all reads as ask on every axis", () => {
-    expect(policyAskRules(null, NONE)).toEqual(["Write", "Edit", "NotebookEdit", "Monitor", "WebFetch", "WebSearch", "mcp__*"]);
+  // The #628 review's B1: a rule's text does not say which tools it reaches.
+  it.each([
+    ["Edit(//etc/**) (approves Read on that path)", { allow: ["Edit(//etc/**)"], additionalDirectories: false }],
+    ["Read(//etc/**) (approves `Bash cat` on that path)", { allow: ["Read(//etc/**)"], additionalDirectories: false }],
+    ["additionalDirectories (approves `Bash cat` there)", { allow: [], additionalDirectories: true }],
+    ["any allow rule at all", { allow: ["WebFetch(domain:example.com)"], additionalDirectories: false }],
+    ["a PreToolUse hook (may answer allow)", { allow: [], additionalDirectories: false, preToolUseHooks: true }],
+  ])("an asked axis + %s: every gated built-in", (_label, scan) => {
+    expect(policyAskRules(null, scan)).toEqual([...EVERY, "mcp__*"]);
   });
 });
 
@@ -103,6 +95,21 @@ describe("scanSettingsAllowRules", () => {
     writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Read"] } }));
     writeFileSync(join(repo, ".claude", "settings.local.json"), "{ not json");
     writeFileSync(join(root, "repo", ".claude", "settings.local.json"), JSON.stringify({ permissions: { additionalDirectories: ["/etc"] } }));
-    expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toEqual({ allow: ["Bash(git:*)", "Read"], additionalDirectories: true });
+    expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toMatchObject({
+      allow: expect.arrayContaining(["Bash(git:*)", "Read"]),
+      additionalDirectories: true,
+    });
+  });
+
+  it("counts PreToolUse hooks, and reads an unparseable file as able to approve anything", () => {
+    const root = mkdtempSync(join(tmpdir(), "cb-settings-scan2-"));
+    const home = join(root, "home", ".claude");
+    const repo = join(root, "repo");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(repo, ".claude"), { recursive: true });
+    writeFileSync(join(home, "settings.json"), JSON.stringify({ hooks: { PreToolUse: [] } }));
+    expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toEqual({ allow: [], additionalDirectories: false, preToolUseHooks: true });
+    writeFileSync(join(home, "settings.json"), "{ nope");
+    expect(policyAskRules(null, scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home }))).toContain("Bash");
   });
 });

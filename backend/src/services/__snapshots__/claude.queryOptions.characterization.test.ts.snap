@@ -793,10 +793,15 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
       "settings": {
         "permissions": {
           "ask": [
+            "Read",
+            "Glob",
+            "Grep",
             "Write",
             "Edit",
             "NotebookEdit",
             "Monitor",
+            "WebFetch",
+            "WebSearch",
             "mcp__*",
             "mcp__fake-stdio",
             "mcp__fake-missing",
