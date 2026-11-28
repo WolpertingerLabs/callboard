@@ -169,6 +169,12 @@ async function addHarnessOptions(
       ...claudeExecutableOptions(claudeExecutable),
       tools: [],
       allowedTools: [],
+      // Load-bearing (H-02, see repo-config-trust.ts): this process is not behind the
+      // chat lockdown, so it must not read any folder config. With no "project"/"local"
+      // setting source the CLI loads no project settings and no `.mcp.json` at all
+      // (checked against the real CLI). Omit `settingSources` and it would: from cwd
+      // AND every parent directory, and a throwaway cwd under the world-writable
+      // tmpdir means anyone on the machine could plant a `.mcp.json` server there.
       settingSources: [],
       persistSession: false,
       permissionMode: "default",
