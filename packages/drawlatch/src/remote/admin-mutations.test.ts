@@ -449,6 +449,24 @@ describe('mutating admin API', () => {
     expect(res.text.includes(SECRET_VALUE)).toBe(false);
   });
 
+  it.each([[{ GITHUB_TOKEN: 42 }], [{ GITHUB_TOKEN: null }], [['x']]])(
+    'answers 400 for bad secrets %j',
+    async (secrets) => {
+      const res = await req('PUT', '/api/admin/callers/default/connections/github/secrets', {
+        secrets,
+      });
+      expect(res.status).toBe(400);
+    },
+  );
+
+  it('answers 400 for a secret value .env cannot hold', async () => {
+    const res = await req('PUT', '/api/admin/callers/default/connections/github/secrets', {
+      secrets: { GITHUB_TOKEN: 'bad\rvalue' },
+    });
+    expect(res.status).toBe(400);
+    expect(res.text).toMatch(/control character/);
+  });
+
   it('deletes a caller (200) and blocks deleting default (400)', async () => {
     await req('POST', '/api/admin/callers', { alias: 'temp' });
     const del = await req('DELETE', '/api/admin/callers/temp');
