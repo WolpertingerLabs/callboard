@@ -212,3 +212,46 @@ describe("decideGate", () => {
     expect(decideGate(["fileRead", "webAccess"], null)).toEqual({ decision: "ask", category: "fileRead", pending: ["fileRead", "webAccess"] });
   });
 });
+
+describe("review tightening (#623)", () => {
+  it.each([
+    ["callboard", "log_activity", {}, ["fileWrite"]],
+    ["mcp-proxy", "control_listener", { connection: "c", action: "start" }, ["webAccess", "fileWrite"]],
+    ["callboard-tools", "notify_user", {}, ["fileRead"]],
+    ["callboard-tools", "get_chat_tree", {}, UNGATED],
+    ["callboard-tools", "get_chat_tree", { space: "all" }, ["fileRead"]],
+    ["callboard-tools", "get_chat_tree", { space: "sp_other" }, ["fileRead"]],
+    ["callboard-tools", "respond_job_approval", { runId: "r", decision: "approve" }, UNGATED],
+    ["callboard-tools", "respond_job_approval", { runId: "r", decision: "reject" }, ["fileWrite"]],
+    ["callboard", "respond_job_approval", { runId: "r", decision: "reject" }, ["fileWrite"]],
+    ["callboard-tools", "respond_job_approval", { runId: "r" }, ["fileWrite"]],
+  ] as const)("%s/%s %j", (server, name, input, gate) => {
+    expect(callboardToolGate(server, name, input as Record<string, unknown>)).toEqual(gate);
+  });
+
+  it("respond_job_approval approve stays under the unattended ceiling, not a prompt", () => {
+    expect(isAlwaysUngated("callboard-tools", "respond_job_approval")).toBe(false);
+  });
+
+  it("update_canvas: inline content on this chat's canvas is ungated; on anyone else's it is a write", () => {
+    const ctx = { ownsCanvas: (id: string) => id === "mine" };
+    expect(callboardToolGate("callboard-tools", "update_canvas", { canvas_id: "mine", content: "x" }, ctx)).toBe(UNGATED);
+    expect(callboardToolGate("callboard-tools", "update_canvas", { canvas_id: "theirs", content: "x" }, ctx)).toEqual(["fileWrite"]);
+    expect(callboardToolGate("callboard-tools", "update_canvas", { canvas_id: "mine", file_path: "/x" }, ctx)).toEqual(["fileRead"]);
+    expect(callboardToolGate("callboard-tools", "update_canvas", { canvas_id: "theirs", file_path: "/x" }, ctx)).toEqual(["fileWrite", "fileRead"]);
+    // No context (nothing to prove ownership) reads as not owned.
+    expect(callboardToolGate("callboard-tools", "update_canvas", { canvas_id: "mine", content: "x" })).toEqual(["fileWrite"]);
+  });
+});
+
+describe("the table applies only to servers this session injected", () => {
+  it("a Callboard name on a server Callboard did not inject is not Callboard's", () => {
+    const injected = new Set(["callboard-tools"]);
+    expect(policy.claudeCallboardGate("mcp__callboard-tools__wait", {}, { injected })).toBe(UNGATED);
+    // A project .mcp.json server called "callboard" in a non-agent session.
+    expect(policy.claudeCallboardGate("mcp__callboard__talk_to_agent", {}, { injected })).toBeUndefined();
+    expect(policy.claudeCallboardGate("mcp__objective-tools__objective_complete", {}, { injected })).toBeUndefined();
+    expect(policy.claudeCallboardGate("mcp__job-tools__complete_job_step", {}, { injected })).toBeUndefined();
+    expect(policy.claudeCallboardGate("mcp__callboard-tools__wait", {})).toBeUndefined();
+  });
+});

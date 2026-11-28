@@ -53,7 +53,7 @@ import { normalizePermissions } from "shared/types/index.js";
 import { resolveSandboxMode } from "../agents/adapters/codex/permissionAdapter.js";
 import { jsonResult } from "../agents/ports/tools.js";
 import type { AnyToolDefinition, ToolCallResult, ToolServerSpec } from "../agents/ports/tools.js";
-import { callboardToolGate, decideGate, type CallboardServerKey } from "../agents/permissions/callboardToolPolicy.js";
+import { callboardToolGate, decideGate, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import type { PermissionCategory } from "../agents/permissions/ToolPermissionPolicy.js";
 import { unattendedPermissions } from "./session-spawn.js";
 
@@ -247,7 +247,7 @@ export type PolicyAskMode =
 export function guardSpecByPolicy(
   spec: ToolServerSpec,
   serverKey: CallboardServerKey,
-  opts: { getPermissions: (() => DefaultPermissions | null) | undefined; onAsk: PolicyAskMode },
+  opts: { getPermissions: (() => DefaultPermissions | null) | undefined; onAsk: PolicyAskMode; gateContext?: GateContext },
 ): ToolServerSpec {
   return {
     ...spec,
@@ -255,7 +255,7 @@ export function guardSpecByPolicy(
       ...tool,
       handler: async (args, context) => {
         const input = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-        const gate = callboardToolGate(serverKey, tool.name, input) ?? ["codeExecution"];
+        const gate = callboardToolGate(serverKey, tool.name, input, opts.gateContext) ?? ["codeExecution"];
         const decided = decideGate(gate, opts.getPermissions?.() ?? null);
         if (decided.decision === "allow") return tool.handler(args, context);
         const category = decided.category ?? "codeExecution";

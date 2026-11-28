@@ -9,6 +9,7 @@
  * the caller assigns it. Log lines keep the "claude" module label they were
  * written under.
  */
+import type { GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import type { AgentSettings, DefaultPermissions, EffortLevel } from "shared/types/index.js";
 import type { CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
@@ -41,6 +42,8 @@ export interface ProviderOptionsContext {
    * never through `model_instructions_file`, which replaces Codex's base prompt.
    */
   additionalInstructions?: string;
+  /** Session facts for Callboard tool gates (pi's pass 1 uses the same object as pass 2). */
+  gateContext?: GateContext;
 }
 
 // For Codex chats, surface the per-provider settings the Codex adapter's
@@ -188,7 +191,9 @@ export const CODEX_DEVELOPER_INSTRUCTIONS_MAX_BYTES = 100 * 1024;
 // chat's history gone, so the id is resolved to a path here and travels in its
 // own explicitly named field. `PiAdapter.assertPiResumePath` throws if a value
 // that is not an absolute `.jsonl` path ever reaches it.
-export async function buildPiExtras(ctx: ProviderOptionsContext & { resumeSessionId: string | undefined; chatId: string | undefined }): Promise<PiAdapterOptions> {
+export async function buildPiExtras(
+  ctx: ProviderOptionsContext & { resumeSessionId: string | undefined; chatId: string | undefined },
+): Promise<PiAdapterOptions> {
   const { agentSettings, chatModel, getDefaultPermissions, trackingId, resumeSessionId } = ctx;
   const piModel = (await resolveReasoningTarget({ provider: "pi", model: chatModel }, agentSettings)).model;
   const chatEffort = ctx.chatEffort;
@@ -222,6 +227,7 @@ export async function buildPiExtras(ctx: ProviderOptionsContext & { resumeSessio
     // is only reached when pass 1 says "ask". Two passes, one input, one
     // moment of reading it.
     getPermissions: getDefaultPermissions,
+    ...(ctx.gateContext && { gateContext: ctx.gateContext }),
     ...(ctx.additionalInstructions && { appendSystemPrompt: [ctx.additionalInstructions] }),
   };
   log.info(

@@ -58,7 +58,7 @@
 import type { ExtensionAPI, ExtensionFactory, ToolCallEvent, ToolCallEventResult, CreateAgentSessionServicesOptions } from "@earendil-works/pi-coding-agent";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { decidePermission, type PermissionCategory, type PermissionDecision } from "../../permissions/ToolPermissionPolicy.js";
-import { callboardToolGateByBareName, decideGate } from "../../permissions/callboardToolPolicy.js";
+import { callboardToolGateByBareName, decideGate, type GateContext } from "../../permissions/callboardToolPolicy.js";
 import { isToolIdentifier, makeNameCategorizer, MOST_RESTRICTIVE_CATEGORY } from "../../permissions/nameCategorizer.js";
 import { createLogger } from "../../../utils/logger.js";
 
@@ -229,6 +229,11 @@ export interface PiPermissionContext {
    * fresh read would never happen. Same function, same input, same moment.
    */
   getPermissions?: () => DefaultPermissions | null;
+  /**
+   * Session facts a Callboard tool's gate may depend on (canvas ownership).
+   * Pass 2 (`ToolPermissionPolicy` in claude.ts) is bound to the same object.
+   */
+  gateContext?: GateContext;
   /** callboard's per-call prompt path. Absent ⇒ "ask" degrades to deny. */
   canUseTool?: CanUseToolFn;
   /** Aborted when the run is cancelled, so a pending prompt resolves. */
@@ -273,7 +278,7 @@ export async function decidePiToolCall(ctx: PiPermissionContext, event: ToolCall
   // `canUseTool` below, so pass 2 cannot reach a different answer.
   // Read at decision time, never at session start — see `getPermissions`.
   const perms = ctx.getPermissions?.() ?? null;
-  const gate = callboardToolGateByBareName(toolName, input);
+  const gate = callboardToolGateByBareName(toolName, input, ctx.gateContext);
   let category: PermissionCategory | null;
   let decision: PermissionDecision;
   if (gate !== undefined) {
