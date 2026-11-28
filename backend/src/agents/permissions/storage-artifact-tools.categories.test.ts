@@ -33,8 +33,9 @@ describe("storage/artifact tool gates", () => {
     expect(callboardToolGate("callboard-tools", name, {})).toEqual(EXPECTED[name]);
     expect(callboardToolGateByBareName(name, {})).toEqual(EXPECTED[name]);
     expect(getCallboardGateResolver("pi")(name, {})).toEqual(EXPECTED[name]);
-    expect(claudeCallboardGate(`mcp__callboard-tools__${name}`, {})).toEqual(EXPECTED[name]);
-    expect(getCallboardGateResolver("claude-code")(`mcp__callboard-tools__${name}`, {})).toEqual(EXPECTED[name]);
+    const injected = new Set(["callboard-tools"]);
+    expect(claudeCallboardGate(`mcp__callboard-tools__${name}`, {}, { injected })).toEqual(EXPECTED[name]);
+    expect(getCallboardGateResolver("claude-code", { injected })(`mcp__callboard-tools__${name}`, {})).toEqual(EXPECTED[name]);
   });
 
   it.each(["save_storage_item", "save_artifact"])("%s with source_path also needs fileRead", (name) => {

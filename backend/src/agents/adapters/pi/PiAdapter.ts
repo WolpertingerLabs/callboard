@@ -49,6 +49,7 @@
  * @see plans/pi-adapter.md
  * @see plans/pi-spike-findings.md
  */
+import type { GateContext } from "../../permissions/callboardToolPolicy.js";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { AgentProvider, AgentQuery, AgentQueryRequest } from "../../ports/AgentProvider.js";
@@ -92,6 +93,8 @@ export interface PiAdapterOptions extends PiRunOptions {
    * ./permissionAdapter.ts.
    */
   getPermissions?: () => DefaultPermissions | null;
+  /** Session facts for Callboard tool gates — the same object pass 2 is bound to. */
+  gateContext?: GateContext;
 }
 
 /**
@@ -192,6 +195,7 @@ export class PiAdapter implements AgentProvider {
       prompt: req.prompt,
       permissions: {
         ...(pi.getPermissions && { getPermissions: pi.getPermissions }),
+        ...(pi.gateContext && { gateContext: pi.gateContext }),
         ...(canUseTool && { canUseTool }),
       },
       toolSpecs,

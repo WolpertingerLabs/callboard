@@ -9,6 +9,7 @@
  * the caller assigns it. Log lines keep the "claude" module label they were
  * written under.
  */
+import type { GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import type { AgentSettings, DefaultPermissions, EffortLevel } from "shared/types/index.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
@@ -47,6 +48,8 @@ export interface ProviderOptionsContext {
    * told which ones and why (`withheldMcpServersNote`).
    */
   externalMcpServerNames?: readonly string[];
+  /** Session facts for Callboard tool gates (pi's pass 1 uses the same object as pass 2). */
+  gateContext?: GateContext;
 }
 
 // For Codex chats, surface the per-provider settings the Codex adapter's
@@ -235,6 +238,7 @@ export async function buildPiExtras(
     // is only reached when pass 1 says "ask". Two passes, one input, one
     // moment of reading it.
     getPermissions: getDefaultPermissions,
+    ...(ctx.gateContext && { gateContext: ctx.gateContext }),
     ...(ctx.additionalInstructions && { appendSystemPrompt: [ctx.additionalInstructions] }),
   };
   log.info(
