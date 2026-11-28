@@ -1,12 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  mkdirSync,
-  existsSync,
-  readFileSync,
-  writeFileSync,
-  copyFileSync,
-  statSync,
-} from "fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, statSync } from "fs";
 import path from "path";
 import { join, extname } from "path";
 import { DATA_DIR } from "../utils/paths.js";
@@ -53,6 +46,8 @@ interface CanvasMeta {
   created: string;
   updated: string;
   versions: VersionEntry[];
+  /** The chat record that created it (absent on canvases from before ownership was recorded). */
+  ownerChatId?: string;
 }
 
 export interface CreateCanvasArgs {
@@ -60,6 +55,8 @@ export interface CreateCanvasArgs {
   content?: string;
   file_path?: string;
   content_type: "html" | "svg" | "image";
+  /** The creating chat's record id, when it has one yet. */
+  ownerChatId?: string;
 }
 
 export interface UpdateCanvasArgs {
@@ -120,6 +117,26 @@ function validateCanvasId(id: string): string | null {
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/** The chat record that created canvas `id`, or `undefined` (unknown canvas, or created before ownership was recorded). */
+export function canvasOwnerChatId(id: string): string | undefined {
+  if (validateCanvasId(id)) return undefined;
+  try {
+    return readMeta(id).ownerChatId;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Record `owner` as canvas `id`'s creating chat. */
+export function setCanvasOwnerChatId(id: string, owner: string): void {
+  if (validateCanvasId(id)) return;
+  try {
+    writeMeta(id, { ...readMeta(id), ownerChatId: owner });
+  } catch {
+    /* best effort: an unreadable canvas stays unowned, the strict side */
+  }
+}
+
 export function createCanvas(args: CreateCanvasArgs): { error?: string; result?: CanvasResult } {
   const { name, content, file_path, content_type } = args;
 
@@ -168,6 +185,7 @@ export function createCanvas(args: CreateCanvasArgs): { error?: string; result?:
     created: now,
     updated: now,
     versions: [{ version: 1, created: now, ext }],
+    ...(args.ownerChatId && { ownerChatId: args.ownerChatId }),
   };
   writeMeta(id, meta);
 
@@ -229,10 +247,7 @@ export function updateCanvas(args: UpdateCanvasArgs): { error?: string; result?:
   };
 }
 
-export function readCanvas(
-  canvasId: string,
-  version?: number,
-): { error?: string; result?: CanvasContent } {
+export function readCanvas(canvasId: string, version?: number): { error?: string; result?: CanvasContent } {
   const idErr = validateCanvasId(canvasId);
   if (idErr) return { error: idErr };
 
@@ -275,10 +290,7 @@ export function readCanvas(
 /**
  * Resolve the snapshot file path and MIME type for serving.
  */
-export function resolveSnapshot(
-  canvasId: string,
-  version: number,
-): { error?: string; filePath?: string; mimeType?: string } {
+export function resolveSnapshot(canvasId: string, version: number): { error?: string; filePath?: string; mimeType?: string } {
   const idErr = validateCanvasId(canvasId);
   if (idErr) return { error: idErr };
 
@@ -310,7 +322,6 @@ function validateFilePath(filePath: string): string | null {
 
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) return `File not found: ${resolved}`;
-
 
   const stat = statSync(resolved);
   if (!stat.isFile()) return "Path is not a regular file";
