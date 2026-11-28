@@ -340,6 +340,7 @@ export type {
   SubJobStep,
   JobStep,
   JobDefinition,
+  JobPrincipal,
   JobDefinitionPayload,
   JobExportEnvelope,
   JobRunStatus,

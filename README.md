@@ -277,6 +277,18 @@ Each agent gets:
 
 Setting `enabled: false` turns off an agent's crons, triggers and sessions.
 
+**What an agent can and can't reach through others.** An agent's caller identity carries over to everything it starts:
+
+- A chat it starts with `start_chat_session` runs as the agent's caller, or with no proxy access if the agent has none. It never gets the default caller. The same holds for that chat's own children, its continuations, forks and reruns.
+- `continue_chat` from an agent can't drive a non-agent chat that runs as a different caller, such as one of your own chats.
+- A job an agent writes (`create_job`, or `update_job` on any job) can only run steps as that agent or with no agent. A step with no agent gets no caller. A sub-job it calls inherits that restriction. Your edits to a job in Settings → Jobs lift it.
+
+Some things remain by design or are open follow-ups:
+
+- One agent can steer another: `deploy_agent` and `talk_to_agent` run the target agent with its own caller, and `update_agent` can rewrite any agent's prompt and identity. Only bind sensitive callers to agents whose peers you trust.
+- An agent can spawn a job you wrote, and that job runs as you wrote it.
+- An agent's `agent.json` is trusted when a session starts. An agent with file-write access to `~/.callboard/agents/` can edit it directly, so keep that directory out of agents' write reach.
+
 ### Triggering agents
 
 - **Cron jobs:** one-off, recurring or indefinite, evaluated in the agent's timezone. They can optionally skip a run while the previous one is still going. Every new agent gets two: a **Heartbeat** every 30 minutes (it reads `HEARTBEAT.md`) and a nightly **Memory Consolidation** at 03:00.

@@ -1027,6 +1027,7 @@ export function buildAgentToolsSpec(
 
       ...buildJobManagementTools({
         getCreatedBy: () => ({ kind: "agent", ref: agentAlias }),
+        getPrincipal: () => ({ agentAlias }),
         via: "agent",
         ...(getChatId && { getChatId }),
         ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),

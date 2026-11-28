@@ -509,6 +509,39 @@ describe("sendMessage queryOpts characterization", () => {
     expect(serialized).not.toContain("MCP_KEY_ALIAS");
   });
 
+  describe("a child's drawlatch identity follows the session that started it (#634)", () => {
+    // A default caller and a plugin server that declares its own
+    // MCP_KEY_ALIAS: the two ways a child could reach drawlatch unasked.
+    beforeEach(() => {
+      proxyState.defaultCaller = "default-caller";
+      pluginState.enabled = true;
+    });
+
+    it("a child of an unbound agent (pinned to no caller) has no proxy and no MCP_KEY_ALIAS, also after resume", async () => {
+      const first = await turn({ proxyCaller: "" });
+      for (const t of [first, await turn({ chatId: first.chatId, prompt: "again" })]) {
+        const serialized = JSON.stringify(t);
+        expect(serialized).not.toContain("MCP_KEY_ALIAS");
+        expect(serialized).not.toContain("default-caller");
+        expect(serialized).not.toContain("plugin-default");
+      }
+    });
+
+    it("a child of a bound agent inherits the agent's caller", async () => {
+      const serialized = JSON.stringify(await turn({ proxyCaller: "agent-caller" }));
+      expect(serialized).toContain('"MCP_KEY_ALIAS":"agent-caller"');
+      expect(serialized).toContain("alias=agent-caller");
+      expect(serialized).not.toContain("default-caller");
+      expect(serialized).not.toContain("plugin-default");
+    });
+
+    it("a child of an operator chat is unchanged: the default caller and the plugin's own MCP_KEY_ALIAS", async () => {
+      const serialized = JSON.stringify(await turn({}));
+      expect(serialized).toContain("alias=default-caller");
+      expect(serialized).toContain('"MCP_KEY_ALIAS":"plugin-default"');
+    });
+  });
+
   it("claude-code: resume recovers agentAlias and passes resume", async () => {
     const first = await turn({ agentAlias: "keyed-agent", model: "sonnet" });
     expect(await turn({ chatId: first.chatId, prompt: "again" })).toMatchSnapshot();

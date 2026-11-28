@@ -25,6 +25,7 @@ import { existsSync } from "fs";
 import type {
   AgentJobStep,
   ApprovalJobStep,
+  JobPrincipal,
   JobRun,
   JobRunHistoryEntry,
   JobStep,
@@ -345,7 +346,12 @@ export function spawnJobRun(
   jobId: string,
   inputs: Record<string, string>,
   parent?: RunParentLink,
-  opts?: { rootChatId?: string; executionKey?: string },
+  opts?: {
+    rootChatId?: string;
+    executionKey?: string;
+    /** A sub-job run inherits its parent run's principal (it overrides the child job's own). */
+    principal?: JobPrincipal;
+  },
 ): JobRun {
   if (opts?.executionKey) {
     // The terminal check is deliberate, and deliberately NOT shared with
@@ -382,7 +388,8 @@ export function spawnJobRun(
     if (value !== undefined) Object.defineProperty(resolved, def.key, { value, writable: true, enumerable: true, configurable: true });
   }
 
-  const run = createRun(job, resolved, parent, opts?.rootChatId, opts?.executionKey);
+  const frozen = opts?.principal ? { ...job, principal: opts.principal } : job;
+  const run = createRun(frozen, resolved, parent, opts?.rootChatId, opts?.executionKey);
   log.info(`Spawned run ${run.runId} of job "${jobId}" (version ${job.version})${parent ? ` as child of ${parent.parentRunId}` : ""}`);
   enterStep(run, job.steps[0].id, 0);
   return getRun(run.runId) ?? run;
@@ -780,7 +787,7 @@ function startSubJobStep(run: JobRun, step: SubJobStep, syncDepth: number): void
       step.jobId,
       childInputs,
       { parentRunId: run.runId, parentStepId: step.id, depth: depth + 1 },
-      { rootChatId: run.rootChatId, executionKey: key },
+      { rootChatId: run.rootChatId, executionKey: key, ...(run.definition.principal && { principal: run.definition.principal }) },
     );
   } catch (err: any) {
     failSubJobStep(run, step, `Job step "${step.id}" failed to spawn child job "${step.jobId}": ${err.message}`, syncDepth);
@@ -1101,6 +1108,20 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   }
 
   const agentAlias = sessionFields?.agentAlias ?? defaults.agentAlias;
+  // A job written by an agent (or a chat pinned to an agent's caller) runs
+  // only as that agent or with no agent, and a no-agent step gets the
+  // principal's pinned caller — none for an agent — never the default caller.
+  // Checked here as well as at create/update: a sub-job inherits the parent's
+  // principal, and a definition on disk may predate the check.
+  const principal = run.definition.principal;
+  if (principal && agentAlias && agentAlias !== principal.agentAlias) {
+    throw new Error(
+      principal.agentAlias
+        ? `this job was written by agent "${principal.agentAlias}" and may not run a step as agent "${agentAlias}"`
+        : `this job was written without an agent identity and may not run a step as agent "${agentAlias}"`,
+    );
+  }
+  const stepProxyCaller = principal && !agentAlias ? (principal.agentAlias ? "" : (principal.proxyCaller ?? "")) : undefined;
   let systemPrompt: string | undefined;
 
   if (agentAlias) {
@@ -1134,6 +1155,7 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
     folder,
     ...(systemPrompt && { systemPrompt }),
     ...(agentAlias && { agentAlias }),
+    ...(stepProxyCaller !== undefined && { proxyCaller: stepProxyCaller }),
     maxTurns: sessionFields?.maxTurns ?? (opts.advisory || step?.type === "notify" ? 40 : 200),
     defaultPermissions: unattendedPermissions(),
     triggered: true,

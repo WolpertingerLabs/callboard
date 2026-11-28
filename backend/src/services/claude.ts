@@ -982,6 +982,12 @@ export interface SendMessageOptions {
   systemPrompt?: string;
   /** Agent alias — when set, injects Callboard custom tools MCP server into the session */
   agentAlias?: string;
+  /**
+   * Non-agent sessions only: pin the drawlatch caller instead of using the
+   * default one (`""`: no proxy identity). Set for a chat started from an
+   * agent's context (session-caller.ts); persisted as `proxyCaller` metadata.
+   */
+  proxyCaller?: string;
   /** Whether this chat was triggered by an automated system (cron, trigger, heartbeat, etc.) */
   triggered?: boolean;
   /** How this chat was triggered — stored in metadata for icon distinction */
@@ -1268,6 +1274,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       opts.agentAlias = initialMetadata.agentAlias;
       log.debug(`Recovered agentAlias="${opts.agentAlias}" from chat metadata for chatId=${opts.chatId}`);
     }
+    if (opts.proxyCaller === undefined && typeof initialMetadata.proxyCaller === "string") opts.proxyCaller = initialMetadata.proxyCaller;
     // Recover the explicit-completion requirement from chat metadata so
     // follow-up messages inherit it. An explicit boolean from the caller
     // overrides for this message only (metadata stays as-is).
@@ -1292,6 +1299,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       ...(opts.modelReview === true && { modelReview: true }),
       ...(opts.parentAnswers === true && { parentAnswers: true }),
       ...(opts.agentAlias && { agentAlias: opts.agentAlias }),
+      ...(!opts.agentAlias && typeof opts.proxyCaller === "string" && { proxyCaller: opts.proxyCaller }),
       ...(opts.triggered && { triggered: true }),
       ...(opts.triggeredBy && { triggeredBy: opts.triggeredBy }),
       // Tag job-step chats so the UI can badge them and link to the run.
@@ -1918,6 +1926,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         () => trackingId,
         () => opts.agentAlias,
         {
+          getProxyCaller: () => opts.proxyCaller,
           // Agent sessions get the job management tools on the "callboard" agent
           // server (alongside deploy_agent etc.) — skip them here to avoid duplicates.
           includeJobTools: !opts.agentAlias,
@@ -1977,10 +1986,13 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   //     no implicit "default" fallback — an agent must be granted a caller
   //     before it can reach drawlatch, so an unassigned agent can't borrow a
   //     caller it was never given access to.
+  //   - A non-agent session pinned to a caller (one started from an agent's
+  //     context — session-caller.ts) uses that caller, `""` meaning none.
   //   - Regular (human-operated) sessions use the configured default caller for
   //     the active proxy mode (Proxy Settings → "Default" toggle). When no
   //     default is set, they get NO caller and the proxy tools are not injected.
-  const proxyKeyAlias = opts.agentAlias ? agentMcpKeyAlias : resolveDefaultCaller();
+  const pinnedCaller = !opts.agentAlias && typeof opts.proxyCaller === "string";
+  const proxyKeyAlias = opts.agentAlias ? agentMcpKeyAlias : pinnedCaller ? opts.proxyCaller || undefined : resolveDefaultCaller();
 
   if (agentSettings.proxyMode && proxyKeyAlias) {
     // Make sure this caller is usable (local: the managed daemon is up and has
@@ -2023,6 +2035,20 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // When an agent has mcpKeyAlias set, inject MCP_KEY_ALIAS into each MCP server's
   // env and into the subprocess env so the drawlatch plugin uses the correct
   // caller key identity (keys/callers/<alias>/).
+  // A restricted session (agent or pinned) must not reach drawlatch as a plugin
+  // server's own MCP_KEY_ALIAS either: point it at the session's caller, or
+  // drop the server when the session has none.
+  if (opts.agentAlias || pinnedCaller) {
+    for (const serverName of Object.keys(mcpServers)) {
+      const server = mcpServers[serverName];
+      if (!proxyKeyAlias && server.env && "MCP_KEY_ALIAS" in server.env) {
+        delete mcpServers[serverName];
+        log.info(`Dropped MCP server "${serverName}": it declares MCP_KEY_ALIAS and this session has no caller`);
+      } else if (pinnedCaller && server.env && "MCP_KEY_ALIAS" in server.env) {
+        server.env = { ...server.env, MCP_KEY_ALIAS: proxyKeyAlias! };
+      }
+    }
+  }
   if (opts.agentAlias) {
     const agentAlias = opts.agentAlias;
     if (agentMcpKeyAlias) {
@@ -2164,8 +2190,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         // Applied after process.env so they take precedence.
         ...getApiEnvOverrides(agentSettings),
         // Propagate agent's MCP key alias so CLI-level re-resolution of ${MCP_KEY_ALIAS}
-        // in .mcp.json templates also picks up the correct identity.
-        ...(agentMcpKeyAlias && { MCP_KEY_ALIAS: agentMcpKeyAlias }),
+        // in .mcp.json templates also picks up the correct identity. A restricted
+        // session (agent or pinned) gets exactly its own caller, or none.
+        ...((opts.agentAlias || pinnedCaller) && { MCP_KEY_ALIAS: proxyKeyAlias }),
         // Remove CLAUDECODE to prevent "cannot be launched inside another Claude Code session" errors
         // when the backend was started from within a Claude Code session
         CLAUDECODE: undefined,

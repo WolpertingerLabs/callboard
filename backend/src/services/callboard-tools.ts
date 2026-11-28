@@ -1,4 +1,5 @@
 import { buildChatQueryTools } from "./chat-query-tools.js";
+import { childProxyCaller, identityFromMetadata, isRestrictedSession, jobPrincipalFor, type SessionIdentity } from "./session-caller.js";
 import type { ChatViewBinding } from "./chat-view.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
 import type { EffortLevel } from "shared";
@@ -228,8 +229,19 @@ export function buildCallboardToolsSpec(
      * so the session can treat it as its own before that record exists.
      */
     canvasOwnership?: { getOwnerChatId: () => string | undefined; onCreated: (canvasId: string) => void };
+    /**
+     * The calling session's `proxyCaller` pin (session-caller.ts), when it is
+     * a non-agent chat started from an agent's context. With `getAgentAlias`
+     * it decides the identity children inherit and the jobs it writes run as.
+     */
+    getProxyCaller?: () => string | undefined;
   },
 ): ToolServerSpec {
+  const callerIdentity = (): SessionIdentity => {
+    const agentAlias = getAgentAlias?.();
+    const proxyCaller = opts?.getProxyCaller?.();
+    return { ...(agentAlias && { agentAlias }), ...(typeof proxyCaller === "string" && { proxyCaller }) };
+  };
   /**
    * The space a listing tool should scope to: the caller's explicit `space`
    * argument ("all" or an id), else the calling chat's own space. Any chat may
@@ -743,6 +755,7 @@ export function buildCallboardToolsSpec(
             // Build async generator prompt (required when MCP servers are present)
             const promptIterable = toPromptIterable(childPrompt);
 
+            const childCaller = childProxyCaller(callerIdentity());
             const emitter = await sendMessage({
               prompt: promptIterable,
               folder: effectiveFolder,
@@ -761,6 +774,10 @@ export function buildCallboardToolsSpec(
               // independent spawn has no tree to inherit from, so it is told
               // explicitly. Being parentless must not drop it into the default.
               ...(childSpace && { spaceId: childSpace }),
+              // A child started from an agent's context keeps that context's
+              // drawlatch identity (none, for an unbound agent) instead of
+              // falling back to the default caller. Operator chats: unchanged.
+              ...(childCaller !== undefined && { proxyCaller: childCaller }),
             });
 
             // Listen for chat_created to get the chatId.
@@ -1083,6 +1100,23 @@ export function buildCallboardToolsSpec(
                 message:
                   `Chat "${args.chatId}" has looser tool permissions than this chat (${looser.join(", ")}), so continuing it from here would let this chat ` +
                   "do through it what it cannot do itself. Ask the user to continue it, or to change one chat's permissions.",
+              });
+            }
+            // Identity ceiling, the same idea for the drawlatch caller: a
+            // session running as an agent (or pinned to one's caller) may not
+            // drive a non-agent chat that runs as some other caller — an
+            // operator chat would hand it the default caller. Agent targets
+            // are the documented agent-to-agent path (talk_to_agent).
+            const callerId = callerIdentity();
+            const targetId = identityFromMetadata(targetMeta);
+            if (isRestrictedSession(callerId) && !targetId.agentAlias && targetId.proxyCaller !== childProxyCaller(callerId)) {
+              return jsonResult({
+                ok: false,
+                error: "caller_identity_ceiling",
+                chatId: args.chatId,
+                message:
+                  `Chat "${args.chatId}" runs with a different connection-proxy identity than this chat, so continuing it from here would let this chat ` +
+                  "act as that identity. Ask the user to continue it.",
               });
             }
             // A Codex target runs under the explicit sandbox setting whatever
@@ -1476,6 +1510,7 @@ export function buildCallboardToolsSpec(
               const agentAlias = getAgentAlias?.();
               return agentAlias ? { kind: "agent", ref: agentAlias } : { kind: "chat", ref: getChatId?.() };
             },
+            getPrincipal: () => jobPrincipalFor(callerIdentity()),
             via: "chat",
             ...(getChatId && { getChatId }),
             ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),

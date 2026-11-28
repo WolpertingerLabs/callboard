@@ -225,6 +225,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
         "HOME": "/nonexistent/queryopts-home",
         "INHERITED_PLAIN": "kept",
+        "MCP_KEY_ALIAS": undefined,
         "PATH": "<data>/bin",
       },
       "maxTurns": 200,
