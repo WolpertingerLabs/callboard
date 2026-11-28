@@ -90,8 +90,21 @@ export const CALLBOARD_AGENT_ENV_EXCLUSIONS: readonly string[] = [
  *                    DRAWLATCH_TUNNEL, DRAWLATCH_LOCAL_HOST, DRAWLATCH_LOCAL_PORT,
  *                    DRAWLATCH_LOCAL_CALLER_ALIAS, DRAWLATCH_LOCAL_CALLER_KEYS_DIR
  *   EVENT_WATCHER_*  (also enumerated above for the exact-name record)
+ *   CALLBOARD_SANDBOX_DESKTOP_*  _URL, _TOKEN, _TOKEN_FILE: the Sandbox desktop
+ *                    endpoint and its token (computer-use.ts). Read only by the
+ *                    daemon: the remote driver runs in-process, and agents reach
+ *                    computer-use tools through callboard's own tool servers
+ *                    (in-process for Claude Code, relayed to the daemon's
+ *                    socket for Codex), so no agent process needs them.
+ *   CALLBOARD_REMOTE_DESKTOP_*   the same variables' old names, still read to
+ *                    warn about the rename (RENAMED_REMOTE_DESKTOP_VARS).
  */
-const CALLBOARD_AGENT_ENV_EXCLUSION_PREFIXES: readonly string[] = ["DRAWLATCH_", "EVENT_WATCHER_"] as const;
+const CALLBOARD_AGENT_ENV_EXCLUSION_PREFIXES: readonly string[] = [
+  "DRAWLATCH_",
+  "EVENT_WATCHER_",
+  "CALLBOARD_SANDBOX_DESKTOP_",
+  "CALLBOARD_REMOTE_DESKTOP_",
+] as const;
 
 const EXCLUSION_SET = new Set(CALLBOARD_AGENT_ENV_EXCLUSIONS);
 

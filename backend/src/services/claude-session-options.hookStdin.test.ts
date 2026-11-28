@@ -32,11 +32,11 @@ describe("plugin hook callbacks", () => {
     const onUncaught = (err: unknown) => uncaught.push(err);
     process.on("uncaughtException", onUncaught);
     try {
-      const hook = buildHookOptions()!.UserPromptSubmit![0].hooks[0];
+      const hook = buildHookOptions({ cwd: tmpdir() })!.UserPromptSubmit![0].hooks[0];
       const big = { hook_event_name: "UserPromptSubmit", prompt: "x".repeat(4 * 1024 * 1024) } as never;
       for (let i = 0; i < 5; i++) {
-        // Not JSON on stdout ⇒ { continue: true }; the point is that it resolves at all.
-        expect(await hook(big, undefined, { signal: new AbortController().signal })).toEqual({ continue: true });
+        // Exit 0 with no output ⇒ no decision; the point is that it resolves at all.
+        expect(await hook(big, undefined, { signal: new AbortController().signal })).toEqual({});
       }
       await new Promise((r) => setTimeout(r, 50));
     } finally {

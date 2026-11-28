@@ -43,7 +43,7 @@
  *   otherwise see ({@link repoLockdownSettings}).
  *
  * Callboard's own app-plugin hooks are SDK callbacks (`buildHookOptions`), not
- * settings hooks, and keep running. `claude.repoHooks.sdk.test.ts` checks all
+ * settings hooks, scoped to the chat's space, and keep running. `claude.repoHooks.sdk.test.ts` checks all
  * of this through `sendMessage` against the real CLI, with a positive control.
  *
  * ## Why not `managedSettings`, and what it costs

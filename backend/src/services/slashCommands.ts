@@ -3,6 +3,7 @@ import { join } from "path";
 import { getPluginsForDirectory, Plugin, pluginToSlashCommands, readPluginCommandContent } from "./plugins.js";
 import { getEnabledAppPlugins, readAppPluginCommandContent } from "./app-plugins.js";
 import { customSkillsService, CUSTOM_SKILLS_PLUGIN_NAME } from "./custom-skills-service.js";
+import { appPluginInScope } from "./space-agent-scope.js";
 import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
 import type { SlashCommandContent } from "shared/types/slashCommand.js";
 import type { SpaceAgentScope } from "shared/types/space.js";
@@ -115,7 +116,7 @@ export function commandAllowedByScope(scope?: SpaceAgentScope): (name: string) =
   const excluded = new Set<string>();
   if (scope.plugins) {
     try {
-      for (const plugin of getEnabledAppPlugins()) if (!scope.plugins.includes(plugin.id)) excluded.add(plugin.manifest.name);
+      for (const plugin of getEnabledAppPlugins()) if (!appPluginInScope(scope, plugin.id)) excluded.add(plugin.manifest.name);
     } catch {
       /* unreadable plugin data: exclude nothing rather than everything */
     }
