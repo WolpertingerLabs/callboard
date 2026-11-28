@@ -106,12 +106,15 @@ function readsBackAs(line: string, key: string, value: string): boolean {
 /**
  * The first `KEY=…` line that dotenv parses back to exactly `{ [key]: value }`,
  * or undefined when none does. Double quotes are tried late, because dotenv
- * expands `\n` and `\r` inside them and unescapes nothing else; the last form
- * uses that expansion to write CR and LF as escapes.
+ * expands `\n` and `\r` inside them and unescapes nothing else; the last
+ * quoted form uses that expansion to write CR and LF as escapes. A value that
+ * starts with a quote character is written unquoted only as a last resort: an
+ * unclosed-looking quote at the start of a line can swallow the lines after it.
  */
 function serializeEnvValue(key: string, value: string): string | undefined {
   const escaped = value.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-  const candidates = [value, `'${value}'`, `\`${value}\``, `"${value}"`, `"${escaped}"`];
+  const quoted = [`'${value}'`, `\`${value}\``, `"${value}"`, `"${escaped}"`];
+  const candidates = /^['"`]/.test(value) ? [...quoted, value] : [value, ...quoted];
   for (const candidate of candidates) {
     const line = `${key}=${candidate}`;
     if (readsBackAs(line, key, value)) return line;
@@ -211,13 +214,23 @@ export function writeEnvUpdates(
     }
   }
 
+  // First with carried entries' original text; if a hand-edited line then
+  // runs into a neighbour (an unclosed quote, say) and the file doesn't read
+  // back as intended, once more with every carried entry in the standard form.
+  // If that fails too, assembleEnv throws and nothing is written.
   const originals = originalEntryLines(existing);
-  const lines = Object.entries(vars).map(([key, value]) =>
-    Object.hasOwn(set, key)
-      ? newEntryLine(key, value)
-      : carriedEntryLine(key, value, originals.get(key)),
-  );
-  const content = assembleEnv(vars, lines);
+  const build = (keepOriginals: boolean) =>
+    Object.entries(vars).map(([key, value]) =>
+      Object.hasOwn(set, key)
+        ? newEntryLine(key, value)
+        : carriedEntryLine(key, value, keepOriginals ? originals.get(key) : undefined),
+    );
+  let content: string;
+  try {
+    content = assembleEnv(vars, build(true));
+  } catch {
+    content = assembleEnv(vars, build(false));
+  }
   fs.mkdirSync(path.dirname(envPath), { recursive: true, mode: 0o700 });
   writeFileAtomic(envPath, content);
   return { set, removed };

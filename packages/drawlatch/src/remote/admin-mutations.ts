@@ -50,6 +50,10 @@ function errorStatus(message: string): number {
   if (/already exists/i.test(message)) return 409;
   if (/not found|unknown caller/i.test(message)) return 404;
   if (/cannot delete|invalid|required/i.test(message)) return 400;
+  // A secret value .env can't hold (env-utils assertEnvValueStorable).
+  if (/must be a string|control character|not well-formed|can't be stored/i.test(message)) {
+    return 400;
+  }
   return 500;
 }
 
@@ -298,9 +302,14 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
 
   // PUT /api/admin/callers/:alias/connections/:connection/secrets  { secrets }
   router.put('/callers/:alias/connections/:connection/secrets', async (req, res) => {
-    const { secrets } = (req.body ?? {}) as { secrets?: Record<string, string> };
-    if (!secrets || typeof secrets !== 'object') {
+    const { secrets } = (req.body ?? {}) as { secrets?: Record<string, unknown> };
+    if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) {
       res.status(400).json({ error: 'secrets must be an object of name → value' });
+      return;
+    }
+    const nonString = Object.keys(secrets).find((name) => typeof secrets[name] !== 'string');
+    if (nonString !== undefined) {
+      res.status(400).json({ error: `secrets.${nonString} must be a string` });
       return;
     }
     await runTool(res, req.params.alias, 'set_secrets', { secrets });

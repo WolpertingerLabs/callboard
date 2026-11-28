@@ -2,7 +2,7 @@
  * .env writes go through dotenv's grammar: every write must read back, via
  * the same parser the daemon loads .env with, as exactly the map written.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -198,6 +198,49 @@ describe('files written by an older drawlatch', () => {
     const raw = fs.readFileSync(path.join(dir, '.env'));
     expect(() => setEnvVars({ DL_TEST_A: 'bad\rvalue' })).toThrow(/DL_TEST_A/);
     expect(fs.readFileSync(path.join(dir, '.env')).equals(raw)).toBe(true);
+  });
+});
+
+describe('hand-edited lines that run into a neighbour', () => {
+  it('rewrites carried entries in the standard form when their text would merge', () => {
+    // A value that only looks like an opening quote reads back on its own,
+    // but a later quote character would close it and swallow the lines between.
+    fs.writeFileSync(path.join(dir, '.env'), 'DL_TEST_A="unclosed\nDL_TEST_B=2\n', {
+      mode: 0o600,
+    });
+    const before = dotenv.parse(fs.readFileSync(path.join(dir, '.env'), 'utf-8'));
+    expect(before).toEqual({ DL_TEST_A: '"unclosed', DL_TEST_B: '2' });
+    // Kept as written, the new line's closing quote would swallow DL_TEST_B.
+    expect(dotenv.parse('DL_TEST_A="unclosed\nDL_TEST_B=2\nDL_TEST_C=x"\n')).not.toEqual({
+      ...before,
+      DL_TEST_C: 'x"',
+    });
+    setEnvVars({ DL_TEST_C: 'x"' });
+    expect(parsed()).toEqual({ ...before, DL_TEST_C: 'x"' });
+    expect(fs.readFileSync(path.join(dir, '.env'), 'utf-8')).not.toContain('DL_TEST_A="unclosed');
+  });
+
+  it('writes nothing when the standard form fails the whole-file check too', () => {
+    const legacy = 'DL_TEST_A="unclosed\nDL_TEST_B=2\n';
+    fs.writeFileSync(path.join(dir, '.env'), legacy, { mode: 0o600 });
+    // Fail every whole-file check (the content ends with the new key's line).
+    const real = dotenv.parse.bind(dotenv);
+    const spy = vi
+      .spyOn(dotenv, 'parse')
+      .mockImplementation((src) =>
+        String(src).includes('DL_TEST_C=') && String(src).includes('DL_TEST_B=') ? {} : real(src),
+      );
+    try {
+      expect(() => setEnvVars({ DL_TEST_C: 'a"b' })).toThrow(/would not read back/);
+      const wholeFileChecks = spy.mock.calls.filter(
+        ([src]) => String(src).includes('DL_TEST_C=') && String(src).includes('DL_TEST_B='),
+      );
+      expect(wholeFileChecks).toHaveLength(2); // the first try, then the retry
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(dir, '.env'), 'utf-8')).toBe(legacy);
+    expect(process.env.DL_TEST_C).toBeUndefined();
   });
 });
 
