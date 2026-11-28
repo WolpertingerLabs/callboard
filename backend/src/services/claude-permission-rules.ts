@@ -91,6 +91,7 @@ import type { DefaultPermissions } from "shared/types/index.js";
 import { normalizePermissions } from "shared/types/index.js";
 import { categorizeClaudeTool } from "../agents/adapters/claude-code/permissionAdapter.js";
 import { decidePermission } from "../agents/permissions/ToolPermissionPolicy.js";
+import { GIT_FIXED_ARGS } from "../utils/git-inert.js";
 import type { SpawnSettingsContributor } from "./claude-spawn-options.js";
 
 /** Claude Code built-ins callboard gates on a permission axis. All are current names (SDK `BUILTIN_TOOL_NAMES`). */
@@ -415,12 +416,16 @@ const GIT_LIST_TIMEOUT_MS = 5_000;
 /** Wall-clock budget for the walk (it runs before every spawn); past it, fail closed. */
 const DESCENDANT_BUDGET_MS = 1_500;
 
-/** Run git with a hard timeout (SIGKILL: a hung git must not outlive it). Rejects on any failure. */
+/**
+ * Run git with a hard timeout (SIGKILL: a hung git must not outlive it). Rejects on any failure.
+ * Behind the daemon's fixed inert args (no hooks, no fsmonitor): `ls-files` runs
+ * the repository's fsmonitor otherwise, on every spawn's scan.
+ */
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
-      ["-C", cwd, ...args],
+      [...GIT_FIXED_ARGS, "-C", cwd, ...args],
       { encoding: "utf8", timeout: GIT_LIST_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 },
       (err, stdout) => (err ? reject(err) : resolve(stdout)),
     ).stdin?.end();

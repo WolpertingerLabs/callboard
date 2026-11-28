@@ -6,8 +6,10 @@
  * checkout kills git and leaves nothing behind that the call itself made.
  *
  * The checkout is made slow on purpose with a smudge filter that sleeps per
- * file — the same shape as the LFS filters and hooks that make real checkouts
- * slow, down to running in a child process git itself spawns. Each filter
+ * file — the same shape as the LFS filter that makes real checkouts slow, down
+ * to running in a child process git itself spawns. Like git-lfs it is defined
+ * in the user's (here: the suite's temp) global config, because daemon git
+ * neutralises filters a repository defines for itself (git-inert.ts). Each filter
  * invocation records its pid, which is how "git was killed" is checked: the
  * filter processes are git's children, and a kill that reached only git would
  * leave them running.
@@ -47,10 +49,24 @@ const { WORKTREE_CREATE_TIMEOUT_MS: SHARED_TIMEOUT_MS } = await vi.importActual<
 const { ensureWorktreeDetailed, getGitWorktrees, isAbortError, resolveBranch } = await import("./git.js");
 
 const tmpRoot = realpathSync(mkdtempSync(join(tmpdir(), "callboard-git-worktree-cancel-")));
+const globalConfig = join(tmpRoot, "gitconfig");
+writeFileSync(globalConfig, "");
+const savedEnv = { nosystem: process.env.GIT_CONFIG_NOSYSTEM, global: process.env.GIT_CONFIG_GLOBAL };
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+process.env.GIT_CONFIG_GLOBAL = globalConfig;
 
 afterAll(() => {
+  for (const [k, v] of [
+    ["GIT_CONFIG_NOSYSTEM", savedEnv.nosystem],
+    ["GIT_CONFIG_GLOBAL", savedEnv.global],
+  ] as const) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(tmpRoot, { recursive: true, force: true });
 });
+
+let slowFilters = 0;
 
 function git(args: string[], cwd: string): string {
   return execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=test", ...args], { cwd, encoding: "utf8", stdio: "pipe" });
@@ -79,11 +95,12 @@ function makeSlowRepo(name: string, { files = 40, delay = 0.1 } = {}): { dir: st
   const pidFile = join(parent, "filter-pids");
   execFileSync("git", ["init", "-q", "-b", "main", dir], { stdio: "pipe" });
   for (let i = 0; i < files; i++) writeFileSync(join(dir, `f${i}.txt`), `${i}\n`);
-  writeFileSync(join(dir, ".gitattributes"), "*.txt filter=slow\n");
+  const filter = `slow${slowFilters++}`;
+  writeFileSync(join(dir, ".gitattributes"), `*.txt filter=${filter}\n`);
   git(["add", "."], dir);
   git(["commit", "-q", "-m", "init"], dir);
   // Set after the commit, so only checkouts pay for it.
-  git(["config", "filter.slow.smudge", `echo $$ >> '${pidFile}'; sleep ${delay}; cat`], dir);
+  git(["config", "--global", `filter.${filter}.smudge`, `echo $$ >> '${pidFile}'; sleep ${delay}; cat`], dir);
   return { dir, pidFile };
 }
 
@@ -301,7 +318,7 @@ describe("a git that fails on its own", () => {
     const binDir = mkdtempSync(join(tmpRoot, "bin-"));
     writeFileSync(
       join(binDir, "git"),
-      `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = add ]; then mkdir -p '${path}' && echo theirs > '${path}/theirs.txt'; fi\nexec '${realGit}' "$@"\n`,
+      `#!/bin/bash\na=("$@"); i=0; while [ "\${a[$i]}" = "-c" ]; do i=$((i+2)); done\nif [ "\${a[$i]}" = worktree ] && [ "\${a[$((i+1))]}" = add ]; then mkdir -p '${path}' && echo theirs > '${path}/theirs.txt'; fi\nexec '${realGit}' "$@"\n`,
     );
     chmodSync(join(binDir, "git"), 0o755);
     const savedPath = process.env.PATH;

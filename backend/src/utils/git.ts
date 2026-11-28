@@ -6,6 +6,7 @@ import { join, dirname, basename, resolve, extname, relative } from "path";
 import { promisify } from "util";
 import { worktreeDirName, WORKTREE_CREATE_TIMEOUT_MS } from "shared/types/index.js";
 import { DETACHED_SPAWN_OPTIONS, killProcessTree } from "./tree-kill.js";
+import { inertInvocation, inertInvocationSync, isUnsafeRepoConfigError } from "./git-inert.js";
 import type { DiffFileEntry, DiffFileType, WorkspaceCleanliness } from "shared/types/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -18,10 +19,16 @@ const GIT_MAX_BUFFER = 1024 * 1024;
  * stdout/stderr on the error). Always argv form — no shell, so branch names and
  * paths reach git exactly as given. Whether a failure is swallowed into a
  * default or surfaced is each caller's decision, not this helper's.
+ *
+ * Every call runs inert (`git-inert.ts`): no repository hook, filter,
+ * fsmonitor, external diff or textconv gets to run, and the work tree is the
+ * checkout's own. May throw `UnsafeRepoConfigError` instead of running git.
  */
 function git(directory: string, args: string[], opts: { timeout?: number; input?: string; maxBuffer?: number } = {}): string {
-  return execFileSync("git", args, {
+  const inert = inertInvocationSync(directory, args);
+  return execFileSync("git", inert.args, {
     cwd: directory,
+    env: inert.env,
     encoding: "utf8",
     stdio: "pipe",
     timeout: opts.timeout ?? 10000,
@@ -36,8 +43,10 @@ function git(directory: string, args: string[], opts: { timeout?: number; input?
  * and failure shape: rejects on a non-zero exit with stdout/stderr on the error.
  */
 async function gitAsync(directory: string, args: string[], opts: { timeout?: number; maxBuffer?: number } = {}): Promise<string> {
-  const pending = execFileAsync("git", args, {
+  const inert = await inertInvocation(directory, args);
+  const pending = execFileAsync("git", inert.args, {
     cwd: directory,
+    env: inert.env,
     encoding: "utf8",
     timeout: opts.timeout ?? 10000,
     maxBuffer: opts.maxBuffer ?? GIT_MAX_BUFFER,
@@ -83,15 +92,19 @@ function killedByUs(err: unknown): boolean {
  * before the promise settles, so a caller cleaning up after it is not racing
  * a checkout still writing into the directory it is removing.
  *
- * The whole process tree is killed ({@link killProcessTree}). `git worktree
- * add` does its slow work in children — LFS and other smudge filters, the
- * post-checkout hook — and signalling git alone leaves those running.
+ * The whole process tree is killed ({@link killProcessTree}). Repository
+ * hooks and filters no longer run (the call is inert, like every other), but
+ * `git worktree add` still does its work in a child git, and a user- or
+ * system-level filter (git-lfs) can still be one; signalling git alone would
+ * leave those running.
  */
-function gitCancellable(directory: string, args: string[], opts: { timeout: number; signal?: AbortSignal }): Promise<string> {
+async function gitCancellable(directory: string, args: string[], opts: { timeout: number; signal?: AbortSignal }): Promise<string> {
   const { timeout, signal } = opts;
-  if (signal?.aborted) return Promise.reject(abortError());
+  if (signal?.aborted) throw abortError();
+  const inert = await inertInvocation(directory, args);
+  if (signal?.aborted) throw abortError();
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("git", args, { cwd: directory, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...DETACHED_SPAWN_OPTIONS });
+    const child = spawn("git", inert.args, { cwd: directory, env: inert.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...DETACHED_SPAWN_OPTIONS });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
@@ -120,7 +133,9 @@ function gitCancellable(directory: string, args: string[], opts: { timeout: numb
       if (stopped === "aborted") return reject(Object.assign(abortError(), { killedByCaller: true }));
       if (stopped === "timeout") {
         const seconds = Math.round(timeout / 1000);
-        return reject(Object.assign(new Error(`git ${args.slice(0, 2).join(" ")} timed out after ${seconds}s`), { stdout, stderr, killed: true, killedByCaller: true }));
+        return reject(
+          Object.assign(new Error(`git ${args.slice(0, 2).join(" ")} timed out after ${seconds}s`), { stdout, stderr, killed: true, killedByCaller: true }),
+        );
       }
       if (code === 0) return resolvePromise(stdout);
       const message = stderr.trim() || `git ${args.join(" ")} exited with code ${code}`;
@@ -1504,7 +1519,10 @@ export function hasUncommittedChanges(directory: string): boolean {
   try {
     const output = git(directory, ["status", "--porcelain"], { timeout: 5000 });
     return output.trim().length > 0;
-  } catch {
+  } catch (err) {
+    // A repository git cannot be run in safely is not "clean": the caller is
+    // about to check out over it, and must hear the refusal instead.
+    if (isUnsafeRepoConfigError(err)) throw err;
     return false; // If git status fails, don't block the user
   }
 }
@@ -1841,7 +1859,13 @@ export type ResolveBranchResult =
    * where `autoCreateBranch` rides along instead and the route mints a
    * `newBranch` from it before resolving.
    */
-  | { ok: false; error: "no_branch_for_worktree"; message: string; folder: string };
+  | { ok: false; error: "no_branch_for_worktree"; message: string; folder: string }
+  /**
+   * The repository's own config could not be neutralised for a checkout — a
+   * conditional include, or a git too old to override its filters — so
+   * nothing was checked out. `message` says which, for people.
+   */
+  | { ok: false; error: "unsafe_repo_config"; message: string; folder: string };
 
 /**
  * Resolve a branch configuration to an effective working directory.
@@ -1856,6 +1880,16 @@ export type ResolveBranchResult =
  * that is already checked out in another worktree sends the chat there.
  */
 export async function resolveBranch(opts: ResolveBranchOptions): Promise<ResolveBranchResult> {
+  try {
+    return await resolveBranchUnguarded(opts);
+  } catch (err) {
+    // Thrown before git ran (git-inert.ts), so there is nothing to undo.
+    if (isUnsafeRepoConfigError(err)) return { ok: false, error: "unsafe_repo_config", message: err.message, folder: opts.folder };
+    throw err;
+  }
+}
+
+async function resolveBranchUnguarded(opts: ResolveBranchOptions): Promise<ResolveBranchResult> {
   const { folder, baseBranch, newBranch, useWorktree, forceBranchChange, signal } = opts;
   const targetBranch = newBranch || baseBranch;
 

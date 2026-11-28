@@ -22,6 +22,12 @@ import type { Request, Response } from "express";
 
 const tmpRoot = realpathSync(mkdtempSync(join(tmpdir(), "callboard-branch-config-")));
 process.env.CALLBOARD_DATA_DIR = join(tmpRoot, "data");
+// Daemon git neutralises filters a repository defines for itself
+// (git-inert.ts); the slow checkout below uses a user-level one, like git-lfs.
+const globalGitConfig = join(tmpRoot, "gitconfig");
+writeFileSync(globalGitConfig, "");
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+process.env.GIT_CONFIG_GLOBAL = globalGitConfig;
 
 /** The options the route handed `sendMessage` — `folder` is the answer we want. */
 let lastSendOptions: { folder: string } | undefined;
@@ -398,7 +404,7 @@ describe("POST /new/message — cancelled during worktree creation", () => {
     writeFileSync(join(dir, ".gitattributes"), "*.txt filter=slow\n");
     git(["add", "."], dir);
     git(["commit", "-q", "-m", "files"], dir);
-    git(["config", "filter.slow.smudge", "sleep 0.1; cat"], dir);
+    git(["config", "--global", "filter.slow.smudge", "sleep 0.1; cat"], dir);
     return dir;
   }
 
