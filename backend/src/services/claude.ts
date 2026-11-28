@@ -2643,11 +2643,16 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
 
                 // Log chat activity for agent sessions
                 if (initialMetadata.agentAlias) {
-                  appendActivity(initialMetadata.agentAlias as string, {
-                    type: "chat",
-                    message: "Chat session started",
-                    metadata: { chatId: sessionId },
-                  });
+                  // A stored alias the agent path guard refuses must not abort the turn.
+                  try {
+                    appendActivity(initialMetadata.agentAlias as string, {
+                      type: "chat",
+                      message: "Chat session started",
+                      metadata: { chatId: sessionId },
+                    });
+                  } catch (err) {
+                    log.warn(`Could not record activity for agent ${JSON.stringify(initialMetadata.agentAlias)}: ${(err as Error).message}`);
+                  }
                 }
 
                 // Generate a title for new manual (non-triggered) chats

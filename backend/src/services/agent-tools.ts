@@ -16,7 +16,16 @@ import { z } from "zod";
 import { defineTool, jsonResult, textResult } from "../agents/ports/tools.js";
 import { withActivity } from "./chat-activity.js";
 import type { ToolServerSpec } from "../agents/ports/tools.js";
-import { listAgents, getAgent, createAgent, agentExists, isValidAlias, ensureAgentWorkspaceDir, getAgentWorkspacePath } from "./agent-file-service.js";
+import {
+  listAgents,
+  getAgent,
+  createAgent,
+  agentExists,
+  isValidAlias,
+  ensureAgentWorkspaceDir,
+  getAgentWorkspacePath,
+  provisionAgent,
+} from "./agent-file-service.js";
 import { scaffoldWorkspace, compileSystemPrompt } from "./claude-compiler.js";
 import { executeAgent } from "./agent-executor.js";
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
@@ -82,6 +91,9 @@ export const AGENT_UNATTENDED_TOOLS = [
   "update_agent",
 ] as const;
 
+const INVALID_ALIAS_RESULT =
+  "Error: Invalid agent alias. Aliases are 2-64 characters: lowercase letters, numbers, hyphens, underscores, starting with a letter or number.";
+
 /**
  * Build a tool-server spec scoped to a specific agent.
  * The agentAlias is baked into the closure so scoped tools (cron jobs, activity)
@@ -136,6 +148,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // 1. Validate target agent exists
+            if (!isValidAlias(args.targetAlias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const targetConfig = getAgent(args.targetAlias);
             if (!targetConfig) {
               return textResult(`Agent "${args.targetAlias}" not found`);
@@ -269,6 +284,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // 1. Validate target agent exists
+            if (!isValidAlias(args.targetAlias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const targetConfig = getAgent(args.targetAlias);
             if (!targetConfig) {
               return textResult(`Agent "${args.targetAlias}" not found`);
@@ -726,12 +744,9 @@ export function buildAgentToolsSpec(
               ...(args.tone && { tone: args.tone.trim() }),
             };
 
-            // Persist agent config
-            createAgent(config);
-
-            // Ensure workspace directory exists and scaffold initial files
-            const workspacePath = ensureAgentWorkspaceDir(config.alias);
-            scaffoldWorkspace(workspacePath);
+            // Persist the config and a scaffolded workspace, all or nothing;
+            // every path is checked before the first write.
+            const workspacePath = provisionAgent(config, scaffoldWorkspace);
 
             log.info(`Agent ${agentAlias} created new agent: ${config.alias}`);
             appendActivity(agentAlias, {
@@ -782,6 +797,9 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // Check agent exists
+            if (!isValidAlias(args.alias)) {
+              return textResult(INVALID_ALIAS_RESULT);
+            }
             const existing = getAgent(args.alias);
             if (!existing) {
               return textResult(`Error: Agent "${args.alias}" not found`);

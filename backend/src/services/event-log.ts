@@ -14,6 +14,7 @@ import { join } from "path";
 import { DATA_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import type { StoredEvent } from "shared/types/proxy.js";
+import { callerChildDir, connectionChildDir, InvalidCallerAliasError } from "./caller-paths.js";
 
 const log = createLogger("event-log");
 const EVENTS_DIR = join(DATA_DIR, "events");
@@ -57,8 +58,8 @@ function seedSeenKeys(): void {
       .map((d) => d.name);
 
     for (const source of sourceDirs) {
-      const path = eventsPath(caller, source);
-      if (!existsSync(path)) continue;
+      const path = orNone<string | null>(null, () => eventsPath(caller, source));
+      if (!path || !existsSync(path)) continue;
 
       const raw = readFileSync(path, "utf8").trim();
       if (!raw) continue;
@@ -101,8 +102,26 @@ function pruneSeenKeys(): void {
 
 export type { StoredEvent };
 
+/** Throws `InvalidCallerAliasError` for a malformed caller or connection alias, or one resolving outside. */
+function callerDir(callerAlias: string): string {
+  return callerChildDir(EVENTS_DIR, callerAlias);
+}
+
 function connectionDir(callerAlias: string, source: string): string {
-  return join(EVENTS_DIR, callerAlias, source);
+  return connectionChildDir(callerDir(callerAlias), source);
+}
+
+/** Run a reader, treating a refused caller/connection alias as "no events". */
+function orNone<T>(fallback: T, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof InvalidCallerAliasError) {
+      log.warn(error.message);
+      return fallback;
+    }
+    throw error;
+  }
 }
 
 function eventsPath(callerAlias: string, source: string): string {
@@ -145,7 +164,15 @@ export function appendEvent(event: {
     return null;
   }
 
-  ensureConnectionDir(event.callerAlias, event.source);
+  try {
+    ensureConnectionDir(event.callerAlias, event.source);
+  } catch (error) {
+    if (error instanceof InvalidCallerAliasError) {
+      log.warn(`Event not stored (${event.source}:${event.eventType}): ${error.message}`);
+      return null;
+    }
+    throw error;
+  }
   const stored: StoredEvent = {
     ...event,
     storedAt: Date.now(),
@@ -174,7 +201,8 @@ export interface GetEventsOptions {
  * Read events for a specific caller + connection, newest first.
  */
 export function getEvents(callerAlias: string, source: string, opts: GetEventsOptions = {}): StoredEvent[] {
-  const path = eventsPath(callerAlias, source);
+  const path = orNone<string | null>(null, () => eventsPath(callerAlias, source));
+  if (!path) return [];
   if (!existsSync(path)) return [];
 
   const raw = readFileSync(path, "utf8").trim();
@@ -207,10 +235,10 @@ export function getEvents(callerAlias: string, source: string, opts: GetEventsOp
  * Get events across all connections for a specific caller, newest first.
  */
 export function getAllEvents(callerAlias: string, opts: GetEventsOptions = {}): StoredEvent[] {
-  const callerDir = join(EVENTS_DIR, callerAlias);
-  if (!existsSync(callerDir)) return [];
+  const dir = orNone<string | null>(null, () => callerDir(callerAlias));
+  if (!dir || !existsSync(dir)) return [];
 
-  const sources = readdirSync(callerDir, { withFileTypes: true })
+  const sources = readdirSync(dir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name);
 
@@ -232,10 +260,10 @@ export function getAllEvents(callerAlias: string, opts: GetEventsOptions = {}): 
  * List all connection aliases that have stored events for a specific caller.
  */
 export function listEventSources(callerAlias: string): string[] {
-  const callerDir = join(EVENTS_DIR, callerAlias);
-  if (!existsSync(callerDir)) return [];
+  const dir = orNone<string | null>(null, () => callerDir(callerAlias));
+  if (!dir || !existsSync(dir)) return [];
 
-  return readdirSync(callerDir, { withFileTypes: true })
+  return readdirSync(dir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort();
