@@ -203,8 +203,10 @@ jobs:
       # Callboard must not reach npm before the drawlatch it pins can be
       # installed from there. Always runs in a real run, including a re-run
       # whose Publish drawlatch step skipped; CALLBOARD_SKIP_REGISTRY_CHECK has
-      # no effect on deps:check:registry. A fresh publish can 404 for a little
-      # while, so retry for about two minutes. A dry run checks only when
+      # no effect on deps:check:registry. It asks the registry's uncached
+      # per-version endpoint, not the CDN-cached packument `npm view` reads
+      # (which can lag a publish by five minutes), so it should pass on the
+      # first attempt; the retries only cover a slow origin. A dry run checks only when
       # drawlatch's action is "skip" (it is already on npm): one that would
       # publish drawlatch (every normal release) can't, since drawlatch isn't
       # on npm yet, and one that only packs ("pack") publishes nothing, and

@@ -461,7 +461,7 @@ What a run does, decided by `scripts/release-plan.mjs` and printed in the run su
 2. **Gate.** `npm run prepublishOnly`: lint, a clean build, every test suite and `deps:check`, run once, before anything is published. It runs with `CALLBOARD_SKIP_REGISTRY_CHECK=1`, which makes `prepublishOnly` skip its registry check (that the pinned drawlatch is already on npm), because drawlatch isn't published until the publish job.
 3. **Pack.** Writes the commit into each `package.json` as `gitHead` (npm records it, and re-runs use it), then runs `npm pack` for both.
 4. **Publish drawlatch** (if needed).
-5. **Check that callboard's drawlatch pin is installable from npm** with `npm run deps:check:registry`, retried for about two minutes.
+5. **Check that callboard's drawlatch pin is installable from npm** with `npm run deps:check:registry`, retried for about two minutes. It reads the registry's uncached per-version endpoint (`/<name>/<version>`), not the packument `npm view` reads, which the registry's CDN caches for up to five minutes and so lags a fresh publish.
    - It always runs in a real run.
    - `CALLBOARD_SKIP_REGISTRY_CHECK` doesn't affect it.
    - A dry run checks only when drawlatch is already on npm at this version, and skips it otherwise.
