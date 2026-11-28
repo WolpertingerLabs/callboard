@@ -6,7 +6,14 @@
  */
 
 import fs from 'node:fs';
-import { getEnvFilePath, type RemoteServerConfig, type CallerConfig } from './config.js';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import {
+  getEnvFilePath,
+  writeFileAtomic,
+  type RemoteServerConfig,
+  type CallerConfig,
+} from './config.js';
 
 // ── Caller prefix helpers ────────────────────────────────────────────────────
 
@@ -21,72 +28,135 @@ export function prefixedEnvVar(callerAlias: string, secretName: string): string 
 }
 
 // ── .env file I/O ────────────────────────────────────────────────────────────
+//
+// The daemon loads .env with dotenv at startup, so dotenv's grammar is the only
+// one that matters. The reader is `dotenv.parse`, and the writer only ever
+// emits a file that `dotenv.parse` reads back as exactly the map it meant to
+// write. Anything it can't represent is rejected before anything is written.
+//
+// Comments and blank lines are not preserved: a rewrite emits one line per key.
+
+/** Keys dotenv can read back (its `[\w.-]+`), minus anything else. */
+const ENV_KEY_REGEX = /^[\w.-]+$/;
+
+/**
+ * Control characters a value may not contain: all C0 controls except
+ * newline and tab, plus DEL. dotenv turns CR into LF, and process.env can't
+ * hold NUL.
+ */
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_VALUE_CHARS = /[\x00-\x08\x0b-\x1f\x7f]/;
+
+/**
+ * Throw if `value` contains a character that can't be stored in .env.
+ * `label` names the value in the error (never the value itself).
+ */
+export function assertEnvValueStorable(label: string, value: string): void {
+  if (FORBIDDEN_VALUE_CHARS.test(value)) {
+    throw new Error(
+      `${label} contains a control character (only newline and tab are allowed). ` +
+        `Encode binary material, for example as base64.`,
+    );
+  }
+  if (serializeEnvValue('K', value) === undefined) {
+    throw new Error(
+      `${label} can't be stored in .env: a multiline value may not contain all three ` +
+        `quote characters (' " \`). Encode it, for example as base64, or keep it in ` +
+        `the vault and reference it as \${vault:name}.`,
+    );
+  }
+}
+
+/** True if `a` and `b` have the same keys with the same values. */
+function sameMap(a: Record<string, string>, b: Record<string, string>): boolean {
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== Object.keys(b).length) return false;
+  return aKeys.every((k) => Object.hasOwn(b, k) && b[k] === a[k]);
+}
+
+/**
+ * The first `KEY=…` line that dotenv parses back to exactly `{ [key]: value }`,
+ * or undefined when none does. Double quotes are tried last and unescaped,
+ * because dotenv expands `\n` and `\r` inside them and unescapes nothing else.
+ */
+function serializeEnvValue(key: string, value: string): string | undefined {
+  const candidates = [value, `'${value}'`, `\`${value}\``, `"${value}"`];
+  for (const candidate of candidates) {
+    const line = `${key}=${candidate}`;
+    if (sameMap(dotenv.parse(line), { [key]: value })) return line;
+  }
+  return undefined;
+}
+
+/**
+ * Serialize a map to .env content that dotenv reads back exactly.
+ * Throws (naming the key, never the value) if any entry can't be represented.
+ */
+export function serializeEnv(vars: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(vars)) {
+    if (!ENV_KEY_REGEX.test(key)) {
+      throw new Error(`Invalid .env key "${key}"`);
+    }
+    assertEnvValueStorable(`The value of ${key}`, value);
+    const line = serializeEnvValue(key, value);
+    if (line === undefined) throw new Error(`The value of ${key} can't be stored in .env.`);
+    lines.push(line);
+  }
+  const content = lines.length > 0 ? lines.join('\n') + '\n' : '';
+  if (!sameMap(dotenv.parse(content), vars)) {
+    throw new Error('Refusing to write .env: it would not read back as written.');
+  }
+  return content;
+}
 
 /** Load all vars from the .env file into a map (does NOT set process.env). */
 export function loadEnvFile(): Record<string, string> {
   const envPath = getEnvFilePath();
   if (!fs.existsSync(envPath)) return {};
+  return dotenv.parse(fs.readFileSync(envPath, 'utf-8'));
+}
 
-  const content = fs.readFileSync(envPath, 'utf-8');
-  const vars: Record<string, string> = {};
+/**
+ * Apply `updates` (empty string = delete) and `keysToRemove` to the .env
+ * file and replace it atomically (0600 for a new file, the existing mode
+ * otherwise). Validates everything first: on any error nothing is written.
+ * Does not touch process.env. Returns the keys set and the keys removed.
+ */
+export function writeEnvUpdates(
+  updates: Record<string, string>,
+  keysToRemove: string[] = [],
+): { set: Record<string, string>; removed: string[] } {
+  const envPath = getEnvFilePath();
+  const vars = loadEnvFile();
+  const set: Record<string, string> = {};
+  const removed: string[] = [...keysToRemove];
 
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx === -1) continue;
-
-    const key = trimmed.slice(0, eqIdx).trim();
-    let value = trimmed.slice(eqIdx + 1).trim();
-
-    // Strip surrounding quotes (single or double)
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+  for (const key of keysToRemove) Reflect.deleteProperty(vars, key);
+  for (const [key, value] of Object.entries(updates)) {
+    if (value === '') {
+      Reflect.deleteProperty(vars, key);
+      removed.push(key);
+    } else {
+      vars[key] = value;
+      set[key] = value;
     }
-
-    vars[key] = value;
   }
 
-  return vars;
+  const content = serializeEnv(vars);
+  fs.mkdirSync(path.dirname(envPath), { recursive: true, mode: 0o700 });
+  writeFileAtomic(envPath, content);
+  return { set, removed };
 }
 
 /**
  * Write key-value pairs to .env. Empty string = delete.
- * Also sets process.env immediately for in-process use.
+ * Also updates process.env, once the file has been written.
  */
 export function setEnvVars(updates: Record<string, string>): void {
-  const envPath = getEnvFilePath();
-  let existing = loadEnvFile();
-
-  // Apply updates
-  for (const [key, value] of Object.entries(updates)) {
-    if (value === '') {
-      // Remove key by rebuilding without it
-      const { [key]: _removed, ...rest } = existing;
-      existing = rest;
-      process.env[key] = undefined;
-    } else {
-      existing[key] = value;
-      process.env[key] = value;
-    }
-  }
-
-  // Serialize back to .env format
-  const lines = Object.entries(existing).map(([key, value]) => {
-    // Quote values that contain spaces, #, or special characters
-    if (/[\s#"'\\]/.test(value)) {
-      return `${key}="${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-    }
-    return `${key}=${value}`;
-  });
-
-  const dir = envPath.replace(/\/[^/]+$/, '');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(envPath, lines.join('\n') + '\n', { mode: 0o600 });
+  const { set, removed } = writeEnvUpdates(updates);
+  for (const key of removed) Reflect.deleteProperty(process.env, key);
+  for (const [key, value] of Object.entries(set)) process.env[key] = value;
 }
 
 // ── Secret status checks ─────────────────────────────────────────────────────
@@ -144,9 +214,8 @@ export function setCallerSecrets(
   const envUpdates: Record<string, string> = {};
   const status: Record<string, boolean> = {};
 
-  // Ensure caller has an env mapping
-  caller.env ??= {};
-
+  // Validate every name and value first, so a bad entry fails the whole call
+  // before the caller's env mapping or the .env file is touched.
   for (const [secretName, value] of Object.entries(secrets)) {
     if (!SECRET_NAME_REGEX.test(secretName)) {
       throw new Error(
@@ -154,25 +223,32 @@ export function setCallerSecrets(
           `(uppercase letters, digits, underscores; must start with a letter)`,
       );
     }
+    if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
+  }
 
+  // The caller's new env mapping; applied only once .env has been written.
+  let callerEnv: Record<string, string> = { ...caller.env };
+
+  for (const [secretName, value] of Object.entries(secrets)) {
     const prefixed = prefixedEnvVar(callerAlias, secretName);
 
     if (value === '') {
       // Delete: remove from .env and caller env mapping
       envUpdates[prefixed] = '';
-      const { [secretName]: _removed, ...rest } = caller.env;
-      caller.env = rest;
+      const { [secretName]: _removed, ...rest } = callerEnv;
+      callerEnv = rest;
       status[secretName] = false;
     } else {
       // Set: write prefixed env var and update caller env mapping
       envUpdates[prefixed] = value;
-      caller.env[secretName] = `\${${prefixed}}`;
+      callerEnv[secretName] = `\${${prefixed}}`;
       status[secretName] = true;
     }
   }
 
   // Write to .env file and set process.env
   setEnvVars(envUpdates);
+  caller.env = callerEnv;
 
   return { config, status };
 }

@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import dotenv from 'dotenv';
 
 import { loadRemoteConfig, saveRemoteConfig, type RemoteServerConfig } from '../shared/config.js';
 import { dispatchTool, type ToolContext } from './tool-dispatch.js';
@@ -117,6 +118,26 @@ describe('selfManage lock on set_connection_enabled / set_secrets', () => {
       selfManageable: boolean;
     }[];
     expect(legacy.every((t) => t.selfManageable)).toBe(true);
+  });
+
+  it('keeps an agent-set multiline secret as one .env key across later writes', async () => {
+    const value = 'line one\nOPEN_EXTRA=x\nline three';
+    await dispatchTool(
+      'set_secrets',
+      { secrets: { GITHUB_TOKEN: value } },
+      [],
+      ctx('open', 'agent'),
+    );
+    await dispatchTool(
+      'set_secrets',
+      { secrets: { NOTION_API_KEY: 'n' } },
+      [],
+      ctx('open', 'agent'),
+    );
+    const env = dotenv.parse(fs.readFileSync(path.join(dir, '.env'), 'utf-8'));
+    expect(env).toEqual({ OPEN_GITHUB_TOKEN: value, OPEN_NOTION_API_KEY: 'n' });
+    delete process.env.OPEN_GITHUB_TOKEN;
+    delete process.env.OPEN_NOTION_API_KEY;
   });
 });
 
