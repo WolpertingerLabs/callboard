@@ -25,8 +25,10 @@ import {
   importedPackages,
   lockstepErrors,
   repoLockstepErrors,
-  publishedVersionFromNpmView,
+  publishedVersionFromManifest,
   registryCheckSkipped,
+  registryFor,
+  versionManifestUrl,
 } from "./check-published-deps.mjs";
 
 describe("blankComments", () => {
@@ -163,20 +165,42 @@ describe("drawlatchRegistryErrors", () => {
   });
 });
 
-describe("publishedVersionFromNpmView", () => {
-  it("reads the version npm view --json prints", () => {
-    expect(publishedVersionFromNpmView('"1.0.0-alpha.68"\n')).toBe("1.0.0-alpha.68");
+describe("versionManifestUrl", () => {
+  it("builds the per-version endpoint with the scope separator escaped", () => {
+    expect(versionManifestUrl("https://registry.npmjs.org/", "@wolpertingerlabs/drawlatch", "1.0.0-alpha.69")).toBe(
+      "https://registry.npmjs.org/@wolpertingerlabs%2fdrawlatch/1.0.0-alpha.69",
+    );
   });
 
-  it("treats E404 as not published", () => {
-    const out = JSON.stringify({ error: { code: "E404", summary: "No match found for version 1.0.0-alpha.69" } });
-    expect(publishedVersionFromNpmView(out)).toBe("");
+  it("tolerates a registry without a trailing slash", () => {
+    expect(versionManifestUrl("https://r.example/npm", "@a/b", "1.0.0")).toBe("https://r.example/npm/@a%2fb/1.0.0");
+  });
+});
+
+describe("registryFor", () => {
+  it("prefers the scope's registry", () => {
+    expect(registryFor("https://scoped.example/\n", "https://registry.npmjs.org/\n")).toBe("https://scoped.example/");
   });
 
-  it("throws on any other registry error rather than publishing blind", () => {
-    const out = JSON.stringify({ error: { code: "ECONNREFUSED", summary: "connect ECONNREFUSED" } });
-    expect(() => publishedVersionFromNpmView(out)).toThrow(/ECONNREFUSED/);
-    expect(() => publishedVersionFromNpmView("")).toThrow(/unexpected npm view output/);
+  it("falls back to the default registry when the scope has none", () => {
+    expect(registryFor("undefined\n", "https://registry.npmjs.org/\n")).toBe("https://registry.npmjs.org/");
+    expect(registryFor("", "https://registry.npmjs.org/")).toBe("https://registry.npmjs.org/");
+  });
+});
+
+describe("publishedVersionFromManifest", () => {
+  it("reads the version from a 200 manifest", () => {
+    expect(publishedVersionFromManifest(200, JSON.stringify({ name: "@a/b", version: "1.0.0-alpha.69" }))).toBe("1.0.0-alpha.69");
+  });
+
+  it("treats 404 as not published", () => {
+    expect(publishedVersionFromManifest(404, '{"error":"Not found"}')).toBe("");
+  });
+
+  it("throws on any other answer rather than publishing blind", () => {
+    expect(() => publishedVersionFromManifest(503, "")).toThrow(/HTTP 503/);
+    expect(() => publishedVersionFromManifest(200, "<html>")).toThrow(/unexpected registry response/);
+    expect(() => publishedVersionFromManifest(200, "{}")).toThrow(/no version/);
   });
 });
 
