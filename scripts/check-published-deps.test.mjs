@@ -27,6 +27,7 @@ import {
   repoLockstepErrors,
   publishedVersionFromManifest,
   registryCheckSkipped,
+  registryFor,
   versionManifestUrl,
 } from "./check-published-deps.mjs";
 
@@ -173,6 +174,17 @@ describe("versionManifestUrl", () => {
 
   it("tolerates a registry without a trailing slash", () => {
     expect(versionManifestUrl("https://r.example/npm", "@a/b", "1.0.0")).toBe("https://r.example/npm/@a%2fb/1.0.0");
+  });
+});
+
+describe("registryFor", () => {
+  it("prefers the scope's registry", () => {
+    expect(registryFor("https://scoped.example/\n", "https://registry.npmjs.org/\n")).toBe("https://scoped.example/");
+  });
+
+  it("falls back to the default registry when the scope has none", () => {
+    expect(registryFor("undefined\n", "https://registry.npmjs.org/\n")).toBe("https://registry.npmjs.org/");
+    expect(registryFor("", "https://registry.npmjs.org/")).toBe("https://registry.npmjs.org/");
   });
 });
 

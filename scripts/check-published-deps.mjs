@@ -231,8 +231,8 @@ export function repoLockstepErrors(root) {
 
 /**
  * Errors for a callboard publish whose drawlatch pin is not on npm. `published`
- * is what `npm view <pkg>@<pin> version` printed: empty when nothing matches,
- * and for a range possibly several versions, so it must equal the pin exactly.
+ * is the `version` of the pin's registry manifest ({@link publishedVersionFromManifest}),
+ * empty when there is none, and must equal the pin exactly.
  */
 export function drawlatchRegistryErrors(pin, published) {
   if (!pin) return [`package.json does not depend on ${DRAWLATCH}`];
@@ -243,15 +243,23 @@ export function drawlatchRegistryErrors(pin, published) {
 /**
  * The registry URL of one version's manifest: `<registry>/<scope>%2f<name>/<version>`.
  *
- * Why this endpoint and not `npm view` (which reads the whole packument): the
- * registry's CDN caches packuments for up to five minutes (`cache-control:
- * public, max-age=300`), and `npm publish` itself fetches the packument just
- * before uploading. That primes the edge with a copy that lacks the version
- * being published, so `npm view` keeps reporting it missing for minutes after
- * the publish succeeded. That is what failed the 1.0.0-alpha.69 release. The
- * per-version endpoint is served from the origin, uncached, so it sees a
- * publish as soon as the registry has accepted it. The pin is exact (version
- * lockstep), which is all this endpoint resolves.
+ * A publish becomes visible in two stages, and this endpoint skips the second:
+ * 1. npm processes a publish asynchronously. `npm publish` gets `202` ("being
+ *    processed and may take a few minutes") and the version exists nowhere
+ *    until processing ends: about two minutes for 1.0.0-alpha.69, which is
+ *    what outlasted the publish workflow's old two-minute retry budget. No
+ *    endpoint can see it sooner; the workflow's retry budget covers this.
+ * 2. The registry's CDN caches the packument that `npm view` reads for up to
+ *    five more minutes (`cache-control: public, max-age=300`), and
+ *    `npm publish` fetches the packument just before uploading, so the edge
+ *    holds a copy without the new version. This documented per-version
+ *    endpoint (`GET /{package}/{version}`) is served uncached from the origin
+ *    (`cf-cache-status: DYNAMIC`), so it sees the version as soon as stage 1
+ *    ends.
+ *
+ * The pin is exact (version lockstep), which is all this endpoint resolves. No
+ * credentials are sent: drawlatch is public, and a registry that demands auth
+ * answers 401/403, which fails the check closed.
  */
 export function versionManifestUrl(registry, name, version) {
   const base = String(registry).replace(/\/+$/, "");
@@ -276,13 +284,24 @@ export function publishedVersionFromManifest(status, body) {
   return parsed.version;
 }
 
-/** The registry npm is configured to use (honours .npmrc and npm_config_registry). */
-function npmRegistry() {
-  return execFileSync("npm", ["config", "get", "registry"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+/**
+ * The registry npm would use for `name`, from `npm config get` output: the
+ * scope's own registry (`@scope:registry=` in .npmrc) when one is set, else the
+ * default `registry`. npm prints "undefined" for an unset key.
+ */
+export function registryFor(scopedRegistry, defaultRegistry) {
+  const scoped = String(scopedRegistry ?? "").trim();
+  return scoped && scoped !== "undefined" ? scoped : String(defaultRegistry).trim();
+}
+
+/** `npm config get <key>`, honouring .npmrc and npm_config_* (needs no node_modules). */
+function npmConfigGet(key) {
+  return execFileSync("npm", ["config", "get", key], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 }
 
 async function fetchPublishedVersion(pin) {
-  const url = versionManifestUrl(npmRegistry(), DRAWLATCH, pin);
+  const scope = DRAWLATCH.split("/")[0];
+  const url = versionManifestUrl(registryFor(npmConfigGet(`${scope}:registry`), npmConfigGet("registry")), DRAWLATCH, pin);
   const res = await fetch(url, { headers: { accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(30_000) });
   return publishedVersionFromManifest(res.status, await res.text());
 }
