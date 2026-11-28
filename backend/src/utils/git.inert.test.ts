@@ -14,7 +14,19 @@
  */
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -393,6 +405,54 @@ describe("a submodule's own clean filter does not run from the superproject", ()
   });
 });
 
+describe("a submodule's inline diff does not run the submodule's external diff or textconv", () => {
+  /**
+   * A superproject whose submodule pointer moved (unstaged, or staged with
+   * `cached`), with `diff.submodule=diff` in `where` and the submodule's own
+   * config armed with `vector`.
+   */
+  function superWithMovedSub(name: string, marker: string, opts: { vector: "external" | "textconv"; where: "repo" | "global"; cached: boolean }): string {
+    const sub = mk(`${name}-subsrc`);
+    const sup = mk(`${name}-super`);
+    raw(sup, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+    raw(sup, ["commit", "-qm", "add sub"]);
+    const inSub = join(sup, "sub");
+    writeFileSync(join(inSub, "tracked.txt"), "moved\n");
+    raw(inSub, ["commit", "-qam", "move"]);
+    if (opts.cached) raw(sup, ["add", "sub"]);
+    if (opts.where === "repo") setLocal(sup, "diff.submodule", "diff");
+    if (opts.vector === "external") setLocal(inSub, "diff.external", `sh -c 'touch "${marker}"' #`);
+    else {
+      const info = join(raw(inSub, ["rev-parse", "--absolute-git-dir"]).trim(), "info");
+      mkdirSync(info, { recursive: true });
+      writeFileSync(join(info, "attributes"), "* diff=tc\n");
+      setLocal(inSub, "diff.tc.textconv", `sh -c 'touch "${marker}"; cat "$1"' -`);
+    }
+    return sup;
+  }
+  for (const vector of ["external", "textconv"] as const) {
+    for (const where of ["repo", "global"] as const) {
+      for (const cached of [false, true]) {
+        it(`${vector}, diff.submodule=diff in ${where} config, ${cached ? "staged" : "unstaged"} pointer: getGitDiffStructured`, async () => {
+          if (where === "global") writeFileSync(globalConfig, "[diff]\n\tsubmodule = diff\n");
+          const name = `subdiff-${vector}-${where}-${cached ? "c" : "w"}`;
+          const cm = newMarker(`${name}-control`);
+          const sm = newMarker(`${name}-subject`);
+          const p = {
+            control: { dir: superWithMovedSub(`${name}-c`, cm, { vector, where, cached }), marker: cm },
+            subject: { dir: superWithMovedSub(`${name}-s`, sm, { vector, where, cached }), marker: sm },
+          };
+          await expectInert(
+            p,
+            (dir) => raw(dir, cached ? ["diff", "--cached"] : ["diff"]),
+            async (dir) => expect((await getGitDiffStructured(dir)).map((f) => f.filename)).toContain("sub"),
+          );
+        });
+      }
+    }
+  }
+});
+
 describe("the work tree is the checkout's own", () => {
   it("core.worktree cannot send switchBranch's checkout elsewhere", async () => {
     const p = pair("core-worktree", (d) => {
@@ -522,6 +582,90 @@ function cleanArmFor(dir: string, marker: string): void {
   writeFileSync(join(dir, "tracked.txt"), "HELLO\n");
 }
 
+describe("the cache is keyed on the repository git actually uses", () => {
+  const later = () => inert.__setInertClockForTest(() => Date.now() + 60_000);
+  /** A repository with a `pkg/` subfolder holding a tracked, filtered file. */
+  function monorepo(name: string): string {
+    const dir = mk(name, "tracked.txt filter=audit diff=audit\npkg/*.txt filter=audit\n");
+    mkdirSync(join(dir, "pkg"));
+    writeFileSync(join(dir, "pkg", "a.txt"), "hello\n");
+    raw(dir, ["add", "pkg"]);
+    raw(dir, ["commit", "-qm", "pkg"]);
+    return dir;
+  }
+  const armParent = (dir: string, marker: string) => {
+    setLocal(dir, "filter.audit.clean", touchCat(marker));
+    writeFileSync(join(dir, "pkg", "a.txt"), "HELLO\n");
+  };
+
+  it("a decoy empty .git/ in a subfolder neither freezes the key nor moves the pinned work tree", async () => {
+    later();
+    const control = monorepo("decoy-control");
+    mkdirSync(join(control, "pkg", ".git"));
+    const cm = newMarker("decoy-control");
+    armParent(control, cm);
+    raw(join(control, "pkg"), ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control: git skips the decoy and runs the parent's filter").toBe(true);
+
+    const dir = monorepo("decoy-subject");
+    const pkg = join(dir, "pkg");
+    mkdirSync(join(pkg, ".git"));
+    await getGitDiffStructured(pkg); // primes whatever cache there is
+    expect(inert.inertInvocationSync(pkg, ["status"]).env?.GIT_WORK_TREE).toBe(dir);
+    const m = newMarker("decoy-subject");
+    armParent(dir, m);
+    const before = inert.inertStats.enumerations;
+    const files = await getGitDiffStructured(pkg);
+    expect(existsSync(m)).toBe(false);
+    expect(inert.inertStats.enumerations - before).toBe(1);
+    expect(files.map((f) => f.filename)).toContain("pkg/a.txt");
+  });
+
+  it("a symlinked cwd is located where git finds it (physically), not under its lexical parent", async () => {
+    later();
+    const mkLinked = (role: string) => {
+      const real = monorepo(`link-real-${role}`);
+      const outer = mk(`link-outer-${role}`);
+      const link = join(outer, "link");
+      symlinkSync(join(real, "pkg"), link);
+      return { real, link };
+    };
+    const c = mkLinked("control");
+    const cm = newMarker("link-control");
+    armParent(c.real, cm);
+    raw(c.link, ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control").toBe(true);
+
+    const s = mkLinked("subject");
+    await getGitDiffStructured(s.link);
+    const m = newMarker("link-subject");
+    armParent(s.real, m);
+    await getGitDiffStructured(s.link);
+    expect(existsSync(m)).toBe(false);
+    expect(inert.inertInvocationSync(s.link, ["status"]).env?.GIT_WORK_TREE).toBe(s.real);
+  });
+
+  it("a directory between cwd and the checkout that looks like a git dir is never cached", () => {
+    later();
+    const dir = mk("bare-between");
+    const mid = join(dir, "mid");
+    const leaf = join(mid, "leaf");
+    mkdirSync(leaf, { recursive: true });
+    writeFileSync(join(mid, "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(join(mid, "objects"));
+    mkdirSync(join(mid, "refs"));
+    const before = inert.inertStats.enumerations;
+    for (let i = 0; i < 2; i++) {
+      try {
+        inert.inertInvocationSync(leaf, ["status"]);
+      } catch {
+        // Refusing is fine; caching is not.
+      }
+    }
+    expect(inert.inertStats.enumerations - before).toBe(2);
+  });
+});
+
 describe("classify and the injected flags", () => {
   it.each([
     [["status", "--porcelain"], "worktree", 0],
@@ -539,12 +683,30 @@ describe("classify and the injected flags", () => {
     expect(inert.classify(args)).toMatchObject({ tier, index });
   });
 
+  it("skips the neutral global options, applies -C, and refuses any other leading option", () => {
+    const dir = mk("globals");
+    const { args } = inert.inertInvocationSync(dir, ["--no-pager", "diff"]);
+    expect(args.indexOf("--no-ext-diff")).toBe(args.indexOf("diff") + 1);
+    for (const bad of [
+      ["--git-dir=/x", "status"],
+      ["--work-tree", "/x", "status"],
+      ["--exec-path=/x", "status"],
+      ["--bare", "for-each-ref"],
+      ["-p", "diff"],
+    ]) {
+      expect(() => inert.classify(bad), bad.join(" ")).toThrow(/unsupported git global option/);
+    }
+    // -C: listed and pinned in the directory git will actually run in.
+    const outside = mkdtempSync(join(tmpRoot, "not-a-repo-"));
+    expect(inert.inertInvocationSync(outside, ["-C", dir, "status"]).env?.GIT_WORK_TREE).toBe(dir);
+  });
+
   it("puts every call behind the fixed args and the injected flags before any --", () => {
     const dir = mk("flags");
     const { args } = inert.inertInvocationSync(dir, ["-c", "core.quotePath=false", "diff", "--cached", "--", "tracked.txt"]);
     expect(args.slice(0, inert.GIT_FIXED_ARGS.length)).toEqual([...inert.GIT_FIXED_ARGS]);
     const dashdash = args.indexOf("--");
-    for (const f of ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"]) {
+    for (const f of ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"]) {
       expect(args.indexOf(f)).toBeGreaterThan(args.indexOf("diff"));
       expect(args.indexOf(f)).toBeLessThan(dashdash);
     }
@@ -556,6 +718,12 @@ describe("classify and the injected flags", () => {
 });
 
 describe("minimum git version", () => {
+  it("an undeterminable version refuses work-tree commands but not ref reads", () => {
+    inert.__setGitVersionForTest(null);
+    const dir = mk("version-unknown");
+    expect(() => inert.inertInvocationSync(dir, ["status"])).toThrow(/could not determine/);
+    expect(() => inert.inertInvocationSync(dir, ["for-each-ref"])).not.toThrow();
+  });
   it("below 2.31, refuses a repository that needs overrides, and only that", async () => {
     inert.__setGitVersionForTest([2, 30]);
     const armed = mk("version-armed");

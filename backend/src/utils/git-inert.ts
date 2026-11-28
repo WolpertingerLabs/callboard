@@ -12,7 +12,7 @@
  * What this module does, by subcommand tier ({@link classify}):
  *
  *  - **every call** gets {@link GIT_FIXED_ARGS}: no hooks, no fsmonitor, no
- *    submodule recursion, no auto-gc/maintenance. Free.
+ *    submodule recursion or inline submodule diff, no auto-gc/maintenance. Free.
  *  - **worktree tier** (anything that reads the work tree, and anything
  *    unknown) additionally enumerates the config and overrides every
  *    repository-scope filter or git-lfs command key — restoring the user or
@@ -26,6 +26,13 @@
  *    a conditional include (its effect cannot be enumerated in advance: it can
  *    depend on the branch being checked out), and sets `GIT_LFS_SKIP_SMUDGE`.
  *
+ * The listing is cached per repository, and the repository is the one git
+ * will actually use: the filesystem walk follows git's own discovery (physical
+ * path, a `.git` git would skip is not taken), a listing is only cached when
+ * git's `rev-parse` agrees with the walk, and the work tree is pinned to the
+ * directory holding the `.git` git found — never to `--show-toplevel`, which
+ * follows `core.worktree`.
+ *
  * Known limit: the overrides are computed one spawn before git reads its
  * config, so a filter defined in that window (milliseconds) is not covered.
  * That is why `start_chat_session`'s branch arguments stay behind the
@@ -34,9 +41,9 @@
  * Imported only by `git.ts` (and `GIT_FIXED_ARGS` by the permission-rules scan).
  */
 import { execFile, execFileSync } from "child_process";
-import { mkdtempSync, readFileSync, statSync } from "fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { join, resolve } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { findGitRoot } from "./git-root.js";
 
 /** Thrown instead of running git when it could not be made inert. The message is for people. */
@@ -65,6 +72,12 @@ export const GIT_FIXED_ARGS: readonly string[] = Object.freeze([
   "gc.auto=0",
   "-c",
   "maintenance.auto=false",
+  // A submodule's diff would otherwise run as a child `git diff` inside the
+  // submodule, under the submodule's own config and without the flags below.
+  "-c",
+  "diff.submodule=short",
+  "-c",
+  "status.submoduleSummary=false",
 ]);
 
 export type GitTier = "refs" | "worktree" | "checkout";
@@ -75,7 +88,7 @@ const REFS_WORKTREE_SUBCOMMANDS = new Set(["list", "prune", "unlock"]);
 /** Flags placed right after the subcommand (so always before any `--`). */
 const INJECTED_FLAGS: Record<string, readonly string[]> = {
   status: ["--ignore-submodules=dirty"],
-  diff: ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
+  diff: ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"],
   checkout: ["--no-recurse-submodules"],
 };
 
@@ -87,32 +100,45 @@ export interface Classified {
   /** Index of the subcommand in `args`, or -1 when there is none. */
   index: number;
   command: string | undefined;
+  /** Every `-C <dir>` before the subcommand, in order (git applies each relative to the last). */
+  chdirs: string[];
 }
 
+/** Global options that change nothing about which repository, config or work tree git uses. */
+const NEUTRAL_GLOBAL_OPTIONS = new Set(["--no-optional-locks", "--no-pager", "-P", "--literal-pathspecs", "--no-replace-objects"]);
+
 /**
- * Which tier `args` belongs to. Leading `-c k=v`, `-C dir` and
- * `--no-optional-locks` are skipped. Anything not known to be refs-only is
- * treated as touching the work tree — fail closed.
+ * Which tier `args` belongs to. Leading `-c k=v`, `-C dir` and the
+ * {@link NEUTRAL_GLOBAL_OPTIONS} are skipped; any other leading option
+ * (`--git-dir`, `--work-tree`, `--exec-path`, `--bare`, `--config-env`, …)
+ * throws, because it would move git away from what was checked. Anything not
+ * known to be refs-only is treated as touching the work tree — fail closed.
  */
 export function classify(args: readonly string[]): Classified {
+  const chdirs: string[] = [];
   let i = 0;
   while (i < args.length) {
     const a = args[i];
-    if (a === "-c" || a === "-C") i += 2;
-    else if (a === "--no-optional-locks") i += 1;
+    if (a === "-c" || a === "-C") {
+      if (args[i + 1] === undefined) throw new Error(`git-inert: ${a} without a value`);
+      if (a === "-C") chdirs.push(args[i + 1]);
+      i += 2;
+    } else if (NEUTRAL_GLOBAL_OPTIONS.has(a)) i += 1;
+    else if (a.startsWith("-")) throw new Error(`git-inert: unsupported git global option ${JSON.stringify(a)}`);
     else break;
   }
   const command = args[i];
-  if (command === undefined) return { tier: "worktree", index: -1, command };
+  const at = (tier: GitTier): Classified => ({ tier, index: command === undefined ? -1 : i, command, chdirs });
+  if (command === undefined) return at("worktree");
   if (command === "worktree") {
     const sub = args[i + 1];
-    if (sub === "add") return { tier: "checkout", index: i, command };
-    if (sub !== undefined && REFS_WORKTREE_SUBCOMMANDS.has(sub)) return { tier: "refs", index: i, command };
-    return { tier: "worktree", index: i, command };
+    if (sub === "add") return at("checkout");
+    if (sub !== undefined && REFS_WORKTREE_SUBCOMMANDS.has(sub)) return at("refs");
+    return at("worktree");
   }
-  if (command === "checkout") return { tier: "checkout", index: i, command };
-  if (REFS_COMMANDS.has(command)) return { tier: "refs", index: i, command };
-  return { tier: "worktree", index: i, command };
+  if (command === "checkout") return at("checkout");
+  if (REFS_COMMANDS.has(command)) return at("refs");
+  return at("worktree");
 }
 
 // --- config enumeration ---------------------------------------------------
@@ -191,49 +217,80 @@ export function verdictFor(entries: ConfigEntry[]): ConfigVerdict {
 
 let gitVersion: [number, number] | null | undefined;
 
+/** Null when it can't be told — callers fail closed. A failure isn't remembered, so a git that appears later is found. */
 function getGitVersion(): [number, number] | null {
+  if (failVersionForTest) return null;
   if (gitVersion !== undefined) return gitVersion;
   try {
     const m = /git version (\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8", stdio: "pipe", timeout: 5000 }));
-    gitVersion = m ? [Number(m[1]), Number(m[2])] : null;
+    if (m) gitVersion = [Number(m[1]), Number(m[2])];
+    return m ? gitVersion! : null;
   } catch {
-    gitVersion = null;
+    return null;
   }
-  return gitVersion;
 }
 
-const atLeast = (v: [number, number] | null, major: number, minor: number) => v === null || v[0] > major || (v[0] === major && v[1] >= minor);
+const atLeast = (v: [number, number], major: number, minor: number) => v[0] > major || (v[0] === major && v[1] >= minor);
 
 /** Test hook: pretend git is this version (`undefined` re-detects). */
-export function __setGitVersionForTest(v: [number, number] | undefined): void {
-  gitVersion = v;
+export function __setGitVersionForTest(v: [number, number] | null | undefined): void {
+  gitVersion = v === null ? undefined : v;
+  failVersionForTest = v === null;
 }
+let failVersionForTest = false;
 
-// --- cache ----------------------------------------------------------------
+// --- where the repository is ----------------------------------------------
 
 /**
- * Where the config a listing depends on lives, found from the filesystem (no
- * spawn). Null when the location can't be worked out — then nothing is cached.
+ * Where git will find the repository for a directory, worked out from the
+ * filesystem (no spawn) the way git's own discovery does, and refused —
+ * null — wherever the two could disagree. Null means nothing is cached for
+ * this call; where to pin the work tree is then taken from git itself.
  */
 interface RepoLocation {
+  /** The checkout root: the directory holding `.git`. */
   root: string;
   gitDir: string;
   commonDir: string;
 }
 
-function locateRepo(root: string): RepoLocation | null {
+const isDir = (p: string) => statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
+const isFile = (p: string) => statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+
+/** What git's `is_git_directory` asks: HEAD, and objects/ and refs/ in the common dir. */
+const looksLikeGitDir = (gitDir: string, commonDir: string) =>
+  isFile(join(gitDir, "HEAD")) && isDir(join(commonDir, "objects")) && isDir(join(commonDir, "refs"));
+
+function physical(dir: string): string {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function locateRepo(start: string): RepoLocation | null {
+  const root = findGitRoot(start);
+  if (root === null) return null;
+  // git also takes a directory that is itself a git dir (a bare repository)
+  // on its way up; a level like that between here and `root` means git stops
+  // short of `root`.
+  for (let d = start; d !== root; d = dirname(d)) {
+    if (existsSync(join(d, "HEAD"))) return null;
+    if (dirname(d) === d) return null;
+  }
   const dotGit = join(root, ".git");
   try {
-    const st = statSync(dotGit);
+    const st = lstatSync(dotGit);
     let gitDir: string;
     if (st.isDirectory()) gitDir = dotGit;
-    else {
+    else if (st.isFile()) {
       const contents = readFileSync(dotGit, "utf8");
       if (!contents.startsWith("gitdir: ")) return null;
       const pointer = contents.slice("gitdir: ".length).replace(/[\n\r]+$/, "");
       if (!pointer) return null;
       gitDir = resolve(root, pointer);
-    }
+    } else return null;
     let commonDir = gitDir;
     try {
       const pointer = readFileSync(join(gitDir, "commondir"), "utf8").replace(/[\n\r]+$/, "");
@@ -241,11 +298,47 @@ function locateRepo(root: string): RepoLocation | null {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
     }
-    return { root, gitDir, commonDir };
+    // A `.git` git would skip (an empty decoy directory, say) sends git on up
+    // to a parent repository whose files the signature would never look at.
+    if (!looksLikeGitDir(gitDir, commonDir)) return null;
+    return { root, gitDir: physical(gitDir), commonDir: physical(commonDir) };
   } catch {
     return null;
   }
 }
+
+/** What git itself says, for a directory the filesystem walk couldn't vouch for or on a cache miss. */
+interface GitAnswer {
+  gitDir: string;
+  commonDir: string;
+  bare: boolean;
+}
+
+const PROBE_ARGS = [...GIT_FIXED_ARGS, "rev-parse", "--absolute-git-dir", "--git-common-dir", "--is-bare-repository"];
+
+function parseProbe(dir: string, out: string): GitAnswer | null {
+  const [gitDir, commonDir, bare] = out.split("\n");
+  if (!gitDir || !commonDir) return null;
+  return { gitDir: physical(gitDir), commonDir: physical(resolve(dir, commonDir)), bare: bare === "true" };
+}
+
+/**
+ * Where to pin the work tree, given git's answer and the walk's. They agree →
+ * the walk's root (git's own `--show-toplevel` would follow `core.worktree`,
+ * which is what the pin exists to ignore). They don't → the directory holding
+ * git's `.git`, when that is what git found; otherwise refuse.
+ */
+function pinFor(dir: string, fs: RepoLocation | null, git: GitAnswer | null): { pin: string | null; agreed: boolean } {
+  if (git === null) return { pin: null, agreed: fs === null }; // not a repository: no repository config, nothing to pin
+  if (fs && fs.gitDir === git.gitDir && fs.commonDir === git.commonDir) return { pin: git.bare ? null : fs.root, agreed: true };
+  if (git.bare) return { pin: null, agreed: false };
+  if (basename(git.gitDir) === ".git" && isDir(git.gitDir)) return { pin: dirname(git.gitDir), agreed: false };
+  throw new UnsafeRepoConfigError(
+    `Callboard could not work out which checkout git uses for "${dir}" (git's repository is ${git.gitDir}), so it will not run git there.`,
+  );
+}
+
+// --- cache ----------------------------------------------------------------
 
 function trustedConfigFiles(): string[] {
   const env = process.env;
@@ -277,6 +370,10 @@ function signature(loc: RepoLocation): Signature {
     if (ctimeMs > newest) newest = ctimeMs;
     return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   });
+  // The `.git` entry itself: a gitfile's pointer, or a directory replaced.
+  // A directory's own times change on every index write, so only its inode.
+  const dotGit = lstatSync(join(loc.root, ".git"), { bigint: true, throwIfNoEntry: false });
+  parts.push(!dotGit ? "-" : dotGit.isDirectory() ? `d${dotGit.ino}` : `${dotGit.ino}:${dotGit.size}:${dotGit.mtimeNs}`);
   return { key: parts.join("|"), newestCtimeMs: newest };
 }
 
@@ -284,8 +381,14 @@ function signature(loc: RepoLocation): Signature {
 const RACY_MS = 2000;
 const CACHE_MAX = 256;
 
-const cache = new Map<string, { sig: string; verdict: ConfigVerdict }>();
-const inFlight = new Map<string, Promise<ConfigVerdict>>();
+interface Resolved {
+  verdict: ConfigVerdict;
+  /** Where GIT_WORK_TREE goes, or null for none. */
+  pin: string | null;
+}
+
+const cache = new Map<string, { sig: string; resolved: Resolved }>();
+const inFlight = new Map<string, Promise<Resolved>>();
 let clock: () => number = Date.now;
 
 /** Test hook: replace the clock the racy rule compares against (`undefined` restores it). */
@@ -301,34 +404,61 @@ export function __clearInertCacheForTest(): void {
 /** How many times a listing was actually spawned — for tests and the perf probe. */
 export const inertStats = { enumerations: 0 };
 
-function cached(gitDir: string, sig: Signature): ConfigVerdict | undefined {
-  const hit = cache.get(gitDir);
+function cached(loc: RepoLocation, sig: Signature): Resolved | undefined {
+  const hit = cache.get(loc.gitDir);
   if (!hit || hit.sig !== sig.key) return undefined;
-  cache.delete(gitDir);
-  cache.set(gitDir, hit);
-  return hit.verdict;
+  cache.delete(loc.gitDir);
+  cache.set(loc.gitDir, hit);
+  return hit.resolved;
 }
 
-function remember(gitDir: string, sig: Signature, verdict: ConfigVerdict): void {
-  if (verdict.includes || clock() - sig.newestCtimeMs < RACY_MS) return;
-  cache.delete(gitDir);
-  cache.set(gitDir, { sig: sig.key, verdict });
+function remember(loc: RepoLocation, sig: Signature, resolved: Resolved): void {
+  if (resolved.verdict.includes || clock() - sig.newestCtimeMs < RACY_MS) return;
+  cache.delete(loc.gitDir);
+  cache.set(loc.gitDir, { sig: sig.key, resolved });
   if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
 }
 
 const LIST_ARGS = [...GIT_FIXED_ARGS, "config", "--show-scope", "--null", "--list"];
-const LIST_OPTS = { encoding: "utf8" as const, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 };
+const SPAWN_OPTS = { encoding: "utf8" as const, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 };
 
-function enumerateSync(cwd: string): ConfigVerdict {
+/** Exit 128 from rev-parse: not a repository. Anything else is a failure to report. */
+const notARepo = (err: unknown) => (err as { status?: unknown })?.status === 128 || (err as { code?: unknown })?.code === 128;
+
+function resolveSync(dir: string, fs: RepoLocation | null): { resolved: Resolved; agreed: boolean } {
+  let git: GitAnswer | null;
+  try {
+    git = parseProbe(dir, execFileSync("git", PROBE_ARGS, { ...SPAWN_OPTS, cwd: dir, stdio: "pipe" }));
+  } catch (err) {
+    if (!notARepo(err)) throw err;
+    git = null;
+  }
+  const { pin, agreed } = pinFor(dir, fs, git);
   inertStats.enumerations++;
-  return verdictFor(parseScopedListing(execFileSync("git", LIST_ARGS, { ...LIST_OPTS, cwd, stdio: "pipe" })));
+  const verdict = verdictFor(parseScopedListing(execFileSync("git", LIST_ARGS, { ...SPAWN_OPTS, cwd: dir, stdio: "pipe" })));
+  return { resolved: { verdict, pin }, agreed };
 }
 
-function enumerateAsync(cwd: string): Promise<ConfigVerdict> {
-  inertStats.enumerations++;
+function run(dir: string, args: readonly string[]): Promise<string> {
   return new Promise((res, rej) => {
-    execFile("git", LIST_ARGS, { ...LIST_OPTS, cwd }, (err, stdout) => (err ? rej(err) : res(verdictFor(parseScopedListing(stdout))))).stdin?.end();
+    execFile("git", args, { ...SPAWN_OPTS, cwd: dir }, (err, stdout) => (err ? rej(Object.assign(err, { status: err.code })) : res(stdout))).stdin?.end();
   });
+}
+
+async function resolveAsync(dir: string, fs: RepoLocation | null): Promise<{ resolved: Resolved; agreed: boolean }> {
+  inertStats.enumerations++;
+  const [probe, listing] = await Promise.all([
+    run(dir, PROBE_ARGS).then(
+      (out) => parseProbe(dir, out),
+      (err) => {
+        if (notARepo(err)) return null;
+        throw err;
+      },
+    ),
+    run(dir, LIST_ARGS),
+  ]);
+  const { pin, agreed } = pinFor(dir, fs, probe);
+  return { resolved: { verdict: verdictFor(parseScopedListing(listing)), pin }, agreed };
 }
 
 // --- the invocation -------------------------------------------------------
@@ -341,43 +471,43 @@ export interface InertInvocation {
 
 interface Plan {
   cls: Classified;
-  root: string | null;
+  /** The directory git will run in: `cwd` after every `-C`, physical. */
+  dir: string;
   loc: RepoLocation | null;
   sig: Signature | null;
 }
 
 function plan(cwd: string, args: readonly string[]): Plan {
   const cls = classify(args);
-  if (cls.tier === "refs") return { cls, root: null, loc: null, sig: null };
+  const dir = physical(cls.chdirs.reduce((d, c) => resolve(d, c), resolve(cwd)));
+  if (cls.tier === "refs") return { cls, dir, loc: null, sig: null };
   const v = getGitVersion();
+  if (v === null) throw new UnsafeRepoConfigError(`Callboard could not determine the installed git's version, so it will not run \`git ${cls.command}\`.`);
   if (!atLeast(v, 2, 26)) {
-    throw new UnsafeRepoConfigError(`git ${v!.join(".")} is too old for Callboard to run \`git ${cls.command}\` safely; git 2.26 or newer is required.`);
+    throw new UnsafeRepoConfigError(`git ${v.join(".")} is too old for Callboard to run \`git ${cls.command}\` safely; git 2.26 or newer is required.`);
   }
-  // No `.git` at or above cwd. Usually no repository at all (the listing is
-  // then the user's config only), but a bare repository has no `.git` either
-  // and git still reads its config — so list it, uncached, and pin nothing.
-  const root = findGitRoot(resolve(cwd));
-  if (root === null) return { cls, root, loc: null, sig: null };
-  const loc = locateRepo(root);
-  return { cls, root, loc, sig: loc ? signature(loc) : null };
+  const loc = locateRepo(dir);
+  return { cls, dir, loc, sig: loc ? signature(loc) : null };
 }
 
-function build(cwd: string, args: readonly string[], p: Plan, verdict: ConfigVerdict | null): InertInvocation {
+function build(args: readonly string[], p: Plan, resolved: Resolved | null): InertInvocation {
   const { cls } = p;
   const out = [...GIT_FIXED_ARGS, ...args];
   const flags = cls.command !== undefined ? INJECTED_FLAGS[cls.command] : undefined;
   if (flags) out.splice(GIT_FIXED_ARGS.length + cls.index + 1, 0, ...flags);
-  if (cls.tier === "refs" || verdict === null) return { args: out, env: undefined };
+  if (cls.tier === "refs" || resolved === null) return { args: out, env: undefined };
+  const { verdict, pin } = resolved;
+  const where = pin ?? p.dir;
 
   if (cls.tier === "checkout" && verdict.conditionalInclude) {
     throw new UnsafeRepoConfigError(
-      `Refusing to check out a branch in "${p.root ?? cwd}": the repository's own git config uses a conditional include (includeIf), ` +
+      `Refusing to check out a branch in "${where}": the repository's own git config uses a conditional include (includeIf), ` +
         `whose effect on a checkout Callboard cannot check in advance. Remove it from .git/config, or check the branch out yourself.`,
     );
   }
-  if (verdict.pairs.length > 0 && !atLeast(getGitVersion(), 2, 31)) {
+  if (verdict.pairs.length > 0 && !atLeast(getGitVersion()!, 2, 31)) {
     throw new UnsafeRepoConfigError(
-      `The repository in "${p.root ?? cwd}" configures its own filter or git-lfs commands, and git ${getGitVersion()!.join(".")} cannot override them; ` +
+      `The repository in "${where}" configures its own filter or git-lfs commands, and git ${getGitVersion()!.join(".")} cannot override them; ` +
         `git 2.31 or newer is required for Callboard to run \`git ${cls.command}\` there.`,
     );
   }
@@ -390,7 +520,7 @@ function build(cwd: string, args: readonly string[], p: Plan, verdict: ConfigVer
     env[`GIT_CONFIG_VALUE_${start + i}`] = v;
   });
   if (verdict.pairs.length > 0) env.GIT_CONFIG_COUNT = String(start + verdict.pairs.length);
-  if (p.root !== null && cls.command !== undefined && PIN_WORK_TREE.has(cls.command)) env.GIT_WORK_TREE = p.root;
+  if (pin !== null && cls.command !== undefined && PIN_WORK_TREE.has(cls.command)) env.GIT_WORK_TREE = pin;
   if (cls.tier === "checkout") env.GIT_LFS_SKIP_SMUDGE = "1";
   return { args: out, env };
 }
@@ -398,13 +528,13 @@ function build(cwd: string, args: readonly string[], p: Plan, verdict: ConfigVer
 /** The inert form of `git <args>` in `cwd`. Sync: for `git()`'s callers. Throws {@link UnsafeRepoConfigError}. */
 export function inertInvocationSync(cwd: string, args: readonly string[]): InertInvocation {
   const p = plan(cwd, args);
-  if (p.cls.tier === "refs") return build(cwd, args, p, null);
-  let verdict = p.loc && p.sig ? cached(p.loc.gitDir, p.sig) : undefined;
-  if (!verdict) {
-    verdict = enumerateSync(cwd);
-    if (p.loc && p.sig) remember(p.loc.gitDir, p.sig, verdict);
-  }
-  return build(cwd, args, p, verdict);
+  if (p.cls.tier === "refs") return build(args, p, null);
+  const { loc, sig } = p;
+  const hit = loc && sig ? cached(loc, sig) : undefined;
+  if (hit) return build(args, p, hit);
+  const { resolved, agreed } = resolveSync(p.dir, loc);
+  if (loc && sig && agreed) remember(loc, sig, resolved);
+  return build(args, p, resolved);
 }
 
 /**
@@ -413,19 +543,18 @@ export function inertInvocationSync(cwd: string, args: readonly string[]): Inert
  */
 export async function inertInvocation(cwd: string, args: readonly string[]): Promise<InertInvocation> {
   const p = plan(cwd, args);
-  if (p.cls.tier === "refs") return build(cwd, args, p, null);
+  if (p.cls.tier === "refs") return build(args, p, null);
   const { loc, sig } = p;
-  if (!loc || !sig) return build(cwd, args, p, await enumerateAsync(cwd));
-  const hit = cached(loc.gitDir, sig);
-  if (hit) return build(cwd, args, p, hit);
-  const flightKey = `${loc.gitDir}\0${sig.key}`;
+  const hit = loc && sig ? cached(loc, sig) : undefined;
+  if (hit) return build(args, p, hit);
+  const flightKey = loc && sig ? `${loc.gitDir}\0${sig.key}` : `dir\0${p.dir}`;
   let pending = inFlight.get(flightKey);
   if (!pending) {
-    pending = enumerateAsync(cwd).then(
-      (verdict) => {
+    pending = resolveAsync(p.dir, loc).then(
+      ({ resolved, agreed }) => {
         inFlight.delete(flightKey);
-        remember(loc.gitDir, sig, verdict);
-        return verdict;
+        if (loc && sig && agreed) remember(loc, sig, resolved);
+        return resolved;
       },
       (err) => {
         inFlight.delete(flightKey);
@@ -434,5 +563,5 @@ export async function inertInvocation(cwd: string, args: readonly string[]): Pro
     );
     inFlight.set(flightKey, pending);
   }
-  return build(cwd, args, p, await pending);
+  return build(args, p, await pending);
 }

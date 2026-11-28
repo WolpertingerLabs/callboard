@@ -327,6 +327,13 @@ const EMPTY: RepoPulls = { byBranch: new Map() };
  * failure. With `partial`, a non-zero exit that still printed something
  * resolves — `gh api graphql` exits 1 when any one aliased field errors (a
  * PR number that does not exist), with the rest of the answer on stdout.
+ *
+ * `gh` runs its own git in `cwd`, outside the daemon's inert git
+ * (utils/git-inert.ts): today only `git remote -v` and `git config
+ * --get-regexp`, which read no index or work tree and so run no repository
+ * hook, filter or fsmonitor. Keep it that way — a `gh` subcommand that
+ * touches the work tree (`pr status`, `pr create`, `pr checkout`, …) would
+ * run whatever the repository's config says.
  */
 export function runGh(args: string[], cwd: string, partial = false): Promise<string> {
   return new Promise((resolvePromise, reject) => {
