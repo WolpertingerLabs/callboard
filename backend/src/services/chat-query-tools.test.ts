@@ -36,7 +36,7 @@ describe("read-only query tool binding", () => {
 describe("query tool permission categories", () => {
   it.each(["search_chats", "get_chat_view"])("gates %s at fileRead on every engine (the shared Callboard table)", async (name) => {
     const { getCallboardGateResolver } = await import("../agents/permissions/categorizers.js");
-    expect(getCallboardGateResolver("claude-code")(`mcp__callboard-tools__${name}`, {})).toEqual(["fileRead"]);
+    expect(getCallboardGateResolver("claude-code", { injected: new Set(["callboard-tools"]) })(`mcp__callboard-tools__${name}`, {})).toEqual(["fileRead"]);
     expect(getCallboardGateResolver("pi")(name, {})).toEqual(["fileRead"]);
     // A tokens-only categorizer (no exact table) as generic coverage.
     const { makeNameCategorizer } = await import("../agents/permissions/nameCategorizer.js");

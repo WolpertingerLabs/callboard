@@ -57,7 +57,7 @@
 import { isComputerControlToolName } from "./computerControl.js";
 import type { AgentProviderKind } from "../ports/AgentProvider.js";
 import type { CallboardGateResolver, PermissionCategory } from "./ToolPermissionPolicy.js";
-import { callboardToolGateByBareName, claudeCallboardGate } from "./callboardToolPolicy.js";
+import { callboardToolGateByBareName, claudeCallboardGate, type CallboardGateSession } from "./callboardToolPolicy.js";
 import { categorizeClaudeTool } from "../adapters/claude-code/permissionAdapter.js";
 import { categorizePiToolName } from "../adapters/pi/permissionAdapter.js";
 
@@ -120,13 +120,16 @@ export function getToolCategorizer(kind: AgentProviderKind): ToolCategorizer {
  *   the handler-side guard (`guardSpecByPolicy`), which asks through
  *   `buildAskChain` itself, so nothing reaches here.
  */
-export const CALLBOARD_GATE_RESOLVERS: Record<AgentProviderKind, CallboardGateResolver> = {
-  "claude-code": claudeCallboardGate,
-  pi: callboardToolGateByBareName,
-  codex: () => undefined,
-  mock: claudeCallboardGate,
+export const CALLBOARD_GATE_RESOLVERS: Record<AgentProviderKind, (session: CallboardGateSession) => CallboardGateResolver> = {
+  "claude-code": (session) => (name, input) => claudeCallboardGate(name, input, session),
+  // pi's Callboard tools are only ever the injected specs' `customTools` (pi
+  // has no MCP client), so a bare name cannot belong to anyone else.
+  pi: (session) => (name, input) => callboardToolGateByBareName(name, input, session.ctx),
+  codex: () => () => undefined,
+  mock: (session) => (name, input) => claudeCallboardGate(name, input, session),
 };
 
-export function getCallboardGateResolver(kind: AgentProviderKind): CallboardGateResolver {
-  return CALLBOARD_GATE_RESOLVERS[kind];
+/** The resolver for a provider kind, bound to one session's injected servers and context. */
+export function getCallboardGateResolver(kind: AgentProviderKind, session: CallboardGateSession = {}): CallboardGateResolver {
+  return CALLBOARD_GATE_RESOLVERS[kind](session);
 }
