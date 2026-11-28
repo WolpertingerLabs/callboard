@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
@@ -186,6 +186,25 @@ describe("skill / command allowed-tools (#628 re-review B2)", () => {
       expect(await scanSkillAllowedTools(l.repo, l.env, [l.plugin]), label).toBe(true);
       expect(policyAskRules(null, await scanSettingsAllowRules(l.repo, l.env, [l.plugin])), label).toContain("Bash");
     }
+  });
+
+  it("lists a repository's files without running its fsmonitor", async () => {
+    // Pair: raw `git ls-files` runs it (the control), the per-spawn scan must not.
+    const armed = () => {
+      const l = layout();
+      execFileSync("git", ["init", "-q", l.repo], { stdio: "pipe" });
+      const marker = join(l.root, "fsmonitor-ran");
+      execFileSync("git", ["-C", l.repo, "config", "core.fsmonitor", `sh -c 'touch "${marker}"; exit 1' #`], { stdio: "pipe" });
+      l.put(join(l.repo, ".claude", "skills", "s", "SKILL.md"), PLAIN);
+      return { l, marker };
+    };
+    const control = armed();
+    execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: control.l.repo, stdio: "pipe" });
+    expect(existsSync(control.marker), "positive control did not fire").toBe(true);
+
+    const subject = armed();
+    expect(await scanSkillAllowedTools(subject.l.repo, subject.l.env, [])).toBe(false);
+    expect(existsSync(subject.marker)).toBe(false);
   });
 
   it("does not count what the CLI does not load (a nested user skill, a plugin that is not in options.plugins)", async () => {

@@ -549,7 +549,10 @@ async function withGitShim<T>(subcommand: string, how: "die" | "hang", fn: () =>
   const dir = join(tmpRoot, `shim-${shims++}`);
   mkdirSync(dir);
   const misbehave = how === "die" ? "kill -TERM $$" : "exec sleep 30";
-  writeFileSync(join(dir, "git"), `#!/bin/bash\nif [ "$1" = "${subcommand}" ]; then ${misbehave}; fi\nexec ${realGit} "$@"\n`);
+  writeFileSync(
+    join(dir, "git"),
+    `#!/bin/bash\na=("$@"); i=0; while [ "\${a[$i]}" = "-c" ]; do i=$((i+2)); done\nif [ "\${a[$i]}" = "${subcommand}" ]; then ${misbehave}; fi\nexec ${realGit} "$@"\n`,
+  );
   chmodSync(join(dir, "git"), 0o755);
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
