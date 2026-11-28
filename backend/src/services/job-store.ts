@@ -15,7 +15,17 @@
 import { readFileSync, readdirSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "node:crypto";
-import type { JobDefinition, JobDefinitionPayload, JobExportEnvelope, JobRun, JobRunListItem, JobRunStatus, JobStep, JobStepResult } from "shared";
+import type {
+  JobDefinition,
+  JobDefinitionPayload,
+  JobExportEnvelope,
+  JobPrincipal,
+  JobRun,
+  JobRunListItem,
+  JobRunStatus,
+  JobStep,
+  JobStepResult,
+} from "shared";
 import { DATA_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import { atomicWriteFileSync } from "../utils/atomic-write.js";
@@ -91,9 +101,56 @@ export interface JobDefinitionInput extends JobDefinitionPayload {
   createdBy?: JobDefinition["createdBy"];
 }
 
-export function createJob(input: JobDefinitionInput, opts?: JobValidationOptions): JobDefinition {
+/**
+ * Every agent a definition's sessions could run as: `defaults.agentAlias`,
+ * each step's `agentAlias`, and each parallel branch's. (A "job" step's child
+ * is checked when it runs, against the principal it inherits.)
+ */
+function namedAgents(input: Pick<JobDefinitionInput, "defaults" | "steps">): string[] {
+  const out: string[] = [];
+  const add = (v: unknown) => {
+    if (typeof v === "string" && v !== "") out.push(v);
+  };
+  add(input.defaults?.agentAlias);
+  for (const step of Array.isArray(input.steps) ? input.steps : []) {
+    add((step as { agentAlias?: unknown }).agentAlias);
+    const branches = (step as { branches?: unknown }).branches;
+    if (Array.isArray(branches)) for (const b of branches) add((b as { agentAlias?: unknown })?.agentAlias);
+  }
+  return out;
+}
+
+/**
+ * The agents a definition names that its principal may not run as: anything
+ * but the principal's own agent (none at all for a caller-only principal).
+ * Empty for an operator job (no principal).
+ */
+export function principalViolations(input: Pick<JobDefinitionInput, "defaults" | "steps">, principal: JobPrincipal | undefined): string[] {
+  if (!principal) return [];
+  return namedAgents(input)
+    .filter((alias) => alias !== principal.agentAlias)
+    .map((alias) =>
+      principal.agentAlias
+        ? `agentAlias "${alias}": a job written by agent "${principal.agentAlias}" may only run steps as that agent or with no agent`
+        : `agentAlias "${alias}": a job written from a chat without an agent identity may not run steps as an agent`,
+    );
+}
+
+/** Create/update options: validation, plus the principal the job is written under. */
+export interface JobWriteOptions extends JobValidationOptions {
+  /**
+   * create: the job's principal (absent = operator).
+   * update: an object sets it, `null` clears it (the operator rewrote the
+   * job), absent keeps the existing one. Either way the definition is checked
+   * against the resulting principal.
+   */
+  principal?: JobPrincipal | null;
+}
+
+export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
   const id = input.id?.trim() || slugifyJobId(input.name);
-  const errors = validateJobDefinition({ ...input, id }, opts);
+  const principal = opts?.principal ?? undefined;
+  const errors = [...validateJobDefinition({ ...input, id }, opts), ...principalViolations(input, principal)];
   if (errors.length > 0) throw new JobValidationError(errors);
   if (getJob(id)) throw new JobConflictError(`Job "${id}" already exists — use update_job to modify it`);
 
@@ -111,16 +168,18 @@ export function createJob(input: JobDefinitionInput, opts?: JobValidationOptions
     createdAt: now,
     updatedAt: now,
     ...(input.createdBy && { createdBy: input.createdBy }),
+    ...(principal && { principal }),
   };
   atomicWrite(join(definitionsDir, `${id}.json`), JSON.stringify(job, null, 2));
   log.info(`Created job "${id}" (${job.steps.length} steps)`);
   return job;
 }
 
-export function updateJob(id: string, input: JobDefinitionInput, opts?: JobValidationOptions): JobDefinition {
+export function updateJob(id: string, input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
   const existing = getJob(id);
   if (!existing) throw new JobNotFoundError(`Job "${id}" not found`);
-  const errors = validateJobDefinition({ ...input, id }, opts);
+  const principal = opts && "principal" in opts ? (opts.principal ?? undefined) : existing.principal;
+  const errors = [...validateJobDefinition({ ...input, id }, opts), ...principalViolations(input, principal)];
   if (errors.length > 0) throw new JobValidationError(errors);
 
   const job: JobDefinition = {
@@ -134,7 +193,9 @@ export function updateJob(id: string, input: JobDefinitionInput, opts?: JobValid
     outputs: input.outputs && Object.keys(input.outputs).length > 0 ? input.outputs : undefined,
     version: existing.version + 1,
     updatedAt: new Date().toISOString(),
+    principal,
   };
+  if (!principal) delete job.principal;
   atomicWrite(join(definitionsDir, `${id}.json`), JSON.stringify(job, null, 2));
   log.info(`Updated job "${id}" → version ${job.version}`);
   return job;
@@ -249,7 +310,7 @@ export function importJobDefinition(raw: unknown, opts?: { mode?: "copy" | "over
     return createJob({ ...payload, id, createdBy }, lenient);
   }
   if (opts?.mode === "overwrite") {
-    return updateJob(id, { ...payload, id, createdBy }, lenient);
+    return updateJob(id, { ...payload, id, createdBy }, { ...lenient, principal: null });
   }
   if (opts?.mode === "copy") {
     const newId = uniqueJobId(id);
@@ -836,8 +897,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         if (!step.prompt || typeof step.prompt !== "string") errors.push(`step "${step.id}": agent steps require a prompt`);
         else checkTemplate(step.id, "prompt", step.prompt);
         checkStepOutputs(step.id, step.outputs);
-        if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider))
-          errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
         if (step.retry && (!Number.isInteger(step.retry.attempts) || step.retry.attempts < 1)) {
           errors.push(`step "${step.id}": retry.attempts must be a positive integer`);
         }
@@ -854,8 +914,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         checkStepOutputs(step.id, step.outputs);
         if (!(step.intervalMinutes >= 1)) errors.push(`step "${step.id}": intervalMinutes must be >= 1`);
         if (!Number.isInteger(step.maxAttempts) || step.maxAttempts < 1) errors.push(`step "${step.id}": maxAttempts must be a positive integer`);
-        if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider))
-          errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
         checkTarget(step.id, "onTimeout", step.onTimeout, true);
         break;
       case "wait_event":

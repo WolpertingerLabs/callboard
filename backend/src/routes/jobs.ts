@@ -193,7 +193,8 @@ jobsRouter.put("/:id", async (req, res): Promise<void> => {
   // #swagger.summary = 'Update a job definition (full replacement, bumps version)'
   try {
     await assertJobReasoningEfforts(req.body);
-    res.json({ job: updateJob(req.params.id, req.body) });
+    // The operator rewrote it: the job runs under the operator's authority again.
+    res.json({ job: updateJob(req.params.id, req.body, { principal: null }) });
   } catch (err: any) {
     sendError(res, err);
   }

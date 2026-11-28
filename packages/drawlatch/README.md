@@ -53,6 +53,8 @@ claude mcp add drawlatch -- node "$(npm root -g)/@wolpertingerlabs/drawlatch/dis
 
 Add `-e MCP_KEY_ALIAS=<alias>` (before `--`) to use a caller other than `default`, and `-e MCP_CONFIG_DIR=/abs/path` for a config directory other than `~/.drawlatch`. Use absolute paths: a `~` inside an MCP `env` value is not expanded.
 
+An unset or empty `MCP_KEY_ALIAS` means `default`. The reserved value `-no-caller-` means "no caller": the MCP server refuses every call instead of falling back to `default`, and no caller can be created under that name. Hosts such as Callboard set it for sessions that must have no proxy access. Any other value that isn't a valid caller alias (letters, numbers, `-` and `_`, starting with a letter or number) is refused the same way; `generate-keys caller` refuses one too.
+
 **Check the setup:**
 
 ```bash

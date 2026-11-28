@@ -4,12 +4,13 @@
  *
  * - a caller alias must match drawlatch's own `CALLER_ALIAS_REGEX`;
  * - a connection alias (event source) must be one plain path segment;
- * - if the result exists, its resolved parent must be the resolved root, so a
- *   symlink can't carry it anywhere else.
+ * - the result must not be a symlink (even a dangling one), and if it exists
+ *   its resolved parent must be the resolved root.
  *
  * Failures throw `InvalidCallerAliasError`.
  */
-import { existsSync, realpathSync } from "fs";
+import { lstatSync, realpathSync } from "fs";
+import type { Stats } from "fs";
 import { dirname, join } from "path";
 import { CALLER_ALIAS_REGEX } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 
@@ -30,10 +31,23 @@ export function isSafePathSegment(segment: unknown): segment is string {
   return typeof segment === "string" && segment !== "" && segment !== "." && segment !== ".." && !/[/\\\0]/.test(segment);
 }
 
-/** `join(root, segment)`, refused unless it stays a direct child of `root` (symlinks resolved). */
+/**
+ * `join(root, segment)`, refused if it is a symlink (dangling or not, as the
+ * agent guard does) or otherwise resolves anywhere but directly under `root`.
+ */
 function containedChild(root: string, segment: string, what: string): string {
   const path = join(root, segment);
-  if (existsSync(path) && dirname(realpathSync(path)) !== realpathSync(root)) {
+  let stat: Stats;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return path;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new InvalidCallerAliasError(`${what} path for "${segment}" is a symlink; refusing to follow it`);
+  }
+  if (dirname(realpathSync(path)) !== realpathSync(root)) {
     throw new InvalidCallerAliasError(`${what} path for "${segment}" resolves outside ${root}`);
   }
   return path;

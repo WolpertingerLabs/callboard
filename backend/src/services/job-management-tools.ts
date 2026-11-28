@@ -17,7 +17,7 @@ import type { AnyToolDefinition } from "../agents/ports/tools.js";
 import { listJobs, getJob, createJob, updateJob, deleteJob, listRuns, getRun, JobValidationError } from "./job-store.js";
 import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRunStep } from "./job-runner.js";
 import { chatFileService } from "./chat-file-service.js";
-import type { JobDefinition, JobRun, JobRunStatus } from "shared";
+import type { JobDefinition, JobPrincipal, JobRun, JobRunStatus } from "shared";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { guardUnattendedTools, unattendedRefusal, UNATTENDED_REQUIREMENT_NOTE } from "./permission-ceiling.js";
 
@@ -25,6 +25,12 @@ import { guardUnattendedTools, unattendedRefusal, UNATTENDED_REQUIREMENT_NOTE } 
 export interface JobToolsContext {
   /** Attribution stamped on definitions created via create_job. */
   getCreatedBy: () => NonNullable<JobDefinition["createdBy"]>;
+  /**
+   * The restricted identity jobs written from this session run under
+   * (job-store `principalViolations`): the agent, or the drawlatch caller a
+   * non-agent chat is pinned to. Undefined for an operator chat.
+   */
+  getPrincipal?: () => JobPrincipal | undefined;
   /** Recorded in run history when relaying approval decisions. */
   via: "chat" | "agent";
   /** Calling chat's id — lets spawn_job put the run on the chat's lineage root's card. */
@@ -224,10 +230,13 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
-          const job = createJob({
-            ...input,
-            createdBy: ctx.getCreatedBy(),
-          });
+          const job = createJob(
+            {
+              ...input,
+              createdBy: ctx.getCreatedBy(),
+            },
+            { principal: ctx.getPrincipal?.() },
+          );
           return {
             content: [
               {
@@ -260,7 +269,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
-          const job = updateJob(args.jobId, input);
+          // The writer's principal replaces the job's: an agent rewriting an
+          // operator job does not inherit the operator's authority.
+          const job = updateJob(args.jobId, input, { principal: ctx.getPrincipal?.() ?? null });
           return { content: [{ type: "text" as const, text: JSON.stringify({ updated: true, jobId: job.id, version: job.version }) }] };
         } catch (err: any) {
           if (err instanceof SyntaxError) return error(`definition_json is not valid JSON: ${err.message}`);

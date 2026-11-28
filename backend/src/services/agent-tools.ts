@@ -91,6 +91,10 @@ export const AGENT_UNATTENDED_TOOLS = [
   "update_agent",
 ] as const;
 
+/** Agent-config fields that bind an agent to a drawlatch caller. */
+const CALLER_BINDING_KEYS = ["mcpKeyAlias", "mcpKeyAliasLocal", "mcpKeyAliasRemote"] as const;
+const CALLER_BINDING_REFUSAL = "Error: Caller binding is operator-only; assign it in the agent's Overview in Callboard.";
+
 const INVALID_ALIAS_RESULT =
   "Error: Invalid agent alias. Aliases are 2-64 characters: lowercase letters, numbers, hyphens, underscores, starting with a letter or number.";
 
@@ -765,7 +769,7 @@ export function buildAgentToolsSpec(
 
       defineTool(
         "update_agent",
-        "Update an existing agent's configuration. Only the fields you provide will be changed — all other fields remain unchanged. You can update any agent, including yourself. Returns the full updated config.",
+        "Update an existing agent's configuration. Only the fields you provide will be changed — all other fields remain unchanged. You can update any agent, including yourself. Returns the full updated config. The agent's MCP caller binding (which proxy credentials it uses) cannot be changed here: it is operator-only and is assigned on the agent's Overview page in Callboard.",
         {
           alias: z.string().describe("The alias of the agent to update"),
           name: z.string().min(1).max(128).optional().describe("New display name (1-128 characters)"),
@@ -782,20 +786,18 @@ export function buildAgentToolsSpec(
           userTimezone: z.string().optional().describe("User's timezone (e.g. 'America/New_York')"),
           userLocation: z.string().optional().describe("User's location"),
           userContext: z.string().optional().describe("Additional context about the user"),
-          // IMPORTANT: must stay `.optional()`, NOT `.nullish()`. A nullable
-          // union serializes to JSON Schema `anyOf: [string, null]`, and
-          // OpenRouter silently drops ALL `openrouter:*` server tools
-          // (web_search/web_fetch/datetime) from any request whose toolset
-          // contains an `anyOf` anywhere in a tool's parameters. The empty
-          // string alone is the clear sentinel (it survives JSON
-          // serialization; only `undefined` ever got lost in transit).
-          mcpKeyAlias: z
-            .string()
-            .optional()
-            .describe("MCP secure proxy key alias for this agent. Pass an empty string to clear/unbind the alias; omit to leave it unchanged."),
+          // No caller-binding field (mcpKeyAlias): which drawlatch caller an
+          // agent runs as is operator-only, set from the agent's Overview page.
         },
         async (args) => {
           try {
+            // The caller binding is operator-only. Over MCP the schema strips
+            // these keys; refuse them outright when they still arrive (an
+            // in-process caller, or a model using the old schema).
+            if (CALLER_BINDING_KEYS.some((key) => Object.hasOwn(args, key))) {
+              return textResult(CALLER_BINDING_REFUSAL);
+            }
+
             // Check agent exists
             if (!isValidAlias(args.alias)) {
               return textResult(INVALID_ALIAS_RESULT);
@@ -824,17 +826,10 @@ export function buildAgentToolsSpec(
               ...(args.userContext !== undefined && { userContext: args.userContext?.trim() || undefined }),
             };
 
-            // Route mcpKeyAlias to the correct per-mode field. An empty string
-            // clears the binding (the "clear" sentinel routeKeyAliasForPersist
-            // honors); omitting the field (undefined) leaves the existing
-            // alias untouched. `?? ""` also maps a null from older callers to
-            // the clear sentinel (the schema no longer accepts null, but the
-            // handler stays lenient).
-            if (args.mcpKeyAlias !== undefined) {
-              updated = routeKeyAliasForPersist(updated, args.mcpKeyAlias ?? "");
-            } else {
-              delete updated.mcpKeyAlias;
-            }
+            // Keep the stored caller binding exactly as it is: no incoming
+            // value, so this only migrates a legacy single `mcpKeyAlias` into
+            // the per-mode fields and strips the transient field.
+            updated = routeKeyAliasForPersist(updated, undefined);
 
             // Validate required fields after merge
             if (!updated.name || updated.name.length === 0 || updated.name.length > 128) {
@@ -1032,6 +1027,7 @@ export function buildAgentToolsSpec(
 
       ...buildJobManagementTools({
         getCreatedBy: () => ({ kind: "agent", ref: agentAlias }),
+        getPrincipal: () => ({ agentAlias }),
         via: "agent",
         ...(getChatId && { getChatId }),
         ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),

@@ -16,6 +16,7 @@ import path from 'node:path';
 import {
   loadProxyConfig,
   resolveCallerKeyAlias,
+  assertUsableCallerAlias,
   getCallerKeysDir,
   getServerKeysDir,
   getProxyConfigPath,
@@ -79,7 +80,9 @@ export function createChannelClient(opts: ChannelClientOptions = {}): ChannelCli
     remoteUrl = config.remoteUrl;
 
     // Resolve key paths from config dir + alias
-    const alias = opts.callerAlias ?? resolveCallerKeyAlias();
+    // Refused, never defaulted: a host that set NO_CALLER_ALIAS (or a
+    // malformed alias) must not end up authenticating as "default".
+    const alias = assertUsableCallerAlias(opts.callerAlias ?? resolveCallerKeyAlias());
     const callerKeysDir = path.join(getCallerKeysDir(), alias);
     const serverKeysDir = getServerKeysDir();
 
