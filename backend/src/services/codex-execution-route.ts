@@ -55,7 +55,10 @@ export interface CodexExecutionRoute {
   /**
    * Why the probe could not read the effective config, when it couldn't — for
    * an actionable refusal ({@link describeCodexProbeFailure}). The message is
-   * trimmed and comes from the CLI or the OS, never from config values.
+   * always {@link sanitizeProbeMessage}'s output: fixed text plus, for config
+   * errors, only the file path, line:column and setting key. Codex quotes
+   * config values in its errors (a wrong-typed `env`, an unknown provider
+   * name), and those may be secrets.
    */
   probeFailure?: CodexProbeFailure;
 }
@@ -66,25 +69,78 @@ export interface CodexProbeFailure {
   message: string;
 }
 
-/** Collapse whitespace, drop control characters and cap the length of a CLI/OS message. */
-function trimProbeMessage(message: unknown): string {
-  const text = typeof message === "string" ? message : String(message ?? "");
+/** Collapse whitespace and drop control characters. */
+function flatten(message: unknown): string {
+  const text = typeof message === "string" ? message : "";
   // eslint-disable-next-line no-control-regex -- stripping control characters is the point
   const controls = /[\u0000-\u001f\u007f]+/g;
-  const flat = text.replace(controls, " ").replace(/\s+/g, " ").trim();
-  return flat.length > 300 ? `${flat.slice(0, 299)}…` : flat;
+  return text.slice(0, 4096).replace(controls, " ").replace(/\s+/g, " ").trim();
 }
 
-/** A short sentence fragment naming what failed, e.g. "the Codex config probe timed out". */
+/**
+ * Codex config problems, recognised by phrase and reported in callboard's own
+ * words, so nothing of the CLI's sentence (which quotes values) survives.
+ * Each pattern also matches its own output, so sanitising twice is a no-op.
+ */
+const CONFIG_PROBLEMS: readonly [RegExp, string][] = [
+  [/invalid type|has the wrong type/i, "a value has the wrong type"],
+  [/unknown variant|invalid value|isn't one Codex accepts/i, "a value isn't one Codex accepts"],
+  [/unknown field|setting Codex doesn't know/i, "it has a setting Codex doesn't know"],
+  [/missing field|required setting is missing/i, "a required setting is missing"],
+  [/duplicate key|defined twice/i, "a setting is defined twice"],
+  [/model provider\b.*\bnot found|model provider isn't defined/i, "the configured model provider isn't defined"],
+  [/unclosed|expected `?[\]}=]|invalid (?:table|key|string|number|escape)|parse|isn't valid TOML/i, "the file isn't valid TOML"],
+];
+/** `/path/to/config.toml:12:3` — the path can't hold whitespace, a quote of any style, or a colon. */
+const CONFIG_LOCATION = /((?:\/|~\/|[A-Za-z]:\\)[^\s"'`\u2018\u2019\u201c\u201d\u00ab\u00bb:]*\.toml):(\d{1,6}):(\d{1,6})/;
+/** A trailing `in <key.path>` (bare TOML key segments only, optionally backticked). */
+const CONFIG_KEY = /\bin `?([A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,7})`?\s*$/;
+const ERRNO = /\b(E[A-Z0-9]{2,15})\b/;
+const OWN_EXIT = /^exited (?:with code -?\d{1,5}|on SIG[A-Z0-9]{1,10}) before reading the config$/;
+const OWN_PROTOCOL = new Set(["the reply was too large", "config/read returned no configuration", "mcp_servers is not a table"]);
+
+/**
+ * The only text a probe failure may carry into logs or the chat. Config
+ * errors are rebuilt from {@link CONFIG_PROBLEMS} plus their structural parts
+ * (file path, line:column, setting key): every value the CLI quoted, in any
+ * quote style, is dropped with the rest of its sentence. Anything that can't
+ * be parsed gets a fixed message with no CLI text at all.
+ */
+export function sanitizeProbeMessage(kind: CodexProbeFailure["kind"], raw: unknown): string {
+  const text = flatten(raw);
+  switch (kind) {
+    case "timeout":
+      return "no answer within 5 seconds";
+    case "executable": {
+      if (OWN_EXIT.test(text)) return text;
+      const errno = ERRNO.exec(text)?.[1];
+      return errno ? `could not start (${errno})` : "could not start";
+    }
+    case "protocol":
+      return OWN_PROTOCOL.has(text) ? text : "an unexpected reply";
+    case "config": {
+      const problem = CONFIG_PROBLEMS.find(([pattern]) => pattern.test(text))?.[1] ?? "the config is invalid";
+      const location = CONFIG_LOCATION.exec(text);
+      const key = CONFIG_KEY.exec(text)?.[1];
+      return `${problem}${location ? ` at ${location[1]}:${location[2]}:${location[3]}` : ""}${key ? ` in \`${key}\`` : ""}`;
+    }
+    default:
+      return "";
+  }
+}
+
+const PROBE_FAILURE_WHAT: Readonly<Record<CodexProbeFailure["kind"], string>> = {
+  timeout: "the Codex config probe timed out",
+  config: "the Codex config could not be read",
+  executable: "the Codex executable failed",
+  protocol: "the Codex app-server gave an unexpected reply",
+};
+
+/** A short sentence fragment naming what failed, e.g. "the Codex config probe timed out". Sanitises again, whoever built the failure. */
 export function describeCodexProbeFailure(failure: CodexProbeFailure | undefined): string {
-  if (!failure) return "the Codex config probe failed";
-  const what = {
-    timeout: "the Codex config probe timed out",
-    config: "the Codex config could not be read",
-    executable: "the Codex executable failed",
-    protocol: "the Codex app-server gave an unexpected reply",
-  }[failure.kind];
-  return failure.message ? `${what} (${failure.message})` : what;
+  if (!failure || !Object.hasOwn(PROBE_FAILURE_WHAT, failure.kind)) return "the Codex config probe failed";
+  const message = sanitizeProbeMessage(failure.kind, failure.message);
+  return message ? `${PROBE_FAILURE_WHAT[failure.kind]} (${message})` : PROBE_FAILURE_WHAT[failure.kind];
 }
 interface RouteConfig {
   model_provider?: unknown;
@@ -162,7 +218,7 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       // Why the config could not be read; recorded on the route when it wasn't.
       let failure: CodexProbeFailure | undefined;
       const fail = (kind: CodexProbeFailure["kind"], message: unknown) => {
-        failure ??= { kind, message: trimProbeMessage(message) };
+        failure ??= { kind, message: sanitizeProbeMessage(kind, message) };
         finish();
       };
       const finish = (

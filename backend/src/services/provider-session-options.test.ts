@@ -12,8 +12,16 @@ vi.mock("./codex-execution-route.js", async (importOriginal) => ({
     return probe.next.shift() ?? { route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "timeout", message: "no answer within 5 seconds" } };
   },
 }));
+// Every log line, so a test can check what reaches the logs.
+const logged = vi.hoisted(() => [] as string[]);
+vi.mock("../utils/logger.js", () => {
+  const record = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  const logger = { info: record, warn: record, error: record, debug: record, verbose: record };
+  return { createLogger: () => logger, default: () => logger };
+});
 const { buildCodexExtras, CodexConfigUnreadableError } = await import("./provider-session-options.js");
 beforeEach(() => {
+  logged.length = 0;
   probe.next = [];
   probe.calls = 0;
 });
@@ -212,14 +220,12 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
   });
 
   it("refuses with a readable, actionable message when the retry fails too", async () => {
-    probe.next = [
-      { route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "invalid type: integer `5`, expected a string in `model`" } },
-    ];
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "a value has the wrong type in `model`" } }];
     const attempt = buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }));
     await expect(attempt).rejects.toBeInstanceOf(CodexConfigUnreadableError);
     const message = await attempt.catch((error: Error) => error.message);
     expect(probe.calls).toBe(1);
-    expect(message).toContain("the Codex config could not be read (invalid type: integer `5`, expected a string in `model`)");
+    expect(message).toContain("the Codex config could not be read (a value has the wrong type in `model`)");
     expect(message).toContain("`codex mcp list`");
     expect(message).toContain("Codex executable in Settings → API → Codex");
     expect(message).toContain("set Code execution to Allow for this chat");
@@ -230,10 +236,27 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
       /the Codex config probe timed out \(no answer within 5 seconds\)/,
     );
-    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "executable", message: "spawn /opt/codex ENOENT" } }];
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "executable", message: "could not start (ENOENT)" } }];
     await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
-      /the Codex executable failed \(spawn \/opt\/codex ENOENT\)/,
+      /the Codex executable failed \(could not start \(ENOENT\)\)/,
     );
+  });
+
+  it("never puts a quoted config value into the refusal or the logs, in any quote style", async () => {
+    const MARKER = "FAKESECRET-636";
+    for (const value of [`"${MARKER}"`, `'${MARKER}'`, `\`${MARKER}\``, `\u2018${MARKER}\u2019`, `\u201c${MARKER}\u201d`, `\u00ab${MARKER}\u00bb`]) {
+      // Raw CLI text on both the first probe and the retry: the sanitiser must hold even for a failure it didn't build.
+      const raw = { kind: "config", message: `invalid type: string ${value}, expected a map\nin mcp_servers.s.env` } as const;
+      probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: raw }];
+      const message = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined, probeFailure: raw })).catch(
+        (error: Error) => error.message,
+      );
+      expect(message).toContain("(a value has the wrong type in `mcp_servers.s.env`)");
+      expect(message).not.toContain(MARKER);
+    }
+    expect(logged.length).toBeGreaterThan(0);
+    expect(logged.join("\n")).not.toContain("FAKESECRET-636");
+    expect(logged.join("\n")).toContain("in `mcp_servers.s.env`");
   });
 
   it("doesn't probe again when Code execution is Allow", async () => {

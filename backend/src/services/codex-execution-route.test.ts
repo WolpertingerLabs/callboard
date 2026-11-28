@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   codexDeveloperInstructions,
   describeCodexProbeFailure,
+  sanitizeProbeMessage,
   resolveCodexExecutionRoute,
   routeFromCodexConfig,
   safeApiRoot,
@@ -21,6 +22,7 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 const config = (body: string) => writeFile(join(home, "config.toml"), body);
+const MARKER = "FAKESECRET-636";
 
 describe("installed Codex effective config/read", () => {
   it("ignores inactive tables/comments and keeps native none summary-only", async () => {
@@ -247,15 +249,28 @@ describe("codexMcpServerNames", () => {
 });
 
 describe("probe failures are recorded for an actionable refusal", () => {
-  it("records the real CLI's config error, trimmed", async () => {
+  it("records the real CLI's config error by structure only", async () => {
     await config("model = 5\n");
     const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
     expect(route.mcpServerNames).toBeUndefined();
-    expect(route.probeFailure?.kind).toBe("config");
-    expect(route.probeFailure?.message).toMatch(/invalid type: integer `5`, expected a string/);
-    expect(route.probeFailure?.message).not.toContain("\n");
-    expect(describeCodexProbeFailure(route.probeFailure)).toMatch(/^the Codex config could not be read \(invalid/);
+    expect(route.probeFailure).toEqual({ kind: "config", message: "a value has the wrong type in `model`" });
+    expect(describeCodexProbeFailure(route.probeFailure)).toBe("the Codex config could not be read (a value has the wrong type in `model`)");
   }, 20_000);
+
+  it.each([
+    ["a wrong-typed env", `[mcp_servers.s]\ncommand = "x"\nenv = "${MARKER}"\n`],
+    ["an unknown model provider", `model_provider = "${MARKER}"\n`],
+    ["an unknown enum value", `model_reasoning_effort = "${MARKER}"\n`],
+  ])(
+    "never lets a config value the real CLI quotes into the failure: %s",
+    async (_name, body) => {
+      await config(body);
+      const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+      expect(JSON.stringify(route)).not.toContain(MARKER);
+      expect(describeCodexProbeFailure(route.probeFailure)).not.toContain(MARKER);
+    },
+    20_000,
+  );
 
   it("records an executable that can't start", async () => {
     const broken = join(home, "broken-codex");
@@ -265,4 +280,44 @@ describe("probe failures are recorded for an actionable refusal", () => {
     expect(failed.probeFailure).toMatchObject({ kind: "executable" });
     expect(describeCodexProbeFailure(failed.probeFailure)).toMatch(/^the Codex executable failed \(exited with code 3 before reading the config\)$/);
   }, 20_000);
+});
+
+describe("sanitizeProbeMessage", () => {
+  const quoted = [`"${MARKER}"`, `'${MARKER}'`, `\`${MARKER}\``, `\u2018${MARKER}\u2019`, `\u201c${MARKER}\u201d`, `\u00ab${MARKER}\u00bb`, MARKER];
+
+  it.each(quoted)("drops the value %s from config errors and keeps path, line:column and key", (value) => {
+    const cases: [string, string][] = [
+      [`invalid configuration: invalid type: string ${value}, expected a map\nin mcp_servers.s.env\n`, "a value has the wrong type in `mcp_servers.s.env`"],
+      [`Model provider ${value} not found`, "the configured model provider isn't defined"],
+      [
+        `/home/u/.codex/config.toml:3:9: unknown variant ${value}, expected one of \`low\`, \`high\`\nin \`model_reasoning_effort\``,
+        "a value isn't one Codex accepts at /home/u/.codex/config.toml:3:9 in `model_reasoning_effort`",
+      ],
+      [`/home/u/.codex/config.toml:2:15: unclosed table, expected \`]\` near ${value}`, "the file isn't valid TOML at /home/u/.codex/config.toml:2:15"],
+    ];
+    for (const [raw, expected] of cases) {
+      expect(sanitizeProbeMessage("config", raw)).toBe(expected);
+      expect(sanitizeProbeMessage("config", expected)).toBe(expected);
+    }
+  });
+
+  it("falls back to a fixed message with no CLI text", () => {
+    expect(sanitizeProbeMessage("config", `something new happened: ${MARKER}`)).toBe("the config is invalid");
+    expect(sanitizeProbeMessage("config", undefined)).toBe("the config is invalid");
+    expect(sanitizeProbeMessage("protocol", `odd ${MARKER}`)).toBe("an unexpected reply");
+    expect(sanitizeProbeMessage("timeout", MARKER)).toBe("no answer within 5 seconds");
+  });
+
+  it("keeps only the errno or its own exit text for executable failures", () => {
+    expect(sanitizeProbeMessage("executable", `spawn /opt/${MARKER}/codex ENOENT`)).toBe("could not start (ENOENT)");
+    expect(sanitizeProbeMessage("executable", `boom ${MARKER}`)).toBe("could not start");
+    expect(sanitizeProbeMessage("executable", "exited with code 3 before reading the config")).toBe("exited with code 3 before reading the config");
+  });
+
+  it("describeCodexProbeFailure sanitises a raw failure whoever built it", () => {
+    expect(describeCodexProbeFailure({ kind: "config", message: `invalid type: string "${MARKER}", expected a map in mcp_servers.s.env` })).toBe(
+      "the Codex config could not be read (a value has the wrong type in `mcp_servers.s.env`)",
+    );
+    expect(describeCodexProbeFailure({ kind: "bogus" as "config", message: MARKER })).toBe("the Codex config probe failed");
+  });
 });
