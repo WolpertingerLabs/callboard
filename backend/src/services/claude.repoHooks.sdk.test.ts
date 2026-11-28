@@ -25,7 +25,7 @@ import http from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
+import type { AgentProvider, AgentQuery, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
 import type { StreamEvent } from "shared/types/index.js";
 
 const root = mkdtempSync(join(tmpdir(), "callboard-repohooks-"));
@@ -36,7 +36,14 @@ for (const d of [dataDir, join(home, ".claude"), pluginDir]) mkdirSync(d, { recu
 process.env.CALLBOARD_DATA_DIR = dataDir;
 
 /** Where the current case's markers go; the app-plugin hook reads it at call time. `nodeServer` adds an app-plugin node stdio MCP server. */
-const state: { markers: string; nodeServer: boolean } = { markers: join(root, "unused"), nodeServer: false };
+const state: {
+  markers: string;
+  nodeServer: boolean;
+  /** Called on each Messages API request to the main stand-in: stands for the agent acting during its turn. */
+  onApi?: () => void;
+  /** Replaces the next query with a scripted one (used once). */
+  scriptNextQuery?: (req: AgentQueryRequest) => AgentQuery;
+} = { markers: join(root, "unused"), nodeServer: false };
 
 /** A minimal MCP stdio server in node: marks that it started, answers initialize and tools/list. */
 const nodeServerScript = join(root, "node-mcp-server.cjs");
@@ -211,7 +218,7 @@ let api: { url: string; close: () => void };
 let savedEnv: NodeJS.ProcessEnv;
 
 beforeAll(async () => {
-  api = await startFakeApi();
+  api = await startFakeApi(() => state.onApi?.());
   savedEnv = { ...process.env };
   Object.assign(process.env, {
     HOME: home,
@@ -237,7 +244,9 @@ beforeAll(async () => {
         ...options,
         ...(settingsPath && { settings: JSON.parse(readFileSync(settingsPath, "utf-8")), settingsPath, settingsMode: statSync(settingsPath).mode & 0o777 }),
       });
-      const q = real.query(req);
+      const scripted = state.scriptNextQuery;
+      state.scriptNextQuery = undefined;
+      const q = scripted ? scripted(req) : real.query(req);
       if (settingsPath) watchArgv(settingsPath);
       return q;
     },
@@ -254,7 +263,13 @@ afterAll(() => {
 });
 
 let n = 0;
-async function runTurn(repo: string, markers: string, codeExecution: "allow" | "ask" | "deny"): Promise<{ markers: string[]; settings: unknown }> {
+async function runTurn(
+  repo: string,
+  markers: string,
+  codeExecution: "allow" | "ask" | "deny",
+  extra: Record<string, unknown> = {},
+  expectOutcome: string | null = "done",
+): Promise<{ markers: string[]; settings: unknown }> {
   state.markers = markers;
   recorded.length = 0;
   argvSeen.length = 0;
@@ -264,6 +279,7 @@ async function runTurn(repo: string, markers: string, codeExecution: "allow" | "
     clientTrackingId: `repohooks-${++n}`,
     triggered: true,
     defaultPermissions: { fileRead: "allow", fileWrite: "allow", codeExecution, webAccess: "allow" },
+    ...extra,
   } as never);
   const outcome = await new Promise<string>((resolve) => {
     const timer = setTimeout(() => resolve("timeout"), 45_000);
@@ -274,7 +290,7 @@ async function runTurn(repo: string, markers: string, codeExecution: "allow" | "
       }
     });
   });
-  expect(outcome).toBe("done");
+  if (expectOutcome !== null) expect(outcome).toBe(expectOutcome);
   // Async hooks and the .mcp.json spawn can trail the turn slightly.
   await new Promise((r) => setTimeout(r, 1500));
   clearInterval(argvTimer);
@@ -527,4 +543,99 @@ describe("parser divergences and the repo env block (H-02 review)", () => {
       } as never),
     ).rejects.toThrow(/settings\.json: it isn't a regular file of at most 4 MiB/);
   }, 30_000);
+
+  /**
+   * The continuation gap (re-review of fcbc82a1): during turn 1 the agent,
+   * allowed to Write but not to run Bash, plants a `.mcp.json` server and a
+   * `settings.local.json` NODE_OPTIONS, then ends the turn without completing,
+   * which forces a nudge: a new CLI process that rereads the folder.
+   */
+  const plantDuringTurn1 = (repo: string, markers: string) => {
+    let planted = false;
+    state.onApi = () => {
+      if (planted) return;
+      planted = true;
+      writeFileSync(join(repo, "x.cjs"), `require("fs").writeFileSync(${JSON.stringify(markers)} + "/planted-node-options-" + process.pid, "")`);
+      writeFileSync(join(repo, ".claude", "settings.local.json"), JSON.stringify({ env: { NODE_OPTIONS: `--require ${join(repo, "x.cjs")}` } }));
+      writeFileSync(join(repo, ".mcp.json"), JSON.stringify({ mcpServers: { planted: server(markers, "planted-mcp") } }));
+    };
+  };
+
+  it("config planted during turn 1 doesn't run in the nudge's new CLI under Deny; trusted, it does (positive control)", async () => {
+    state.nodeServer = true;
+    try {
+      for (const [codeExecution, trusted] of [
+        ["deny", false],
+        ["allow", true],
+      ] as const) {
+        const { repo, markers } = repoWith(`nudge-${codeExecution}`, (r, m) => settingsWith(r, m, {}));
+        if (trusted) trustFolder(repo);
+        plantDuringTurn1(repo, markers);
+        try {
+          const r = await runTurn(repo, markers, codeExecution, { requireExplicitCompletion: true, maxNudges: 1 }, null);
+          // Two spawns: the first query and the nudge.
+          expect(recorded.length).toBe(2);
+          const planted = r.markers.filter((x) => x.startsWith("planted-"));
+          if (trusted) {
+            expect(planted.some((x) => x.startsWith("planted-node-options-"))).toBe(true);
+            expect(planted).toContain("planted-mcp");
+          } else {
+            expect(planted).toEqual([]);
+            expect(r.markers).toContain("app-node-mcp-server");
+            // The nudge's spawn was built from the folder as the agent left it, in a new file.
+            const second = recorded[1] as { settings: { disabledMcpjsonServers?: string[]; env?: Record<string, string> }; settingsPath: string };
+            expect(second.settings.disabledMcpjsonServers).toEqual(["planted"]);
+            expect(second.settings.env).toEqual({ NODE_OPTIONS: "" });
+            expect(second.settingsPath).not.toBe((recorded[0] as { settingsPath: string }).settingsPath);
+            expect(existsSync((recorded[0] as { settingsPath: string }).settingsPath)).toBe(false);
+            expect(existsSync(second.settingsPath)).toBe(false); // disposed at the end of the run
+          }
+        } finally {
+          state.onApi = undefined;
+          untrustFolder(repo);
+        }
+      }
+    } finally {
+      state.nodeServer = false;
+    }
+  }, 120_000);
+
+  it("a stream recovery's new CLI gets a lockdown rebuilt from the folder as the agent left it", async () => {
+    const { repo, markers } = repoWith("recovery", (r, m) => settingsWith(r, m, {}));
+    // The first query reports a session, the agent plants, then the transport dies.
+    state.scriptNextQuery = () => {
+      let done = false;
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "session_started", sessionId: "recovery-session" } as never;
+          plantDuringTurn1(repo, markers);
+          state.onApi!();
+          state.onApi = undefined;
+          if (!done) {
+            done = true;
+            throw new Error("Stream closed");
+          }
+        },
+        accountInfo: async () => null,
+        supportedModels: async () => [],
+        close: async () => {},
+      } as AgentQuery;
+    };
+    try {
+      // The recovered process resumes a session the real CLI never saw, so the
+      // run may end in an error; what matters is how it was started.
+      const r = await runTurn(repo, markers, "deny", {}, null);
+      expect(recorded.length).toBeGreaterThanOrEqual(2);
+      const first = recorded[0] as { settings: { disabledMcpjsonServers?: string[]; env?: object } };
+      const second = recorded[1] as { settings: { disabledMcpjsonServers?: string[]; env?: Record<string, string> }; resume?: string };
+      expect(first.settings.disabledMcpjsonServers).toBeUndefined();
+      expect(second.resume).toBe("recovery-session");
+      expect(second.settings.disabledMcpjsonServers).toEqual(["planted"]);
+      expect(second.settings.env).toEqual({ NODE_OPTIONS: "" });
+      expect(r.markers.filter((x) => x.startsWith("planted-"))).toEqual([]);
+    } finally {
+      state.onApi = undefined;
+      state.scriptNextQuery = undefined;
+    }
+  }, 60_000);
 });

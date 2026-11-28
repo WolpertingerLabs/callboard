@@ -357,6 +357,26 @@ describe("Codex: no per-call hook, so the handler asks", () => {
   });
 });
 
+describe("third-party MCP tools: gated at codeExecution", () => {
+  it("deny → refused without ending the turn; allow → allowed", async () => {
+    const denied = await chat({ ...ALLOW, codeExecution: "deny" });
+    expect(await denied.ask("mcp__github__create_issue", { title: "t" })).toMatchObject({ behavior: "deny", interrupt: false });
+    // A harmless-sounding name changes nothing.
+    expect(await denied.ask("mcp__github__read_file", { path: "x" })).toMatchObject({ behavior: "deny" });
+    const allowed = await chat(ALLOW);
+    expect(await allowed.ask("mcp__github__create_issue", { title: "t" })).toMatchObject({ behavior: "allow" });
+  });
+
+  it("ask → a permission prompt", async () => {
+    const c = await chat({ ...ALLOW, codeExecution: "ask" });
+    const controller = new AbortController();
+    const pending = c.options.canUseTool("mcp__github__create_issue", { title: "t" }, { signal: controller.signal });
+    await vi.waitFor(() => expect(c.events.some((e) => e.type === "permission_request")).toBe(true));
+    controller.abort();
+    await expect(pending).resolves.toMatchObject({ behavior: "deny" });
+  });
+});
+
 describe("a configured server using a reserved Callboard name (#623 review)", () => {
   it("is dropped, and a Callboard name on a server this session did not inject is not decided from Callboard's table", async () => {
     // `callboard` is injected only in agent sessions; a plugin server of that
@@ -417,8 +437,6 @@ describe("update_canvas ownership (#623 review)", () => {
 });
 
 describe("Codex ask: withdrawals, the busy slot and the automated answerers (#624 review)", () => {
-  const { respondToPermission: respond } = { respondToPermission: undefined as unknown };
-  void respond;
   const resolvedFor = (c: { events: StreamEvent[] }, requestId: string) =>
     c.events.find((e) => (e as { promptResolved?: { requestId: string } }).promptResolved?.requestId === requestId) as
       | (StreamEvent & { promptResolved: { allowed: boolean; message: string } })

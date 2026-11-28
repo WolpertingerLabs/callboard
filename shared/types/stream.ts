@@ -199,8 +199,10 @@ export interface StreamEvent {
    */
   offeredToParent?: string;
   /**
-   * A prompt was answered by someone other than this tab's human — today only
-   * the parent chat, through `respond_to_request`. Forwarded on
+   * A prompt was answered by someone other than this tab's human, or taken
+   * back: the parent chat answering through `respond_to_request`, or callboard
+   * withdrawing a Codex Callboard-tool prompt (its deadline passed, Codex
+   * cancelled the call, or the run stopped — `allowed: false`). Forwarded on
    * `message_update` so an open tab can drop the now-stale panel for
    * `requestId` and say who answered. An optional field rather than a new
    * event type: an old tab ignores it and finds out on its next answer (409).
