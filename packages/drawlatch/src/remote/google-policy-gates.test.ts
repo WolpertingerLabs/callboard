@@ -106,7 +106,9 @@ describe('the composed google connection on the agent path', () => {
             [],
             ctx(caller, origin),
           ),
-        ).rejects.toThrow(/cannot enable "google" from the agent: it is an OAuth2 connection/);
+        ).rejects.toThrow(
+          /cannot enable "google" from the agent: it is a daemon-signed connection/,
+        );
       }
       expect(loadRemoteConfig().callers[caller]).toEqual(before);
     },
