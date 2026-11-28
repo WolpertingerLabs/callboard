@@ -422,16 +422,20 @@ describe("sendMessage queryOpts characterization", () => {
     expect((resumed.request as { options: { permissionMode?: string } }).options.permissionMode).toBe("default");
   });
 
-  describe("repository Claude config (H-02): `settings` carries the lockdown unless the folder's config may run", () => {
+  describe("repository Claude config (H-02): `settings` carries the lockdown unless the folder's config may run (and always the H-01 policy's `permissions.ask`)", () => {
     const ALLOW = { ...PERMS, codeExecution: "allow" };
     type Opts = { options: { settings?: Record<string, unknown> } };
     afterEach(() => {
       untrustFolder(workDir);
     });
 
-    it("code execution Allow in a trusted folder: no settings key", async () => {
+    it("code execution Allow in a trusted folder: no lockdown, only the policy's ask rules", async () => {
       trustFolder(workDir);
-      expect(await turn({ defaultPermissions: ALLOW })).toMatchSnapshot();
+      const result = await turn({ defaultPermissions: ALLOW });
+      const settings = (result.request as Opts).options.settings;
+      expect(settings).not.toHaveProperty("disableAllHooks");
+      expect(Object.keys(settings ?? {})).toEqual(["permissions"]);
+      expect(result).toMatchSnapshot();
     });
 
     it("code execution Ask in a trusted folder: locked down, trust doesn't matter", async () => {
@@ -445,7 +449,9 @@ describe("sendMessage queryOpts characterization", () => {
 
     it('mode "always": Allow runs the config without trust, Ask still does not', async () => {
       updateAgentSettings({ claudeProjectHooks: "always" } as never);
-      expect(((await turn({ defaultPermissions: ALLOW })).request as Opts).options.settings).toBeUndefined();
+      const always = ((await turn({ defaultPermissions: ALLOW })).request as Opts).options.settings;
+      expect(always).not.toHaveProperty("disableAllHooks");
+      expect(always).toMatchObject({ permissions: { ask: expect.arrayContaining(["mcp__*"]) } });
       expect(((await turn({ defaultPermissions: PERMS })).request as Opts).options.settings).toMatchObject({ disableAllHooks: true });
     });
 
@@ -470,9 +476,7 @@ describe("sendMessage queryOpts characterization", () => {
   it("claude-code: plugins + MCP + hooks, model, system prompt, maxTurns, permissions, default proxy caller", async () => {
     pluginState.enabled = true;
     proxyState.defaultCaller = "default-caller";
-    expect(
-      await turn({ model: "opus", systemPrompt: "You are a test.", maxTurns: 7, defaultPermissions: PERMS, activePlugins: ["nope"] }),
-    ).toMatchSnapshot();
+    expect(await turn({ model: "opus", systemPrompt: "You are a test.", maxTurns: 7, defaultPermissions: PERMS, activePlugins: ["nope"] })).toMatchSnapshot();
   });
 
   it("claude-code: explicit completion + job step tools", async () => {
@@ -510,7 +514,12 @@ describe("sendMessage queryOpts characterization", () => {
   });
 
   it("codex: api-key mode, direct-UI route, model, effort, sandbox", async () => {
-    updateAgentSettings({ codexAuthMode: "api-key", codexApiKey: " sk-test-1234 ", codexBaseUrl: " https://api.example/v1 ", codexSandboxMode: "workspace-write" } as never);
+    updateAgentSettings({
+      codexAuthMode: "api-key",
+      codexApiKey: " sk-test-1234 ",
+      codexBaseUrl: " https://api.example/v1 ",
+      codexSandboxMode: "workspace-write",
+    } as never);
     codexRouteState.next = {
       route: "codex",
       injectedOpenRouter: false,
@@ -523,7 +532,12 @@ describe("sendMessage queryOpts characterization", () => {
   });
 
   it("codex: OpenRouter-injected route", async () => {
-    updateAgentSettings({ codexUseOpenRouter: true, codexOpenRouterApiKey: "or-key-9876", codexOpenRouterBaseUrl: " https://or.example/api ", codexOpenRouterModel: "openai/gpt-5" } as never);
+    updateAgentSettings({
+      codexUseOpenRouter: true,
+      codexOpenRouterApiKey: "or-key-9876",
+      codexOpenRouterBaseUrl: " https://or.example/api ",
+      codexOpenRouterModel: "openai/gpt-5",
+    } as never);
     codexRouteState.next = { route: "openrouter", injectedOpenRouter: true, endpoint: "https://or.example/api" };
     expect(await turn({ provider: "codex" })).toMatchSnapshot();
   });

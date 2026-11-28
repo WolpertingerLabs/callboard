@@ -20,7 +20,8 @@ export function categorizeClaudeTool(toolName: string): PermissionCategory | nul
   // Code execution (shell, notebooks, shell management)
   // Monitor runs a shell command (or opens a WebSocket) and streams each line
   // back as an event, so it is a shell under another name.
-  if (["Bash", "NotebookEdit", "KillShell", "Monitor"].includes(toolName)) return "codeExecution";
+  // PowerShell is Claude Code's Windows shell.
+  if (["Bash", "PowerShell", "NotebookEdit", "KillShell", "Monitor"].includes(toolName)) return "codeExecution";
 
   // Web access
   if (["WebFetch", "WebSearch"].includes(toolName)) return "webAccess";

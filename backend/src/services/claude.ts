@@ -24,6 +24,7 @@ import { getCallboardGateResolver, getToolCategorizer } from "../agents/permissi
 import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import { canvasOwnerChatId, setCanvasOwnerChatId } from "./canvas-service.js";
 import { guardSpecByPolicy, type PolicyAskMode } from "./permission-ceiling.js";
+import { policyAskContributor } from "./claude-permission-rules.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
 import { chatFileService } from "./chat-file-service.js";
@@ -2193,8 +2194,14 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // from live state: a nudge, recovery or model-switch continuation starts a
   // new process that rereads the folder, which the agent may have written to
   // in the meantime (claude-spawn-options.ts). Every `query()` below goes
-  // through `spawner.prepare`. Further per-spawn settings (#628's
-  // `permissions.ask`) are added to this contributor list.
+  // through `spawner.prepare`.
+  //
+  // H-01 (#628): settings-file allow rules, skills' `allowed-tools`, plugin
+  // and SDK PreToolUse hooks and the CLI's own in-folder approvals act before
+  // canUseTool too. The policy contributor emits flag-tier `permissions.ask`
+  // rules that send those calls back to canUseTool — recomputed per spawn as
+  // well, from the chat's live policy and the folder as it is now
+  // (claude-permission-rules.ts).
   const spawner = new ClaudeSpawner(
     {
       providerKind,
@@ -2203,12 +2210,20 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       codeExecution: () => getDefaultPermissions()?.codeExecution,
       mode: () => getAgentSettings().claudeProjectHooks,
     },
-    [repoConfigContributor],
+    [
+      repoConfigContributor,
+      policyAskContributor({
+        permissions: getDefaultPermissions,
+        pluginPaths: () => plugins.map((p) => p.path),
+        sdkHooks: () => queryOpts.options.hooks as Record<string, unknown> | undefined,
+        mcpServerNames: () => Object.keys(mcpServers),
+      }),
+    ],
     (level, text) => log[level](text),
   );
   // Preflight: a folder we must refuse rejects sendMessage itself, before any
   // run starts. Each spawn checks again.
-  spawner.check();
+  await spawner.check();
 
   // Per-harness extras (`options.codex` / `.pi`) — see
   // ./provider-session-options.ts. Each reads only the context it is handed.
@@ -2412,7 +2427,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       while (true) {
         // The only spawn site: options for this CLI process, from the folder as
         // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
-        const conversation = agentProvider.query(spawner.prepare(queryOpts));
+        // Prepared asynchronously (the scans must not block the daemon), so a
+        // stop can land while it runs: then no process is started at all.
+        const prepared = await spawner.prepare(queryOpts);
+        if (abortController.signal.aborted) break;
+        const conversation = agentProvider.query(prepared);
         // Hand this iteration's query to stopSession (via the registry's
         // closeQuery) so a stop kills the live provider run, not just the
         // stream we're draining here.

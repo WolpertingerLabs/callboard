@@ -327,7 +327,9 @@ describe("repository Claude config through sendMessage and the real CLI (H-02)",
     trustFolder(repo);
     try {
       const r = await runTurn(repo, markers, "allow");
-      expect(r.settings).toBeUndefined();
+      // No lockdown; the only flag settings are H-01's per-spawn permissions.ask rules (#628).
+      expect(r.settings).not.toHaveProperty("disableAllHooks");
+      expect(Object.keys(r.settings as object)).toEqual(["permissions"]);
       for (const m of REPO_MARKERS) expect(r.markers).toContain(m);
       expect(r.markers).toContain("app-plugin-UserPromptSubmit");
     } finally {

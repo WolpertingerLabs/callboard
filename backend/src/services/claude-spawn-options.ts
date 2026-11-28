@@ -29,13 +29,22 @@
  *
  * Anything that adds to the flag-tier settings from a scan of the folder must
  * be a {@link SpawnSettingsContributor}, so it is recomputed per spawn too.
- * Contributions merge in list order: plain-object values merge one level deep
- * (so two contributors' `env` or `permissions` combine), arrays concatenate
- * without duplicates, anything else is replaced by the later contributor,
+ * Contributions merge in list order: plain objects merge recursively (so two
+ * contributors' `env` or `permissions` combine), arrays concatenate without
+ * duplicates at any depth (so `permissions.ask` rules from two contributors
+ * all apply), anything else is replaced by the later contributor,
  * **except** that an `authoritative` contribution (the H-02 lockdown) is
  * applied after all others, wherever it sits in the list: none of its keys,
  * nor any key inside its `env`, can be changed by another contributor, so
- * nothing can turn hooks back on, set a helper or replace an env pin. Every
+ * nothing can turn hooks back on, set a helper or replace an env pin.
+ *
+ * A contribution that is NOT authoritative may only make the CLI stricter: it
+ * may set {@link NON_AUTHORITATIVE_SETTINGS} (`permissions.ask`,
+ * `permissions.deny`, each an array of strings) and nothing else. Anything
+ * that could widen what the CLI approves without `canUseTool` —
+ * `permissions.allow`, `permissions.defaultMode`,
+ * `permissions.additionalDirectories`, `env`, hooks, helpers… — refuses the
+ * spawn. Every
  * contribution, and the merged result, must be plain JSON (strings, finite
  * numbers, booleans, arrays and plain objects of those): a `null` or
  * `undefined` anywhere makes the CLI drop the whole flag layer, which fails
@@ -75,7 +84,12 @@ export interface SpawnContribution {
 
 export interface SpawnSettingsContributor {
   name: string;
-  contribute(ctx: SpawnContext): SpawnContribution | undefined;
+  /**
+   * May be async: a contributor that reads the disk or runs git must not block
+   * the event loop (every chat in the daemon shares it). A throw or rejection
+   * refuses the spawn.
+   */
+  contribute(ctx: SpawnContext): SpawnContribution | undefined | Promise<SpawnContribution | undefined>;
 }
 
 /** H-02: the repo-config decision and lockdown, from the folder as it is now. */
@@ -142,13 +156,45 @@ export function firstNonJsonValue(v: unknown, path: string): string | undefined 
   return path; // null, undefined, a function, a symbol, a bigint, a class instance…
 }
 
+/** Set an own property, whatever the key (`__proto__`, `constructor`): never a prototype write. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function mergeInto(settings: Record<string, unknown>, add: Record<string, unknown>): void {
   for (const [k, v] of Object.entries(add)) {
-    const prev = settings[k];
-    if (isPlainObject(prev) && isPlainObject(v)) settings[k] = { ...prev, ...v };
-    else if (Array.isArray(prev) && Array.isArray(v)) settings[k] = [...new Set([...prev, ...v])];
-    else settings[k] = v;
+    const prev = Object.hasOwn(settings, k) ? settings[k] : undefined;
+    if (isPlainObject(prev) && isPlainObject(v)) {
+      const next: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(prev)) setOwn(next, pk, pv);
+      mergeInto(next, v);
+      setOwn(settings, k, next);
+    } else if (Array.isArray(prev) && Array.isArray(v)) setOwn(settings, k, [...new Set([...prev, ...v])]);
+    else setOwn(settings, k, v);
   }
+}
+
+/**
+ * What a non-authoritative contribution may set: rules that only send calls to
+ * `canUseTool` (`ask`) or refuse them (`deny`). Path → required shape.
+ */
+export const NON_AUTHORITATIVE_SETTINGS: Readonly<Record<string, Readonly<Record<string, "string[]">>>> = {
+  permissions: { ask: "string[]", deny: "string[]" },
+};
+
+/** The first path in a non-authoritative contribution outside {@link NON_AUTHORITATIVE_SETTINGS}, or undefined. */
+export function firstDisallowedSetting(settings: Record<string, unknown>): string | undefined {
+  // Own-property lookups only: `constructor`, `toString` or `__proto__` must
+  // not resolve to something on Object.prototype and pass as allowed.
+  for (const [k, v] of Object.entries(settings)) {
+    const allowed = Object.hasOwn(NON_AUTHORITATIVE_SETTINGS, k) ? NON_AUTHORITATIVE_SETTINGS[k] : undefined;
+    if (!allowed || !isPlainObject(v)) return `settings.${k}`;
+    for (const [inner, x] of Object.entries(v)) {
+      if (!Object.hasOwn(allowed, inner)) return `settings.${k}.${inner}`;
+      if (!Array.isArray(x) || !x.every((r) => typeof r === "string")) return `settings.${k}.${inner}`;
+    }
+  }
+  return undefined;
 }
 
 /** Merge contributions; see the module comment for the rules. */
@@ -168,6 +214,11 @@ export function mergeContributions(list: (SpawnContribution | undefined)[]): Req
     const bad = firstNonJsonValue(c.settings, "settings");
     if (bad) {
       refusal ??= `Refusing to start Claude Code: ${c.source ?? "a settings contributor"} produced an invalid value at ${bad} (null, undefined or not JSON), which would make Claude Code ignore every flag setting.`;
+      continue;
+    }
+    const widening = c.authoritative ? undefined : firstDisallowedSetting(c.settings);
+    if (widening) {
+      refusal ??= `Refusing to start Claude Code: ${c.source ?? "a settings contributor"} tried to set ${widening}; only permissions.ask and permissions.deny (string arrays) may be contributed there, because anything else could widen what Claude Code approves without asking.`;
       continue;
     }
     mergeInto(settings, c.settings);
@@ -199,21 +250,27 @@ export class ClaudeSpawner {
     private readonly log: (level: "info" | "warn", text: string) => void = () => {},
   ) {}
 
-  /** The merged contribution for the folder as it is now. Throws a refusal. Writes nothing. */
-  check(): SpawnContribution {
-    const merged = mergeContributions(
-      this.contributors.map((c) => {
-        const out = c.contribute(this.ctx);
+  /**
+   * The merged contribution for the folder as it is now. Rejects with a
+   * refusal, or when any contributor throws. Writes nothing. Contributors run
+   * concurrently; each call has its own results, so concurrent checks (or a
+   * check racing a prepare) share no mutable state.
+   */
+  async check(): Promise<SpawnContribution> {
+    const outs = await Promise.all(
+      this.contributors.map(async (c) => {
+        const out = await c.contribute(this.ctx);
         return out && { ...out, source: `the "${c.name}" contributor` };
       }),
     );
+    const merged = mergeContributions(outs);
     if (merged.refusal) throw new Error(merged.refusal);
     return merged;
   }
 
-  /** The query to start the next CLI process with. Call immediately before every `query()`. */
-  prepare<Q extends { prompt: unknown; options: O }, O extends BaseOptions>(base: Q): Q {
-    const merged = this.check();
+  /** The query to start the next CLI process with. Await immediately before every `query()`. */
+  async prepare<Q extends { prompt: unknown; options: O }, O extends BaseOptions>(base: Q): Promise<Q> {
+    const merged = await this.check();
     for (const n of merged.notes ?? []) this.log(n.level, n.text);
     // Never inherit a previous spawn's (or anyone's) settings or strict flag.
     const { settings: _settings, strictMcpConfig: _strict, ...rest } = base.options;
