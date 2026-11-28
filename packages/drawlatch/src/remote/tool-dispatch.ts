@@ -2091,10 +2091,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
         hasIngestor: t.hasIngestor,
         ...(t.ingestorType !== undefined && { ingestorType: t.ingestorType }),
         allowedEndpoints: t.allowedEndpoints,
-        // OAuth2 (names only). The agent can't enable these itself.
+        // OAuth2 (names only).
         ...(t.auth !== undefined && { auth: t.auth }),
-        // Composed per caller by the operator (`google`); also operator-only.
+        // Composed per caller by the operator (`google`).
         ...(t.composed !== undefined && { composed: t.composed }),
+        // Daemon-signed (OAuth2, AWS SigV4, or a composed base): the agent can't
+        // enable it itself, whatever selfManageable says (assertAgentMayEnable).
+        operatorOnly: daemonSignedConnection(config, t.alias) !== undefined,
         enabled: enabledSet.has(t.alias),
         requiredSecretsSet,
         optionalSecretsSet,

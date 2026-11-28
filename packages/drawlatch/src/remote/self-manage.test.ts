@@ -567,6 +567,20 @@ describe('AWS SigV4 connections on the agent path', () => {
     expect(loadRemoteConfig().callers.open.connections).toEqual([]);
   });
 
+  it('marks daemon-signed templates operatorOnly in list_connection_templates', async () => {
+    const list = (await dispatchTool(
+      'list_connection_templates',
+      {},
+      [],
+      ctx('open', 'agent'),
+    )) as { alias: string; operatorOnly: boolean; selfManageable: boolean }[];
+    const byAlias = new Map(list.map((t) => [t.alias, t]));
+    expect(byAlias.get('aws')?.operatorOnly).toBe(true);
+    expect(byAlias.get('google')?.operatorOnly).toBe(true);
+    expect(byAlias.get('github')?.operatorOnly).toBe(false);
+    expect(byAlias.get('aws')?.selfManageable).toBe(true);
+  });
+
   it('lets the admin origin enable aws', async () => {
     await dispatchTool(
       'set_connection_enabled',
