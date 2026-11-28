@@ -601,7 +601,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'list_connection_templates',
-  'List all available connection templates (built-in + custom). Returns template metadata, which connections are enabled for this caller, and which secrets are configured (boolean only, never values). operatorOnly: true marks a daemon-signed connection (OAuth2 or AWS SigV4) that only the operator can enable; selfManageable says whether set_connection_enabled / set_secrets work for this caller at all.',
+  'List the built-in connection templates (custom connectors are not listed). Returns template metadata, which connections are enabled for this caller, and which secrets are configured (boolean only, never values). operatorOnly: true marks a daemon-signed connection (OAuth2 or AWS SigV4) that only the operator can enable; custom daemon-signed connectors are operator-only too. selfManageable says whether set_connection_enabled / set_secrets work for this caller at all.',
   { _: z.string().optional().describe('unused') },
   async () => {
     try {
