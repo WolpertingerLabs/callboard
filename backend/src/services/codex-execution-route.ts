@@ -52,6 +52,95 @@ export interface CodexExecutionRoute {
    * Read so a Callboard addition can be appended to it rather than replace it.
    */
   developerInstructions?: string | null;
+  /**
+   * Why the probe could not read the effective config, when it couldn't — for
+   * an actionable refusal ({@link describeCodexProbeFailure}). The message is
+   * always {@link sanitizeProbeMessage}'s output: fixed text plus, for config
+   * errors, only the file path, line:column and setting key. Codex quotes
+   * config values in its errors (a wrong-typed `env`, an unknown provider
+   * name), and those may be secrets.
+   */
+  probeFailure?: CodexProbeFailure;
+}
+
+/** What went wrong reading the Codex config. */
+export interface CodexProbeFailure {
+  kind: "timeout" | "config" | "executable" | "protocol";
+  message: string;
+}
+
+/** Collapse whitespace and drop control characters. */
+function flatten(message: unknown): string {
+  const text = typeof message === "string" ? message : "";
+  // eslint-disable-next-line no-control-regex -- stripping control characters is the point
+  const controls = /[\u0000-\u001f\u007f]+/g;
+  return text.slice(0, 4096).replace(controls, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Codex config problems, recognised by phrase and reported in callboard's own
+ * words, so nothing of the CLI's sentence (which quotes values) survives.
+ * Each pattern also matches its own output, so sanitising twice is a no-op.
+ */
+const CONFIG_PROBLEMS: readonly [RegExp, string][] = [
+  [/invalid type|has the wrong type/i, "a value has the wrong type"],
+  [/unknown variant|invalid value|isn't one Codex accepts/i, "a value isn't one Codex accepts"],
+  [/unknown field|setting Codex doesn't know/i, "it has a setting Codex doesn't know"],
+  [/missing field|required setting is missing/i, "a required setting is missing"],
+  [/duplicate key|defined twice/i, "a setting is defined twice"],
+  [/model provider\b.*\bnot found|model provider isn't defined/i, "the configured model provider isn't defined"],
+  [/unclosed|expected `?[\]}=]|invalid (?:table|key|string|number|escape)|parse|isn't valid TOML/i, "the file isn't valid TOML"],
+];
+/** `/path/to/config.toml:12:3` — the path can't hold whitespace, a quote of any style, or a colon. */
+const CONFIG_LOCATION = /((?:\/|~\/|[A-Za-z]:\\)[^\s"'`\u2018\u2019\u201c\u201d\u00ab\u00bb:]*\.toml):(\d{1,6}):(\d{1,6})/;
+/** A trailing `in <key.path>` (bare TOML key segments only, optionally backticked). */
+const CONFIG_KEY = /\bin `?([A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,7})`?\s*$/;
+const ERRNO = /\b(E[A-Z0-9]{2,15})\b/;
+const OWN_EXIT = /^exited (?:with code -?\d{1,5}|on SIG[A-Z0-9]{1,10}) before reading the config$/;
+const OWN_PROTOCOL = new Set(["the reply was too large", "config/read returned no configuration", "mcp_servers is not a table"]);
+
+/**
+ * The only text a probe failure may carry into logs or the chat. Config
+ * errors are rebuilt from {@link CONFIG_PROBLEMS} plus their structural parts
+ * (file path, line:column, setting key): every value the CLI quoted, in any
+ * quote style, is dropped with the rest of its sentence. Anything that can't
+ * be parsed gets a fixed message with no CLI text at all.
+ */
+export function sanitizeProbeMessage(kind: CodexProbeFailure["kind"], raw: unknown): string {
+  const text = flatten(raw);
+  switch (kind) {
+    case "timeout":
+      return "no answer within 5 seconds";
+    case "executable": {
+      if (OWN_EXIT.test(text)) return text;
+      const errno = ERRNO.exec(text)?.[1];
+      return errno ? `could not start (${errno})` : "could not start";
+    }
+    case "protocol":
+      return OWN_PROTOCOL.has(text) ? text : "an unexpected reply";
+    case "config": {
+      const problem = CONFIG_PROBLEMS.find(([pattern]) => pattern.test(text))?.[1] ?? "the config is invalid";
+      const location = CONFIG_LOCATION.exec(text);
+      const key = CONFIG_KEY.exec(text)?.[1];
+      return `${problem}${location ? ` at ${location[1]}:${location[2]}:${location[3]}` : ""}${key ? ` in \`${key}\`` : ""}`;
+    }
+    default:
+      return "";
+  }
+}
+
+const PROBE_FAILURE_WHAT: Readonly<Record<CodexProbeFailure["kind"], string>> = {
+  timeout: "the Codex config probe timed out",
+  config: "the Codex config could not be read",
+  executable: "the Codex executable failed",
+  protocol: "the Codex app-server gave an unexpected reply",
+};
+
+/** A short sentence fragment naming what failed, e.g. "the Codex config probe timed out". Sanitises again, whoever built the failure. */
+export function describeCodexProbeFailure(failure: CodexProbeFailure | undefined): string {
+  if (!failure || !Object.hasOwn(PROBE_FAILURE_WHAT, failure.kind)) return "the Codex config probe failed";
+  const message = sanitizeProbeMessage(failure.kind, failure.message);
+  return message ? `${PROBE_FAILURE_WHAT[failure.kind]} (${message})` : PROBE_FAILURE_WHAT[failure.kind];
 }
 interface RouteConfig {
   model_provider?: unknown;
@@ -126,23 +215,32 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       // Held while `model/list` runs; a CLI that cannot answer it still yields the route.
       let cliUserAgent: unknown;
       let resolvedRoute: Omit<CodexExecutionRoute, "injectedOpenRouter"> | undefined;
-      const finish = (route: Omit<CodexExecutionRoute, "injectedOpenRouter"> = resolvedRoute ?? { route: "unknown" }) => {
+      // Why the config could not be read; recorded on the route when it wasn't.
+      let failure: CodexProbeFailure | undefined;
+      const fail = (kind: CodexProbeFailure["kind"], message: unknown) => {
+        failure ??= { kind, message: sanitizeProbeMessage(kind, message) };
+        finish();
+      };
+      const finish = (
+        route: Omit<CodexExecutionRoute, "injectedOpenRouter"> = resolvedRoute ?? { route: "unknown", ...(failure && { probeFailure: failure }) },
+      ) => {
         if (finished) return;
         finished = true;
         clearTimeout(timeout);
         child.kill();
         resolve(route);
       };
-      const timeout = setTimeout(() => finish(), 5000);
+      const timeout = setTimeout(() => fail("timeout", "no answer within 5 seconds"), 5000);
       const send = (value: unknown) => {
         if (!finished) child.stdin.write(JSON.stringify(value) + "\n");
       };
-      child.stdin.on("error", () => finish());
-      child.on("error", () => finish());
-      child.on("exit", () => finish());
+      // A broken pipe means the child is going; its exit (or the timeout) says more.
+      child.stdin.on("error", () => {});
+      child.on("error", (error) => fail("executable", error.message));
+      child.on("exit", (code, signal) => fail("executable", `exited ${signal ? `on ${signal}` : `with code ${code}`} before reading the config`));
       child.stdout.on("data", (chunk: Buffer) => {
         buffer += chunk.toString();
-        if (buffer.length > 4 * 1024 * 1024) return finish();
+        if (buffer.length > 4 * 1024 * 1024) return fail("protocol", "the reply was too large");
         let newline: number;
         while ((newline = buffer.indexOf("\n")) !== -1) {
           const line = buffer.slice(0, newline);
@@ -150,17 +248,19 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
           try {
             const response = JSON.parse(line);
             if (response.id === 1) {
-              if (response.error) return finish();
+              if (response.error) return fail("protocol", response.error?.message);
               cliUserAgent = response.result?.userAgent;
               send({ method: "initialized", params: {} });
               send({ id: 2, method: "config/read", params: { includeLayers: false, ...(cwd ? { cwd } : {}) } });
             } else if (response.id === 2) {
-              if (!response.result?.config) return finish();
+              if (response.error) return fail("config", response.error?.message);
+              if (!response.result?.config) return fail("protocol", "config/read returned no configuration");
               resolvedRoute = routeFromCodexConfig(response.result.config, env);
               const uiAliasPresence = codexUiAliasPresence(response.result.config);
               if (uiAliasPresence) resolvedRoute.uiAliasPresence = uiAliasPresence;
               const mcpServerNames = codexMcpServerNames(response.result.config);
               if (mcpServerNames) resolvedRoute.mcpServerNames = mcpServerNames;
+              else resolvedRoute.probeFailure = { kind: "config", message: "mcp_servers is not a table" };
               resolvedRoute.developerInstructions = codexDeveloperInstructions(response.result.config);
               if (resolvedRoute.route === "codex") {
                 const namespaces = directUiNamespacesFromConfig(cliUserAgent, response.result.config);
@@ -204,6 +304,7 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       injectedOpenRouter,
       ...(resolved.uiAliasPresence && { uiAliasPresence: resolved.uiAliasPresence }),
       ...(resolved.mcpServerNames && { mcpServerNames: resolved.mcpServerNames }),
+      ...(resolved.probeFailure && { probeFailure: resolved.probeFailure }),
       // The user's developer_instructions apply on any provider route.
       ...(resolved.developerInstructions !== undefined && { developerInstructions: resolved.developerInstructions }),
     };

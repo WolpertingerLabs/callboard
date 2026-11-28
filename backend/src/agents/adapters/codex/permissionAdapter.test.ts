@@ -8,8 +8,18 @@
 import { describe, expect, it } from "vitest";
 import type { SandboxMode } from "@openai/codex-sdk";
 import type { DefaultPermissions, PermissionLevel } from "shared/types/index.js";
-import { codexPolicyNote, EXEC_FEATURES, hasAnyAsk, resolveCodexPolicy, resolveSandboxMode, SANDBOX_RANK, stricterTier } from "./permissionAdapter.js";
+import {
+  BUILTIN_FEATURE_GATES,
+  codexPolicyNote,
+  EXEC_FEATURES,
+  hasAnyAsk,
+  resolveCodexPolicy,
+  resolveSandboxMode,
+  SANDBOX_RANK,
+  stricterTier,
+} from "./permissionAdapter.js";
 import { LOCKDOWN_FEATURES } from "./optionsAdapter.js";
+import { computerUseScopeError } from "../../../services/computer-use-policy.js";
 
 const LEVELS: PermissionLevel[] = ["allow", "ask", "deny"];
 const CAPS: (SandboxMode | undefined)[] = [undefined, "read-only", "workspace-write", "danger-full-access"];
@@ -80,6 +90,12 @@ function checkInvariants(p: DefaultPermissions, cap: SandboxMode | undefined): v
     expect(hasAnyAsk(p)).toBe(false);
   }
   expect(policy.config.approvals_reviewer).toBe("user");
+  // Codex's other built-ins follow the axes they reach.
+  const off = (feature: string, isOff: boolean) => expect(policy.config[`features.${feature}`]).toBe(isOff ? false : undefined);
+  for (const feature of ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"]) off(feature, p.codeExecution !== "allow");
+  for (const feature of ["browser_use", "browser_use_external", "in_app_browser"]) off(feature, p.browserControl !== "allow" || p.webAccess !== "allow");
+  off("computer_use", true);
+  off("view_image", p.fileRead !== "allow");
 }
 
 describe("resolveCodexPolicy — named rows", () => {
@@ -90,7 +106,21 @@ describe("resolveCodexPolicy — named rows", () => {
         approvalPolicy: "on-request",
         networkAccessEnabled: false,
         webSearchMode: "disabled",
-        config: { approvals_reviewer: "user", "features.shell_tool": false, "features.unified_exec": false },
+        config: {
+          approvals_reviewer: "user",
+          "features.shell_tool": false,
+          "features.unified_exec": false,
+          "features.hooks": false,
+          "features.apps": false,
+          "features.plugins": false,
+          "features.skill_mcp_dependency_install": false,
+          "features.tool_suggest": false,
+          "features.browser_use": false,
+          "features.browser_use_external": false,
+          "features.in_app_browser": false,
+          "features.computer_use": false,
+          "features.view_image": false,
+        },
       });
     }
   });
@@ -122,10 +152,51 @@ describe("resolveCodexPolicy — named rows", () => {
   });
 
   it("allow-all → danger-full-access + never, unless the cap narrows it", () => {
-    expect(resolveCodexPolicy(ALLOW_ALL)).toEqual({ sandboxMode: "danger-full-access", approvalPolicy: "never", config: { approvals_reviewer: "user" } });
+    expect(resolveCodexPolicy({ ...ALLOW_ALL, browserControl: "allow", computerControl: "allow" })).toEqual({
+      sandboxMode: "danger-full-access",
+      approvalPolicy: "never",
+      config: { approvals_reviewer: "user", "features.computer_use": false },
+    });
     expect(resolveCodexPolicy(ALLOW_ALL, "danger-full-access").sandboxMode).toBe("danger-full-access");
     expect(resolveCodexPolicy(ALLOW_ALL, "workspace-write")).toMatchObject({ sandboxMode: "workspace-write", approvalPolicy: "on-request" });
     expect(resolveCodexPolicy(ALLOW_ALL, "read-only")).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "on-request" });
+  });
+
+  it("browser tools need Browser control and Web access", () => {
+    const browserNoWeb = resolveCodexPolicy({ ...ALLOW_ALL, webAccess: "deny", browserControl: "allow" }).config;
+    expect(browserNoWeb).toMatchObject({ "features.browser_use": false, "features.in_app_browser": false });
+    const browserAndWeb = resolveCodexPolicy({ ...ALLOW_ALL, browserControl: "allow" }).config;
+    expect(browserAndWeb["features.browser_use"]).toBeUndefined();
+  });
+
+  it("computer use is off with Computer control Allow and Code execution Deny", () => {
+    const p = { ...ALLOW_ALL, computerControl: "allow" as const, codeExecution: "deny" as const };
+    expect(computerUseScopeError("desktop", p)).toBeDefined();
+    expect(resolveCodexPolicy(p).config["features.computer_use"]).toBe(false);
+  });
+
+  it("computer use stays off even where callboard's own desktop rule would allow the target: only a human enables one", () => {
+    const p = { ...ALLOW_ALL, browserControl: "allow" as const, computerControl: "allow" as const, sandboxControl: "allow" as const };
+    expect(computerUseScopeError("desktop", p)).toBeUndefined();
+    expect(resolveCodexPolicy(p).config["features.computer_use"]).toBe(false);
+  });
+
+  it("view_image is on only when File read is Allow", () => {
+    expect(resolveCodexPolicy({ ...ALLOW_ALL, fileRead: "deny" }).config["features.view_image"]).toBe(false);
+    expect(resolveCodexPolicy({ ...ALLOW_ALL, fileRead: "ask" }).config["features.view_image"]).toBe(false);
+    expect(resolveCodexPolicy(ALLOW_ALL).config["features.view_image"]).toBeUndefined();
+  });
+
+  it("tool_suggest follows Code execution", () => {
+    expect(resolveCodexPolicy({ ...ALLOW_ALL, codeExecution: "ask" }).config["features.tool_suggest"]).toBe(false);
+    expect(resolveCodexPolicy(ALLOW_ALL).config["features.tool_suggest"]).toBeUndefined();
+  });
+
+  it("leaves image_generation and goals alone", () => {
+    for (const p of [ALL_ASK, ALLOW_ALL]) {
+      expect(resolveCodexPolicy(p).config).not.toHaveProperty("features.image_generation");
+      expect(resolveCodexPolicy(p).config).not.toHaveProperty("features.goals");
+    }
   });
 
   it("allow-all but read ask → full access with on-request", () => {
@@ -167,9 +238,9 @@ describe("hasAnyAsk", () => {
   });
 });
 
-describe("EXEC_FEATURES", () => {
-  it("is a subset of the lockdown list", () => {
-    for (const feature of EXEC_FEATURES) expect(LOCKDOWN_FEATURES).toContain(feature);
+describe("EXEC_FEATURES / BUILTIN_FEATURE_GATES", () => {
+  it("are a subset of the lockdown list", () => {
+    for (const feature of [...EXEC_FEATURES, ...BUILTIN_FEATURE_GATES.flatMap((gate) => gate.features)]) expect(LOCKDOWN_FEATURES).toContain(feature);
   });
 });
 
@@ -187,7 +258,26 @@ describe("codexPolicyNote", () => {
     const execOnly = codexPolicyNote({ ...ALLOW_ALL, codeExecution: "deny" })!;
     expect(execOnly).toContain("Code execution");
     expect(execOnly).not.toContain("File write");
-    expect(execOnly).not.toContain("Web access");
+    expect(execOnly).not.toContain("(Web access)");
+  });
+
+  it("names the browser, desktop and image tools when they're off", () => {
+    const note = codexPolicyNote(ALL_ASK)!;
+    expect(note).toContain("image viewer is off (File read)");
+    expect(note).toContain("browser tools are off");
+    expect(note).toContain("desktop control is always off");
+  });
+
+  it("an allow-all chat that wants the desktop or browser is told why Codex's own are off", () => {
+    const desktop = codexPolicyNote({ ...ALLOW_ALL, computerControl: "allow" })!;
+    expect(desktop).toContain("Callboard's own computer-use tools");
+    // Native desktop is always off: nothing tells the model to have the user set Computer control to Allow.
+    expect(desktop).not.toContain("Computer control");
+    expect(desktop).not.toContain("set that permission to Allow");
+    // The cap line isn't lost when the desktop line is the only other one.
+    expect(codexPolicyNote({ ...ALLOW_ALL, computerControl: "allow" }, "workspace-write")).toContain('"workspace-write" sandbox');
+    expect(codexPolicyNote({ ...ALLOW_ALL, browserControl: "allow", webAccess: "allow" })).toBeUndefined();
+    expect(codexPolicyNote({ ...ALLOW_ALL, browserControl: "ask" })).toContain("browser tools are off");
   });
 
   it("absent permissions get the all-ask note", () => {

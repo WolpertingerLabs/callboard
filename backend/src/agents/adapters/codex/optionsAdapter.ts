@@ -159,6 +159,15 @@ export interface CodexOptionsExtras {
    */
   lockdown?: { mcpServerNames: string[] };
   /**
+   * Names of the MCP servers the user's effective Codex config defines (its
+   * `[mcp_servers]` tables, from the route probe's config/read); `null` when
+   * that config could not be read. Codex starts these itself, outside the
+   * sandbox, and calls their tools with no hook callboard can see, so a chat
+   * whose Code execution isn't Allow gets each one disabled by name
+   * ({@link userConfigMcpOverrides}). Absent ⇒ none known (tests, legacy callers).
+   */
+  configMcpServerNames?: string[] | null;
+  /**
    * Instructions ADDED to Codex's own prompt (today: the aside instruction), as
    * the `developer_instructions` config key — a developer message beside the
    * base instructions. Unlike `model_instructions_file` it replaces nothing of
@@ -365,6 +374,38 @@ export function collectCodexMcpServers(
   return { ...(Object.keys(config).length > 0 ? { config } : {}), handles };
 }
 
+/**
+ * `mcp_servers.<name>.enabled=false` for every server in the user's own Codex
+ * config, when the chat doesn't allow code execution — the same rule as the
+ * third-party servers callboard passes in ({@link withholdExternalMcpServers})
+ * and the same override lockdown uses. Names callboard supplies itself
+ * (`ownNames`: its in-process servers, which check the policy per call) and
+ * the reserved UI aliases (already disabled by the reservation) are left
+ * alone. Fails closed: an unreadable config, or a name `-c` cannot address,
+ * throws rather than start the turn with that server live.
+ */
+export function userConfigMcpOverrides(
+  names: string[] | null | undefined,
+  permissions: DefaultPermissions | null | undefined,
+  ownNames: readonly string[],
+): string[] {
+  if (names === undefined || codexAllowsExternalMcp(permissions)) return [];
+  if (names === null) {
+    throw new Error(
+      "Could not read the Codex configuration, so its MCP servers could not be switched off for a chat whose Code execution is not Allow. No Codex turn was started.",
+    );
+  }
+  const reserved = new Set<string>([...ownNames, CALLBOARD_UI_SERVER, "callboard_ui"]);
+  const targets = names.filter((name) => !reserved.has(name));
+  const unaddressable = targets.filter((name) => !BARE_TOML_KEY.test(name));
+  if (unaddressable.length > 0) {
+    throw new Error(
+      `Cannot disable the Codex MCP server(s) ${unaddressable.map((n) => JSON.stringify(n)).join(", ")} from the Codex config for a chat whose Code execution is not Allow. Rename them, or allow Code execution. No Codex turn was started.`,
+    );
+  }
+  return targets.map((name) => `mcp_servers.${name}.enabled=false`);
+}
+
 /** Server names quoted in {@link withheldMcpServersNote}; anything else is only counted. */
 const SAFE_SERVER_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 /** At most this many names are listed; the rest are counted. Keeps the note under ~2 KiB. */
@@ -395,7 +436,7 @@ export function withheldMcpServersNote(withheld: readonly string[]): string | un
     ...(others > 0 ? [`${others} other server${others === 1 ? "" : "s"}${named.length < plain.length ? "" : " with unusual names"}`] : []),
   ];
   return (
-    `These MCP servers are enabled in Callboard but are not available in this chat: ${parts.join(", and ")}. ` +
+    `These MCP servers are configured (in Callboard or the user's Codex config) but are not available in this chat: ${parts.join(", and ")}. ` +
     "Callboard cannot ask before each of their tool calls on Codex, so it only offers them when the chat's Code execution permission is Allow. " +
     "If the user asks for one of them, tell them that."
   );
@@ -679,6 +720,19 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   }
   if (extras.developerInstructions) {
     codexOpts.config = { ...codexOpts.config, developer_instructions: extras.developerInstructions };
+  }
+
+  // ── the user's own Codex-config MCP servers ──────────────────────
+  let userConfigOverrides: string[];
+  try {
+    userConfigOverrides = userConfigMcpOverrides(extras.configMcpServerNames, extras.permissions, Object.keys(mcpServersConfig ?? {}));
+  } catch (error) {
+    // As with the UI reservation: reap the in-process handles, since no query owns them yet.
+    for (const handle of new Set(toolServerHandles)) void handle.close().catch(() => {});
+    throw error;
+  }
+  if (userConfigOverrides.length > 0) {
+    codexOpts.configOverrides = [...(codexOpts.configOverrides ?? []), ...userConfigOverrides];
   }
 
   // ── lockdown (one-shot, tool-less runs) ──────────────────────────

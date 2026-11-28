@@ -10,6 +10,18 @@ process.env.CALLBOARD_DATA_DIR = join(dir, "data");
 process.env.CODEX_HOME = join(dir, "codex");
 mkdirSync(process.env.CALLBOARD_DATA_DIR, { recursive: true });
 writeFileSync(join(process.env.CALLBOARD_DATA_DIR, "ignored-project-dirs.json"), JSON.stringify({ prefixes: [] }));
+// The Codex config probe spawns the real CLI, which needs a Codex install and
+// a CODEX_HOME (CI has neither). A readable config with no MCP servers: these
+// tests are about chat metadata, not the probe.
+vi.mock("../services/codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => ({
+    route: "codex",
+    injectedOpenRouter: false,
+    uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+    mcpServerNames: [],
+  }),
+}));
 vi.mock("../services/quick-completion.js", () => ({
   generateChatTitle: async () => null,
   generateBranchName: async () => null,
@@ -296,5 +308,4 @@ describe("second-review regressions: safe optional consumers", () => {
     const result = await invoke(chatsRouter, "/:id/messages", "get", "parser-status");
     expect(result.code).toBe(routing ? 409 : 500);
   });
-
 });

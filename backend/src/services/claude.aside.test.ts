@@ -31,6 +31,7 @@ vi.mock("./codex-execution-route.js", async (importOriginal) => ({
     route: "codex",
     injectedOpenRouter: false,
     uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+    mcpServerNames: [],
     ...(userConfig.developerInstructions !== undefined && { developerInstructions: userConfig.developerInstructions }),
   }),
 }));

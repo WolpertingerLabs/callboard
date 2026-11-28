@@ -1,7 +1,30 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSettings } from "shared";
-import { buildCodexExtras } from "./provider-session-options.js";
 import type { CodexExecutionRoute } from "./codex-execution-route.js";
+
+// Every case hands buildCodexExtras its route; the resolver only runs for the
+// one retry after a failed probe, and answers from this queue.
+const probe = vi.hoisted(() => ({ next: [] as unknown[], calls: 0 }));
+vi.mock("./codex-execution-route.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codex-execution-route.js")>()),
+  resolveCodexExecutionRoute: async () => {
+    probe.calls++;
+    return probe.next.shift() ?? { route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "timeout", message: "no answer within 5 seconds" } };
+  },
+}));
+// Every log line, so a test can check what reaches the logs.
+const logged = vi.hoisted(() => [] as string[]);
+vi.mock("../utils/logger.js", () => {
+  const record = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  const logger = { info: record, warn: record, error: record, debug: record, verbose: record };
+  return { createLogger: () => logger, default: () => logger };
+});
+const { buildCodexExtras, CodexConfigUnreadableError } = await import("./provider-session-options.js");
+beforeEach(() => {
+  logged.length = 0;
+  probe.next = [];
+  probe.calls = 0;
+});
 
 const ctx = (agentSettings: AgentSettings, codexRoute: CodexExecutionRoute) => ({
   agentSettings,
@@ -19,6 +42,7 @@ const subRoute: CodexExecutionRoute = {
   injectedOpenRouter: false,
   subscriptionViaOpenRouter: true,
   uiAliasPresence: { "callboard-ui": false, callboard_ui: false },
+  mcpServerNames: [],
   developerInstructions: null,
 };
 
@@ -152,5 +176,95 @@ describe("buildCodexExtras — Codex permission policy (H-03)", () => {
   it("passes the global sandbox setting through as the cap", async () => {
     const extras = await buildCodexExtras(ctx({ proxyMode: "local", codexSandboxMode: "danger-full-access" } as AgentSettings, route));
     expect(extras.sandboxMode).toBe("danger-full-access");
+  });
+});
+
+describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
+  const route: CodexExecutionRoute = {
+    ...subRoute,
+    subscriptionViaOpenRouter: undefined,
+    endpoint: "https://api.openai.com/v1",
+    developerInstructions: null,
+    mcpServerNames: ["user-db", "callboard-tools", "computer_use"],
+  };
+  const allowAll = {
+    fileRead: "allow",
+    fileWrite: "allow",
+    codeExecution: "allow",
+    webAccess: "allow",
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+  } as const;
+
+  it("passes the names through and names them in the note, but not callboard's own", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route));
+    expect(extras.configMcpServerNames).toEqual(["user-db", "callboard-tools", "computer_use"]);
+    expect(extras.developerInstructions).toContain('not available in this chat: "user-db"');
+    expect(extras.developerInstructions).not.toContain('"callboard-tools"');
+    expect(extras.developerInstructions).not.toContain('"computer_use"');
+  });
+
+  it("says nothing about them when Code execution is Allow", async () => {
+    const extras = await buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, route), getDefaultPermissions: () => allowAll });
+    expect(extras.developerInstructions).toBeUndefined();
+  });
+
+  it("retries a failed probe once and carries on when the retry reads the config", async () => {
+    probe.next = [route];
+    const extras = await buildCodexExtras(
+      ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined, probeFailure: { kind: "timeout", message: "x" } }),
+    );
+    expect(probe.calls).toBe(1);
+    expect(extras.configMcpServerNames).toEqual(["user-db", "callboard-tools", "computer_use"]);
+  });
+
+  it("refuses with a readable, actionable message when the retry fails too", async () => {
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "a value has the wrong type in `model`" } }];
+    const attempt = buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }));
+    await expect(attempt).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+    const message = await attempt.catch((error: Error) => error.message);
+    expect(probe.calls).toBe(1);
+    expect(message).toContain("the Codex config could not be read (a value has the wrong type in `model`)");
+    expect(message).toContain("`codex mcp list`");
+    expect(message).toContain("Codex executable in Settings → API → Codex");
+    expect(message).toContain("set Code execution to Allow for this chat");
+    expect(message).not.toMatch(/\n\s+at /);
+  });
+
+  it("names a timeout and an executable failure", async () => {
+    await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
+      /the Codex config probe timed out \(no answer within 5 seconds\)/,
+    );
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "executable", message: "could not start (ENOENT)" } }];
+    await expect(buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }))).rejects.toThrow(
+      /the Codex executable failed \(could not start \(ENOENT\)\)/,
+    );
+  });
+
+  it("never puts a quoted config value into the refusal or the logs, in any quote style", async () => {
+    const MARKER = "FAKESECRET-636";
+    for (const value of [`"${MARKER}"`, `'${MARKER}'`, `\`${MARKER}\``, `\u2018${MARKER}\u2019`, `\u201c${MARKER}\u201d`, `\u00ab${MARKER}\u00bb`]) {
+      // Raw CLI text on both the first probe and the retry: the sanitiser must hold even for a failure it didn't build.
+      const raw = { kind: "config", message: `invalid type: string ${value}, expected a map\nin mcp_servers.s.env` } as const;
+      probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: raw }];
+      const message = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined, probeFailure: raw })).catch(
+        (error: Error) => error.message,
+      );
+      expect(message).toContain("(a value has the wrong type in `mcp_servers.s.env`)");
+      expect(message).not.toContain(MARKER);
+    }
+    expect(logged.length).toBeGreaterThan(0);
+    expect(logged.join("\n")).not.toContain("FAKESECRET-636");
+    expect(logged.join("\n")).toContain("in `mcp_servers.s.env`");
+  });
+
+  it("doesn't probe again when Code execution is Allow", async () => {
+    const extras = await buildCodexExtras({
+      ...ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }),
+      getDefaultPermissions: () => allowAll,
+    });
+    expect(probe.calls).toBe(0);
+    expect(extras.configMcpServerNames).toBeNull();
   });
 });
