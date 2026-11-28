@@ -233,6 +233,20 @@ describe("RepoConfigNotice", () => {
   });
 });
 
+describe("unreadable .mcp.json and repo env", () => {
+  it("says an unreadable MCP config stops every config-file server, and that env is not applied", async () => {
+    answers["/repo"] = status("/repo", {
+      defines: { ...NOTHING, mcpJsonUnreadable: ["/repo/.mcp.json"], envKeys: ["NODE_OPTIONS"] },
+      decision: { run: false, reason: "code-execution-not-allowed" },
+    });
+    render(<RepoConfigNotice folder="/repo" codeExecution="deny" />);
+    const text = (await screen.findByTestId("repo-config-notice")).textContent!;
+    expect(text).toMatch(/an MCP config Callboard can't read \(\/repo\/\.mcp\.json\) and environment variables \(NODE_OPTIONS\)/);
+    expect(text).toMatch(/won't run or apply them/);
+    expect(text).toMatch(/No MCP servers from config files \(including your own\) will start in this chat/);
+  });
+});
+
 describe("describeDefines", () => {
   it("lists what is defined, in prose", () => {
     expect(describeDefines(DEFINES)).toBe("hooks (PreToolUse, SessionStart), a credential helper (apiKeyHelper) and MCP servers in .mcp.json (evil)");

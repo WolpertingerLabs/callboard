@@ -59,11 +59,20 @@ export function describeDefines(d: Defines): string {
   } else if (d.mcpJsonServers.length > 0) {
     parts.push(`MCP servers in .mcp.json (${d.mcpJsonServers.join(", ")})`);
   }
+  for (const path of d.mcpJsonUnreadable ?? []) parts.push(`an MCP config Callboard can't read (${path})`);
+  if (d.envKeys && d.envKeys.length > 0) parts.push(`environment variables (${d.envKeys.join(", ")})`);
   return joinProse(parts);
 }
 
 function definesAnything(d: Defines): boolean {
-  return d.hookEvents.length > 0 || d.statusLine || d.helpers.length > 0 || d.mcpJsonServers.length > 0;
+  return (
+    d.hookEvents.length > 0 ||
+    d.statusLine ||
+    d.helpers.length > 0 ||
+    d.mcpJsonServers.length > 0 ||
+    (d.mcpJsonUnreadable?.length ?? 0) > 0 ||
+    (d.envKeys?.length ?? 0) > 0
+  );
 }
 
 /** "Your own ~/.claude hooks (Stop) and status line". */
@@ -216,7 +225,8 @@ export default function RepoConfigNotice({ folder, codeExecution, provider, exis
       <div style={{ flex: 1, minWidth: 0 }}>
         <div>
           {anyFromParent ? "This folder (or a parent folder) defines" : "This folder’s own Claude config defines"} {describeDefines(status.defines)}. Callboard
-          won&apos;t run them because {reasonText}.
+          won&apos;t {status.defines.envKeys?.length ? "run or apply" : "run"} them because {reasonText}.
+          {(status.defines.mcpJsonUnreadable?.length ?? 0) > 0 && " No MCP servers from config files (including your own) will start in this chat."}
           {user ? (
             userAny && (
               <>

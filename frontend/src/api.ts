@@ -1521,6 +1521,10 @@ export interface RepoConfigStatus {
     mcpJsonServers: string[];
     /** Each `.mcp.json` the servers come from; `inParent` when it isn't in the folder itself. Absent from older daemons. */
     mcpJsonSources?: { path: string; servers: string[]; inParent: boolean }[];
+    /** `.mcp.json` files present but not readable: the session then starts no MCP servers from config files. Absent from older daemons. */
+    mcpJsonUnreadable?: string[];
+    /** Variables the folder's settings `env` sets, which a locked-down session ignores. Absent from older daemons. */
+    envKeys?: string[];
   };
   /** The operator's own `~/.claude` hooks and status line, off too whenever the decision is "not run". Absent from older daemons. */
   userDefines?: { hookEvents: string[]; statusLine: boolean };
