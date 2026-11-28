@@ -137,8 +137,9 @@ describe("identity policy projection", () => {
   });
 });
 
-// An allow-all chat, so the permission policy adds no feature flags and the
-// comparisons below see only what the UI-alias handling changes.
+// An allow-all chat, so the permission policy adds no feature flags beyond the
+// always-off `computer_use`, and the comparisons below see only what the
+// UI-alias handling changes.
 const ALLOW_ALL = {
   fileRead: "allow",
   fileWrite: "allow",
@@ -187,7 +188,8 @@ describe("native config/read never widens availability or escapes approvals", ()
       expect(newServers["callboard-ui"].enabled).toBe(false);
       expect(newServers.callboard_ui.enabled).toBe(false);
       expect([...available(newServers["callboard-tools"]), ...available(newServers["callboard-ui"])]).toEqual(available(oldServers["callboard-tools"]));
-      expect(after.features).toEqual(before.features);
+      // Codex's native desktop control is always off (permissionAdapter); nothing else changes.
+      expect(after.features).toEqual({ ...(before.features as Config), computer_use: false });
     },
     20_000,
   );
@@ -306,7 +308,8 @@ describe("native reserved alias merge semantics — SDK-captured arguments", () 
       expect(newServers[alias]).toEqual({ ...oldServers[alias], enabled: false });
       expect(newServers["callboard-ui"].enabled).toBe(false);
       expect(newServers.callboard_ui.enabled).toBe(false);
-      expect(after.features).toEqual(before.features);
+      // Codex's native desktop control is always off (permissionAdapter); nothing else changes.
+      expect(after.features).toEqual({ ...(before.features as Config), computer_use: false });
       expect(available(newServers["callboard-tools"])).toEqual(tools);
       expect(available(newServers["callboard-ui"])).toEqual([]);
       expect(available(newServers.callboard_ui)).toEqual([]);

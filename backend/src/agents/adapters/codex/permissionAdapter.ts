@@ -89,23 +89,50 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
 
 /**
  * Codex's other built-in tools, each off unless the chat allows what it can
- * reach. Like the shell, none of them can be asked about per call:
+ * reach. Like the shell, none of them can be asked about per call, so Ask
+ * means off throughout:
  *  - `hooks` runs configured commands, `apps` (ChatGPT connectors) and
- *    `plugins` bring their own tools, and `skill_mcp_dependency_install`
- *    installs packages: all code execution in effect, the same rule as
- *    third-party MCP servers.
- *  - the browser tools need both Browser control and Web access.
- *  - `computer_use` drives the desktop: Computer control.
- *  - `view_image` reads files from disk: off only when File read is deny,
- *    since an Ask on read already leaves reads possible through callboard.
- * Every name is also in `LOCKDOWN_FEATURES` (a test checks).
+ *    `plugins` bring their own tools, `skill_mcp_dependency_install` installs
+ *    packages, and `tool_suggest` offers to install plugins: all code
+ *    execution in effect, the same rule as third-party MCP servers.
+ *  - The browser tools need Browser control **and** Web access. This is
+ *    deliberately stricter than callboard's managed browser
+ *    (`computerUseScopeError` in services/computer-use-policy.ts needs Browser
+ *    control alone): that browser is confined, with no file or clipboard
+ *    bridge, and a human enables it. Codex's own browser tools
+ *    (`browser_use_external`, with full CDP access by default) may reach the
+ *    user's real browser profile and the open web, and nothing in callboard
+ *    sees their calls. Don't loosen this to match the managed browser.
+ *  - `computer_use` is always off. Callboard's own desktop rule needs every
+ *    built-in axis on Allow, because a desktop can open a terminal
+ *    (`computerUseScopeError`), and above all it requires that **only a human
+ *    enables a target**. Codex's native desktop control has no enable step
+ *    callboard can put a human in front of, so no permission set can satisfy
+ *    that rule. Desktop control on Codex goes through callboard's own
+ *    computer-use tools (`cu_*`), which enforce both rules; they are an MCP
+ *    server, not a Codex feature, so this flag doesn't touch them.
+ *  - `view_image` reads image files from disk: on only when File read is Allow.
+ *
+ * Left on deliberately: `image_generation` (it runs on OpenAI's side and
+ * returns an image; it reads nothing local and runs nothing), `goals` (it
+ * only records the model's plan), and the deprecated `multi_agent`, which no
+ * longer gates anything. Sub-features such as `browser_use_full_cdp_access`
+ * and `remote_plugin` only refine a parent switched off here. All of these
+ * are still off under lockdown.
+ *
+ * Every gated name is also in `LOCKDOWN_FEATURES` (a test checks).
  */
 export const BUILTIN_FEATURE_GATES: readonly { features: readonly string[]; allowed: (perms: DefaultPermissions) => boolean }[] = [
-  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install"], allowed: (p) => p.codeExecution === "allow" },
-  { features: ["browser_use", "browser_use_external", "in_app_browser"], allowed: (p) => p.browserControl === "allow" && p.webAccess === "allow" },
-  { features: ["computer_use"], allowed: (p) => p.computerControl === "allow" },
-  { features: ["view_image"], allowed: (p) => p.fileRead !== "deny" },
+  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"], allowed: (p) => p.codeExecution === "allow" },
+  { features: ["browser_use", "browser_use_external", "in_app_browser"], allowed: codexBrowserAllowed },
+  { features: ["computer_use"], allowed: () => false },
+  { features: ["view_image"], allowed: (p) => p.fileRead === "allow" },
 ];
+
+/** Codex's own browser tools: Browser control and Web access both Allow (see {@link BUILTIN_FEATURE_GATES}). */
+function codexBrowserAllowed(p: DefaultPermissions): boolean {
+  return p.browserControl === "allow" && p.webAccess === "allow";
+}
 
 /** Everything {@link resolveCodexPolicy} decides for one Codex turn. */
 export interface CodexPolicy {
@@ -155,17 +182,26 @@ export function resolveCodexPolicy(permissions: DefaultPermissions | null | unde
 export function codexPolicyNote(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): string | undefined {
   const perms = normalizePermissions(permissions);
   const off: string[] = [];
-  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution), and Codex's hooks, apps and plugins are off too");
+  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution), and Codex's hooks, apps, plugins and tool suggestions are off too");
   if (perms.fileWrite !== "allow") off.push("Codex's own file edits are blocked (File write)");
   if (perms.webAccess !== "allow") off.push("you have no network access or web search (Web access)");
-  const capped = off.length === 0 && stricterTier(resolveSandboxMode(perms), globalCap) !== resolveSandboxMode(perms);
-  if (off.length === 0 && !capped) return undefined;
-  if (off.length === 0) {
+  if (perms.fileRead !== "allow") off.push("Codex's image viewer is off (File read)");
+  // The browser and desktop lines are always listed when the note is sent,
+  // but alone they only earn a note when the user meant to allow that
+  // control: with the axis on Deny there is nothing to explain.
+  const browserOff = !codexBrowserAllowed(perms);
+  const native = [
+    ...(browserOff ? ["Codex's own browser tools are off (they need both Browser control and Web access)"] : []),
+    "Codex's native desktop control is always off; for the desktop use Callboard's computer-use tools, which a human enables (Computer control)",
+  ];
+  const needed = off.length > 0 || (browserOff && perms.browserControl !== "deny") || perms.computerControl !== "deny";
+  if (!needed) {
+    if (stricterTier(resolveSandboxMode(perms), globalCap) === resolveSandboxMode(perms)) return undefined;
     return `Callboard's Codex sandbox setting limits this chat to the "${globalCap}" sandbox. If the user needs more, tell them it is in Settings → API → Codex.`;
   }
   return (
     "Callboard cannot ask the user before each of Codex's built-in actions, so in this chat a permission that is not Allow acts as Deny: " +
-    `${off.join("; ")}. If the user needs one of these, tell them to set that permission to Allow for this chat. ` +
+    `${[...off, ...native].join("; ")}. If the user needs one of these, tell them to set that permission to Allow for this chat. ` +
     "Callboard's own tools are unaffected and still ask when their permission is Ask."
   );
 }
