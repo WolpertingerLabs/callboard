@@ -4,8 +4,6 @@ import { listChatsSnapshot } from "../services/chats-snapshot.js";
 import { createCardMembership, isNativeRecord } from "../services/card-membership.js";
 import { bindChatView, ChatViewError, chatViews } from "../services/chat-view.js";
 import { resolveAsidePermissions } from "../services/aside.js";
-import { getAgentSettings } from "../services/agent-settings.js";
-import { codexSandboxRefusal } from "../services/permission-ceiling.js";
 import { startChatTurn } from "../services/chat-turn.js";
 import { discoverChatCorpus } from "../services/chat-discovery.js";
 import { indexChatSessions, indexStoredChatsBySession, rowIdForSession } from "../services/chat-row-index.js";
@@ -1431,15 +1429,6 @@ chatsRouter.post("/:id/fork", async (req, res) => {
   }
   const isHandoff = targetKind !== providerKind;
 
-  // A Codex aside runs under whatever an explicit codexSandboxMode setting
-  // says, not the sandbox its permissions select — so a Read only aside on
-  // "workspace-write" would write without asking. Refused here, before
-  // anything is written; checked again below against the final permissions.
-  if (aside.aside && targetKind === "codex") {
-    const refusal = codexSandboxRefusal(normalizePermissions(aside.aside.permissions), getAgentSettings().codexSandboxMode);
-    if (refusal) return res.status(400).json({ error: refusal, code: "codex_sandbox_exceeds_ceiling" });
-  }
-
   // Model / effort for the new chat. A handoff cannot inherit the source's:
   // model ids and effort scales are per-harness ("claude-opus-5" means
   // nothing to Codex), so on a switch they come from the request or are left
@@ -1490,17 +1479,6 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     if (current) {
       const again = resolveAsidePermissions(parseChatMetadata(current.metadata).defaultPermissions, req.body.permissions, asideSpec.readOnly);
       if (again.ok) asidePermissions = again.permissions;
-    }
-    // The parent may have changed since the first check: the same refusal,
-    // on what will actually be written. The session file is removed with it.
-    const late = targetKind === "codex" ? codexSandboxRefusal(normalizePermissions(asidePermissions), getAgentSettings().codexSandboxMode) : null;
-    if (late) {
-      try {
-        targetProvider.deleteSessionFiles(newSessionId);
-      } catch (error) {
-        log.warn(`Could not remove the unused aside session ${newSessionId}: ${error}`);
-      }
-      return res.status(400).json({ error: late, code: "codex_sandbox_exceeds_ceiling" });
     }
   }
   const forkMeta = {
