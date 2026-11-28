@@ -2184,7 +2184,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // object is already built, so other flag-tier settings compose with it.
   // See claude-permission-rules.ts.
   if (providerKind === "claude-code") {
-    const askRules = policyAskRules(getDefaultPermissions(), scanSettingsAllowRules(folder, queryOpts.options.env), Object.keys(mcpServers));
+    const askRules = policyAskRules(getDefaultPermissions(), scanSettingsAllowRules(folder, queryOpts.options.env, plugins.map((p) => p.path)), Object.keys(mcpServers));
     queryOpts.options.settings = withPolicyPermissionRules(queryOpts.options.settings, askRules);
   }
 

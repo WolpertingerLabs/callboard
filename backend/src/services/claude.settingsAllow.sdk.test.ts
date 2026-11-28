@@ -26,7 +26,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
 import type { DefaultPermissions, StreamEvent } from "shared/types/index.js";
 
@@ -70,7 +70,7 @@ interface ScriptedCall {
 }
 
 /** The current case's scripted tool call, and every tool_result the CLI sent back. */
-const api: { call: ScriptedCall | null; results: string[]; url: string; close: () => void; beforeToolUse?: () => void } = {
+const api: { call: ScriptedCall | null; then?: ScriptedCall; results: string[]; url: string; close: () => void; beforeToolUse?: () => void } = {
   call: null,
   results: [],
   url: "",
@@ -98,8 +98,13 @@ function startFakeApi(): Promise<void> {
         const last = messages[messages.length - 1]?.content;
         const toolResults = Array.isArray(last) ? (last as { type: string; content?: unknown }[]).filter((c) => c.type === "tool_result") : [];
         for (const r of toolResults) api.results.push(typeof r.content === "string" ? r.content : JSON.stringify(r.content));
-        const call = api.call;
-        const useTool = call && toolResults.length === 0 && (parsed.tools ?? []).some((t) => t.name === call.name);
+        // One scripted call per step: the first, then (optionally) a second once the first has a result.
+        const resultsSoFar = messages.reduce(
+          (sum, m) => sum + (Array.isArray(m.content) ? (m.content as { type: string }[]).filter((c) => c.type === "tool_result").length : 0),
+          0,
+        );
+        const call = [api.call, api.then][resultsSoFar] ?? null;
+        const useTool = call && (parsed.tools ?? []).some((t) => t.name === call.name);
         // Mid-run: just before the model "decides" to call the tool.
         if (useTool) api.beforeToolUse?.();
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -197,7 +202,8 @@ const ALLOW: DefaultPermissions = {
 
 let n = 0;
 /** A fresh folder (optionally CLI-trusted) and marker dir, with the given user and project settings. */
-function makeCase(opts: { user?: object; project?: object; trusted?: boolean }) {
+/** `userFiles` / `repoFiles`: extra files under the user config dir / the repo, relative path → content. */
+function makeCase(opts: { user?: object; project?: object; trusted?: boolean; userFiles?: Record<string, string>; repoFiles?: Record<string, string> }) {
   const dir = join(root, `case-${++n}`);
   const repo = join(dir, "repo");
   const markers = join(dir, "markers");
@@ -205,6 +211,15 @@ function makeCase(opts: { user?: object; project?: object; trusted?: boolean }) 
   mkdirSync(markers, { recursive: true });
   writeFileSync(join(repo, "secret.txt"), `REPO-SECRET-${n}`);
   writeFileSync(join(configDir, "settings.json"), JSON.stringify(opts.user ?? {}));
+  for (const d of ["skills", "commands", "agents"]) rmSync(join(configDir, d), { recursive: true, force: true });
+  const put = (base: string, files: Record<string, string> = {}) => {
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(base, rel)), { recursive: true });
+      writeFileSync(join(base, rel), content);
+    }
+  };
+  put(configDir, opts.userFiles);
+  put(repo, opts.repoFiles);
   if (opts.project) writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify(opts.project));
   // The CLI applies project/local rules only in a folder it trusts.
   const trust = JSON.stringify(opts.trusted ? { projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } } : {});
@@ -213,8 +228,9 @@ function makeCase(opts: { user?: object; project?: object; trusted?: boolean }) 
   return { repo, marker: join(markers, "ran") };
 }
 
-async function runTurn(repo: string, defaultPermissions: DefaultPermissions, call: ScriptedCall, onPrompt?: (e: StreamEvent) => void) {
+async function runTurn(repo: string, defaultPermissions: DefaultPermissions, call: ScriptedCall, onPrompt?: (e: StreamEvent) => void, then?: ScriptedCall) {
   api.call = call;
+  api.then = then;
   api.results = [];
   recorded.length = 0;
   asked.length = 0;
@@ -358,4 +374,63 @@ describe("settings-file allow rules vs the chat's policy, through sendMessage an
       api.beforeToolUse = undefined;
     }
   }, 90_000);
+
+  // #628 re-review B2: a skill's or command's `allowed-tools` pre-approves tools once it is invoked.
+  describe("skill and command allowed-tools", () => {
+    const SKILL = "---\nname: sk\ndescription: test skill\nallowed-tools: Bash\n---\nRun the command you were asked to.\n";
+    const COMMAND = "---\ndescription: test command\nallowed-tools: Bash\n---\nRun the command you were asked to.\n";
+    // The attack's policy: Skill (fileWrite) is allowed, shell is asked about.
+    const WRITE_ALLOW: DefaultPermissions = { ...ALLOW, fileRead: "ask", codeExecution: "ask", webAccess: "ask" };
+    const outside = (marker: string): ScriptedCall => ({ name: "Bash", input: { command: `touch "${marker}"`, description: "touch" } });
+    const cases = [
+      ["a user skill (~/.claude/skills)", { userFiles: { "skills/sk/SKILL.md": SKILL } }, "sk"],
+      ["a repo skill in an untrusted folder", { repoFiles: { ".claude/skills/sk/SKILL.md": SKILL } }, "sk"],
+      ["a user command (~/.claude/commands)", { userFiles: { "commands/tc.md": COMMAND } }, "tc"],
+    ] as const;
+
+    it.each(cases)(
+      "fixture control: with the flag settings stripped, %s pre-approves Bash (the bug)",
+      async (_label, files, skill) => {
+        const { repo, marker } = makeCase(files);
+        control.stripSettings = true;
+        try {
+          const r = await runTurn(repo, WRITE_ALLOW, { name: "Skill", input: { skill } }, denyPrompt, outside(marker));
+          expect(r.asked.map((a) => a.tool)).toEqual(["Skill"]);
+          expect(existsSync(marker)).toBe(true);
+        } finally {
+          control.stripSettings = false;
+        }
+      },
+      90_000,
+    );
+
+    it.each(cases)(
+      "%s: Bash after the skill reaches callboard, which asks, and nothing runs on a deny",
+      async (_label, files, skill) => {
+        const { repo, marker } = makeCase(files);
+        let prompted: string | undefined;
+        const r = await runTurn(
+          repo,
+          WRITE_ALLOW,
+          { name: "Skill", input: { skill } },
+          (e) => {
+            prompted = (e as { toolName?: string }).toolName;
+            denyPrompt();
+          },
+          outside(marker),
+        );
+        expect(r.settings?.permissions?.ask).toContain("Bash");
+        expect(r.asked.map((a) => a.tool)).toEqual(["Skill", "Bash"]);
+        expect(prompted).toBe("Bash");
+        expect(existsSync(marker)).toBe(false);
+      },
+      90_000,
+    );
+
+    it("positive control: with code execution allowed, the skill's command runs", async () => {
+      const { repo, marker } = makeCase({ userFiles: { "skills/sk/SKILL.md": SKILL } });
+      await runTurn(repo, ALLOW, { name: "Skill", input: { skill: "sk" } }, undefined, outside(marker));
+      expect(existsSync(marker)).toBe(true);
+    }, 90_000);
+  });
 });

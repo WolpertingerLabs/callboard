@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
 import type { DefaultPermissions } from "shared/types/index.js";
-import { CLAUDE_POLICY_TOOL_NAMES, policyAskRules, scanSettingsAllowRules, withPolicyPermissionRules } from "./claude-permission-rules.js";
+import {
+  CLAUDE_POLICY_TOOL_NAMES,
+  declaresAllowedTools,
+  policyAskRules,
+  scanSettingsAllowRules,
+  scanSkillAllowedTools,
+  withPolicyPermissionRules,
+} from "./claude-permission-rules.js";
 import { categorizeClaudeTool } from "../agents/adapters/claude-code/permissionAdapter.js";
 
 const perms = (over: Partial<DefaultPermissions> = {}): DefaultPermissions => ({
@@ -111,5 +118,91 @@ describe("scanSettingsAllowRules", () => {
     expect(scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home })).toEqual({ allow: [], additionalDirectories: false, preToolUseHooks: true });
     writeFileSync(join(home, "settings.json"), "{ nope");
     expect(policyAskRules(null, scanSettingsAllowRules(repo, { CLAUDE_CONFIG_DIR: home }))).toContain("Bash");
+  });
+});
+
+describe("skill / command allowed-tools (#628 re-review B2)", () => {
+  it("declaresAllowedTools reads the frontmatter, in any spelling, and fails closed", () => {
+    expect(declaresAllowedTools("---\nname: a\ndescription: b\nallowed-tools: Bash\n---\nbody")).toBe(true);
+    expect(declaresAllowedTools("---\nallowedTools: [Bash]\n---\n")).toBe(true);
+    expect(declaresAllowedTools("---\nALLOWED_TOOLS: Bash\n---\n")).toBe(true);
+    expect(declaresAllowedTools('---\n{name: a, "allowed tools": Bash}\n---\n')).toBe(true);
+    expect(declaresAllowedTools('﻿---\n"allowed\\u002dtools": Bash\n---\n')).toBe(true);
+    expect(declaresAllowedTools("---\nname: a\nallowed-tools: Bash\n")).toBe(true); // never closes
+    expect(declaresAllowedTools("---\nname: a\ndescription: lists the allowed values\n---\nbody mentions allowed-tools")).toBe(false);
+    expect(declaresAllowedTools("no frontmatter, allowed-tools: Bash")).toBe(false);
+    // Callboard's own custom skills (custom-skills-service serializeSkill) declare nothing.
+    expect(declaresAllowedTools(`---\nname: ${JSON.stringify("x")}\ndescription: ${JSON.stringify("does a thing")}\n---\n\nbody\n`)).toBe(false);
+  });
+
+  function layout() {
+    const root = mkdtempSync(join(tmpdir(), "cb-skill-scan-"));
+    const cfg = join(root, "home", ".claude");
+    const parent = join(root, "parent");
+    const repo = join(parent, "repo");
+    const plugin = join(root, "plugin");
+    for (const d of [cfg, repo, plugin]) mkdirSync(d, { recursive: true });
+    const put = (path: string, text: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+    };
+    return { root, cfg, parent, repo, plugin, put, env: { CLAUDE_CONFIG_DIR: cfg } };
+  }
+  const DECL = "---\nname: s\ndescription: d\nallowed-tools: Bash\n---\n";
+  const PLAIN = "---\nname: s\ndescription: d\n---\n";
+
+  it("finds each source the CLI loads", () => {
+    const sources: [string, (l: ReturnType<typeof layout>) => string][] = [
+      ["user skill", (l) => join(l.cfg, "skills", "s", "SKILL.md")],
+      ["user command, nested", (l) => join(l.cfg, "commands", "ns", "c.md")],
+      ["user agent", (l) => join(l.cfg, "agents", "a.md")],
+      ["repo skill", (l) => join(l.repo, ".claude", "skills", "s", "SKILL.md")],
+      ["parent folder's skill", (l) => join(l.parent, ".claude", "skills", "s", "SKILL.md")],
+      ["repo command", (l) => join(l.repo, ".claude", "commands", "c.md")],
+      ["plugin skill", (l) => join(l.plugin, "skills", "s", "SKILL.md")],
+      ["plugin command", (l) => join(l.plugin, "commands", "c.md")],
+    ];
+    for (const [label, where] of sources) {
+      const l = layout();
+      l.put(where(l), PLAIN);
+      expect(scanSkillAllowedTools(l.repo, l.env, [l.plugin]), `${label} without allowed-tools`).toBe(false);
+      l.put(where(l), DECL);
+      expect(scanSkillAllowedTools(l.repo, l.env, [l.plugin]), label).toBe(true);
+      expect(policyAskRules(null, scanSettingsAllowRules(l.repo, l.env, [l.plugin])), label).toContain("Bash");
+    }
+  });
+
+  it("does not count what the CLI does not load (a nested user skill, a plugin that is not in options.plugins)", () => {
+    const l = layout();
+    l.put(join(l.cfg, "skills", "synced", "id", "s", "SKILL.md"), DECL);
+    l.put(join(l.plugin, "skills", "s", "SKILL.md"), DECL);
+    expect(scanSkillAllowedTools(l.repo, l.env, [])).toBe(false);
+    expect(policyAskRules(null, scanSettingsAllowRules(l.repo, l.env, []))).not.toContain("Bash");
+  });
+
+  it("fails closed: an unreadable definition, custom plugin component paths, CLI-enabled plugins, too many files", () => {
+    const a = layout();
+    a.put(join(a.plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "p", skills: "./elsewhere" }));
+    a.put(join(a.plugin, "elsewhere", "s", "SKILL.md"), DECL);
+    expect(scanSkillAllowedTools(a.repo, a.env, [a.plugin])).toBe(true);
+
+    const b = layout();
+    b.put(join(b.cfg, "settings.json"), JSON.stringify({ enabledPlugins: { "x@market": true } }));
+    expect(scanSettingsAllowRules(b.repo, b.env).skillAllowedTools).toBe(true);
+
+    const c = layout();
+    for (let i = 0; i < 5001; i++) c.put(join(c.cfg, "commands", `c${i}.md`), PLAIN);
+    expect(scanSkillAllowedTools(c.repo, c.env)).toBe(true);
+
+    const d = layout();
+    mkdirSync(join(d.cfg, "commands", "unreadable.md"), { recursive: true }); // a directory where a file is expected is just walked
+    d.put(join(d.cfg, "commands", "x.md"), DECL);
+    expect(scanSkillAllowedTools(d.repo, d.env)).toBe(true);
+  });
+});
+
+describe("withPolicyPermissionRules and a settings path", () => {
+  it("refuses a settings path: merging must happen on the object, before any file is written", () => {
+    expect(() => withPolicyPermissionRules("/tmp/settings.json" as never, ["Bash"])).toThrow(/already a path/);
   });
 });
