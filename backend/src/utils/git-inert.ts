@@ -41,7 +41,20 @@
  * Imported only by `git.ts` (and `GIT_FIXED_ARGS` by the permission-rules scan).
  */
 import { execFile, execFileSync } from "child_process";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, statSync } from "fs";
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "fs";
 import { homedir, tmpdir } from "os";
 import { basename, dirname, join, resolve } from "path";
 import { findGitRoot } from "./git-root.js";
@@ -255,11 +268,54 @@ interface RepoLocation {
 }
 
 const isDir = (p: string) => statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
-const isFile = (p: string) => statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+/** `access(2)`, as git calls it: true when this process may `mode` the path. */
+function canAccess(p: string, mode: number): boolean {
+  try {
+    accessSync(p, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-/** What git's `is_git_directory` asks: HEAD, and objects/ and refs/ in the common dir. */
+/**
+ * git's `validate_headref`: a symlink into `refs/`, or a readable regular file
+ * holding `ref: refs/…` or an object id. Anything else and git does not take
+ * this directory as a repository — it walks on up to a parent's.
+ */
+function validHead(gitDir: string): boolean {
+  const head = join(gitDir, "HEAD");
+  try {
+    const st = lstatSync(head);
+    if (st.isSymbolicLink()) return readlinkSync(head).startsWith("refs/");
+    // Not a FIFO or device: reading one would block the daemon.
+    if (!st.isFile()) return false;
+    const fd = openSync(head, "r");
+    try {
+      const buf = Buffer.alloc(255);
+      const text = buf.toString("latin1", 0, readSync(fd, buf, 0, 255, 0));
+      return /^ref:\s*refs\//.test(text) || /^(?:[0-9a-f]{64}|[0-9a-f]{40})/i.test(text);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * git's `is_git_directory`, condition for condition: a valid HEAD in the git
+ * dir, and `objects/` and `refs/` in the common dir that this process may
+ * search (`X_OK`; git does not ask for read). A `.git` failing any of them is
+ * skipped by git's discovery in favour of a parent repository, so the walk
+ * must not settle on it either. Checked on every call, not only on a miss.
+ */
 const looksLikeGitDir = (gitDir: string, commonDir: string) =>
-  isFile(join(gitDir, "HEAD")) && isDir(join(commonDir, "objects")) && isDir(join(commonDir, "refs"));
+  validHead(gitDir) &&
+  isDir(join(commonDir, "objects")) &&
+  canAccess(join(commonDir, "objects"), fsConstants.X_OK) &&
+  isDir(join(commonDir, "refs")) &&
+  canAccess(join(commonDir, "refs"), fsConstants.X_OK);
 
 function physical(dir: string): string {
   try {
@@ -370,10 +426,24 @@ function signature(loc: RepoLocation): Signature {
     if (ctimeMs > newest) newest = ctimeMs;
     return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   });
-  // The `.git` entry itself: a gitfile's pointer, or a directory replaced.
-  // A directory's own times change on every index write, so only its inode.
-  const dotGit = lstatSync(join(loc.root, ".git"), { bigint: true, throwIfNoEntry: false });
-  parts.push(!dotGit ? "-" : dotGit.isDirectory() ? `d${dotGit.ino}` : `${dotGit.ino}:${dotGit.size}:${dotGit.mtimeNs}`);
+  // Everything git's discovery judged this repository valid by, so that any
+  // chmod, replacement or rewrite of it invalidates the entry even before the
+  // per-call validity check sees it. Directories by inode and mode; `objects/`
+  // and `refs/` by ctime as well (a permission change — mode bits or an ACL —
+  // moves it). The `.git` and git dirs themselves leave ctime out: it moves on
+  // every index write, and their mode and inode are what discovery reads.
+  const st = (p: string) => lstatSync(p, { bigint: true, throwIfNoEntry: false });
+  const dirKey = (p: string, withCtime: boolean) => {
+    const d = st(p);
+    return !d ? "-" : `${d.ino}:${d.mode}${withCtime ? `:${d.ctimeNs}` : ""}`;
+  };
+  const dotGit = st(join(loc.root, ".git"));
+  parts.push(!dotGit ? "-" : dotGit.isDirectory() ? `d${dotGit.ino}:${dotGit.mode}` : `${dotGit.ino}:${dotGit.mode}:${dotGit.size}:${dotGit.mtimeNs}`);
+  const head = st(join(loc.gitDir, "HEAD"));
+  parts.push(!head ? "-" : `${head.mode}`);
+  const commondir = st(join(loc.gitDir, "commondir"));
+  parts.push(!commondir ? "-" : `${commondir.ino}:${commondir.size}:${commondir.mtimeNs}:${commondir.ctimeNs}`);
+  parts.push(dirKey(loc.gitDir, false), dirKey(loc.commonDir, false), dirKey(join(loc.commonDir, "objects"), true), dirKey(join(loc.commonDir, "refs"), true));
   return { key: parts.join("|"), newestCtimeMs: newest };
 }
 

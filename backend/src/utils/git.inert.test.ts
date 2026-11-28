@@ -645,6 +645,70 @@ describe("the cache is keyed on the repository git actually uses", () => {
     expect(inert.inertInvocationSync(s.link, ["status"]).env?.GIT_WORK_TREE).toBe(s.real);
   });
 
+  /**
+   * Each way a nested repository can stop counting as one for git's
+   * discovery (`is_git_directory` / `validate_headref` / `commondir`), applied
+   * after the cache already holds the nested repository's verdict. git then
+   * falls back to the parent repository — whose filter must still not run.
+   * Each returns its undo, so the temp tree can be removed.
+   */
+  const breakers: Array<[string, (gitDir: string) => () => void]> = [
+    ["refs/ loses search permission", (g) => (chmodSync(join(g, "refs"), 0o600), () => chmodSync(join(g, "refs"), 0o755))],
+    ["objects/ loses search permission", (g) => (chmodSync(join(g, "objects"), 0o600), () => chmodSync(join(g, "objects"), 0o755))],
+    ["the .git directory loses search permission", (g) => (chmodSync(g, 0o600), () => chmodSync(g, 0o755))],
+    ["HEAD becomes unreadable", (g) => (chmodSync(join(g, "HEAD"), 0o000), () => chmodSync(join(g, "HEAD"), 0o644))],
+    ["HEAD holds garbage", (g) => (writeFileSync(join(g, "HEAD"), "garbage\n"), () => {})],
+    ["HEAD becomes a symlink outside refs/", (g) => (rmSync(join(g, "HEAD")), symlinkSync("../elsewhere", join(g, "HEAD")), () => {})],
+    [
+      "a commondir file points at a directory with no objects/",
+      (g) => {
+        const empty = mkdtempSync(join(tmpRoot, "empty-common-"));
+        writeFileSync(join(g, "commondir"), `${empty}\n`);
+        return () => {};
+      },
+    ],
+  ];
+  const asRoot = process.getuid?.() === 0;
+  for (const [label, breakIt] of breakers) {
+    const needsPerms = label.includes("permission") || label.includes("unreadable");
+    it.skipIf(asRoot && needsPerms)(
+      `a nested repository that stops being valid (${label}) after the cache is filled falls back without a stale hit`,
+      async () => {
+        later();
+        const nested = (role: string) => {
+          const dir = monorepo(`nested-${role}-${label.replace(/[^a-z]+/gi, "-")}`);
+          execFileSync("git", ["init", "-q", join(dir, "pkg")], { stdio: "pipe" });
+          return dir;
+        };
+        const undo: Array<() => void> = [];
+        try {
+          const control = nested("control");
+          const cm = newMarker("nested-control");
+          armParent(control, cm);
+          undo.push(breakIt(join(control, "pkg", ".git")));
+          raw(join(control, "pkg"), ["status", "--porcelain"]);
+          expect(existsSync(cm), "positive control: git falls back to the parent and runs its filter").toBe(true);
+
+          const dir = nested("subject");
+          const pkg = join(dir, "pkg");
+          await getGitDiffStructured(pkg); // the nested repository's verdict, cached
+          expect(inert.inertInvocationSync(pkg, ["status"]).env?.GIT_WORK_TREE).toBe(pkg);
+          const m = newMarker("nested-subject");
+          armParent(dir, m);
+          undo.push(breakIt(join(pkg, ".git")));
+          const before = inert.inertStats.enumerations;
+          const files = await getGitDiffStructured(pkg);
+          expect(existsSync(m)).toBe(false);
+          expect(inert.inertStats.enumerations - before, "a stale cache hit").toBe(1);
+          expect(files.map((f) => f.filename)).toContain("pkg/a.txt");
+          expect(inert.inertInvocationSync(pkg, ["status"]).env?.GIT_WORK_TREE).toBe(dir);
+        } finally {
+          for (const u of undo) u();
+        }
+      },
+    );
+  }
+
   it("a directory between cwd and the checkout that looks like a git dir is never cached", () => {
     later();
     const dir = mk("bare-between");
