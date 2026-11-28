@@ -1047,6 +1047,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
       "canUseTool": "[Function]",
       "codex": {
         "authMode": "subscription",
+        "configMcpServerNames": null,
         "model": "openai/gpt-5",
         "openRouterBaseUrl": "https://or.example/api",
         "permissions": {
@@ -1136,6 +1137,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
         "apiKey": "sk-test-1234",
         "authMode": "api-key",
         "baseUrl": "https://api.example/v1",
+        "configMcpServerNames": null,
         "directUiCodeModeEnabled": true,
         "directUiNamespaces": [
           "callboard-ui",
@@ -1230,6 +1232,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
       "canUseTool": "[Function]",
       "codex": {
         "authMode": "subscription",
+        "configMcpServerNames": null,
         "permissions": {
           "browserControl": "deny",
           "codeExecution": "ask",
@@ -1314,6 +1317,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
       "canUseTool": "[Function]",
       "codex": {
         "authMode": "subscription",
+        "configMcpServerNames": null,
         "permissions": {
           "browserControl": "deny",
           "codeExecution": "ask",
@@ -1396,6 +1400,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
       "canUseTool": "[Function]",
       "codex": {
         "authMode": "subscription",
+        "configMcpServerNames": null,
         "permissions": {
           "browserControl": "deny",
           "codeExecution": "ask",

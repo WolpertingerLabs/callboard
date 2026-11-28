@@ -348,3 +348,38 @@ describe("native reserved alias merge semantics — SDK-captured arguments", () 
     await handle.close();
   });
 });
+
+describe("the user's own Codex-config MCP servers (code execution not Allow)", () => {
+  const ask = { ...ALLOW_ALL, codeExecution: "ask" } as const;
+  const userServer = `[mcp_servers.user-db]\ncommand=${JSON.stringify(process.execPath)}\nargs=["--version"]\n`;
+  const listed = (overrides: string[]) =>
+    JSON.parse(
+      execFileSync(process.execPath, [cli, "mcp", "list", "--json", ...overrides.flatMap((value) => ["--config", value])], {
+        cwd: home,
+        env: { ...process.env, CODEX_HOME: home },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 10_000,
+      }),
+    ) as Array<{ name: string; enabled: boolean }>;
+
+  it("are disabled by name in the SDK's real arguments, and callboard's own server stays", async () => {
+    await writeFile(join(home, "config.toml"), base + userServer);
+    const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    expect(route.mcpServerNames).toContain("user-db");
+    const options = (permissions: typeof ask | typeof ALLOW_ALL) =>
+      translateCodexOptions({
+        mcpServers: { "callboard-tools": handle },
+        codex: { uiAliasPresence: route.uiAliasPresence, configMcpServerNames: route.mcpServerNames ?? null, permissions },
+      }).codexOpts;
+    const overrides = await sdkConfigArguments(options(ask));
+    expect(overrides).toContain("mcp_servers.user-db.enabled=false");
+    const servers = listed(overrides);
+    expect(servers.find((s) => s.name === "user-db")?.enabled).toBe(false);
+    expect(servers.find((s) => s.name === "callboard-tools")?.enabled).toBe(true);
+    // Code execution Allow: left as the user configured it.
+    const allowed = await sdkConfigArguments(options(ALLOW_ALL));
+    expect(allowed).not.toContain("mcp_servers.user-db.enabled=false");
+    expect(listed(allowed).find((s) => s.name === "user-db")?.enabled).toBe(true);
+  }, 30_000);
+});

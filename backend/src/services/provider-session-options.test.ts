@@ -154,3 +154,40 @@ describe("buildCodexExtras — Codex permission policy (H-03)", () => {
     expect(extras.sandboxMode).toBe("danger-full-access");
   });
 });
+
+describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
+  const route: CodexExecutionRoute = {
+    ...subRoute,
+    subscriptionViaOpenRouter: undefined,
+    endpoint: "https://api.openai.com/v1",
+    developerInstructions: null,
+    mcpServerNames: ["user-db", "callboard-tools", "computer_use"],
+  };
+  const allowAll = {
+    fileRead: "allow",
+    fileWrite: "allow",
+    codeExecution: "allow",
+    webAccess: "allow",
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+  } as const;
+
+  it("passes the names through and names them in the note, but not callboard's own", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route));
+    expect(extras.configMcpServerNames).toEqual(["user-db", "callboard-tools", "computer_use"]);
+    expect(extras.developerInstructions).toContain('not available in this chat: "user-db"');
+    expect(extras.developerInstructions).not.toContain('"callboard-tools"');
+    expect(extras.developerInstructions).not.toContain('"computer_use"');
+  });
+
+  it("says nothing about them when Code execution is Allow", async () => {
+    const extras = await buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, route), getDefaultPermissions: () => allowAll });
+    expect(extras.developerInstructions).toBeUndefined();
+  });
+
+  it("marks an unreadable config as null so the adapter fails closed", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }));
+    expect(extras.configMcpServerNames).toBeNull();
+  });
+});

@@ -27,6 +27,7 @@ import {
   buildCodexEnv,
   CODEX_OPENROUTER_SUBSCRIPTION_PROVIDER,
   collectCodexMcpServers,
+  userConfigMcpOverrides,
   withholdExternalMcpServers,
   withheldMcpServersNote,
   resolveCodexInstructions,
@@ -437,6 +438,36 @@ describe("translateCodexOptions — permission policy threaded into the run", ()
       expect(resumed.threadOptions).toEqual(fresh.threadOptions);
       expect(resumed.codexOpts).toEqual(fresh.codexOpts);
     }
+  });
+});
+
+describe("userConfigMcpOverrides — the user's own Codex-config MCP servers", () => {
+  it("disables each by name unless Code execution is Allow, sparing callboard's own and the UI aliases", () => {
+    const names = ["github", "callboard-tools", "callboard-ui", "callboard_ui", "my_db-2"];
+    expect(userConfigMcpOverrides(names, ALL_ASK, ["callboard-tools"])).toEqual(["mcp_servers.github.enabled=false", "mcp_servers.my_db-2.enabled=false"]);
+    expect(userConfigMcpOverrides(names, perms({ codeExecution: "deny" }), [])).toContain("mcp_servers.callboard-tools.enabled=false");
+    expect(userConfigMcpOverrides(names, ALLOW_ALL, [])).toEqual([]);
+    expect(userConfigMcpOverrides(undefined, ALL_ASK, [])).toEqual([]);
+    expect(userConfigMcpOverrides(null, ALLOW_ALL, [])).toEqual([]);
+  });
+
+  it("fails closed on an unreadable config or a name -c cannot address", () => {
+    expect(() => userConfigMcpOverrides(null, ALL_ASK, [])).toThrow(/could not be switched off/);
+    expect(() => userConfigMcpOverrides(["has.dot"], ALL_ASK, [])).toThrow(/has\.dot/);
+  });
+
+  it("reaches configOverrides through translateCodexOptions, and a refusal reaps the handles", async () => {
+    const { codexOpts } = translateCodexOptions({ codex: { permissions: ALL_ASK, configMcpServerNames: ["github"] } });
+    expect(codexOpts.configOverrides).toEqual(["mcp_servers.github.enabled=false"]);
+    const close = vi.fn(async () => {});
+    const handle = { ...fakeHandle("callboard-tools", "/s"), close };
+    expect(() =>
+      translateCodexOptions({
+        mcpServers: { "callboard-tools": handle },
+        codex: { permissions: ALL_ASK, configMcpServerNames: ["bad.name"], uiAliasPresence: { "callboard-ui": false, callboard_ui: false } },
+      }),
+    ).toThrow(/bad\.name/);
+    expect(close).toHaveBeenCalled();
   });
 });
 
