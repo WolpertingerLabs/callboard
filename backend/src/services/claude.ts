@@ -21,7 +21,8 @@ import type { PermissionResult } from "../agents/adapters/claude-code/types.js";
 import type { ToolServerSpec } from "../agents/ports/tools.js";
 import { ToolPermissionPolicy, type PermissionCategory } from "../agents/permissions/ToolPermissionPolicy.js";
 import { getCallboardGateResolver, getToolCategorizer } from "../agents/permissions/categorizers.js";
-import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey } from "../agents/permissions/callboardToolPolicy.js";
+import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
+import { canvasOwnerChatId, setCanvasOwnerChatId } from "./canvas-service.js";
 import { guardSpecByPolicy, type PolicyAskMode } from "./permission-ceiling.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
@@ -1646,7 +1647,31 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // Callboard's own tools are decided from their gate (callboardToolPolicy.ts)
   // through a sibling registry, input-aware — which pi's two passes can both
   // honour, because pass 2 receives the same input.
-  const toolPermissionPolicy = new ToolPermissionPolicy(getToolCategorizer(providerKind), getDefaultPermissions, getCallboardGateResolver(providerKind));
+  //
+  // The resolver is bound to this session: the table applies only to the
+  // Callboard servers `inject` really registered (filled in below, before any
+  // tool can be called), and canvas ownership is this chat's.
+  const injectedCallboardKeys = new Set<string>();
+  // Canvases created this session — its own even before its chat record (and
+  // so a stable owner id) exists.
+  const sessionCanvases = new Set<string>();
+  const chatRecordId = (): string | undefined => (trackingId.startsWith("new-") ? undefined : (chatFileService.getChat(trackingId)?.id ?? undefined));
+  const gateContext: GateContext = {
+    ownsCanvas: (canvasId) => {
+      const me = chatRecordId();
+      if (sessionCanvases.has(canvasId)) {
+        // Created before the record existed: record the owner now that it does.
+        if (me && canvasOwnerChatId(canvasId) !== me) setCanvasOwnerChatId(canvasId, me);
+        return true;
+      }
+      return !!me && canvasOwnerChatId(canvasId) === me;
+    },
+  };
+  const toolPermissionPolicy = new ToolPermissionPolicy(
+    getToolCategorizer(providerKind),
+    getDefaultPermissions,
+    getCallboardGateResolver(providerKind, { injected: injectedCallboardKeys, ctx: gateContext }),
+  );
 
   // The review-chain settings and parent are read live from the stored record
   // on every ask too (`readLiveMetadata` above), so a toggle applies to the
@@ -1718,6 +1743,15 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
 
   // Build MCP servers map: start with configured servers, add Callboard agent tools if this is an agent session
   const mcpServers: Record<string, McpServerEntry> = mcpOpts ? { ...mcpOpts.mcpServers } : {};
+  // Reserved names are Callboard's. A configured server using one would
+  // otherwise stand in for a Callboard server this session does not inject
+  // (`callboard` outside agent sessions, `job-tools`, …) and be decided from
+  // Callboard's table. Dropped, whatever was injected afterwards.
+  for (const name of Object.keys(mcpServers)) {
+    if (!RESERVED_TOOL_SERVER_KEYS.includes(name)) continue;
+    log.warn(`A configured MCP server named "${name}" uses a name reserved for Callboard's own tools and was not loaded`);
+    delete mcpServers[name];
+  }
   const allowedTools: string[] = mcpOpts ? [...mcpOpts.allowedTools] : [];
   const endComputerUseTurn = beginComputerUseTurn(() => trackingId, abortController.signal);
   // All harnesses proxy these tools through the same package MCP service.
@@ -1798,10 +1832,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     noServer?: string,
   ): void => {
     try {
-      const spec = guardSpecByPolicy(buildSpec(), key, { getPermissions: getDefaultPermissions, onAsk: providerKind === "codex" ? codexAsk : "harness" });
+      const spec = guardSpecByPolicy(buildSpec(), key, { getPermissions: getDefaultPermissions, onAsk: providerKind === "codex" ? codexAsk : "harness", gateContext });
       const server = agentProvider.buildToolServer(spec);
       if (server) {
         mcpServers[key] = server as McpServerEntry;
+        injectedCallboardKeys.add(key);
         for (const tool of spec.tools) {
           if (!isAlwaysUngated(key, tool.name)) continue;
           const qualified = `mcp__${key}__${tool.name}`;
@@ -1849,6 +1884,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           // (search_chats, get_chat_tree) and the space a spawned
           // root inherits. A getter, because a tree can be moved mid-session.
           getSpace: getSpaceId,
+          canvasOwnership: { getOwnerChatId: chatRecordId, onCreated: (id) => sessionCanvases.add(id) },
         },
       ),
     "callboard-tools server",
@@ -2100,6 +2136,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     chatModel,
     chatEffort,
     getDefaultPermissions,
+    gateContext,
     trackingId,
     ...(asideInstruction && { additionalInstructions: asideInstruction }),
   };

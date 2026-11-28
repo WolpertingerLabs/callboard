@@ -294,7 +294,7 @@ describe("decidePiToolCall is fail-closed", () => {
 describe("callboard's own tools", () => {
   const DENY_READ: DefaultPermissions = { ...ALL_ALLOW, fileRead: "deny" };
 
-  it.each(["set_chat_title", "wait", "notify_user", "complete_job_step"])("runs ungated %s under an all-ask policy without asking", async (name) => {
+  it.each(["set_chat_title", "wait", "summon_user", "complete_job_step"])("runs ungated %s under an all-ask policy without asking", async (name) => {
     const canUseTool = vi.fn();
     expect(await decidePiToolCall(ctx({ getPermissions: () => ALL_ASK, canUseTool }), toolCall(name))).toBeUndefined();
     expect(canUseTool).not.toHaveBeenCalled();

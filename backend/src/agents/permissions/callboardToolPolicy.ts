@@ -46,7 +46,15 @@ const log = createLogger("callboard-tool-policy");
 export const UNGATED = "ungated" as const;
 /** `ungated`, or every axis the call needs (all must allow). */
 export type ToolGate = typeof UNGATED | readonly PermissionCategory[];
-type Entry = ToolGate | ((input: Record<string, unknown>) => ToolGate);
+/**
+ * Per-session facts a gate may depend on beyond the call's arguments. Absent
+ * (or a missing member) reads as the strict answer.
+ */
+export interface GateContext {
+  /** Whether canvas `canvasId` belongs to this chat (created by it). */
+  ownsCanvas?: (canvasId: string) => boolean;
+}
+type Entry = ToolGate | ((input: Record<string, unknown>, ctx: GateContext) => ToolGate);
 
 /** The server keys `inject()` (services/claude.ts) registers Callboard's own tools under. */
 export const CALLBOARD_SERVER_KEYS = ["callboard-tools", "callboard", "mcp-proxy", "job-tools", "objective-tools"] as const;
@@ -66,7 +74,10 @@ function has(input: Record<string, unknown>, key: string): boolean {
 }
 
 /** `base`, plus `extra` axes for each present argument. Empty → ungated. */
-function withArgs(base: readonly PermissionCategory[], extra: Record<string, readonly PermissionCategory[]>): (input: Record<string, unknown>) => ToolGate {
+function withArgs(
+  base: readonly PermissionCategory[],
+  extra: Record<string, readonly PermissionCategory[]>,
+): (input: Record<string, unknown>, ctx?: GateContext) => ToolGate {
   return (input) => {
     const axes = [...base];
     for (const [arg, add] of Object.entries(extra)) {
@@ -86,10 +97,12 @@ const EXEC = ["codeExecution"] as const satisfies readonly PermissionCategory[];
  * Job management tools — on `callboard-tools` for regular chats and on
  * `callboard` for agent sessions; the same gate on both.
  *
- * The five that start unattended allow-all work, and `respond_job_approval`,
- * are ungated here because `guardUnattendedTools` / `unattendedRefusal`
- * already refuse them unless the caller is allow-all on every axis — stricter
- * than any single-axis gate. Prompting first would only lead to that refusal.
+ * The five that start unattended allow-all work, and `respond_job_approval`'s
+ * approve, are ungated here because `guardUnattendedTools` /
+ * `unattendedRefusal` already refuse them unless the caller is allow-all on
+ * every axis — stricter than any single-axis gate. Prompting first would only
+ * lead to that refusal. A reject starts nothing but does stop another run's
+ * job, so it is a write.
  */
 const JOB_TOOLS: Readonly<Record<string, Entry>> = {
   describe_job_schema: UNGATED,
@@ -105,14 +118,17 @@ const JOB_TOOLS: Readonly<Record<string, Entry>> = {
   spawn_job: UNGATED,
   retry_job_step: UNGATED,
   resume_job_run: UNGATED,
-  respond_job_approval: UNGATED,
+  respond_job_approval: (input) => (input.decision === "approve" ? UNGATED : W),
 };
 
 const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
   // ── This chat's own state and UI ──
   set_chat_status: UNGATED,
   set_chat_title: UNGATED,
-  notify_user: UNGATED,
+  // Returns the user's contact handles (the address the model must send to
+  // through mcp-proxy), so it reads stored personal data. Redacting them would
+  // leave the model nothing to send to.
+  notify_user: R,
   summon_user: UNGATED,
   wait: UNGATED,
   wait_condition_met: UNGATED,
@@ -122,7 +138,9 @@ const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
   list_openrouter_models: UNGATED,
   list_model_aliases: UNGATED,
   // ── Chat tree metadata, or already capped by an internal ceiling ──
-  get_chat_tree: UNGATED,
+  // Within this chat's space it is tree metadata; an explicit `space` (another
+  // space id, or "all") reaches any chat's title and folder.
+  get_chat_tree: withArgs([], { space: R }),
   get_session_status: UNGATED,
   list_pending_requests: UNGATED,
   respond_to_request: UNGATED, // parentApprovalRefusal
@@ -132,7 +150,12 @@ const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
   start_chat_session: withArgs([], { newBranch: [...W, ...EXEC], baseBranch: [...W, ...EXEC], useWorktree: [...W, ...EXEC] }),
   // ── Canvases: inline content is like posting a message; a file_path reads the host ──
   create_canvas: withArgs([], { file_path: R }),
-  update_canvas: withArgs([], { file_path: R }),
+  // Canvas ids are global: inline content on a canvas this chat did not
+  // create overwrites someone else's, a write.
+  update_canvas: (input, ctx) => {
+    const own = typeof input.canvas_id === "string" && ctx.ownsCanvas?.(input.canvas_id) === true;
+    return withArgs(own ? [] : W, { file_path: R })(input);
+  },
   read_canvas: R,
   render_file: withArgs([], { file_path: R, url: WEB }),
   // ── Other chats ──
@@ -185,7 +208,7 @@ const AGENT_TOOLS: Readonly<Record<string, Entry>> = {
   list_agents: UNGATED,
   get_agent_info: UNGATED,
   get_activity: UNGATED,
-  log_activity: UNGATED,
+  log_activity: W,
   list_themes: UNGATED,
   get_theme: UNGATED,
   delete_cron_job: W,
@@ -219,7 +242,8 @@ const PROXY_TOOLS: Readonly<Record<string, Entry>> = {
   poll_events: WEB,
   test_connection: WEB,
   test_ingestor: WEB,
-  control_listener: WEB,
+  // Starts and stops persistent listeners, and reaches the service.
+  control_listener: [...WEB, ...W],
   resolve_listener_options: WEB,
 };
 
@@ -234,8 +258,8 @@ export const CALLBOARD_TOOL_POLICY: Readonly<Record<CallboardServerKey, Readonly
 /** The fail-closed gate for a Callboard tool missing from the table. */
 const MISSING: ToolGate = EXEC;
 
-function resolveEntry(entry: Entry, input: Record<string, unknown> | undefined): ToolGate {
-  return typeof entry === "function" ? entry(input ?? {}) : entry;
+function resolveEntry(entry: Entry, input: Record<string, unknown> | undefined, ctx: GateContext | undefined): ToolGate {
+  return typeof entry === "function" ? entry(input ?? {}, ctx ?? {}) : entry;
 }
 
 /**
@@ -243,14 +267,14 @@ function resolveEntry(entry: Entry, input: Record<string, unknown> | undefined):
  * `server` is not one of Callboard's. A name missing from a Callboard server's
  * table gets `codeExecution`.
  */
-export function callboardToolGate(server: string, name: string, input?: Record<string, unknown>): ToolGate | undefined {
+export function callboardToolGate(server: string, name: string, input?: Record<string, unknown>, ctx?: GateContext): ToolGate | undefined {
   if (!isCallboardServerKey(server)) return undefined;
   const entry = CALLBOARD_TOOL_POLICY[server][name];
   if (entry === undefined) {
     log.warn(`[PERM-DIAG] ${server}/${name} has no entry in CALLBOARD_TOOL_POLICY — gating at codeExecution`);
     return MISSING;
   }
-  return resolveEntry(entry, input);
+  return resolveEntry(entry, input, ctx);
 }
 
 /**
@@ -283,9 +307,9 @@ export function callboardToolNames(): string[] {
  * Callboard tool. Bare names are unique across servers or carry the same gate
  * wherever they repeat (the job tools) — the coverage test asserts it.
  */
-export function callboardToolGateByBareName(name: string, input?: Record<string, unknown>): ToolGate | undefined {
+export function callboardToolGateByBareName(name: string, input?: Record<string, unknown>, ctx?: GateContext): ToolGate | undefined {
   const entry = BY_BARE_NAME.get(name);
-  return entry === undefined ? undefined : resolveEntry(entry, input);
+  return entry === undefined ? undefined : resolveEntry(entry, input, ctx);
 }
 
 const CLAUDE_MCP_NAME = new RegExp(`^mcp__(${CALLBOARD_SERVER_KEYS.map((k) => k.replace(/-/g, "\\-")).join("|")})__(.+)$`);
@@ -296,10 +320,26 @@ export function parseClaudeMcpName(qualified: string): { server: CallboardServer
   return m ? { server: m[1] as CallboardServerKey, name: m[2] } : null;
 }
 
-/** The Claude Code (and mock) resolver: a qualified name of a Callboard server → its gate. */
-export function claudeCallboardGate(toolName: string, input?: Record<string, unknown>): ToolGate | undefined {
+/**
+ * What a session's resolver knows: which Callboard servers it really
+ * registered, and its {@link GateContext}.
+ */
+export interface CallboardGateSession {
+  /**
+   * The Callboard server keys this session injected. The table applies to
+   * these only: a server of the same name that Callboard did not inject (a
+   * project `.mcp.json` server called `callboard`, say) is somebody else's
+   * code, and is decided as a third-party tool. Absent ⇒ none.
+   */
+  injected?: ReadonlySet<string>;
+  ctx?: GateContext;
+}
+
+/** The Claude Code (and mock) resolver: a qualified name of a Callboard server this session injected → its gate. */
+export function claudeCallboardGate(toolName: string, input?: Record<string, unknown>, session?: CallboardGateSession): ToolGate | undefined {
   const parsed = parseClaudeMcpName(toolName);
-  return parsed ? callboardToolGate(parsed.server, parsed.name, input) : undefined;
+  if (!parsed || !session?.injected?.has(parsed.server)) return undefined;
+  return callboardToolGate(parsed.server, parsed.name, input, session.ctx);
 }
 
 export interface GateDecision {
