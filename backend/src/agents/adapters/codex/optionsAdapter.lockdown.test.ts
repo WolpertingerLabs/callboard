@@ -29,9 +29,17 @@ describe("translateCodexOptions — lockdown", () => {
     expect(() => translateCodexOptions({ codex: { lockdown: { mcpServerNames: ["has.dot"] } } })).toThrow(/has\.dot/);
   });
 
-  it("leaves an ordinary run alone", () => {
-    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { sandboxMode: "danger-full-access" } });
+  it("leaves an ordinary allow-all run alone", () => {
+    const { threadOptions, codexOpts } = translateCodexOptions({ codex: { sandboxMode: "danger-full-access", permissions: allow } });
     expect(threadOptions.sandboxMode).toBe("danger-full-access");
     expect(codexOpts.config?.["features.shell_tool"]).toBeUndefined();
+  });
+
+  it("wins over the permission policy: the policy's shell flags and network settings can't reopen anything", () => {
+    for (const permissions of [allow, undefined]) {
+      const { threadOptions, codexOpts } = translateCodexOptions({ codex: { permissions, lockdown: { mcpServerNames: [] } } });
+      expect(threadOptions).toMatchObject({ sandboxMode: "read-only", approvalPolicy: "never", networkAccessEnabled: false, webSearchMode: "disabled" });
+      for (const feature of LOCKDOWN_FEATURES) expect(codexOpts.config?.[`features.${feature}`]).toBe(false);
+    }
   });
 });

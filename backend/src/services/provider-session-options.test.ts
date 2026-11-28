@@ -93,13 +93,13 @@ describe("buildCodexExtras — third-party MCP servers left out (H-01)", () => {
     expect((await build("allow")).developerInstructions).toBeUndefined();
   });
 
-  it("no third-party servers: no note", async () => {
-    expect((await build("deny", { externalMcpServerNames: [] })).developerInstructions).toBeUndefined();
+  it("no third-party servers: no servers note", async () => {
+    expect((await build("deny", { externalMcpServerNames: [] })).developerInstructions).not.toContain("MCP servers");
   });
 
   it("composes with another addition (the aside instruction)", async () => {
     const extras = await build("ask", { additionalInstructions: "ASIDE" });
-    expect(extras.developerInstructions).toMatch(/^operator's own\n\nASIDE\n\nThese MCP servers/);
+    expect(extras.developerInstructions).toMatch(/^operator's own\n\nASIDE\n\nCallboard cannot ask[^\n]*\n\nThese MCP servers/);
   });
 
   it("a huge plugin server name cannot crowd out the aside instruction", async () => {
@@ -113,5 +113,44 @@ describe("buildCodexExtras — third-party MCP servers left out (H-01)", () => {
     const big = "o".repeat(100 * 1024 - 100);
     const extras = await build("ask", { additionalInstructions: "ASIDE", codexRoute: { ...route, developerInstructions: big } });
     expect(extras.developerInstructions).toBe(`${big}\n\nASIDE`);
+  });
+});
+
+describe("buildCodexExtras — Codex permission policy (H-03)", () => {
+  const route: CodexExecutionRoute = {
+    ...subRoute,
+    subscriptionViaOpenRouter: undefined,
+    endpoint: "https://api.openai.com/v1",
+    developerInstructions: "operator's own",
+  };
+  const allowAll = {
+    fileRead: "allow",
+    fileWrite: "allow",
+    codeExecution: "allow",
+    webAccess: "allow",
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+  } as const;
+
+  it("absent permissions are always sent, normalised to all ask", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route));
+    expect(extras.permissions).toMatchObject({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" });
+  });
+
+  it("adds the policy note after the user's own developer_instructions", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route));
+    expect(extras.developerInstructions).toMatch(/^operator's own\n\nCallboard cannot ask/);
+    expect(extras.developerInstructions).toContain("no shell (Code execution)");
+  });
+
+  it("no note for an allow-all chat", async () => {
+    const extras = await buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, route), getDefaultPermissions: () => allowAll });
+    expect(extras.developerInstructions).toBeUndefined();
+  });
+
+  it("passes the global sandbox setting through as the cap", async () => {
+    const extras = await buildCodexExtras(ctx({ proxyMode: "local", codexSandboxMode: "danger-full-access" } as AgentSettings, route));
+    expect(extras.sandboxMode).toBe("danger-full-access");
   });
 });

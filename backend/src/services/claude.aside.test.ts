@@ -43,6 +43,7 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { MockAgentProvider } = await import("../agents/adapters/mock/MockAgentProvider.js");
 const { chatFileService } = await import("./chat-file-service.js");
+const { codexPolicyNote } = await import("../agents/adapters/codex/permissionAdapter.js");
 const { ASIDE_INSTRUCTION } = await import("./aside.js");
 
 let counter = 0;
@@ -88,14 +89,15 @@ describe("sendMessage — aside instruction", () => {
   it("reaches Codex as developer_instructions, not in the replacing instructions append", async () => {
     userConfig.developerInstructions = null; // the user's config sets none
     await run({ chatId: storedAside("codex", "stored-aside-codex").id });
-    expect(optionsOf().codex.developerInstructions).toBe(ASIDE_INSTRUCTION);
+    // The chat's permissions aren't allow-all, so Codex's permission note follows the aside's.
+    expect(optionsOf().codex.developerInstructions).toBe(`${ASIDE_INSTRUCTION}\n\n${codexPolicyNote(optionsOf().codex.permissions)}`);
     expect(appendOf()).not.toContain(ASIDE_INSTRUCTION);
   });
 
   it("keeps the user's own Codex developer_instructions, with the aside's after them", async () => {
     userConfig.developerInstructions = "USER RULES";
     await run({ chatId: storedAside("codex", "stored-aside-codex-user").id });
-    expect(optionsOf().codex.developerInstructions).toBe(`USER RULES\n\n${ASIDE_INSTRUCTION}`);
+    expect(optionsOf().codex.developerInstructions).toBe(`USER RULES\n\n${ASIDE_INSTRUCTION}\n\n${codexPolicyNote(optionsOf().codex.permissions)}`);
   });
 
   it("skips the addition when the merged value would be too large for one argument", async () => {

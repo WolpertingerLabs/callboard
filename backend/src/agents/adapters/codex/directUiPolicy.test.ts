@@ -137,6 +137,18 @@ describe("identity policy projection", () => {
   });
 });
 
+// An allow-all chat, so the permission policy adds no feature flags and the
+// comparisons below see only what the UI-alias handling changes.
+const ALLOW_ALL = {
+  fileRead: "allow",
+  fileWrite: "allow",
+  codeExecution: "allow",
+  webAccess: "allow",
+  browserControl: "allow",
+  computerControl: "allow",
+  sandboxControl: "allow",
+} as const;
+
 describe("native config/read never widens availability or escapes approvals", () => {
   it.each([
     ["deny list", 'disabled_tools=["render_file","set_chat_title"]'],
@@ -158,7 +170,12 @@ describe("native config/read never widens availability or escapes approvals", ()
       expect(route.directUiNamespaces).toBeUndefined();
       const { codexOpts } = translateCodexOptions({
         mcpServers: { "callboard-tools": handle },
-        codex: { directUiNamespaces: route.directUiNamespaces, uiAliasPresence: route.uiAliasPresence, directUiPolicy: route.directUiPolicy },
+        codex: {
+          directUiNamespaces: route.directUiNamespaces,
+          uiAliasPresence: route.uiAliasPresence,
+          directUiPolicy: route.directUiPolicy,
+          permissions: ALLOW_ALL,
+        },
       });
       const after = await readConfig([...flatten(codexOpts.config ?? {}), ...(codexOpts.configOverrides ?? [])]);
       const oldServers = before.mcp_servers as Record<string, Config>;
@@ -273,6 +290,7 @@ describe("native reserved alias merge semantics — SDK-captured arguments", () 
       expect(JSON.stringify(route)).not.toContain("invalid.example");
       const codex = {
         uiAliasPresence: route.uiAliasPresence,
+        permissions: ALLOW_ALL,
         // Even stale/direct-eligible hints cannot override known alias presence.
         ...(mode === "native" ? { directUiPolicy: "unconfigured", directUiNamespaces: [] } : {}),
         ...(mode === "configured-alternate" ? { authMode: "api-key", baseUrl: settings.codexBaseUrl, reasoningRoute: "openrouter" } : {}),
