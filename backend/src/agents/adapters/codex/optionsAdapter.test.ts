@@ -387,6 +387,21 @@ describe("translateCodexOptions — permission policy threaded into the run", ()
     expect(codexOpts.config?.["features.shell_tool"]).toBeUndefined();
   });
 
+  it("write allow, exec deny → hooks, apps, plugins and dependency install are off with the shell", () => {
+    const { codexOpts } = translateCodexOptions({
+      codex: { permissions: perms({ fileRead: "allow", fileWrite: "allow" }), sandboxMode: "danger-full-access" },
+    });
+    expect(codexOpts.config).toMatchObject({
+      ...SHELL_OFF,
+      "features.hooks": false,
+      "features.apps": false,
+      "features.plugins": false,
+      "features.skill_mcp_dependency_install": false,
+      "features.browser_use": false,
+      "features.computer_use": false,
+    });
+  });
+
   it("write allow, exec deny → workspace-write, but the shell is off inside the tier", () => {
     const { threadOptions, codexOpts } = translateCodexOptions({ codex: { permissions: perms({ fileRead: "allow", fileWrite: "allow" }) } });
     expect(threadOptions.sandboxMode).toBe("workspace-write");

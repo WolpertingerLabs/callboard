@@ -25,6 +25,7 @@
  * | `features.shell_tool`, `features.unified_exec` | off unless `codeExecution` is allow                                   |
  * | `networkAccessEnabled`                         | `false` unless `webAccess` is allow (never forced to `true`)          |
  * | `webSearchMode`                                | `"disabled"` unless `webAccess` is allow                              |
+ * | other built-ins ({@link BUILTIN_FEATURE_GATES}) | off unless the axes they reach are allow (see that table)             |
  *
  * Every Codex tier lets commands run (`read-only` only blocks writes and
  * network), so the tier alone can't keep a shell from a chat that doesn't
@@ -86,6 +87,26 @@ export function resolveSandboxMode(perms: DefaultPermissions): SandboxMode {
  */
 export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
 
+/**
+ * Codex's other built-in tools, each off unless the chat allows what it can
+ * reach. Like the shell, none of them can be asked about per call:
+ *  - `hooks` runs configured commands, `apps` (ChatGPT connectors) and
+ *    `plugins` bring their own tools, and `skill_mcp_dependency_install`
+ *    installs packages: all code execution in effect, the same rule as
+ *    third-party MCP servers.
+ *  - the browser tools need both Browser control and Web access.
+ *  - `computer_use` drives the desktop: Computer control.
+ *  - `view_image` reads files from disk: off only when File read is deny,
+ *    since an Ask on read already leaves reads possible through callboard.
+ * Every name is also in `LOCKDOWN_FEATURES` (a test checks).
+ */
+export const BUILTIN_FEATURE_GATES: readonly { features: readonly string[]; allowed: (perms: DefaultPermissions) => boolean }[] = [
+  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install"], allowed: (p) => p.codeExecution === "allow" },
+  { features: ["browser_use", "browser_use_external", "in_app_browser"], allowed: (p) => p.browserControl === "allow" && p.webAccess === "allow" },
+  { features: ["computer_use"], allowed: (p) => p.computerControl === "allow" },
+  { features: ["view_image"], allowed: (p) => p.fileRead !== "deny" },
+];
+
 /** Everything {@link resolveCodexPolicy} decides for one Codex turn. */
 export interface CodexPolicy {
   sandboxMode: SandboxMode;
@@ -112,6 +133,9 @@ export function resolveCodexPolicy(permissions: DefaultPermissions | null | unde
   if (perms.codeExecution !== "allow") {
     for (const feature of EXEC_FEATURES) config[`features.${feature}`] = false;
   }
+  for (const gate of BUILTIN_FEATURE_GATES) {
+    if (!gate.allowed(perms)) for (const feature of gate.features) config[`features.${feature}`] = false;
+  }
 
   const webAllowed = perms.webAccess === "allow";
   return {
@@ -131,7 +155,7 @@ export function resolveCodexPolicy(permissions: DefaultPermissions | null | unde
 export function codexPolicyNote(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): string | undefined {
   const perms = normalizePermissions(permissions);
   const off: string[] = [];
-  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution)");
+  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution), and Codex's hooks, apps and plugins are off too");
   if (perms.fileWrite !== "allow") off.push("Codex's own file edits are blocked (File write)");
   if (perms.webAccess !== "allow") off.push("you have no network access or web search (Web access)");
   const capped = off.length === 0 && stricterTier(resolveSandboxMode(perms), globalCap) !== resolveSandboxMode(perms);
