@@ -33,7 +33,7 @@ vi.mock("./local-daemon.js", () => ({
 }));
 
 // Key files are presence-checked before a client is built.
-vi.mock("fs", () => ({ existsSync: () => true }));
+vi.mock("fs", () => ({ existsSync: () => true, realpathSync: (p: string) => p }));
 
 const TTL_MS = 5 * 60 * 1000;
 
@@ -68,11 +68,7 @@ describe("fetchProxyRoutes", () => {
   it("coalesces concurrent fetches into a single daemon call", async () => {
     callTool.mockResolvedValue([{ name: "Slack API" }]);
 
-    const results = await Promise.all([
-      fetchProxyRoutes("a"),
-      fetchProxyRoutes("a"),
-      fetchProxyRoutes("a"),
-    ]);
+    const results = await Promise.all([fetchProxyRoutes("a"), fetchProxyRoutes("a"), fetchProxyRoutes("a")]);
 
     expect(results.every((r) => r.routes.length === 1)).toBe(true);
     expect(callTool).toHaveBeenCalledTimes(1);

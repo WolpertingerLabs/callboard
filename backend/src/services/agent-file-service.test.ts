@@ -149,3 +149,65 @@ describe("agent tools with a traversal alias", () => {
     expect(snapshot(tmpRoot)).toEqual(before);
   });
 });
+
+describe("listAgents with a corrupt agent.json", () => {
+  it("skips the unreadable entry and lists the rest", () => {
+    mkdirSync(join(agentsDir, "corrupt"), { recursive: true });
+    writeFileSync(join(agentsDir, "corrupt", "agent.json"), "{ not json");
+    const listed = fileService.listAgents().map((a) => a.alias);
+    expect(listed).toContain("good-agent");
+    expect(listed).not.toContain("corrupt");
+    rmSync(join(agentsDir, "corrupt"), { recursive: true, force: true });
+  });
+});
+
+describe("provisionAgent", () => {
+  it("checks every path before writing: a symlink at the workspace path leaves no agent behind", () => {
+    symlinkSync(outside, join(workspacesDir, "pre-linked"));
+    const before = snapshot(tmpRoot);
+    expect(() => fileService.provisionAgent(config("pre-linked"))).toThrow(InvalidAgentAliasError);
+    expect(snapshot(tmpRoot)).toEqual(before);
+    expect(fileService.agentExists("pre-linked")).toBe(false);
+  });
+
+  it("rolls back the config and the workspace it created when setup fails", () => {
+    const before = snapshot(tmpRoot);
+    expect(() =>
+      fileService.provisionAgent(config("half-made"), (ws) => {
+        writeFileSync(join(ws, "SOUL.md"), "x");
+        throw new Error("scaffold failed");
+      }),
+    ).toThrow("scaffold failed");
+    expect(snapshot(tmpRoot)).toEqual(before);
+  });
+
+  it("keeps a workspace that already existed when rolling back", () => {
+    mkdirSync(join(workspacesDir, "kept-ws"));
+    writeFileSync(join(workspacesDir, "kept-ws", "notes.md"), "mine");
+    expect(() =>
+      fileService.provisionAgent(config("kept-ws"), () => {
+        throw new Error("boom");
+      }),
+    ).toThrow("boom");
+    expect(readFileSync(join(workspacesDir, "kept-ws", "notes.md"), "utf8")).toBe("mine");
+    expect(fileService.agentExists("kept-ws")).toBe(false);
+  });
+
+  it("creates the config and workspace on success", () => {
+    expect(fileService.provisionAgent(config("provisioned"))).toBe(join(workspacesDir, "provisioned"));
+    expect(fileService.getAgent("provisioned")?.alias).toBe("provisioned");
+  });
+});
+
+describe("create_agent tool", () => {
+  it("refuses when a symlink already sits at the workspace path, and leaves no agent behind", async () => {
+    symlinkSync(outside, join(workspacesDir, "tool-linked"));
+    const spec = buildAgentToolsSpec("good-agent", undefined, {
+      getPermissions: () => ({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" }) as never,
+    });
+    const before = snapshot(tmpRoot);
+    const result = await spec.tools.find((t) => t.name === "create_agent")!.handler({ name: "T", alias: "tool-linked", description: "d" } as never);
+    expect((result.content as Array<{ text: string }>)[0].text).toMatch(/^Error/);
+    expect(snapshot(tmpRoot)).toEqual(before);
+  });
+});

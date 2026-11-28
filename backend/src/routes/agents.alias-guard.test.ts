@@ -188,3 +188,32 @@ describe("valid delete", () => {
     expect(cancelAllJobsForAgent).not.toHaveBeenCalled();
   });
 });
+
+describe("POST / (create)", () => {
+  it("with a symlink already at the workspace path is a 400 and leaves no half-made agent", async () => {
+    const outsideWs = join(tmpRoot, "outside-create");
+    mkdirSync(outsideWs, { recursive: true });
+    symlinkSync(outsideWs, join(workspacesDir, "pre-linked"));
+    const before = snapshot(tmpRoot);
+    const res = await fetch(`${baseUrl}/api/agents`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Pre", alias: "pre-linked", description: "d" }),
+    });
+    expect(res.status).toBe(400);
+    expect(snapshot(tmpRoot)).toEqual(before);
+    expect(existsSync(join(agentsDir, "pre-linked"))).toBe(false);
+  });
+
+  it("creates config, scaffolded workspace and default cron jobs", async () => {
+    const res = await fetch(`${baseUrl}/api/agents`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "New", alias: "brand-new", description: "d" }),
+    });
+    expect(res.status).toBe(201);
+    expect(existsSync(join(agentsDir, "brand-new", "agent.json"))).toBe(true);
+    expect(existsSync(join(agentsDir, "brand-new", "cron-jobs.json"))).toBe(true);
+    expect(readdirSync(join(workspacesDir, "brand-new")).length).toBeGreaterThan(0);
+  });
+});
