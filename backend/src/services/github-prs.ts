@@ -46,6 +46,7 @@
 import { execFile } from "child_process";
 import type { BranchPr, BranchPrState, ChatPr, ChatPrLink, GitTrailEntry } from "shared";
 import { getDefaultBranchAsync, getRemoteUrlAsync } from "../utils/git.js";
+import { inertEnv } from "../utils/git-inert.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("github-prs");
@@ -333,11 +334,12 @@ const EMPTY: RepoPulls = { byBranch: new Map() };
  * --get-regexp`, which read no index or work tree and so run no repository
  * hook, filter or fsmonitor. Keep it that way — a `gh` subcommand that
  * touches the work tree (`pr status`, `pr create`, `pr checkout`, …) would
- * run whatever the repository's config says.
+ * run whatever the repository's config says. It gets the daemon's environment
+ * without `GIT_*` ({@link inertEnv}), as the daemon's own git does.
  */
 export function runGh(args: string[], cwd: string, partial = false): Promise<string> {
   return new Promise((resolvePromise, reject) => {
-    const child = execFile("gh", args, { cwd, encoding: "utf8", timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER }, (err, stdout, stderr) => {
+    const child = execFile("gh", args, { cwd, env: inertEnv(), encoding: "utf8", timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER }, (err, stdout, stderr) => {
       if (!err) return resolvePromise(stdout);
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") return reject(new Error("gh is not installed"));

@@ -29,6 +29,7 @@ import {
   collectCodexMcpServers,
   userConfigMcpOverrides,
   withholdExternalMcpServers,
+  assertNoOwnServerCollisions,
   withheldMcpServersNote,
   resolveCodexInstructions,
   resolveSandboxAndApproval,
@@ -350,6 +351,15 @@ function perms(overrides: Partial<DefaultPermissions> = {}): DefaultPermissions 
 
 const ALL_ASK = perms({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" });
 const ALLOW_ALL = perms({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" });
+/** Every combination of the four built-in axes except all-Allow (80 of 3⁴). */
+const NOT_ALL_ALLOW: DefaultPermissions[] = (() => {
+  const levels = ["allow", "ask", "deny"] as const;
+  const out: DefaultPermissions[] = [];
+  for (const fileRead of levels)
+    for (const fileWrite of levels)
+      for (const codeExecution of levels) for (const webAccess of levels) out.push(perms({ fileRead, fileWrite, codeExecution, webAccess }));
+  return out.slice(1);
+})();
 const SHELL_OFF = { "features.shell_tool": false, "features.unified_exec": false };
 
 describe("resolveSandboxAndApproval", () => {
@@ -442,18 +452,84 @@ describe("translateCodexOptions — permission policy threaded into the run", ()
 });
 
 describe("userConfigMcpOverrides — the user's own Codex-config MCP servers", () => {
-  it("disables each by name unless Code execution is Allow, sparing callboard's own and the UI aliases", () => {
+  it("disables each by name unless every axis is Allow, sparing callboard's own and the UI aliases", () => {
     const names = ["github", "callboard-tools", "callboard-ui", "callboard_ui", "my_db-2"];
     expect(userConfigMcpOverrides(names, ALL_ASK, ["callboard-tools"])).toEqual(["mcp_servers.github.enabled=false", "mcp_servers.my_db-2.enabled=false"]);
     expect(userConfigMcpOverrides(names, perms({ codeExecution: "deny" }), [])).toContain("mcp_servers.callboard-tools.enabled=false");
     expect(userConfigMcpOverrides(names, ALLOW_ALL, [])).toEqual([]);
     expect(userConfigMcpOverrides(undefined, ALL_ASK, [])).toEqual([]);
     expect(userConfigMcpOverrides(null, ALLOW_ALL, [])).toEqual([]);
+    // A narrowing global cap disables them for an allow-all chat too.
+    expect(userConfigMcpOverrides(["github"], ALLOW_ALL, [], "workspace-write")).toEqual(["mcp_servers.github.enabled=false"]);
+    expect(userConfigMcpOverrides(["github"], ALLOW_ALL, [], "danger-full-access")).toEqual([]);
+  });
+
+  it("disables them for every permission set that isn't all Allow, and refuses an unreadable config for each", () => {
+    for (const p of NOT_ALL_ALLOW) {
+      expect(userConfigMcpOverrides(["cfgsrv"], p, []), JSON.stringify(p)).toEqual(["mcp_servers.cfgsrv.enabled=false"]);
+      expect(() => userConfigMcpOverrides(null, p, []), JSON.stringify(p)).toThrow(/could not be switched off/);
+    }
   });
 
   it("fails closed on an unreadable config or a name -c cannot address", () => {
     expect(() => userConfigMcpOverrides(null, ALL_ASK, [])).toThrow(/could not be switched off/);
     expect(() => userConfigMcpOverrides(["has.dot"], ALL_ASK, [])).toThrow(/has\.dot/);
+  });
+
+  it("names the global sandbox setting, not the permissions, when only the cap blocks", () => {
+    const unreadable = () => userConfigMcpOverrides(null, ALLOW_ALL, [], "workspace-write");
+    expect(unreadable).toThrow(/global Codex sandbox setting limits below danger-full-access/);
+    expect(unreadable).not.toThrow(/File read, File write/);
+    const dotted = () => userConfigMcpOverrides(["has.dot"], ALLOW_ALL, [], "read-only");
+    expect(dotted).toThrow(/set the global Codex sandbox setting .* to danger-full-access/);
+    expect(dotted).not.toThrow(/allow all four/);
+    // A permission blocker still names the permissions, cap or not.
+    expect(() => userConfigMcpOverrides(null, ALL_ASK, [], "workspace-write")).toThrow(/File read, File write, Code execution and Web access all on Allow/);
+  });
+
+  describe("a config server with one of callboard's own names (merged by Codex, so refused)", () => {
+    it("assertNoOwnServerCollisions throws on any overlap and names only the colliding names", () => {
+      expect(() => assertNoOwnServerCollisions(["github", "callboard-tools"], ["callboard-tools", "computer_use"])).toThrow(
+        /defines MCP server\(s\) "callboard-tools" with a name Callboard uses/,
+      );
+      expect(() => assertNoOwnServerCollisions(["github"], ["callboard-tools"])).not.toThrow();
+      expect(() => assertNoOwnServerCollisions(null, ["callboard-tools"])).not.toThrow();
+      expect(() => assertNoOwnServerCollisions(undefined, ["callboard-tools"])).not.toThrow();
+    });
+
+    it.each([ALL_ASK, ALLOW_ALL])("translateCodexOptions refuses for every permission set and reaps the handles (%j)", (permissions) => {
+      const close = vi.fn(async () => {});
+      const handle = { ...fakeHandle("callboard-tools", "/s"), close };
+      const cuClose = vi.fn(async () => {});
+      const cu = { ...fakeHandle("computer_use", "/cu"), close: cuClose };
+      for (const colliding of ["callboard-tools", "computer_use"]) {
+        expect(() =>
+          translateCodexOptions({
+            mcpServers: { "callboard-tools": handle, computer_use: cu },
+            codex: { permissions, configMcpServerNames: ["user-db", colliding], uiAliasPresence: { "callboard-ui": false, callboard_ui: false } },
+          }),
+        ).toThrow(new RegExp(`"${colliding}" with a name Callboard uses`));
+      }
+      expect(close).toHaveBeenCalled();
+      expect(cuClose).toHaveBeenCalled();
+    });
+
+    it("a config server named like an own server that this chat doesn't have is not a collision", () => {
+      const handle = fakeHandle("callboard-tools", "/s");
+      const { codexOpts } = translateCodexOptions({
+        mcpServers: { "callboard-tools": handle },
+        codex: { permissions: ALL_ASK, configMcpServerNames: ["computer_use"], uiAliasPresence: { "callboard-ui": false, callboard_ui: false } },
+      });
+      expect(codexOpts.configOverrides).toContain("mcp_servers.computer_use.enabled=false");
+    });
+
+    it("an all-Allow chat's own third-party server sharing a config name is not refused (it is the user's, not callboard's)", () => {
+      const { codexOpts } = translateCodexOptions({
+        mcpServers: { github: { command: "uvx", args: ["gh-mcp"] } },
+        codex: { permissions: ALLOW_ALL, configMcpServerNames: ["github"] },
+      });
+      expect(codexOpts.config?.mcp_servers).toMatchObject({ github: { command: "uvx" } });
+    });
   });
 
   it("reaches configOverrides through translateCodexOptions, and a refusal reaps the handles", async () => {
@@ -613,7 +689,7 @@ describe("collectCodexMcpServers — tool handles → mcp_servers config", () =>
   });
 });
 
-describe("third-party MCP servers on Codex: only when the chat allows codeExecution (H-01)", () => {
+describe("third-party MCP servers on Codex: only when the chat allows every axis (H-01, R1)", () => {
   const base = { fileRead: "allow", fileWrite: "allow", webAccess: "allow", browserControl: "deny", computerControl: "deny", sandboxControl: "deny" } as const;
   const servers = (a: ReturnType<typeof fakeHandle>) => ({ "callboard-tools": a, github: { command: "uvx", args: ["gh-mcp"] } });
   const presence = { "callboard-ui": false, callboard_ui: false };
@@ -633,12 +709,14 @@ describe("third-party MCP servers on Codex: only when the chat allows codeExecut
     expect(withholdExternalMcpServers(servers(a), { ...base, codeExecution: "ask" })).toEqual({ mcpServers: { "callboard-tools": a }, withheld: ["github"] });
     logWarn.mockClear();
     translateCodexOptions({ codex: { uiAliasPresence: presence, permissions: { ...base, codeExecution: "deny" } }, mcpServers: servers(a) });
-    expect(logWarn).toHaveBeenCalledWith(expect.stringMatching(/third-party MCP servers left out .*codeExecution.*: github$/));
+    expect(logWarn).toHaveBeenCalledWith(expect.stringMatching(/third-party MCP servers left out .*every axis.*: github$/));
   });
 
   it("the model's note names the servers and the reason", () => {
     expect(withheldMcpServersNote([])).toBeUndefined();
-    expect(withheldMcpServersNote(["github", "linear"])).toMatch(/not available in this chat: "github", "linear"\..*Code execution permission is Allow/);
+    expect(withheldMcpServersNote(["github", "linear"])).toMatch(
+      /not available in this chat: "github", "linear"\..*File read, File write, Code execution and Web access are all Allow/,
+    );
   });
 
   it("the note quotes only plain names, counts the rest, and stays small", () => {
@@ -659,13 +737,75 @@ describe("third-party MCP servers on Codex: only when the chat allows codeExecut
     expect(withholdExternalMcpServers({ github: { command: "x" } }, null)).toEqual({ mcpServers: {}, withheld: ["github"] });
   });
 
-  it("codeExecution allow: the external server is bridged as before", () => {
+  it("all four axes allow: the external server is bridged as before", () => {
     const a = fakeHandle("callboard-tools", "/tmp/a/s.sock");
     const { codexOpts } = translateCodexOptions({
       codex: { uiAliasPresence: presence, permissions: { ...base, codeExecution: "allow" } },
       mcpServers: servers(a),
     });
     expect(codexOpts.config?.mcp_servers).toMatchObject({ github: { command: "uvx", args: ["gh-mcp"] } });
+  });
+
+  const external = (a: ReturnType<typeof fakeHandle>, cu: ReturnType<typeof fakeHandle>) => ({
+    "callboard-tools": a,
+    computer_use: cu,
+    ext: { command: "uvx", args: ["ext-mcp"] },
+    remote: { type: "http", url: "https://example.invalid/mcp" },
+  });
+
+  it("withholds stdio and HTTP servers for every permission set that isn't all Allow, always keeping the handles", () => {
+    const a = fakeHandle("callboard-tools", "/tmp/a/s.sock");
+    const cu = fakeHandle("computer_use", "/tmp/cu/s.sock");
+    for (const p of NOT_ALL_ALLOW) {
+      expect(withholdExternalMcpServers(external(a, cu) as never, p), JSON.stringify(p)).toEqual({
+        mcpServers: { "callboard-tools": a, computer_use: cu },
+        withheld: ["ext", "remote"],
+      });
+    }
+    expect(withholdExternalMcpServers(external(a, cu) as never, ALLOW_ALL).withheld).toEqual([]);
+    expect(withholdExternalMcpServers(external(a, cu) as never, ALLOW_ALL, "danger-full-access").withheld).toEqual([]);
+    expect(withholdExternalMcpServers(external(a, cu) as never, ALLOW_ALL, "workspace-write").withheld).toEqual(["ext", "remote"]);
+    expect(withholdExternalMcpServers(external(a, cu) as never, ALLOW_ALL, "read-only").withheld).toEqual(["ext", "remote"]);
+  });
+
+  it.each([
+    ["webAccess", "deny"],
+    ["webAccess", "ask"],
+    ["fileRead", "deny"],
+    ["fileRead", "ask"],
+    ["fileWrite", "deny"],
+    ["fileWrite", "ask"],
+  ] as const)("Code execution allow with %s %s: no outside servers, config servers off, outside-sandbox features off", (axis, level) => {
+    const a = fakeHandle("callboard-tools", "/tmp/a/s.sock");
+    const cu = fakeHandle("computer_use", "/tmp/cu/s.sock");
+    const { codexOpts, toolServerHandles } = translateCodexOptions({
+      codex: { uiAliasPresence: presence, permissions: { ...ALLOW_ALL, [axis]: level }, configMcpServerNames: ["cfgsrv"] },
+      mcpServers: external(a, cu) as never,
+    });
+    expect(Object.keys(codexOpts.config?.mcp_servers ?? {}).sort()).toEqual(["callboard-tools", "computer_use"]);
+    expect(toolServerHandles).toEqual([a, cu]);
+    expect(codexOpts.configOverrides).toContain("mcp_servers.cfgsrv.enabled=false");
+    expect(codexOpts.config).toMatchObject({
+      "features.hooks": false,
+      "features.apps": false,
+      "features.plugins": false,
+      "features.skill_mcp_dependency_install": false,
+      "features.tool_suggest": false,
+    });
+    // The shell runs inside the sandbox and stays on.
+    expect(codexOpts.config?.["features.shell_tool"]).toBeUndefined();
+  });
+
+  it("an allow-all chat under a narrowing global cap gets no outside servers either", () => {
+    const a = fakeHandle("callboard-tools", "/tmp/a/s.sock");
+    const cu = fakeHandle("computer_use", "/tmp/cu/s.sock");
+    const { codexOpts } = translateCodexOptions({
+      codex: { uiAliasPresence: presence, permissions: ALLOW_ALL, sandboxMode: "workspace-write", configMcpServerNames: ["cfgsrv"] },
+      mcpServers: external(a, cu) as never,
+    });
+    expect(Object.keys(codexOpts.config?.mcp_servers ?? {}).sort()).toEqual(["callboard-tools", "computer_use"]);
+    expect(codexOpts.configOverrides).toContain("mcp_servers.cfgsrv.enabled=false");
+    expect(codexOpts.config?.["features.plugins"]).toBe(false);
   });
 });
 

@@ -37,6 +37,11 @@ describe("render_artifact result validation", () => {
     expect(parse(minimal)).toEqual(minimal);
   });
 
+  it("accepts the File Write marker on a readwrite grant, and an explicit false anywhere", () => {
+    expect(parse({ ...good, storage_write_approved: true })).toEqual({ ...good, storage_write_approved: true });
+    expect(parse({ ...good, storage_access: "read", storage_write_approved: false })).not.toBeNull();
+  });
+
   it.each(["html", "svg", "markdown"])("accepts content_type %s", (content_type) => {
     expect(parse({ ...good, content_type })).not.toBeNull();
   });
@@ -62,6 +67,9 @@ describe("render_artifact result validation", () => {
     ["storage_key '..'", { storage_key: ".." }],
     ["non-string storage_key", { storage_key: 5 }],
     ["access granted with no key", { storage_key: undefined, storage_access: "read" }],
+    ["non-boolean storage_write_approved", { storage_write_approved: "true" }],
+    ["storage_write_approved beside a read grant", { storage_access: "read", storage_write_approved: true }],
+    ["storage_write_approved on an unbound render", { storage_key: undefined, storage_access: "none", storage_write_approved: true }],
     ["non-string caption", { caption: 1 }],
     ["unknown display_mode", { display_mode: "popup" }],
     ["error envelope", { isError: true }],

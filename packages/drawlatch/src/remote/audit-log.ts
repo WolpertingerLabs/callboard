@@ -38,6 +38,11 @@ import path from 'node:path';
 import { getConfigDir } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { CALLER_ALIAS_REGEX } from './caller-bootstrap.js';
+import {
+  MAX_CALLER_ALIAS_CHARS,
+  UnsafeCallerPathError,
+  callerChildPath,
+} from '../shared/caller-paths.js';
 
 const log = createLogger('audit-log');
 
@@ -59,7 +64,7 @@ export const MAX_ARRAY_ITEMS = 256;
 export const MAX_VALUE_DEPTH = 8;
 export const MAX_KEY_CHARS = 256;
 export const MAX_SHORT_STRING_CHARS = 256;
-export const MAX_CALLER_ALIAS_CHARS = 128;
+export { MAX_CALLER_ALIAS_CHARS };
 export const TRUNCATION_MARKER = '…[truncated]';
 /** Entries per `extra` or `invalid` map on one line level; past it they are dropped. */
 export const MAX_NOTE_ENTRIES = 256;
@@ -808,21 +813,45 @@ export function renderParts(rec: ParsedRecord, stamps: Stamps): { parts: string[
 
 // ── Storage ────────────────────────────────────────────────────────────────
 
+const UNSAFE_CALLER_DIR = 'ingest_logs: caller alias is not a safe path segment';
+
+/**
+ * `callerChildPath`, with its refusal replaced by the audit log's own error,
+ * which never names a path. Other errors (an unusable audit root, say) are
+ * rethrown for the write path to report by code. Checked again under the
+ * per-file lock before every write.
+ */
+function checkedCallerDir(root: string, callerAlias: string): string {
+  try {
+    return callerChildPath(root, callerAlias);
+  } catch (err) {
+    if (err instanceof UnsafeCallerPathError) throw new Error(UNSAFE_CALLER_DIR);
+    throw err;
+  }
+}
+
 /**
  * Validate a caller alias for use as a path segment. Aliases come from the
  * authenticated session, but remote.config.json is hand-editable, so check
  * anyway rather than trust that every alias went through CALLER_ALIAS_REGEX.
+ * The caller's directory must also be a real directory, not a symlink.
  */
 export function auditCallerDir(auditRoot: string, callerAlias: string): string {
   if (callerAlias.length > MAX_CALLER_ALIAS_CHARS || !CALLER_ALIAS_REGEX.test(callerAlias)) {
-    throw new Error('ingest_logs: caller alias is not a safe path segment');
+    throw new Error(UNSAFE_CALLER_DIR);
   }
   const root = path.resolve(auditRoot);
   const dir = path.resolve(root, callerAlias);
   if (path.dirname(dir) !== root) {
-    throw new Error('ingest_logs: caller alias is not a safe path segment');
+    throw new Error(UNSAFE_CALLER_DIR);
   }
-  return dir;
+  try {
+    return checkedCallerDir(root, callerAlias);
+  } catch (err) {
+    if ((err as Error).message === UNSAFE_CALLER_DIR) throw err;
+    // Not a refusal: the write, which checks again, fails and reports the code.
+    return dir;
+  }
 }
 
 export function auditRootDir(): string {
@@ -854,15 +883,44 @@ async function ensurePrivateDir(dir: string): Promise<void> {
   if (created !== undefined) await syncDir(path.dirname(dir));
 }
 
-/** Open for append and read, reporting whether this call created the file. */
-async function openAppend(file: string): Promise<{ fh: fs.promises.FileHandle; created: boolean }> {
-  const { O_APPEND, O_RDWR, O_CREAT, O_EXCL } = fs.constants;
+/**
+ * Create the caller's audit directory under an existing `auditRoot`, refusing
+ * a symlink at any point: checked before mkdir, and lstat'd after it, before
+ * the chmod that would otherwise follow a link.
+ */
+async function ensureCallerAuditDir(auditRoot: string, callerDir: string): Promise<void> {
+  const root = path.dirname(callerDir);
+  const alias = path.basename(callerDir);
+  checkedCallerDir(root, alias);
+  let created = false;
   try {
-    const fh = await fs.promises.open(file, O_APPEND | O_RDWR | O_CREAT | O_EXCL, 0o600);
+    await fs.promises.mkdir(callerDir, { mode: 0o700 });
+    created = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  checkedCallerDir(root, alias);
+  if (!(await fs.promises.lstat(callerDir)).isDirectory()) throw new Error(UNSAFE_CALLER_DIR);
+  await fs.promises.chmod(callerDir, 0o700);
+  if (created) await syncDir(auditRoot);
+}
+
+/**
+ * Open for append and read, reporting whether this call created the file.
+ * Never follows a symlink at the day file.
+ */
+async function openAppend(file: string): Promise<{ fh: fs.promises.FileHandle; created: boolean }> {
+  const { O_APPEND, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW } = fs.constants;
+  try {
+    const fh = await fs.promises.open(
+      file,
+      O_APPEND | O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
+      0o600,
+    );
     return { fh, created: true };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    return { fh: await fs.promises.open(file, 'a+', 0o600), created: false };
+    return { fh: await fs.promises.open(file, O_APPEND | O_RDWR | O_NOFOLLOW), created: false };
   }
 }
 
@@ -940,7 +998,7 @@ async function appendToDayFile(
   const file = path.join(callerDir, `${day}.jsonl`);
   await serialize(file, async () => {
     await ensurePrivateDir(auditRoot);
-    await ensurePrivateDir(callerDir);
+    await ensureCallerAuditDir(auditRoot, callerDir);
     const { fh, created } = await openAppend(file);
     try {
       if (created) await syncDir(callerDir);
