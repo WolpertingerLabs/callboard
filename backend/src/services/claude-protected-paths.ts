@@ -100,10 +100,15 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
   name: "protected-paths",
   contribute(ctx) {
     if (CONTROL_PATHS_UNPROTECTED) return undefined;
-    // A protected root renamed away (or replaced) since the daemon started:
-    // every path-based check below would protect the wrong place. Every engine.
-    const roots = verifyProtectedRoots();
-    if (!roots.ok) return { refusal: `Refusing to start a session: ${roots.reason}` };
+    // A protected root renamed away (or replaced) since it was recorded: every
+    // path-based check would protect the wrong place. Claude Code's and pi's
+    // protection is path-based on every permission level; Codex checks in
+    // codexProtectedPathFields, only for the confined tiers (full access has
+    // no path protection to lose, so it isn't blocked).
+    if (ctx.providerKind !== "codex") {
+      const roots = verifyProtectedRoots();
+      if (!roots.ok) return { refusal: `Refusing to start this session: ${roots.reason}` };
+    }
     const hit = checkProtectedWorkingDir(ctx.cwd);
     if (hit) return { refusal: `Refusing to start a session in ${ctx.cwd}: ${protectedPathMessage(hit)}` };
     if (ctx.providerKind !== "claude-code") return undefined;

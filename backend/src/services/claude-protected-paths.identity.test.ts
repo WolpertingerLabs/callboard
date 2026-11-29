@@ -26,22 +26,28 @@ afterAll(() => {
 
 const { protectedPathsContributor } = await import("./claude-protected-paths.js");
 const { recordProtectedRoots } = await import("./protected-root-identity.js");
+const { codexProtectedPathFields } = await import("./provider-session-options.js");
 const ctx = (providerKind: string) => ({ providerKind, cwd: repo, env: () => ({}), codeExecution: () => "allow" as const, mode: () => undefined });
 
 describe("protected-paths contributor: moved roots", () => {
-  it("refuses Claude Code, pi and Codex sessions while the data dir is moved; passes again once it's back", async () => {
+  it("refuses Claude Code and pi sessions while the data dir is moved (their protection is path-based on every level); passes again once it's back", async () => {
     recordProtectedRoots();
     for (const kind of ["claude-code", "pi", "codex"]) expect((await protectedPathsContributor.contribute(ctx(kind)))?.refusal, kind).toBeUndefined();
     renameSync(dataDir, `${dataDir}.moved`);
     try {
-      for (const kind of ["claude-code", "pi", "codex"])
+      for (const kind of ["claude-code", "pi"])
         expect((await protectedPathsContributor.contribute(ctx(kind)))?.refusal, kind).toMatch(
-          /Refusing to start a session: Callboard's control files have moved/,
+          /Refusing to start this session: Callboard's control files have moved since they were recorded/,
         );
+      // Codex is checked per turn, and only on a confined tier (codexProtectedPathFields).
+      expect((await protectedPathsContributor.contribute(ctx("codex")))?.refusal).toBeUndefined();
+      await expect(codexProtectedPathFields(undefined, { route: "codex", injectedOpenRouter: false })).rejects.toThrow(/Refusing to start this Codex turn/);
+      // A full-access Codex turn has no path protection to lose: not blocked.
+      await expect(codexProtectedPathFields(undefined, { route: "codex", injectedOpenRouter: false }, { fullAccess: true })).resolves.toBeDefined();
     } finally {
       renameSync(`${dataDir}.moved`, dataDir);
     }
-    // The same directory back in place (same inode): fine again.
+    // The same directory back in place: fine again.
     expect((await protectedPathsContributor.contribute(ctx("claude-code")))?.refusal).toBeUndefined();
   });
 });

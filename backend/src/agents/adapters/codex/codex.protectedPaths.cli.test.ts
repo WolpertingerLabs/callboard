@@ -444,6 +444,31 @@ describe.skipIf(!probe.supported)("Codex: the data dir can't be renamed away fro
     300_000,
   );
 
+  it("a dev reset while production runs (rm -rf ~/.callboard-dev): production keeps working and stays protected; a later move is still refused", async () => {
+    resetProtectedRootRecords();
+    const c = fresh();
+    const dev = join(c.h, ".callboard-dev");
+    mkdirSync(join(dev, "operator"), { recursive: true });
+    recordProtectedRoots(c.opts); // the production daemon, which also protects the dev data dir
+    rmSync(dev, { recursive: true, force: true });
+    // Deleted, not moved: nothing to leak, so nothing is refused.
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    const out = await turn(c.h, call("exec_command", { cmd: `printf 'START%sED\\n' ''; cat "${join(c.data, "operator", "seal.key")}"` }), true, {
+      home: c.h,
+      dataDir: c.data,
+      paths: pathsOf(c),
+      roots: [c.data],
+    });
+    expect(out).toContain("STARTED");
+    expect(out).not.toContain("B3-SEAL-SENTINEL");
+    // The dev daemon recreates its data dir: recorded again, and a move of it is refused.
+    mkdirSync(join(dev, "operator"), { recursive: true });
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    renameSync(dev, `${dev}.moved`);
+    expect(verifyProtectedRoots(c.opts)).toMatchObject({ ok: false, reason: expect.stringContaining(`${dev}.moved`) });
+    resetProtectedRootRecords();
+  }, 180_000);
+
   it("a rename out of band (outside the sandbox) between turns: the next turn is refused, not collapsed", async () => {
     resetProtectedRootRecords();
     const c = fresh();

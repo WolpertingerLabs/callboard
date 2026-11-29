@@ -13,7 +13,7 @@ import { CALLBOARD_SERVER_KEYS, type GateContext } from "../agents/permissions/c
 import { CALLBOARD_UI_SERVER } from "shared/types/callboard-ui-tools.js";
 import { normalizePermissions, type AgentSettings, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
-import { codexPolicyNote, codexUnconfinedToolsBlocker } from "../agents/adapters/codex/permissionAdapter.js";
+import { codexPolicyNote, codexUnconfinedToolsBlocker, resolveCodexPolicy } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
@@ -159,7 +159,9 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // a warning already logged by the resolver: a typo in a settings field must
   // not break every Codex chat, and the status card is where it is reported.
   const codexBinary = getCodexExecutablePath(agentSettings);
-  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute);
+  // Full access has no sandbox, so no path protection to lose to a moved root.
+  const fullAccess = resolveCodexPolicy(permissions, agentSettings.codexSandboxMode).sandboxMode === "danger-full-access";
+  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute, { fullAccess });
   const codex: CodexOptionsExtras = {
     ...protectedFields,
     authMode,
@@ -209,12 +211,17 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
 export async function codexProtectedPathFields(
   codexBinary: string | undefined,
   route: CodexExecutionRoute,
+  opts: { fullAccess?: boolean } = {},
 ): Promise<Pick<CodexOptionsExtras, "protectedPaths" | "sandboxProfileUnavailable">> {
   if (CONTROL_PATHS_UNPROTECTED) return {};
-  // Before every Codex turn (lockdown runs too): a protected root that moved
-  // would leave the moved copy outside every entry. Refuse, never collapse.
-  const roots = verifyProtectedRoots();
-  if (!roots.ok) throw new Error(`Refusing to start this Codex turn: ${roots.reason}`);
+  // Before every confined Codex turn (lockdown runs too, which are read-only):
+  // a protected root that moved would leave the moved copy outside every
+  // entry. Refuse, never collapse. A full-access turn has no sandbox and so no
+  // path protection a moved root could defeat: it isn't blocked.
+  if (!opts.fullAccess) {
+    const roots = verifyProtectedRoots();
+    if (!roots.ok) throw new Error(`Refusing to start this Codex turn: ${roots.reason}`);
+  }
   const probe = await probeCodexSandboxProfile(codexBinary);
   if (!probe.supported) return { sandboxProfileUnavailable: true };
   const forms = protectedPathForms();

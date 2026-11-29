@@ -2221,6 +2221,28 @@ export async function refreshEngines(): Promise<EngineRefreshResponse> {
   return { engines: Array.isArray(data.engines) ? data.engines : [], probed: data.probed !== false, retryAfterMs: data.retryAfterMs };
 }
 
+/** One of Callboard's protected folders, and whether it is still where it was recorded. */
+export interface ProtectedRootStatus {
+  path: string;
+  state: "in-place" | "absent" | "deleted" | "moved";
+  detail?: string;
+}
+
+/** Whether Callboard's protected folders are where they were recorded. */
+export async function getProtectedRoots(): Promise<ProtectedRootStatus[]> {
+  const data = await request<{ roots?: ProtectedRootStatus[] }>("/engines/protected-roots", { error: "Failed to read protected folders" });
+  return Array.isArray(data.roots) ? data.roots : [];
+}
+
+/** Re-record the protected folders as they are now (operator only: a logged-in session). */
+export async function rebaselineProtectedRoots(): Promise<ProtectedRootStatus[]> {
+  const data = await request<{ roots?: ProtectedRootStatus[] }>("/engines/protected-roots/rebaseline", {
+    method: "POST",
+    error: "Failed to re-record protected folders",
+  });
+  return Array.isArray(data.roots) ? data.roots : [];
+}
+
 /**
  * Each engine's native chat-retention policy — only Claude expires chats on its
  * own (`cleanupPeriodDays`); Codex and pi keep sessions until deleted.
