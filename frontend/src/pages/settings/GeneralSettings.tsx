@@ -37,12 +37,16 @@ import { errorMessage } from "../../utils/errorMessage";
 const CONTACT_LABEL_WIDTH = 90;
 const CONTACT_ROW_GAP = 10;
 
+/** Longest instance name the server accepts, in code points (`INSTANCE_NAME_MAX_LENGTH` in backend/src/utils/paths.ts). */
+const INSTANCE_NAME_MAX_LENGTH = 64;
+
 export default function GeneralSettings() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getThemeMode());
   const [maxTurns, setMaxTurns] = useState(() => getMaxTurns());
   const [saved, setSaved] = useState(false);
   const [instanceName, setInstanceName] = useState("");
   const [nameSaved, setNameSaved] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
 
   // Theme selector state
   const [customThemes, setCustomThemes] = useState<ThemeListItem[]>([]);
@@ -342,10 +346,11 @@ export default function GeneralSettings() {
     try {
       const saved = await updateInstanceName(trimmed);
       setInstanceName(saved);
+      setNameError(null);
       setNameSaved(true);
       setTimeout(() => setNameSaved(false), 2000);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setNameError(err instanceof Error ? err.message : "Failed to update instance name");
     }
   };
 
@@ -353,10 +358,11 @@ export default function GeneralSettings() {
     try {
       const name = await randomizeInstanceName();
       setInstanceName(name);
+      setNameError(null);
       setNameSaved(true);
       setTimeout(() => setNameSaved(false), 2000);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setNameError(err instanceof Error ? err.message : "Failed to randomize instance name");
     }
   };
 
@@ -398,7 +404,14 @@ export default function GeneralSettings() {
             id="instanceName"
             type="text"
             value={instanceName}
-            onChange={(e) => setInstanceName(e.target.value)}
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? "instanceNameError" : undefined}
+            onChange={(e) => {
+              // Capped in code points, as the server counts them (not the
+              // UTF-16 units `maxLength` would count, which cuts emoji short).
+              setInstanceName(Array.from(e.target.value).slice(0, INSTANCE_NAME_MAX_LENGTH).join(""));
+              setNameError(null);
+            }}
             style={{
               flex: 1,
               maxWidth: 300,
@@ -443,6 +456,11 @@ export default function GeneralSettings() {
             {nameSaved ? "Saved!" : "Save"}
           </button>
         </div>
+        {nameError && (
+          <div id="instanceNameError" role="alert" style={{ marginTop: 8, fontSize: 12, color: "var(--danger)" }}>
+            {nameError}
+          </div>
+        )}
       </div>
 
       {/* Contact Info Section */}
