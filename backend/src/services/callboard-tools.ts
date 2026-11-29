@@ -959,6 +959,7 @@ export function buildCallboardToolsSpec(
       defineTool(
         "get_session_status",
         "Check the status of a chat session on any engine (claude-code, codex, pi). Returns whether the session is active, complete, or not found. " +
+          "A complete session that a Callboard restart cut off, and nobody has resumed yet, also carries interruptedByRestartAt (when it was cut off) and a note. " +
           "To poll, sleep between checks with the `wait` tool — not a background `sleep` shell, which is invisible to the user and holds this session open until it finishes.",
         {
           chatId: z.string().describe("The chat/session ID to check"),
@@ -988,10 +989,16 @@ export function buildCallboardToolsSpec(
             }
 
             // Session exists but not active — it's complete
+            // Still "complete" (not running), with what cut it off beside it:
+            // a field, never a new status value an older caller can't read.
             return jsonResult({
               status: "complete",
               chatId: args.chatId,
               lastActivity: chat.updated_at,
+              ...(chat.interruptedByRestartAt && {
+                interruptedByRestartAt: chat.interruptedByRestartAt,
+                note: "Cut off by a Callboard restart and not resumed (yet).",
+              }),
             });
           } catch (err: any) {
             return textResult(`Error checking status: ${err.message}`);

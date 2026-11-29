@@ -14,8 +14,18 @@ import { join } from "node:path";
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-session-callbacks-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
 
-const { registerCompletionCallback, markChildComplete, getReadyForParent, removeCallbacks, countPending, setChatDepth, DEFAULT_MAX_CALLBACK_CHAIN_DEPTH } =
-  await import("./session-callbacks.js");
+const {
+  registerCompletionCallback,
+  markChildComplete,
+  getReadyForParent,
+  removeCallbacks,
+  countPending,
+  setChatDepth,
+  settleCallbacksForChild,
+  settleOrphanedCallbacks,
+  listWaitingCallbacks,
+  DEFAULT_MAX_CALLBACK_CHAIN_DEPTH,
+} = await import("./session-callbacks.js");
 
 const storePath = join(tmpRoot, "session-callbacks.json");
 const settingsPath = join(tmpRoot, "agent-settings.json");
@@ -108,5 +118,42 @@ describe("registerCompletionCallback", () => {
     // Nothing left to promote — the parent is not notified about a send that never happened.
     expect(markChildComplete("child-1")).toEqual([]);
     expect(getReadyForParent("parent-1")).toEqual([]);
+  });
+});
+
+describe("settling callbacks for children that will never finish", () => {
+  it("settleCallbacksForChild makes the child's waiting callbacks ready with the outcome, under either id", () => {
+    registerCompletionCallback({ childChatId: "child-1", parentChatId: "parent-1", kind: "spawned" });
+    registerCompletionCallback({ childChatId: "sess-1", parentChatId: "parent-2", kind: "continued" });
+    registerCompletionCallback({ childChatId: "child-2", parentChatId: "parent-1", kind: "spawned" });
+
+    const settled = settleCallbacksForChild(["child-1", "sess-1"], "interrupted_dismissed");
+
+    expect(settled.map((c) => c.parentChatId).sort()).toEqual(["parent-1", "parent-2"]);
+    expect(getReadyForParent("parent-1").map((c) => [c.childChatId, c.outcome])).toEqual([["child-1", "interrupted_dismissed"]]);
+    expect(listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["child-2"]);
+    // Already settled: nothing left waiting to settle again.
+    expect(settleCallbacksForChild(["child-1"], "lost")).toEqual([]);
+  });
+
+  it("settleOrphanedCallbacks keeps what the predicate keeps and settles the rest as lost", () => {
+    registerCompletionCallback({ childChatId: "flagged", parentChatId: "parent-1", kind: "spawned" });
+    registerCompletionCallback({ childChatId: "gone", parentChatId: "parent-1", kind: "spawned" });
+    registerCompletionCallback({ childChatId: "step-child", parentChatId: "job-parent", kind: "spawned" });
+
+    const lost = settleOrphanedCallbacks((cb) => cb.childChatId === "flagged" || cb.parentChatId === "job-parent");
+
+    expect(lost.map((c) => c.childChatId)).toEqual(["gone"]);
+    expect(getReadyForParent("parent-1").map((c) => [c.childChatId, c.outcome])).toEqual([["gone", "lost"]]);
+    expect(
+      listWaitingCallbacks()
+        .map((c) => c.childChatId)
+        .sort(),
+    ).toEqual(["flagged", "step-child"]);
+  });
+
+  it("markChildComplete readies a waiting child as completed, with no outcome", () => {
+    registerCompletionCallback({ childChatId: "child-1", parentChatId: "parent-1", kind: "spawned" });
+    expect(markChildComplete("child-1").map((c) => c.outcome)).toEqual([undefined]);
   });
 });

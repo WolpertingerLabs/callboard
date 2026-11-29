@@ -1253,6 +1253,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       chat = fsChat;
     }
     if (!chat) throw new Error("Chat not found");
+    // A provider process the previous daemon left running is still working
+    // in this session (it is being stopped — interrupted-runs.ts). Resuming
+    // now would run the same work twice and fork the transcript.
+    assertNoOrphanedRun(chat.id);
     folder = chat.folder;
     resumeSessionId = chat.session_id;
     // The git trail looks this chat up by id at turn start and end; hand it the
@@ -2468,6 +2472,24 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // runner's harvest) fires only after the loop truly ends.
 
       while (true) {
+        // Mark this spawn so the CLI it starts can be recognised if the
+        // daemon dies under it, and stopped before the chat is resumed
+        // (provider-process.ts). Set on the base env, which `prepare` carries
+        // into the spawn's options. pi runs in this process: nothing to mark.
+        if (providerKind === "claude-code" || providerKind === "codex") {
+          const marker = newRunMarker();
+          queryOpts.options.env = { ...queryOpts.options.env, [RUN_MARKER_ENV]: marker };
+          watchProviderProcess(
+            marker,
+            (proc) =>
+              recordRunProcess(
+                () => trackingId,
+                proc,
+                () => sessionRegistry.get(trackingId)?.emitter === emitter,
+              ),
+            () => !abortController.signal.aborted && sessionRegistry.get(trackingId)?.emitter === emitter,
+          );
+        }
         // The only spawn site: options for this CLI process, from the folder as
         // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
         // Prepared asynchronously (the scans must not block the daemon), so a
@@ -3124,6 +3146,13 @@ initSessionCompletionHandler({ sendMessage, getActiveSession });
 // start and end — on the same registry seam, so every engine and send path.
 import { initGitTrailRecorder, noteChatSession } from "./git-trail.js";
 initGitTrailRecorder();
+
+// Mark each chat's record while a web run is registered, so a run the process
+// dies with is found at the next boot (interrupted-runs.ts) — same seam.
+import { initRunMarkerRecorder, recordRunProcess } from "./run-markers.js";
+initRunMarkerRecorder();
+import { newRunMarker, RUN_MARKER_ENV, watchProviderProcess } from "./provider-process.js";
+import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
 
 // And the PRs a chat's own transcript names, at every turn's end.
 import { initPrLinkRecorder } from "./chat-pr-links.js";

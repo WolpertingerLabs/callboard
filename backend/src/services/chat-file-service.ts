@@ -57,6 +57,9 @@ function keepIdentityStamp(previous: string | null | undefined, next: string | u
 
 export type { Chat };
 
+/** The `Chat` fields {@link ChatFileService.setRunState} writes. */
+export type RunStateField = "runStartedAt" | "interruptedByRestartAt" | "restartAutoContinues" | "runProcess";
+
 const chatsDir = join(DATA_DIR, "chats");
 
 // Ensure chats directory exists
@@ -378,6 +381,43 @@ class ChatFileService {
     if (!chat?.stoppedByUserAt) return;
     const { stoppedByUserAt: _cleared, ...rest } = chat;
     this.saveChat({ ...rest, updated_at: new Date().toISOString() });
+  }
+
+  /**
+   * Set and clear the run-state fields (`runStartedAt`, `interruptedByRestartAt`,
+   * `restartAutoContinues` — see `Chat`) on a fresh read of the record.
+   *
+   * Never touches `updated_at`: these change at every run start and stop, and
+   * moving the timestamp would reorder the sidebar and mark chats unread for
+   * bookkeeping nobody sees. No write at all when nothing would change, so a
+   * stop on a chat with nothing recorded costs a read. Returns the record as
+   * it now stands (`id` may differ from the id passed — a session id resolves
+   * too), or null when there is no record.
+   *
+   * `sessionIdHint` is the record's filename when the caller knows it (the
+   * run marker's stop path resolved it at start): a direct read, instead of
+   * `getChat`'s scan of every record for a chat whose id is not its session
+   * id. A hint that no longer names this chat (refiled mid-run) falls back.
+   */
+  setRunState(id: string, patch: { set?: Partial<Pick<Chat, RunStateField>>; clear?: RunStateField[] }, sessionIdHint?: string): Chat | null {
+    const hinted = sessionIdHint ? this.getChatBySessionId(sessionIdHint) : null;
+    const chat = hinted && (hinted.id === id || hinted.session_id === id) ? hinted : this.getChat(id);
+    if (!chat) return null;
+    const next: Chat = { ...chat };
+    let changed = false;
+    for (const key of patch.clear ?? []) {
+      if (key in next) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    for (const [key, value] of Object.entries(patch.set ?? {}) as [RunStateField, unknown][]) {
+      if (value === undefined || JSON.stringify(next[key]) === JSON.stringify(value)) continue;
+      (next as unknown as Record<string, unknown>)[key] = value;
+      changed = true;
+    }
+    if (changed) this.saveChat(next);
+    return next;
   }
 
   // Create or update a chat - useful when chat might only exist in filesystem

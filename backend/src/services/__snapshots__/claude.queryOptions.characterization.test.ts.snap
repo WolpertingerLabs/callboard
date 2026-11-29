@@ -55,6 +55,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -162,7 +163,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -228,6 +229,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -276,7 +278,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -324,6 +326,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -368,7 +371,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -419,6 +422,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -466,7 +470,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__job-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -521,6 +525,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -568,7 +573,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__objective-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -621,6 +626,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -663,7 +669,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -711,6 +717,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -755,7 +762,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -806,6 +813,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -908,7 +916,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
             "mcp__mcp-proxy",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -979,6 +987,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1032,7 +1041,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
             "mcp__callboard",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1100,6 +1109,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
       },
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1199,6 +1209,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
       },
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1287,6 +1298,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
       },
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1371,6 +1383,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
       },
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1455,6 +1468,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
       },
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1753,6 +1767,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1796,7 +1811,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
       },
@@ -1824,6 +1839,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1866,7 +1882,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1903,6 +1919,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -1945,7 +1962,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1980,6 +1997,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -2021,7 +2039,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -2050,6 +2068,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
       "canUseTool": "[Function]",
       "cwd": "<work>",
       "env": {
+        "CALLBOARD_RUN_MARKER": "<run marker>",
         "CB_QUERYOPTS_TEST_TOKEN": "resolved-token",
         "CLAUDECODE": undefined,
         "CODEX_HOME": "/nonexistent/queryopts-home/.codex",
@@ -2091,7 +2110,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<402 protected-path deny rules>",
+            "<408 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",

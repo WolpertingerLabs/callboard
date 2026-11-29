@@ -246,7 +246,25 @@ export type {
 } from "./agentFeatures.js";
 
 export type { AgentSettings, KeyAliasInfo, EnrolledCaller, EnrolledCallerAgent, SecretSettingField } from "./agentSettings.js";
-export { SECRET_SETTING_FIELDS, SECRET_MASK_PREFIX, maskSecret, isMaskedSecret } from "./agentSettings.js";
+export { SECRET_SETTING_FIELDS, SECRET_MASK_PREFIX, maskSecret, isMaskedSecret, DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS } from "./agentSettings.js";
+
+export type {
+  InterruptedChatItem,
+  InterruptedRunGroup,
+  InterruptedRunsResponse,
+  InterruptedSkipReason,
+  AutoContinueSkipReason,
+  ContinueInterruptedResponse,
+  DismissInterruptedResponse,
+} from "./interruptedRuns.js";
+export {
+  CONTINUE_PROMPT,
+  CONTINUE_PROMPTS,
+  RESTART_CONTINUE_HEAD,
+  buildRestartContinuePrompt,
+  isRestartContinuePrompt,
+  type RestartBriefingChat,
+} from "./continuePrompt.js";
 
 export type { CustomTheme, ThemeVariables, ThemeListItem, ThemeContrastReport, ThemeContrastFailure } from "./theme.js";
 

@@ -13,11 +13,14 @@ const state = vi.hoisted(() => ({
   images: [] as unknown[],
   effortError: null as string | null,
   controllable: true,
+  /** Called from inside the reasoning-effort probe (the first await). */
+  duringEffortCheck: null as null | (() => void),
 }));
 
 vi.mock("./chat-file-service.js", () => ({
   chatFileService: {
-    getChat: (id: string) => (state.chat && state.chat.id === id ? state.chat : null),
+    // As the real one: by chat id, or by session id (the record's filename).
+    getChat: (id: string) => (state.chat && (state.chat.id === id || state.chat.session_id === id) ? state.chat : null),
     updateChatMetadata: (id: string, fields: Record<string, unknown>) => {
       state.writes.push({ id, fields });
       return true;
@@ -36,6 +39,7 @@ vi.mock("./codex-native-agents.js", () => ({
 }));
 vi.mock("./reasoning-capabilities.js", () => ({
   assertReasoningEffort: async () => {
+    state.duringEffortCheck?.();
     if (state.effortError) throw new Error(state.effortError);
   },
 }));
@@ -48,6 +52,8 @@ vi.mock("./claude.js", () => ({
 }));
 
 const { startChatTurn, NOTHING_TO_SEND } = await import("./chat-turn.js");
+const interruptedState = await import("./interrupted-runs-state.js");
+const { sessionRegistry } = await import("./session-registry.js");
 
 function setChat(meta: Record<string, unknown>) {
   state.chat = { id: "c1", session_id: "s1", folder: "/repo", metadata: JSON.stringify({ provider: "claude-code", ...meta }) };
@@ -61,9 +67,57 @@ beforeEach(() => {
   state.images = [];
   state.effortError = null;
   state.controllable = true;
+  state.duringEffortCheck = null;
 });
 
 describe("startChatTurn", () => {
+  it("reads as starting from its first await, and releases that on a refusal (with an abandoned-start signal)", async () => {
+    setChat({ lastBranch: "main" });
+    let startingDuringCheck = false;
+    state.duringEffortCheck = () => (startingDuringCheck = sessionRegistry.isStarting("c1"));
+    state.effortError = "bad effort";
+    const abandoned: string[] = [];
+    const onAbandoned = (id: string) => abandoned.push(id);
+    sessionRegistry.on("start_abandoned", onAbandoned);
+    try {
+      const refused = await startChatTurn({ chatId: "c1", prompt: "hi", effort: "max" });
+      expect(refused).toMatchObject({ ok: false, status: 400 });
+    } finally {
+      sessionRegistry.off("start_abandoned", onAbandoned);
+    }
+    expect(startingDuringCheck).toBe(true);
+    expect(sessionRegistry.isStarting("c1")).toBe(false);
+    expect(abandoned).toEqual(["c1"]);
+  });
+
+  it("marks the record's chat id even when called with its session id", async () => {
+    setChat({ lastBranch: "main" });
+    let marked: string[] = [];
+    state.duringEffortCheck = () => (marked = ["c1", "s1"].filter((id) => sessionRegistry.isStarting(id)));
+    await startChatTurn({ chatId: "s1", prompt: "hi", effort: "high" });
+    expect(marked).toEqual(["c1"]);
+    expect(sessionRegistry.isStarting("c1")).toBe(false);
+  });
+
+  it("releases its starting mark after a successful send too", async () => {
+    setChat({ lastBranch: "main" });
+    expect((await startChatTurn({ chatId: "c1", prompt: "hi" })).ok).toBe(true);
+    expect(sessionRegistry.isStarting("c1")).toBe(false);
+  });
+
+  it("refuses while the previous daemon's process for the chat is still being stopped — and sends nothing", async () => {
+    setChat({ lastBranch: "main" });
+    interruptedState.orphanedRuns.add("c1");
+    try {
+      const refused = await startChatTurn({ chatId: "c1", prompt: "hi" });
+      expect(refused).toMatchObject({ ok: false, status: 409, body: { error: "previous_run_alive" } });
+      expect(state.writes).toEqual([]);
+      expect(state.sends).toEqual([]);
+    } finally {
+      interruptedState.orphanedRuns.clear();
+    }
+  });
+
   it("records the branch and per-message settings, then sends", async () => {
     setChat({ lastBranch: "main" });
     const result = await startChatTurn({

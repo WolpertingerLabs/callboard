@@ -16,12 +16,14 @@ import { assertReasoningEffort } from "./reasoning-capabilities.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
 import { sendMessage, type SendMessageOptions } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
-import { chatFileService } from "./chat-file-service.js";
+import { chatFileService, type Chat } from "./chat-file-service.js";
 import { getGitInfo } from "../utils/git.js";
 import { assertChatContextUnchanged, chatContextFingerprint } from "../utils/chat-context.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { findChatForStatus, withSessionProvider } from "../utils/chat-lookup.js";
 import { createLogger } from "../utils/logger.js";
+import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
+import { sessionRegistry } from "./session-registry.js";
 
 const log = createLogger("chat-turn");
 
@@ -47,7 +49,38 @@ export type ChatTurnResult = { ok: true; emitter: EventEmitter } | { ok: false; 
 /** The 400 body for a message with nothing to send (no text, no attachment that resolves). */
 export const NOTHING_TO_SEND = { error: "prompt is required" };
 
+/**
+ * The chat reads as starting from the moment a turn is asked for — before the
+ * validation awaits below (the reasoning-effort probe can take a while) — so
+ * nothing idle-triggered, nor an interrupted-run Continue batch, can start a
+ * second turn in that window. Released on every way out; `sendMessage` holds
+ * its own mark from its entry until the run registers.
+ */
 export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResult> {
+  // Keyed by the record's own id — what everything that checks "starting"
+  // (an interrupted-run Continue, idle delivery) looks up — even when the
+  // caller passed a session id. A chat with no record yet keeps the id given.
+  // The one stored-record lookup of the turn: the body below reuses it (for a
+  // chat whose id isn't its session id, getChat is a scan of every record).
+  const storedChat = chatFileService.getChat(req.chatId);
+  const markId = storedChat?.id ?? req.chatId;
+  const token = sessionRegistry.markStarting(markId);
+  let threw = true;
+  let result: ChatTurnResult | undefined;
+  try {
+    result = await startChatTurnUnmarked(req, storedChat);
+    threw = false;
+    return result;
+  } finally {
+    // A start that ended without a run (a refusal, a throw): whatever this
+    // mark deferred (a held message accepted as "running") is due again.
+    if (sessionRegistry.clearStarting(markId, token) && (threw || !result?.ok) && !sessionRegistry.has(markId)) {
+      sessionRegistry.notifyStartAbandoned(markId);
+    }
+  }
+}
+
+async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | null): Promise<ChatTurnResult> {
   const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, chatView } = req;
   try {
     assertNativeAgentControllable(chatId);
@@ -58,12 +91,18 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   // ── Branch drift guard ──────────────────────────────────────
   // If the git branch changed since the last message in this chat,
   // block unless the client explicitly acknowledges.
-  const storedChat = chatFileService.getChat(chatId);
   const expectedContext = chatContextFingerprint(storedChat);
   const storedMeta = parseChatMetadata(storedChat?.metadata);
   const needsProvenance = !storedChat || storedMeta.provider == null;
   const chatRecord = needsProvenance ? (findChatForStatus(chatId) ?? storedChat) : storedChat;
   if (!chatRecord) return { ok: false, status: 404, body: { error: "Chat not found" } };
+  // The previous daemon's provider process for this chat is still being
+  // stopped (interrupted-runs.ts): resuming now would run its work twice.
+  try {
+    assertNoOrphanedRun(chatRecord.id);
+  } catch (error) {
+    return { ok: false, status: 409, body: { error: "previous_run_alive", message: (error as Error).message } };
+  }
   if (chatRecord._provider_resolution_error) return { ok: false, status: 409, body: { error: chatRecord._provider_resolution_error } };
   const meta = parseChatMetadata(chatRecord.metadata);
   if (isRetiredProvider(meta.provider)) {

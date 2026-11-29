@@ -50,7 +50,10 @@ vi.mock("../services/codex-native-agents.js", async (original) => ({
   ...(await original<typeof import("../services/codex-native-agents.js")>()),
   assertNativeAgentControllable: () => {},
 }));
-vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { notifyMetadata: () => {} } }));
+// startChatTurn marks the chat starting while it validates (chat-turn.ts).
+vi.mock("../services/session-registry.js", () => ({
+  sessionRegistry: { notifyMetadata: () => {}, markStarting: () => Symbol("t"), clearStarting: () => true, has: () => false, notifyStartAbandoned: () => {} },
+}));
 vi.mock("../services/chat-file-service.js", () => ({
   chatFileService: {
     getChat: () => chatRecord,

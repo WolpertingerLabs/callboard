@@ -599,7 +599,29 @@ export interface AgentSettings {
    * Default: 25.
    */
   maxPendingCallbacks?: number;
+
+  // ── Interrupted chats ─────────────────────────────────────────────
+  // A Callboard restart, crash or power loss cuts off every chat run that was
+  // going. At boot those chats are flagged for the user to Continue or
+  // Dismiss (services/interrupted-runs.ts); these settings let the daemon
+  // continue them on its own instead.
+
+  /**
+   * Continue chats a restart cut off, automatically, shortly after startup.
+   * Each run is auto-continued at most once, so a crash loop cannot keep
+   * restarting it. Absent ⇒ off.
+   */
+  autoContinueInterruptedChats?: boolean;
+
+  /**
+   * Only auto-continue chats cut off within this many hours; older ones wait
+   * for the user. 0 ⇒ never. Absent ⇒ {@link DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS}.
+   */
+  autoContinueInterruptedMaxAgeHours?: number;
 }
+
+/** Default for {@link AgentSettings.autoContinueInterruptedMaxAgeHours}. */
+export const DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS = 6;
 
 /**
  * The {@link AgentSettings} fields that hold a credential. `GET /api/agent-settings`

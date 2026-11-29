@@ -72,6 +72,7 @@ import { readChatSessionMessages, findChat, findChatIdByJobExecutionKey } from "
 import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
+import { waitForOrphanKill } from "./interrupted-runs-state.js";
 
 const log = createLogger("job-runner");
 
@@ -240,7 +241,12 @@ function resumeRunAfterRestart(run: JobRun): void {
             saveRun(run);
           }
           log.info(`Run ${run.runId}: harvesting parallel branch ${branch.branchId} session ${branch.chatId} that ended during downtime`);
-          void enqueueRun(run.runId, () => handleStepSessionEnd(run.runId, parallelStepId, branch.chatId!, branch.branchId)).catch((err) => {
+          // Not before the previous daemon's CLI for it is stopped (interrupted-runs.ts):
+          // it may still be writing the transcript this reads.
+          const branchChatId = branch.chatId!;
+          void enqueueRun(run.runId, () =>
+            waitForOrphanKill(branchChatId).then(() => handleStepSessionEnd(run.runId, parallelStepId, branchChatId, branch.branchId)),
+          ).catch((err) => {
             log.error(`Restart harvest failed for run ${run.runId}: ${err.message}`);
           });
         }
@@ -261,7 +267,10 @@ function resumeRunAfterRestart(run: JobRun): void {
       } else if (run.activeStep?.chatId) {
         const chatId = run.activeStep.chatId;
         log.info(`Run ${run.runId}: harvesting step session ${chatId} that ended during downtime`);
-        void enqueueRun(run.runId, () => handleStepSessionEnd(run.runId, run.activeStep!.stepId, chatId)).catch((err) => {
+        // Not before the previous daemon's CLI for it is stopped (interrupted-runs.ts):
+        // it may still be writing the final output this reads.
+        const stepId = run.activeStep.stepId;
+        void enqueueRun(run.runId, () => waitForOrphanKill(chatId).then(() => handleStepSessionEnd(run.runId, stepId, chatId))).catch((err) => {
           log.error(`Restart harvest failed for run ${run.runId}: ${err.message}`);
         });
       } else if (run.currentStepId) {
