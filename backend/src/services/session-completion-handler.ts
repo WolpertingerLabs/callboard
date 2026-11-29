@@ -40,6 +40,7 @@ import {
 import { chatsWithNotices, dropChatNotices, peekChatNotices, recordNoticeDeliveryFailure, removeChatNotices, setChatNoticeWakeup } from "./chat-notices.js";
 import { isChatArchived } from "./chat-archived.js";
 import { isAwaitingRestartDecision } from "./interrupted-runs-state.js";
+import { isShuttingDown } from "./run-markers.js";
 import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { toPromptIterable } from "./session-spawn.js";
@@ -191,6 +192,12 @@ export function initSessionCompletionHandler(deps: { sendMessage: MessageSender;
 
   sessionRegistry.on("change", (event: SessionEvent) => {
     if (event.event !== "session_stopped") return;
+    // Shutting down (run-markers.ts froze the markers): a run stopping now was
+    // cut off by the shutdown — its subprocess got the same signal — not
+    // finished. Its callbacks stay `waiting`, and the next boot settles them
+    // as a flagged child's; telling the parent "has completed", or starting a
+    // parent turn mid-shutdown, would both be wrong.
+    if (isShuttingDown()) return;
     // Fire-and-forget; never let a delivery failure crash the registry emit.
     void handleSessionStopped(event.chatId).catch((err) => {
       log.error(`Completion handling for ${event.chatId} failed: ${err?.message ?? err}`);
@@ -200,6 +207,7 @@ export function initSessionCompletionHandler(deps: { sendMessage: MessageSender;
   // A start that failed before registering: the stop it superseded fired
   // while the chat read as "starting", so anything that stop deferred is due.
   sessionRegistry.on("start_abandoned", (chatId: string) => {
+    if (isShuttingDown()) return;
     void handleChatIdle(chatId, "abandoned").catch((err) => {
       log.error(`Idle handling for ${chatId} after an abandoned start failed: ${err?.message ?? err}`);
     });
@@ -284,7 +292,7 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
   // or Dismiss (interrupted-runs.ts): delivering would resume it behind
   // their back, whether or not they chose to. Continue starts it, and these
   // deliver when that turn stops; Dismiss calls handleChatIdle for it.
-  if (isBusy(parentChatId) || isAwaitingRestartDecision(parentChatId)) return;
+  if (isBusy(parentChatId) || isAwaitingRestartDecision(parentChatId) || isShuttingDown()) return;
 
   if (!takeGuard(parentChatId, origin)) return;
   try {
