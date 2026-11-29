@@ -30,8 +30,15 @@
  *
  * Route-credentialed callers pass endpointPolicy() as `isAllowed`, so every
  * hop is checked against the route's allowlist, not just the first URL.
+ *
+ * Every hop also goes out through the egress guard (egress-guard.ts): the
+ * host is resolved by drawlatch, every address it resolves to must be allowed
+ * by `egress` (public addresses only, unless the connector opted in), and the
+ * connection is pinned to the addresses checked. A refused connection rejects
+ * with EgressBlockedError, whose message names no host or address.
  */
 
+import { findEgressBlocked, guardedFetch, PUBLIC_ONLY, type EgressPolicy } from './egress-guard.js';
 import { isEndpointAllowed, pathHasDotSegment } from './url-policy.js';
 
 /**
@@ -72,7 +79,16 @@ export interface SafeFetchOptions {
   bodyCarriesSecrets?: boolean;
   /** Hop limit. 0 never follows: every 3xx comes straight back. */
   maxRedirects?: number;
-  /** fetch() to use. Defaults to the global; injectable for tests. */
+  /**
+   * Which addresses the connection may reach (see egress-guard.ts). Default:
+   * public addresses only. Pass the route's policy (egressPolicyFor) for a
+   * route-credentialed request.
+   */
+  egress?: EgressPolicy;
+  /**
+   * fetch() to use, for tests only: it replaces the egress-guarded fetch, so
+   * the egress policy is not applied. Defaults to guardedFetch.
+   */
   fetchImpl?: typeof fetch;
   /**
    * Rethrow a fetch() rejection as a FetchFailedError, which describes the
@@ -242,7 +258,9 @@ export async function safeFetch(url: string, options: SafeFetchOptions): Promise
   let headers = options.headers;
   let body = options.body;
   let redirects = 0;
-  const doFetch = options.fetchImpl ?? fetch;
+  const egress = options.egress ?? PUBLIC_ONLY;
+  const doFetch: (url: string, init: RequestInit) => Promise<Response> =
+    options.fetchImpl ?? ((input, init) => guardedFetch(input, init, egress));
 
   for (;;) {
     let response: Response;
@@ -255,6 +273,9 @@ export async function safeFetch(url: string, options: SafeFetchOptions): Promise
         signal: options.signal,
       });
     } catch (err) {
+      // A refused address: its own message names no host, address, or secret.
+      const blocked = findEgressBlocked(err);
+      if (blocked) throw blocked;
       if (options.redactErrors) {
         throw new FetchFailedError(err, { url: currentHref, headers, body });
       }

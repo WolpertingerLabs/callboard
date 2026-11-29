@@ -59,6 +59,14 @@ import {
   updateItem,
 } from './service.js';
 import { mutateVault, resetVaultCache } from './store.js';
+import { allowLoopbackUpstreams } from '../__fixtures__/loopback-egress.js';
+
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../egress-guard.js', async (importOriginal) =>
+  (await import('../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
+allowLoopbackUpstreams();
 
 const CANARY = `vault-canary-${crypto.randomUUID()}`;
 const USER_CANARY = `user-canary-${crypto.randomUUID()}`;

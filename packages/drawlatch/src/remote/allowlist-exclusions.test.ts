@@ -15,6 +15,9 @@ import { validateOAuth2Route } from '../shared/connections.js';
 import { loadGoogleCatalog } from '../shared/google.js';
 import { executeProxyRequest } from './tool-dispatch.js';
 import { isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 const E = 'https://api.example.com/v1/events';
 const PATTERNS = [E, `${E}/*`, `${E}/*?**`, `!${E}/watch`, `!${E}/watch?**`];

@@ -21,6 +21,9 @@ import {
 import { dispatchTool, executeProxyRequest, type ToolContext } from './tool-dispatch.js';
 import { TokenManager } from './oauth/token-manager.js';
 import { resetSharedTokenManager, setSharedTokenManager } from './oauth/shared-token-manager.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 const CLIENT_ID = 'sentinel-client-id-1111';
 const CLIENT_SECRET = 'sentinel-client-secret-2222';

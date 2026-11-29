@@ -17,6 +17,11 @@ import { WebhookIngestor } from './base-webhook-ingestor.js';
 import type { WebhookIngestorConfig } from '../types.js';
 import type { WebhookLifecycleConfig } from './lifecycle-types.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../../egress-guard.js', async (importOriginal) =>
+  (await import('../../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // ── Concrete test subclass ──────────────────────────────────────────────
 
 /**

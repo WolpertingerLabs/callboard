@@ -14,6 +14,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DiscordGatewayIngestor } from './discord-gateway.js';
 import type { WebSocketIngestorConfig } from '../types.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../../egress-guard.js', async (importOriginal) =>
+  (await import('../../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // Mock WebSocket so we don't actually connect
 vi.stubGlobal(
   'WebSocket',
@@ -340,6 +345,22 @@ describe('DiscordGatewayIngestor — payload filtering', () => {
       const events = ingestor.getEvents();
       expect(events).toHaveLength(2); // READY + MESSAGE_CREATE
       expect(events[1].idempotencyKey).toBe('discord:test-discord:sess_abc:seq:42');
+    });
+
+    it('keeps a resume_gateway_url only on the gateway domain', () => {
+      const resumeUrl = (i: DiscordGatewayIngestor) =>
+        (i as unknown as { resumeGatewayUrl: string | null }).resumeGatewayUrl;
+      for (const [url, kept] of [
+        ['wss://gateway-us-east1-b.discord.gg', true],
+        ['wss://evil.example', false],
+        ['ws://gateway-us-east1-b.discord.gg', false],
+        ['wss://127.0.0.1', false],
+        [42, false],
+      ] as const) {
+        const ingestor = createTestIngestor({});
+        dispatch(ingestor, 'READY', { session_id: 's', resume_gateway_url: url }, 1);
+        expect(resumeUrl(ingestor), String(url)).toBe(kept ? url : null);
+      }
     });
 
     it('should use nosess fallback in idempotency key before READY', () => {

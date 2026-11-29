@@ -13,6 +13,9 @@ import { BaseIngestor } from './base-ingestor.js';
 import { IngestorManager } from './manager.js';
 import { WebhookLifecycleManager } from './webhook/webhook-lifecycle-manager.js';
 import type { RemoteServerConfig } from '../../shared/config.js';
+import { allowLoopbackUpstreams } from '../__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 const TOKEN = 'xapp-listener-token-1234';
 

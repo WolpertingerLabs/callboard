@@ -26,6 +26,7 @@ import { createLogger } from '../../../shared/logger.js';
 import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
 import { oauth2Authorize, type OAuth2Route } from '../../oauth/authenticate.js';
 import { normalizeOutboundUrl } from '../../url-policy.js';
+import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import type { TokenManager } from '../../oauth/token-manager.js';
 
 const log = createLogger('poll');
@@ -56,6 +57,8 @@ export class PollIngestor extends BaseIngestor {
   private readonly shownUrl: string;
   /** The connection's allowlist; every redirect hop is checked against it. */
   private readonly allowedEndpoints: string[];
+  /** Which addresses the poll URL may resolve to (the route's policy). */
+  private readonly egress: EgressPolicy;
   private readonly intervalMs: number;
   private readonly method: string;
   private readonly body: unknown;
@@ -90,8 +93,10 @@ export class PollIngestor extends BaseIngestor {
     oauth2?: OAuth2PollOptions,
     /** The connection's allowlist; the resolved poll URL must match it. */
     allowedEndpoints: string[] = [],
+    egress: EgressPolicy = PUBLIC_ONLY,
   ) {
     super(connectionAlias, 'poll', secrets, bufferSize, instanceId);
+    this.egress = egress;
     this.oauth2 = oauth2;
 
     // Resolve ${VAR} placeholders in URL
@@ -217,6 +222,7 @@ export class PollIngestor extends BaseIngestor {
         safeFetch(this.url, {
           ...fetchOptions,
           isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: this.url }),
+          egress: this.egress,
           redactErrors: true,
         });
       let { response } = await send();
@@ -534,5 +540,7 @@ registerIngestorFactory('poll', (connectionAlias, config, secrets, bufferSize, i
     oauth2Route?.oauth2 && caller ? { route: oauth2Route, caller } : undefined,
     // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- attached by the manager
     ((config as any)._allowedEndpoints as string[] | undefined) ?? [],
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- attached by the manager
+    ((config as any)._egress as EgressPolicy | undefined) ?? PUBLIC_ONLY,
   );
 });

@@ -13,6 +13,11 @@ import { TriggerRuleEngine } from './rule-engine.js';
 import type { TriggerRule } from './types.js';
 import type { IngestedEvent } from '../ingestors/types.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../egress-guard.js', async (importOriginal) =>
+  (await import('../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // ── Helpers ─────────────────────────────────────────────────────────────
 
 function makeEvent(overrides: Partial<IngestedEvent> = {}): IngestedEvent {

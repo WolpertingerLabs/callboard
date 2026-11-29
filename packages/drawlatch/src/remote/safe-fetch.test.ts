@@ -16,6 +16,9 @@ import {
   sameOriginAs,
 } from './safe-fetch.js';
 import { executeProxyRequest } from './tool-dispatch.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 interface Received {
   server: 'a' | 'b';
@@ -406,7 +409,7 @@ describe('keepsHeaders', () => {
 
     it('should send every header on an upgrade hop', async () => {
       const spy = vi
-        .spyOn(globalThis, 'fetch')
+        .fn<typeof fetch>()
         .mockResolvedValueOnce(
           new Response(null, { status: 301, headers: { location: 'https://h.example/v1' } }),
         )
@@ -415,6 +418,7 @@ describe('keepsHeaders', () => {
         method: 'GET',
         headers: { 'X-Api-Key': ROUTE_SECRET },
         isAllowed: () => true,
+        fetchImpl: spy,
       });
       expect(r.response.status).toBe(200);
       expect(r.url).toBe('https://h.example/v1');
@@ -423,7 +427,7 @@ describe('keepsHeaders', () => {
 
     it('should strip headers when the upgrade also changes port', async () => {
       const spy = vi
-        .spyOn(globalThis, 'fetch')
+        .fn<typeof fetch>()
         .mockResolvedValueOnce(
           new Response(null, { status: 301, headers: { location: 'https://h.example:8443/v1' } }),
         )
@@ -432,6 +436,7 @@ describe('keepsHeaders', () => {
         method: 'GET',
         headers: { 'X-Api-Key': ROUTE_SECRET },
         isAllowed: () => true,
+        fetchImpl: spy,
       });
       expect(spy.mock.calls[1][1]?.headers).toEqual({});
     });

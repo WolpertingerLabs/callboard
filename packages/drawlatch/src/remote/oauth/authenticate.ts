@@ -7,6 +7,7 @@
  */
 
 import { OAUTH2_TOKEN_TIMEOUT_MS, type ResolvedRoute } from '../../shared/config.js';
+import { egressPolicyFor } from '../../shared/egress-policy.js';
 import { getSharedTokenManager } from './shared-token-manager.js';
 import { OAuth2RefreshError, type TokenManager } from './token-manager.js';
 
@@ -78,6 +79,7 @@ export async function oauth2Authorize(
       forceRefresh: opts.forceRefresh ?? false,
       ...(opts.rejectedToken !== undefined && { rejectedToken: opts.rejectedToken }),
       timeoutMs: Math.min(opts.timeoutMs ?? OAUTH2_TOKEN_TIMEOUT_MS, OAUTH2_TOKEN_TIMEOUT_MS),
+      egress: egressPolicyFor(route.allowPrivateNetwork),
     },
   );
   return {

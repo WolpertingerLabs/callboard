@@ -10,12 +10,20 @@
  *   Resume support (session_id + sequence)
  *   Exponential backoff reconnection
  *
- * Uses the native WebSocket API (Node 22+).
+ * Uses undici's WebSocket through the egress guard (egress-guard.ts): the
+ * gateway host must resolve to addresses the connection's egress policy
+ * allows, and the socket is pinned to them. `wss:` only. The READY
+ * `resume_gateway_url` comes from the server, so it is used only when it is a
+ * `wss:` URL on the configured gateway's own domain (ws-url.ts); otherwise
+ * reconnects go to the configured gateway.
  *
  * @see https://discord.com/developers/docs/events/gateway
  */
 
 import { BaseIngestor } from '../base-ingestor.js';
+import { egressRefusal, guardedWebSocket } from '../../egress-guard.js';
+import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
+import { isServiceWebSocketUrl } from '../ws-url.js';
 import type { WebSocketIngestorConfig } from '../types.js';
 import { registerIngestorFactory } from '../registry.js';
 import {
@@ -29,6 +37,13 @@ import {
 import { createLogger } from '../../../shared/logger.js';
 
 const log = createLogger('discord-gw');
+
+/**
+ * Discord hands out resume hosts that are siblings of the configured gateway
+ * (`gateway-us-east1-b.discord.gg` next to `gateway.discord.gg`). Applies only
+ * to a gateway configured under this domain (see isServiceWebSocketUrl).
+ */
+const DISCORD_GATEWAY_DOMAIN = 'discord.gg';
 
 // ── Discord Gateway ingestor ────────────────────────────────────────────
 
@@ -55,6 +70,8 @@ export class DiscordGatewayIngestor extends BaseIngestor {
   private readonly guildIds: Set<string>;
   private readonly channelIds: Set<string>;
   private readonly userIds: Set<string>;
+  /** Which addresses the gateway may resolve to (the route's policy). */
+  private readonly egress: EgressPolicy;
 
   constructor(
     connectionAlias: string,
@@ -62,8 +79,10 @@ export class DiscordGatewayIngestor extends BaseIngestor {
     wsConfig: WebSocketIngestorConfig,
     bufferSize?: number,
     instanceId?: string,
+    egress: EgressPolicy = PUBLIC_ONLY,
   ) {
     super(connectionAlias, 'websocket', secrets, bufferSize, instanceId);
+    this.egress = egress;
     this.gatewayUrl = wsConfig.gatewayUrl;
     this.intents = wsConfig.intents ?? DEFAULT_INTENTS;
     this.eventFilter = wsConfig.eventFilter ?? [];
@@ -114,7 +133,7 @@ export class DiscordGatewayIngestor extends BaseIngestor {
 
   private connect(url: string): void {
     try {
-      this.ws = new WebSocket(url);
+      this.ws = guardedWebSocket(url, this.egress);
     } catch (err) {
       this.state = 'error';
       this.errorMessage = `Failed to create WebSocket: ${err instanceof Error ? err.message : String(err)}`;
@@ -144,9 +163,17 @@ export class DiscordGatewayIngestor extends BaseIngestor {
       }
     });
 
-    this.ws.addEventListener('error', () => {
+    const ws = this.ws;
+    ws.addEventListener('error', () => {
       // The 'close' event always follows 'error', so we handle reconnection there.
-      log.error(`WebSocket error for ${this.connectionAlias}`);
+      // A refusal by the egress guard says why (category only, no host or address).
+      const refused = egressRefusal(ws);
+      if (refused) {
+        this.errorMessage = refused.message;
+        log.error(`WebSocket for ${this.connectionAlias} refused: ${refused.message}`);
+      } else {
+        log.error(`WebSocket error for ${this.connectionAlias}`);
+      }
     });
   }
 
@@ -237,9 +264,23 @@ export class DiscordGatewayIngestor extends BaseIngestor {
 
     // Handle READY — capture session info for resume
     if (eventName === 'READY') {
-      const readyData = payload.d as { session_id: string; resume_gateway_url: string };
+      const readyData = payload.d as { session_id: string; resume_gateway_url?: unknown };
       this.discordSessionId = readyData.session_id;
-      this.resumeGatewayUrl = readyData.resume_gateway_url;
+      // Server-supplied: kept only if it stays on the gateway's own domain.
+      const resumeUrl = readyData.resume_gateway_url;
+      if (
+        typeof resumeUrl === 'string' &&
+        isServiceWebSocketUrl(this.gatewayUrl, resumeUrl, DISCORD_GATEWAY_DOMAIN)
+      ) {
+        this.resumeGatewayUrl = resumeUrl;
+      } else {
+        this.resumeGatewayUrl = null;
+        if (resumeUrl !== undefined) {
+          log.warn(
+            `${this.connectionAlias}: ignoring a resume_gateway_url outside the gateway's domain`,
+          );
+        }
+      }
       this.state = 'connected';
       this.reconnectAttempts = 0;
       log.info(`Ready for ${this.connectionAlias} (session: ${this.discordSessionId})`);
@@ -425,6 +466,8 @@ registerIngestorFactory(
       config.websocket,
       bufferSize,
       instanceId,
+      // Attached by the manager (IngestorManager.attachAllowlist).
+      (config as { _egress?: EgressPolicy })._egress ?? PUBLIC_ONLY,
     );
   },
 );

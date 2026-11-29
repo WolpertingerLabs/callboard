@@ -20,6 +20,9 @@ import { loadConnection } from '../shared/connections.js';
 import { inferAwsScope, signProxyRequest, signSigV4, uriEncode } from './aws-sigv4.js';
 import { executeProxyRequest, isEndpointAllowed, toolHandlers } from './tool-dispatch.js';
 import type { ToolContext } from './tool-dispatch.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 // ── AWS test suite ─────────────────────────────────────────────────────────
 
