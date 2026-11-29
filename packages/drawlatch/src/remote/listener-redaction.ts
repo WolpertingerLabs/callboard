@@ -113,6 +113,24 @@ function addWriteOnly(
 }
 
 /**
+ * The secret-typed param values a listener runs with (name → value, named
+ * `listener.<key>`), for its ingestor to scrub from every event it buffers
+ * and so from poll_events, wait_for_events, triggers and the event stream.
+ * Only secret-typed fields: those are the ones an ingestor ever sends.
+ */
+export function secretParamValues(
+  params: Record<string, unknown> | undefined,
+  fields: readonly ListenerConfigField[] | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of fields ?? []) {
+    if (field.type !== 'secret' || !params || !Object.hasOwn(params, field.key)) continue;
+    addStrings(`listener.${field.key}`, params[field.key], out);
+  }
+  return out;
+}
+
+/**
  * The listener schema fields for a connection alias: the caller's resolved
  * route first, then a configured custom connector, then the built-in
  * template. `undefined` when none has one, which makes every stored key of

@@ -17,6 +17,7 @@ import {
   type RemoteServerConfig,
 } from '../shared/config.js';
 import type { IngestorManager } from './ingestors/index.js';
+import { IngestorManager as RealIngestorManager } from './ingestors/manager.js';
 import {
   LISTENER_PARAM_REDACTED,
   projectListenerParams,
@@ -393,5 +394,47 @@ describe('scrubListenerSecrets', () => {
   it('returns the value untouched when nothing is stored', () => {
     const value = { a: 1 };
     expect(scrubListenerSecrets(value, {})).toBe(value);
+  });
+});
+
+describe('a running listener scrubs its secret params from events', () => {
+  it('an upstream echo of a secret param never reaches the buffer', async () => {
+    const config: RemoteServerConfig = {
+      host: '127.0.0.1',
+      port: 9999,
+      connectors: [
+        {
+          alias: 'hook',
+          allowedEndpoints: ['https://api.example.com/**'],
+          ingestor: { type: 'webhook', webhook: { path: 'hook' } },
+          listenerConfig: {
+            name: 'Hook',
+            fields: [
+              { key: 'room', label: 'Room', type: 'text' },
+              { key: 'apiToken', label: 'API Token', type: 'secret' },
+            ],
+          },
+        },
+      ],
+      callers: {
+        c: {
+          connections: ['hook'],
+          ingestorOverrides: { hook: { params: { room: 'room-1', apiToken: SENTINEL } } },
+        },
+      },
+      rateLimitPerMinute: 60,
+    };
+    const manager = new RealIngestorManager(config);
+    expect((await manager.startOne('c', 'hook')).success).toBe(true);
+    const ingestors = (manager as unknown as { ingestors: Map<string, unknown> }).ingestors;
+    const [ingestor] = [...ingestors.values()] as {
+      pushEvent: (type: string, data: unknown) => void;
+    }[];
+    ingestor.pushEvent('thing', { echoed: `token ${SENTINEL}`, room: 'room-1' });
+    const events = manager.getEvents('c', 'hook', -1);
+    const text = JSON.stringify(events);
+    expect(text).not.toContain(SENTINEL);
+    expect(text).toContain('room-1');
+    await manager.stopOne('c', 'hook');
   });
 });

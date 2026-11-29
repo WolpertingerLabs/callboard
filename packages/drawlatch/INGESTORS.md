@@ -93,7 +93,9 @@ A field with `type: "secret"` can be written but never read back. Every listener
 
 `set_listener_params` merges: a key you leave out keeps its stored value, and so does one you send back as `"[redacted]"`. To clear a value, send `null` or `""`.
 
-The results and errors of the listener tools (`get_listener_params`, `set_listener_params`, `list_listener_instances`, `delete_listener_instance`, `list_listener_configs`, `resolve_listener_options`, `control_listener`, `test_ingestor`, `ingestor_status`, `poll_events`, `wait_for_events`) also have every stored write-only value of four or more characters replaced with `"[redacted]"` wherever it appears, for example in an ingestor's error text or an event an upstream echoed.
+The results and errors of the listener tools (`get_listener_params`, `set_listener_params`, `list_listener_instances`, `delete_listener_instance`, `list_listener_configs`, `resolve_listener_options`, `control_listener`, `test_ingestor`, `ingestor_status`, `poll_events`, `wait_for_events`) also have every stored write-only value of four or more characters replaced with a `${listener:<connection>…}` placeholder wherever it appears (in any of the encoded forms [scrubbing](README.md#header-only-secrets) recognises), for example in an ingestor's error text or an event an upstream echoed.
+
+A running listener also scrubs its own secret-typed param values from every event before buffering it, replacing them with `${listener.<key>}`, so triggers and the dashboard's event stream don't see them either.
 
 ## Per-caller listener settings
 
