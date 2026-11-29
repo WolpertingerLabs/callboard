@@ -320,6 +320,18 @@ describe("protected control paths through sendMessage and the real CLI", () => {
     if (offered.length === 0) console.warn("[protected-paths sdk] this CLI build offered neither Grep nor Glob; not exercised");
   }, 180_000);
 
+  it("custom skills stay readable (engines hand skills to the model by path), but Write into them is refused", async () => {
+    const dir = join(dataDir, "custom-skills", "skills", "probe");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "reference.md"), "SKILL-REFERENCE-SENTINEL");
+    const repo = makeCase();
+    const r = await runTurn(repo, ALLOW, read(join(dir, "reference.md")));
+    expect(r.text).toContain("SKILL-REFERENCE-SENTINEL");
+    const target = join(dir, "planted.md");
+    await runTurn(repo, ALLOW, { name: "Write", input: { file_path: target, content: "x" } });
+    expect(existsSync(target)).toBe(false);
+  }, 120_000);
+
   it("side effect (best-effort, not a boundary): Bash naming a protected path literally is refused by the Read rule", async () => {
     const repo = makeCase({ permissions: { allow: ["Bash"] } });
     const r = await runTurn(repo, ALLOW, { name: "Bash", input: { command: `cat ${SEAL}`, description: "cat" } });

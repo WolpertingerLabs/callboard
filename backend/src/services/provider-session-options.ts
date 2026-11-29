@@ -205,7 +205,8 @@ export async function codexProtectedPathFields(
   if (CONTROL_PATHS_UNPROTECTED) return {};
   const probe = await probeCodexSandboxProfile(codexBinary);
   if (!probe.supported) return { sandboxProfileUnavailable: true };
-  return { protectedPaths: { paths: protectedPathForms(), workspaceWrite: route.sandboxWorkspaceWrite } };
+  const forms = protectedPathForms();
+  return { protectedPaths: { paths: forms.none, readablePaths: forms.readable, workspaceWrite: route.sandboxWorkspaceWrite } };
 }
 
 /**

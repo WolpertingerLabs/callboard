@@ -92,6 +92,16 @@ describe("Codex permission profile for protected control paths", () => {
     expect(codexProfileOverrides("read-only", { webAllowed: false, paths: [], workspaceWrite: { writableRoots: ["/x"] } })).toContain(`${P}.filesystem={}`);
   });
 
+  it("readable entries (custom skills) are `read`, after writable roots and before `none`", () => {
+    const o = codexProfileOverrides("workspace-write", {
+      webAllowed: false,
+      paths: ["/d/operator"],
+      readablePaths: ["/d/custom-skills"],
+      workspaceWrite: { writableRoots: ["/d/custom-skills"] },
+    });
+    expect(o.at(-1)).toBe(`${P}.filesystem={"/d/custom-skills"="read","/d/operator"="none"}`);
+  });
+
   it("paths are quoted TOML keys", () => {
     const o = codexProfileOverrides("read-only", { webAllowed: false, paths: ['/a "b"/c\\d'], workspaceWrite: null });
     expect(o.at(-1)).toBe(`${P}.filesystem={"/a \\"b\\"/c\\\\d"="none"}`);

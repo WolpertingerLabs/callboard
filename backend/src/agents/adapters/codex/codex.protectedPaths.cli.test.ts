@@ -33,7 +33,9 @@ const home = join(root, "home");
 const codexHome = join(root, "codex-home");
 const dataDir = join(root, "data");
 const repo = join(root, "repo");
-for (const d of [home, codexHome, join(dataDir, "operator"), join(dataDir, "chats"), repo]) mkdirSync(d, { recursive: true });
+for (const d of [home, codexHome, join(dataDir, "operator"), join(dataDir, "chats"), join(dataDir, "custom-skills", "s"), repo])
+  mkdirSync(d, { recursive: true });
+writeFileSync(join(dataDir, "custom-skills", "s", "SKILL.md"), "SKILL-BODY-SENTINEL");
 const SEAL = join(dataDir, "operator", "seal.key");
 writeFileSync(SEAL, "SEAL-KEY-SENTINEL-c0d");
 // A 1x1 PNG, so view_image has something to return.
@@ -125,7 +127,9 @@ async function turn(
     codex: {
       permissions: opts.permissions ?? PERMS,
       ...(opts.cap && { sandboxMode: opts.cap }),
-      ...(profile && { protectedPaths: { paths: [join(dataDir, "operator"), join(dataDir, "chats")], workspaceWrite: ww } }),
+      ...(profile && {
+        protectedPaths: { paths: [join(dataDir, "operator"), join(dataDir, "chats")], readablePaths: [join(dataDir, "custom-skills")], workspaceWrite: ww },
+      }),
     },
   });
   if (!profile && opts.userNetworkAccess !== undefined)
@@ -178,6 +182,14 @@ describe.skipIf(!probe.supported)(`Codex protected control paths, real CLI (${pr
     await turn(dataDir, patch("notes.txt"), true);
     expect(existsSync(join(dataDir, "notes.txt"))).toBe(true);
   }, 180_000);
+});
+
+describe.skipIf(!probe.supported)("Codex and custom skills, real CLI", () => {
+  it("a skill file is readable under the profile, but apply_patch can't add one", async () => {
+    expect(await turn(dataDir, call("exec_command", { cmd: "cat custom-skills/s/SKILL.md" }), true)).toContain("SKILL-BODY-SENTINEL");
+    await turn(dataDir, patch("custom-skills/s/planted.md"), true);
+    expect(existsSync(join(dataDir, "custom-skills", "s", "planted.md"))).toBe(false);
+  }, 120_000);
 });
 
 describe.skipIf(!probe.supported)("Codex network under the profile matches the legacy tier, real CLI", () => {

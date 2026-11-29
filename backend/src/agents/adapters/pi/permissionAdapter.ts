@@ -287,7 +287,9 @@ export function piProtectedPathHit(toolName: string, input: Record<string, unkno
   if (raw === undefined) return null;
   const opts = { ...(cwd && { cwd }) };
   for (const p of piPathSpellings(raw)) {
-    const hit = spec.search ? checkProtectedSearchRoot(p, { ...opts, refuseAncestors: spec.refuseAncestors }) : checkProtectedPath(p, opts);
+    const hit = spec.search
+      ? checkProtectedSearchRoot(p, { ...opts, refuseAncestors: spec.refuseAncestors })
+      : checkProtectedPath(p, { ...opts, access: toolName === "read" ? "read" : "write" });
     if (hit) return hit;
   }
   return null;

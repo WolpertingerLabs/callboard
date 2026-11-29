@@ -336,6 +336,8 @@ describe("buildCodexExtras — protected control paths (Codex permission profile
     expect(extras.protectedPaths?.paths).toEqual(
       expect.arrayContaining([`${process.env.CALLBOARD_DATA_DIR}/operator`, `${process.env.CALLBOARD_DATA_DIR}/chats`]),
     );
+    expect(extras.protectedPaths?.readablePaths).toEqual(expect.arrayContaining([`${process.env.CALLBOARD_DATA_DIR}/custom-skills`]));
+    expect(extras.protectedPaths?.paths).not.toContain(`${process.env.CALLBOARD_DATA_DIR}/custom-skills`);
   });
 
   it("probe fails: the legacy fallback, flagged", async () => {

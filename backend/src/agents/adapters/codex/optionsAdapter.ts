@@ -187,7 +187,7 @@ export interface CodexOptionsExtras {
    * Codex ignores those legacy keys under one. Absent ⇒ the legacy tiers
    * (`--sandbox`), as before: the operator opt-out, or tests.
    */
-  protectedPaths?: { paths: string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null };
+  protectedPaths?: { paths: string[]; readablePaths?: string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null };
   /**
    * This Codex binary can't run a permission profile on this host
    * (services/codex-sandbox-probe.ts): the legacy tiers are used, with
@@ -219,7 +219,7 @@ export interface CodexOptionsExtras {
  */
 export function codexProfileOverrides(
   tier: "read-only" | "workspace-write",
-  opts: { webAllowed: boolean; paths: readonly string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null },
+  opts: { webAllowed: boolean; paths: readonly string[]; readablePaths?: readonly string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null },
 ): string[] {
   const ww = tier === "workspace-write" ? opts.workspaceWrite : undefined;
   const fs = new Map<string, string>();
@@ -228,7 +228,11 @@ export function codexProfileOverrides(
     if (ww.excludeSlashTmp) fs.set(":slash_tmp", "read");
     if (ww.excludeTmpdirEnvVar) fs.set(":tmpdir", "read");
   }
-  // Last, so a protected path that is also a writable root stays `none`.
+  // Readable protected entries (custom skills): reads, no writes — measured
+  // inside a writable cwd and through a symlink. After the writable roots so
+  // they win; `none` last, so a protected path that is also a writable root
+  // stays `none`.
+  for (const p of opts.readablePaths ?? []) fs.set(p, "read");
   for (const p of opts.paths) fs.set(p, "none");
   const network = tier === "workspace-write" && opts.webAllowed && ww?.networkAccess === true;
   const table = [...fs].map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(",");
@@ -897,6 +901,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
         ...codexProfileOverrides(sandboxMode, {
           webAllowed: networkAccessEnabled === undefined,
           paths: extras.protectedPaths.paths,
+          ...(extras.protectedPaths.readablePaths && { readablePaths: extras.protectedPaths.readablePaths }),
           workspaceWrite: extras.protectedPaths.workspaceWrite,
         }),
       ];

@@ -48,6 +48,12 @@ describe("deny rules", () => {
     expect(rules.every((r) => /^(Read|Edit)\(\/\//.test(r))).toBe(true);
   });
 
+  it("custom skills get only the Edit rule (they stay readable)", () => {
+    const { rules } = protectedPathDenyRules();
+    expect(rules).toContain(`Edit(/${dataDir}/custom-skills/**)`);
+    expect(rules).not.toContain(`Read(/${dataDir}/custom-skills/**)`);
+  });
+
   it("a path a rule can't spell is skipped and reported, not emitted", () => {
     const { rules, skipped } = protectedPathDenyRules([{ path: "/odd/dir(1)/*x", kind: "dir", class: "drawlatch" }]);
     expect(rules).toEqual([]);
@@ -111,6 +117,16 @@ describe("the canUseTool gate", () => {
     expect(hit("Glob", { pattern: "../home/.callboard/operator/*" })).toMatchObject({ relation: "inside" });
     expect(hit("Glob", { pattern: "**/*.ts" })).toBeNull();
     expect(hit("Grep", { pattern: "x" })).toBeNull();
+  });
+
+  it("custom skills: Read and search allowed; Write, Edit and write-like MCP tools refused", () => {
+    const skill = join(dataDir, "custom-skills", "skills", "x", "SKILL.md");
+    expect(hit("Read", { file_path: skill })).toBeNull();
+    expect(hit("Grep", { pattern: "x", path: join(dataDir, "custom-skills") })).toBeNull();
+    expect(hit("mcp__thing__read_file", { path: skill })).toBeNull();
+    expect(hit("Write", { file_path: skill, content: "" })).not.toBeNull();
+    expect(hit("Edit", { file_path: skill, old_string: "a", new_string: "b" })).not.toBeNull();
+    expect(hit("mcp__thing__write_file", { path: skill })).not.toBeNull();
   });
 
   it("Bash is out of scope", () => {

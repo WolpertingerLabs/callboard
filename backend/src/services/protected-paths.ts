@@ -86,6 +86,13 @@ interface DataDirEntry {
   name: string;
   kind: "dir" | "file";
   class: ProtectedClass;
+  /**
+   * Readable, but not writable: custom skills. Engines hand them to the model
+   * by path (pi's skill list, a skill body naming its own reference files), so
+   * reading them is how they are used; writing one would plant a skill (with
+   * `allowed-tools`) for every chat.
+   */
+  readable?: true;
 }
 
 /**
@@ -124,8 +131,8 @@ export const PROTECTED_DATA_DIR_ENTRIES: readonly DataDirEntry[] = [
   { name: "trusted-folders.json", kind: "file", class: "trust" },
   { name: "run", kind: "dir", class: "trust" },
   { name: "app-plugins.json", kind: "file", class: "trust" },
-  { name: "custom-skills", kind: "dir", class: "trust" },
-  { name: "custom-skills-scoped", kind: "dir", class: "trust" },
+  { name: "custom-skills", kind: "dir", class: "trust", readable: true },
+  { name: "custom-skills-scoped", kind: "dir", class: "trust", readable: true },
   { name: "sandbox-desktop", kind: "dir", class: "trust" },
   { name: "sandbox-desktop.json", kind: "file", class: "trust" },
   { name: "slash-commands.json", kind: "file", class: "trust" },
@@ -166,6 +173,8 @@ export interface ProtectedEntry {
   path: string;
   kind: "dir" | "file";
   class: ProtectedClass;
+  /** Reads allowed, writes refused (see {@link DataDirEntry.readable}). */
+  readable?: true;
 }
 
 export interface ProtectedEntryOptions {
@@ -196,7 +205,9 @@ export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEnt
   const production = resolve(join(home, ".callboard"));
   if (!dataDirs.includes(production)) dataDirs.push(production);
   const out: ProtectedEntry[] = [];
-  for (const d of dataDirs) for (const e of PROTECTED_DATA_DIR_ENTRIES) out.push({ path: join(d, e.name), kind: e.kind, class: e.class });
+  for (const d of dataDirs)
+    for (const e of PROTECTED_DATA_DIR_ENTRIES)
+      out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
   const settings = opts.settings === undefined ? liveSettings() : opts.settings;
   const env = opts.env ?? process.env;
   const extraDirs = [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")];
@@ -218,13 +229,15 @@ function expandHome(p: string, home: string): string {
  * engine's own sandbox is told to deny (Codex's permission profile), since it
  * matches paths without Callboard's resolution.
  */
-export function protectedPathForms(opts: ProtectedEntryOptions = {}): string[] {
-  const out = new Set<string>();
+export function protectedPathForms(opts: ProtectedEntryOptions = {}): { none: string[]; readable: string[] } {
+  const none = new Set<string>();
+  const readable = new Set<string>();
   for (const e of protectedEntries(opts)) {
-    out.add(e.path);
-    out.add(realOfPrefix(e.path));
+    const into = e.readable ? readable : none;
+    into.add(e.path);
+    into.add(realOfPrefix(e.path));
   }
-  return [...out];
+  return { none: [...none], readable: [...readable].filter((p) => !none.has(p)) };
 }
 
 const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";
@@ -303,6 +316,8 @@ export interface ProtectedHit {
   class: ProtectedClass | "invalid";
   /** `inside`: the path is in a protected entry. `ancestor`: a search root that contains one. */
   relation: "inside" | "ancestor" | "invalid";
+  /** The entry may be read (only a write was refused). */
+  readable?: true;
 }
 
 export interface CheckOptions extends ProtectedEntryOptions {
@@ -310,14 +325,22 @@ export interface CheckOptions extends ProtectedEntryOptions {
   cwd?: string;
   /** Precomputed entries (tests, or a caller checking many paths at once). */
   entries?: readonly ProtectedEntry[];
+  /**
+   * What the call does with the path. `"read"` skips the readable entries
+   * (custom skills); `"write"` (the default, and what to pass when unsure)
+   * checks every entry.
+   */
+  access?: "read" | "write";
 }
 
-/** Lexical and physical forms of each entry. */
-function entryForms(entries: readonly ProtectedEntry[]): { entry: ProtectedEntry; forms: string[] }[] {
-  return entries.map((entry) => {
-    const real = realOfPrefix(entry.path);
-    return { entry, forms: real === entry.path ? [entry.path] : [entry.path, real] };
-  });
+/** Lexical and physical forms of each entry that applies to `access`. */
+function entryForms(entries: readonly ProtectedEntry[], access: "read" | "write" = "write"): { entry: ProtectedEntry; forms: string[] }[] {
+  return entries
+    .filter((e) => access === "write" || !e.readable)
+    .map((entry) => {
+      const real = realOfPrefix(entry.path);
+      return { entry, forms: real === entry.path ? [entry.path] : [entry.path, real] };
+    });
 }
 
 function candidateForms(p: string, opts: CheckOptions): string[] | null {
@@ -346,13 +369,15 @@ export function checkProtectedPathUnconditionally(p: string, opts: CheckOptions 
   if (p.includes("\0")) return { path: p, entry: "", class: "invalid", relation: "invalid" };
   const cands = candidateForms(p, opts);
   if (!cands) return { path: p, entry: "", class: "invalid", relation: "invalid" };
-  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts))) {
-    for (const c of cands) for (const f of forms) if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside" };
+  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts), opts.access)) {
+    for (const c of cands)
+      for (const f of forms)
+        if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside", ...(entry.readable && { readable: true as const }) };
   }
   return null;
 }
 
-export interface SearchRootOptions extends CheckOptions {
+export interface SearchRootOptions extends Omit<CheckOptions, "access"> {
   /**
    * Also refuse a root that CONTAINS a protected entry (the data dir, `$HOME`,
    * `/`): for tools that read file contents or list recursively (Grep, Glob,
@@ -368,11 +393,12 @@ export interface SearchRootOptions extends CheckOptions {
  */
 export function checkProtectedSearchRoot(root: string, opts: SearchRootOptions): ProtectedHit | null {
   if (CONTROL_PATHS_UNPROTECTED) return null;
-  const inside = checkProtectedPathUnconditionally(root, opts);
+  // Searching and listing are reads.
+  const inside = checkProtectedPathUnconditionally(root, { ...opts, access: "read" });
   if (inside || !opts.refuseAncestors) return inside;
   const cands = candidateForms(root, opts);
   if (!cands) return null;
-  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts))) {
+  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts), "read")) {
     for (const c of cands) for (const f of forms) if (isWithin(c, f)) return { path: root, entry: entry.path, class: entry.class, relation: "ancestor" };
   }
   return null;
@@ -409,6 +435,11 @@ export function protectedPathMessage(hit: ProtectedHit): string {
       `Refused: ${hit.path} contains Callboard's protected control files (${label}, at ${hit.entry}), and this tool would search inside them. ` +
       `Search a narrower folder that doesn't contain the Callboard data directory.`
     );
+  if (hit.readable)
+    return (
+      `Refused: ${hit.path} is one of Callboard's protected control files (${label}). ` +
+      `Agents can read it but can't change it with file tools; use Callboard's tools or the Settings UI instead.`
+    );
   return (
     `Refused: ${hit.path} is one of Callboard's protected control files (${label}). ` +
     `Agents can't read or change it with file tools; use Callboard's tools or the Settings UI instead.`
@@ -423,7 +454,8 @@ export function protectedPathMessage(hit: ProtectedHit): string {
 export function protectedArgumentRefusal(paths: readonly (string | undefined | null)[]): string | null {
   for (const p of paths) {
     if (typeof p !== "string") continue;
-    const hit = checkProtectedPath(p);
+    // Every such argument is a file the tool reads.
+    const hit = checkProtectedPath(p, { access: "read" });
     // A malformed path is the tool's own validation's to report.
     if (hit && hit.relation !== "invalid") return protectedPathMessage(hit);
   }
