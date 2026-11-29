@@ -221,7 +221,7 @@ describe("review tightening (#623)", () => {
     ["callboard-tools", "get_chat_tree", {}, UNGATED],
     ["callboard-tools", "get_chat_tree", { space: "all" }, ["fileRead"]],
     ["callboard-tools", "get_chat_tree", { space: "sp_other" }, ["fileRead"]],
-    ["callboard-tools", "respond_job_approval", { runId: "r", decision: "approve" }, UNGATED],
+    ["callboard-tools", "respond_job_approval", { runId: "r", decision: "approve" }, ["fileWrite"]],
     ["callboard-tools", "respond_job_approval", { runId: "r", decision: "reject" }, ["fileWrite"]],
     ["callboard", "respond_job_approval", { runId: "r", decision: "reject" }, ["fileWrite"]],
     ["callboard-tools", "respond_job_approval", { runId: "r" }, ["fileWrite"]],
@@ -229,7 +229,7 @@ describe("review tightening (#623)", () => {
     expect(callboardToolGate(server, name, input as Record<string, unknown>)).toEqual(gate);
   });
 
-  it("respond_job_approval approve stays under the unattended ceiling, not a prompt", () => {
+  it("respond_job_approval is never ungated (a tool can only reject)", () => {
     expect(isAlwaysUngated("callboard-tools", "respond_job_approval")).toBe(false);
   });
 
