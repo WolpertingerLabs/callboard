@@ -53,7 +53,7 @@ import type {
 import type { AgentEvent, TokenUsage } from "../../ports/events.js";
 import { createLogger } from "../../../utils/logger.js";
 import { codexModelNotFoundMessage, type CodexModelNotFoundContext } from "./modelNotFound.js";
-import { formatProviderError } from "../../providerError.js";
+import { formatProviderError, maskSecrets } from "shared/types/providerError.js";
 
 const log = createLogger("codex-events");
 
@@ -83,8 +83,10 @@ export async function* translateCodexEvents(events: AsyncIterable<ThreadEvent>, 
       // still complete, and if the retries run out the CLI sends the final
       // failure as its own `error` + `turn.failed`, which is handled below.
       if (isReconnectNotice(event)) {
-        log.warn(`event error (retrying) — ${event.message}`);
-        yield { type: "adapter_specific", adapter: "codex", payload: { kind: "reconnecting", message: formatProviderError(event.message) } };
+        // Logged formatted: masked, and without the HTML page a cause can carry.
+        const notice = formatProviderError(event.message);
+        log.warn(`event error (retrying) — ${notice}`);
+        yield { type: "adapter_specific", adapter: "codex", payload: { kind: "reconnecting", message: notice } };
         continue;
       }
       const fatal = fatalMessage(event);
@@ -451,10 +453,10 @@ function logEvent(event: ThreadEvent): void {
       log.debug(`event turn.completed — inputTokens=${event.usage?.input_tokens ?? "n/a"}, outputTokens=${event.usage?.output_tokens ?? "n/a"}`);
       break;
     case "turn.failed":
-      log.error(`event turn.failed — ${event.error.message}`);
+      log.error(`event turn.failed — ${maskSecrets(event.error.message)}`);
       break;
     case "error":
-      log.error(`event error (fatal) — ${event.message}`);
+      log.error(`event error (fatal) — ${maskSecrets(event.message)}`);
       break;
     case "item.started":
     case "item.updated":

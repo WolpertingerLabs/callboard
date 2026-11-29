@@ -34,6 +34,44 @@ describe("MessageBubble provider errors", () => {
     expect(screen.getByTestId("provider-error").textContent).toContain("API Error: 403 Key limit exceeded");
   });
 
+  it("shows Claude Code's JSON body as the provider's message", () => {
+    const message: ParsedMessage = {
+      role: "assistant",
+      type: "text",
+      model: "<synthetic>",
+      content: 'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"},"request_id":"req_000"}',
+      timestamp: TS,
+    };
+    render(<MessageBubble message={message} />);
+    const block = screen.getByTestId("provider-error");
+    expect(block.textContent).toContain("API Error: 500 Internal server error");
+    expect(block.textContent).not.toContain("{");
+  });
+
+  it("makes URLs in the error tappable, opening safely in a new tab", () => {
+    render(
+      <MessageBubble
+        message={{
+          role: "system",
+          type: "system",
+          subtype: "session_error",
+          content: "403 Key limit exceeded.\nRaise or remove this API key's usage limit at https://openrouter.ai/settings/keys, or use a key without a limit.",
+          timestamp: TS,
+        }}
+      />,
+    );
+    const link = screen.getByRole("link", { name: "https://openrouter.ai/settings/keys" });
+    expect(link.getAttribute("href")).toBe("https://openrouter.ai/settings/keys");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(screen.getByTestId("provider-error").textContent).toContain(", or use a key without a limit.");
+  });
+
+  it("does not link a non-http scheme", () => {
+    render(<MessageBubble message={{ role: "system", type: "system", subtype: "session_error", content: "see javascript:alert(1)", timestamp: TS }} />);
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("renders any other <synthetic> line as before", () => {
     const message: ParsedMessage = { role: "assistant", type: "text", model: "<synthetic>", content: "Some CLI note", timestamp: TS };
     render(<MessageBubble message={message} />);

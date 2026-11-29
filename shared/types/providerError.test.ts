@@ -82,6 +82,76 @@ describe("formatProviderError", () => {
   });
 });
 
+describe("formatProviderError — real-world shapes", () => {
+  /**
+   * OpenRouter's "requires more credits" 402 carries every earlier attempt in
+   * `metadata.previous_errors`, so it runs past pi's 4000-char cap and is
+   * recorded cut off — no longer valid JSON.
+   */
+  const previous = JSON.stringify({
+    code: 402,
+    message: `This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford 105779. To increase, visit https://openrouter.ai/workspaces/default/keys/${FAKE_KEY_HASH} and adjust the key's daily limit`,
+  });
+  const FULL_402 =
+    "402: " +
+    JSON.stringify({
+      message: `This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford 74045. To increase, visit https://openrouter.ai/workspaces/default/keys/${FAKE_KEY_HASH} and adjust the key's daily limit`,
+      code: 402,
+      metadata: {
+        limit_source: "openrouter_key_limit",
+        remedy_hint: "Raise or remove this API key's usage limit at https://openrouter.ai/settings/keys, or use a key without a limit.",
+        provider_name: null,
+        previous_errors: Array.from({ length: 30 }, () => JSON.parse(previous)),
+      },
+    });
+  const TRUNCATED_402 = `${FULL_402.slice(0, 4000)}... [truncated ${FULL_402.length - 4000} chars]`;
+
+  it("unwraps a 402 body pi truncated, from its leading message and remedy hint", () => {
+    expect(FULL_402.length).toBeGreaterThan(4000);
+    expect(() => JSON.parse(TRUNCATED_402.slice(5))).toThrow();
+    expect(formatProviderError(TRUNCATED_402)).toBe(
+      `402 This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford 74045. To increase, visit https://openrouter.ai/workspaces/default/keys/${FAKE_KEY_HASH} and adjust the key's daily limit\n` +
+        "Raise or remove this API key's usage limit at https://openrouter.ai/settings/keys, or use a key without a limit.",
+    );
+  });
+
+  it("decodes escapes in a salvaged message", () => {
+    expect(formatProviderError('500: {"message":"bad \\"quote\\" here\\nline two","code":500,"metadata":{"x":[1,2')).toBe('500 bad "quote" here\nline two');
+  });
+
+  it("leaves ordinary text with braces alone", () => {
+    const body = 'Invalid request body {"model": "x", "input": []}: missing field `input`';
+    expect(formatProviderError(body)).toBe(body);
+    const schema = "Error parsing tool schema at .properties{type: object}";
+    expect(formatProviderError(schema)).toBe(schema);
+  });
+
+  it("does not present a non-HTTP code as a status", () => {
+    expect(formatProviderError(JSON.stringify({ code: -32000, message: "rpc failed" }))).toBe("rpc failed");
+    expect(formatProviderError(JSON.stringify({ code: 1001, message: "app error" }))).toBe("app error");
+    expect(formatProviderError(JSON.stringify({ code: 429, message: "slow down" }))).toBe("429 slow down");
+  });
+
+  it("unwraps Claude Code's `API Error: NNN {json}` and keeps the lead", () => {
+    const raw = 'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"},"request_id":"req_000"}';
+    expect(formatProviderError(raw)).toBe("API Error: 500 Internal server error");
+    const auth = "Failed to authenticate. API Error: 403 " + JSON.stringify({ error: { message: "Key limit exceeded (daily limit).", code: 403 } });
+    expect(formatProviderError(auth)).toBe("Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).");
+    // Already-plain Claude Code text is untouched.
+    expect(formatProviderError("Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).")).toBe(
+      "Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).",
+    );
+  });
+
+  it("stays fast on pathological input", () => {
+    const started = performance.now();
+    formatProviderError(".a{".repeat(40_000));
+    formatProviderError("unexpected status 403 Forbidden: " + "body{a:b;".repeat(40_000));
+    formatProviderError("500: " + '{"message":"'.repeat(20_000));
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+});
+
 describe("maskSecrets", () => {
   it.each([
     ["key sk-or-v1-abcdef0123456789abcdef rejected", "key sk-[redacted] rejected"],
@@ -89,6 +159,9 @@ describe("maskSecrets", () => {
     ["Authorization: Bearer abc.def.ghi-jkl_mnop", "Authorization: Bearer [redacted]"],
     ["https://example.test/v1?api_key=SECRETSECRET&x=1", "https://example.test/v1?api_key=[redacted]&x=1"],
     ['{"api_key": "SECRETSECRET123"}', '{"api_key": "[redacted]"}'],
+    ["google key AIzaSyA0000000000000000000000000000000_0 refused", "google key AIza[redacted] refused"],
+    ['{"key": "abc123", "token": "tok_000"}', '{"key": "[redacted]", "token": "[redacted]"}'],
+    ['{"x-goog-api-key":"short"}', '{"x-goog-api-key":"[redacted]"}'],
   ])("masks %s", (raw, masked) => {
     expect(maskSecrets(raw)).toBe(masked);
     expect(maskSecrets(masked)).toBe(masked);

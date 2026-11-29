@@ -20,6 +20,7 @@ const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agen
 const { parsePiSession } = await import("./sessionParser.js");
 const { resolvePiSessionsRoot, piSessionFileName } = await import("./paths.js");
 const { buildTerminalResult, recordTerminalSignal } = await import("./messageAdapter.js");
+const { piAiVersions } = await import("./__fixtures__/piAiVersion.js");
 
 afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
 beforeEach(() => rmSync(resolvePiSessionsRoot(), { recursive: true, force: true }));
@@ -106,6 +107,14 @@ function writeSession(sessionId: string, entries: Array<Record<string, unknown>>
 const errorRows = (path: string) => parsePiSession(path).filter((m) => m.subtype === "session_error");
 
 describe("pi provider errors on reload", () => {
+  it("classifies retries with the pi-ai pi itself runs", () => {
+    // The parser imports pi-ai's retry/overflow classifiers directly. Callboard
+    // pins pi-ai to the version pi-coding-agent depends on; a bump of one
+    // without the other fails here.
+    const { resolved, expected } = piAiVersions();
+    expect(resolved).toBe(expected);
+  });
+
   it("turns a failed turn into one session_error row, worded like the live error", () => {
     const path = writeSession("s1", [user("u1", null, "please continue"), failed("a1", "u1")]);
     const messages = parsePiSession(path);
@@ -142,6 +151,39 @@ describe("pi provider errors on reload", () => {
       failed("a3", "c2"),
     ]);
     expect(errorRows(path).map((m) => m.content)).toEqual([KEY_LIMIT_DISPLAY]);
+  });
+
+  it("shows a context overflow whose recovery compaction failed", () => {
+    // pi omits the overflowing attempt *before* compacting
+    // (`_omitRecoveryAttempt`, then `_runAutoCompaction("overflow")`). The
+    // compaction threw, so nothing follows — the turn ended on this error,
+    // which the live run reported.
+    const overflow =
+      "400: " +
+      JSON.stringify({ error: { message: "This endpoint's maximum context length is 131072 tokens. However, you requested about 200000 tokens.", code: 400 } });
+    const path = writeSession("s9", [user("u1", null, "hi"), failed("a1", "u1", overflow), omit("c1", "a1", "a1")]);
+    expect(errorRows(path).map((m) => m.content)).toEqual([
+      "400 This endpoint's maximum context length is 131072 tokens. However, you requested about 200000 tokens.",
+    ]);
+  });
+
+  it("shows nothing for an overflow pi compacted and retried successfully", () => {
+    const overflow = "400: " + JSON.stringify({ error: { message: "maximum context length is 131072 tokens", code: 400 } });
+    const path = writeSession("s10", [
+      user("u1", null, "hi"),
+      failed("a1", "u1", overflow),
+      omit("c1", "a1", "a1"),
+      { type: "compaction", id: "k1", parentId: "c1", timestamp: TS, summary: "earlier work", firstKeptEntryId: "u1", tokensBefore: 200000 },
+      reply("a2", "k1", "Done after compacting."),
+    ]);
+    expect(errorRows(path)).toEqual([]);
+  });
+
+  it("stays silent for a run stopped during pi's retry backoff", () => {
+    // `_prepareRetry` omits the attempt, then sleeps; a stop during the sleep
+    // writes nothing more. The live run clears the error of a stopped run.
+    const path = writeSession("s11", [user("u1", null, "hi"), failed("a1", "u1", "503: overloaded"), omit("c1", "a1", "a1")]);
+    expect(errorRows(path)).toEqual([]);
   });
 
   it("shows nothing for an error a later assistant entry superseded, even without an omission", () => {

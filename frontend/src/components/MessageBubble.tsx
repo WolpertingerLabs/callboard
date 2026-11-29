@@ -17,7 +17,8 @@ import { getToolSummary, getToolDisplayName } from "./toolFormatting";
 import ImageLightbox, { type LightboxItem } from "./gallery/ImageLightbox";
 import { useGalleryItem } from "./gallery/ChatGallery";
 import { CALLBOARD_NOTICE_SUBTYPE } from "shared/types/rideAlong.js";
-import { isSyntheticApiError } from "../utils/providerErrors";
+import { isSyntheticApiError, linkifyErrorText } from "../utils/providerErrors";
+import { formatProviderError } from "shared/types/providerError.js";
 
 /**
  * The task list this message carries, or null when it is an ordinary tool call.
@@ -123,6 +124,7 @@ const StatusIcon = ({ status }: { status: string }) => {
  * three engines show the same failure the same way.
  */
 function ProviderErrorBlock({ content }: { content: string }) {
+  const parts = useMemo(() => linkifyErrorText(content), [content]);
   return (
     <div
       data-testid="provider-error"
@@ -138,7 +140,17 @@ function ProviderErrorBlock({ content }: { content: string }) {
       }}
     >
       <div style={{ fontWeight: 600, marginBottom: 4 }}>⚠ Model provider error</div>
-      <div style={{ whiteSpace: "pre-wrap" }}>{content}</div>
+      <div style={{ whiteSpace: "pre-wrap" }}>
+        {parts.map((part, i) =>
+          part.href ? (
+            <a key={i} href={part.href} target="_blank" rel="noopener noreferrer" style={{ color: "var(--danger)", textDecoration: "underline" }}>
+              {part.text}
+            </a>
+          ) : (
+            part.text
+          ),
+        )}
+      </div>
     </div>
   );
 }
@@ -1022,7 +1034,9 @@ function MessageBubble({
   // model said, and pi and Codex chats show the same failure as a
   // `session_error` row — so it renders as one.
   if (isSyntheticApiError(message)) {
-    return <ProviderErrorBlock content={message.content} />;
+    // Same formatter as the backend's pi/Codex rows: `API Error: 500 {json}`
+    // reads as `API Error: 500 <message>`.
+    return <ProviderErrorBlock content={formatProviderError(message.content)} />;
   }
 
   if (message.type === "system" && message.subtype === "agent_message") {

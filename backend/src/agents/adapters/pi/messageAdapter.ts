@@ -87,7 +87,7 @@
  */
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { AgentEvent, AgentResultStatus, TokenUsage } from "../../ports/events.js";
-import { formatProviderError } from "../../providerError.js";
+import { formatProviderError } from "shared/types/providerError.js";
 
 /** The adapter tag on `adapter_specific` events. */
 export const PI_ADAPTER = "pi";

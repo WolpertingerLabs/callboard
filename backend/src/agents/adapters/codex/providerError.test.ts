@@ -58,7 +58,7 @@ describe("Codex live: reconnect notices", () => {
       reconnect(1),
       reconnect(2),
       { type: "item.completed", item: { id: "m1", type: "agent_message", text: "Done." } },
-      { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 2 } },
+      { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 2 } } as ThreadEvent,
     ]);
     expect(results(events)).toEqual([expect.objectContaining({ status: "success" })]);
     // Each notice still rides along, non-terminally, with the markup dropped.
@@ -144,6 +144,31 @@ describe("Codex reload: task_complete.error", () => {
       { type: "event_msg", payload: { type: "task_complete", turn_id: "t2", last_agent_message: "x" } },
     ]);
     expect(parseCodexRollout(p).some((m) => m.subtype === "session_error")).toBe(false);
+  });
+
+  it("gives the guidance when the CLI classified the failure but recorded OpenAI's plain message", () => {
+    const p = write([
+      { type: "turn_context", payload: { turn_id: "t1", model: "example-model-9" } },
+      userLine("hi", "2026-11-28T08:00:01.000Z"),
+      taskComplete("2026-11-28T08:00:02.000Z", {
+        message: "The 'example-model-9' model is not supported when using Codex with a ChatGPT account.",
+        codex_error_info: "model_not_found",
+      }),
+    ]);
+    const [row] = parseCodexRollout(p).filter((m) => m.subtype === "session_error");
+    expect(row.content).toMatch(new RegExp(`^${CODEX_MODEL_NOT_FOUND_HEADLINE}: \`example-model-9\``));
+  });
+
+  it("keeps an unclassified plain message as it is", () => {
+    const p = write([
+      userLine("hi", "2026-11-28T08:00:01.000Z"),
+      taskComplete("2026-11-28T08:00:02.000Z", { message: "stream disconnected", codex_error_info: "other" }),
+    ]);
+    expect(
+      parseCodexRollout(p)
+        .filter((m) => m.subtype === "session_error")
+        .map((m) => m.content),
+    ).toEqual(["stream disconnected"]);
   });
 
   it("turns a model-not-found failure into the actionable guidance, naming the turn's model", () => {

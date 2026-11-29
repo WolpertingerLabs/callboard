@@ -45,8 +45,8 @@
  *   record of what happened, not of what the model is shown next, so the
  *   original entry still renders; pi's own HTML export makes the same call.
  *   Callboard never issues an edit of its own. The one thing an omission
- *   does change is whether a failed attempt gets a `session_error` row: an
- *   attempt pi omitted was retried, so it did not end the turn (see
+ *   does change is how a failed attempt with nothing after it is read: an
+ *   omission says pi *tried* to recover from it (see
  *   {@link findTerminalErrorEntries}).
  *
  * @see plans/pi-adapter.md (Decision 1)
@@ -55,12 +55,13 @@
 import { readFileSync, readdirSync, statSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { parseSessionEntries, type FileEntry, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
+import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { ParsedMessage } from "shared/types/index.js";
 import { attachmentPreviewText } from "shared/types/index.js";
 import { createLogger } from "../../../utils/logger.js";
 import { storeBase64Image } from "../../../services/image-storage.js";
 import { resolvePiSessionsRoot } from "./paths.js";
-import { formatProviderError } from "../../providerError.js";
+import { formatProviderError } from "shared/types/providerError.js";
 
 const log = createLogger("pi-session-parser");
 
@@ -191,18 +192,33 @@ export function parsePiSession(filePath: string): ParsedMessage[] {
  * Ids of the `stopReason: "error"` entries that ended their turn — the ones
  * that get a `session_error` row.
  *
- * Not every error entry did. pi's auto-retry writes the failed attempt to the
- * file and then tries again, so a turn that recovered still carries its failed
- * attempts. Two things mark an attempt that was not the end:
+ * Not every error entry did. pi writes a failed attempt to the file before it
+ * tries to recover from it, so a turn that recovered still carries its failed
+ * attempts. The rule:
  *
- * - pi omitted it from the model's context with a `context_edit` whose
- *   `replacement` is `null` (`AgentSession._omitRecoveryAttempt`, written for
- *   every attempt it retries and for an overflow it recovers by compacting);
- * - another assistant entry follows it before the next user entry — the turn
- *   went on.
+ * 1. **Another assistant entry follows it before the next user entry** → the
+ *    turn went on, so this attempt was not the end. That covers every
+ *    recovery that worked: an auto-retry, and an overflow that pi compacted
+ *    and retried.
+ * 2. **Nothing follows it in its turn** → it ended the turn, with one
+ *    exception. pi marks an attempt it is recovering from with a
+ *    `context_edit` whose `replacement` is `null`
+ *    (`AgentSession._omitRecoveryAttempt`), and writes it *before* the
+ *    recovery runs. An omission therefore means "pi tried to recover", not
+ *    "pi recovered":
+ *    - an omitted **retryable** error (a 5xx, a rate limit — what
+ *      `_prepareRetry` retries) with nothing after it is a run stopped during
+ *      the retry backoff. Silent, like the live run, which clears the error of
+ *      a run the user stopped;
+ *    - an omitted **context overflow** with nothing after it is a recovery
+ *      compaction that failed (summariser down, key out of credit). The turn
+ *      ended on that error and the live run reported it, so it gets a row.
  *
- * Either one rules the entry out. What is left matches what the live run
- * reported: the run's error is its last assistant message's.
+ *    pi's own classifiers make that call, so the parser agrees with the
+ *    session about what was retried. One case reads differently live and on
+ *    reload: a run stopped *during* the overflow compaction. pi records
+ *    nothing for the stop, so the file is the failed-compaction shape and the
+ *    overflow shows on reload, where the live run showed the stop.
  */
 function findTerminalErrorEntries(entries: SessionEntry[]): Set<string> {
   const omitted = new Set<string>();
@@ -219,13 +235,29 @@ function findTerminalErrorEntries(entries: SessionEntry[]): Set<string> {
     } else if (message?.role === "assistant") {
       if (pending) terminal.delete(pending);
       pending = undefined;
-      if (message.stopReason === "error" && !omitted.has(entry.id)) {
+      if (message.stopReason === "error" && !(omitted.has(entry.id) && wasRetried(message))) {
         terminal.add(entry.id);
         pending = entry.id;
       }
     }
   }
   return terminal;
+}
+
+/**
+ * Whether pi's auto-retry would have retried this failed attempt — the same
+ * test as `AgentSession._isRetryableError`: an overflow is recovered by
+ * compaction, never retried; anything else is retried when pi-ai calls it
+ * transient. The pi-ai classifiers are the ones the session itself used.
+ */
+function wasRetried(message: PiAgentMessage): boolean {
+  const asAssistant = message as unknown as Parameters<typeof isRetryableAssistantError>[0];
+  try {
+    return !isContextOverflow(asAssistant) && isRetryableAssistantError(asAssistant);
+  } catch {
+    // A shape the classifiers can't read is not one pi retried.
+    return false;
+  }
 }
 
 function projectEntry(entry: SessionEntry, sessionId: string, terminalErrors: ReadonlySet<string>): ParsedMessage[] {

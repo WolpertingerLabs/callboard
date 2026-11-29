@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ParsedMessage } from "../api";
-import { isStreamErrorPersisted, isSyntheticApiError } from "./providerErrors";
+import { isStreamErrorPersisted, isSyntheticApiError, linkifyErrorText } from "./providerErrors";
 
 const user = (content: string): ParsedMessage => ({ role: "user", type: "text", content });
 const assistant = (content: string, model?: string): ParsedMessage => ({ role: "assistant", type: "text", content, ...(model && { model }) });
@@ -74,5 +74,38 @@ describe("isSyntheticApiError", () => {
     expect(isSyntheticApiError(assistant("API Error: 500 means the server failed", "claude-opus-4-6"))).toBe(false);
     expect(isSyntheticApiError(assistant("API Error: 500"))).toBe(false);
     expect(isSyntheticApiError({ role: "user", type: "text", content: "API Error: 500", model: "<synthetic>" })).toBe(false);
+  });
+});
+
+describe("linkifyErrorText", () => {
+  it("links http(s) URLs and leaves sentence punctuation outside them", () => {
+    expect(linkifyErrorText("Raise it at https://openrouter.ai/settings/keys, or use a key without a limit.")).toEqual([
+      { text: "Raise it at " },
+      { text: "https://openrouter.ai/settings/keys", href: "https://openrouter.ai/settings/keys" },
+      { text: ", or use a key without a limit." },
+    ]);
+    expect(linkifyErrorText("(see http://example.test/a?b=1).")).toEqual([
+      { text: "(see " },
+      { text: "http://example.test/a?b=1", href: "http://example.test/a?b=1" },
+      { text: ")." },
+    ]);
+  });
+
+  it("never links anything but absolute http(s) URLs", () => {
+    for (const text of ["javascript:alert(1)", "data:text/html,<b>x</b>", "file:///etc/passwd", "ftp://example.test/x", "www.example.test"]) {
+      expect(linkifyErrorText(text)).toEqual([{ text }]);
+    }
+  });
+
+  it("returns the text unchanged when there is no URL", () => {
+    expect(linkifyErrorText("403 Key limit exceeded")).toEqual([{ text: "403 Key limit exceeded" }]);
+    expect(linkifyErrorText("")).toEqual([]);
+  });
+});
+
+describe("isStreamErrorPersisted — Claude Code JSON bodies", () => {
+  it("compares a <synthetic> line as it is displayed (formatted)", () => {
+    const raw = 'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}';
+    expect(isStreamErrorPersisted([user("hi"), assistant(raw, "<synthetic>")], "API Error: 500 Internal server error")).toBe(true);
   });
 });

@@ -14,6 +14,7 @@
  * two engines' error rows.
  */
 import type { ParsedMessage } from "../api";
+import { formatProviderError } from "shared/types/providerError.js";
 
 /** The model name the Claude Code CLI writes lines under when it, not the API, wrote them. */
 const SYNTHETIC_MODEL = "<synthetic>";
@@ -73,9 +74,52 @@ export function isStreamErrorPersisted(messages: readonly ParsedMessage[], conte
   for (let i = turnStart; i < messages.length; i++) {
     const m = messages[i];
     if (!isPersistedErrorRow(m)) continue;
-    const persisted = m.content.trim();
+    // Formatted, as it is displayed: a no-op for the parsers' rows (already
+    // formatted), and what a Claude Code `<synthetic>` line renders as.
+    const persisted = formatProviderError(m.content).trim();
     if (persisted === live) return true;
     if (liveLast && lastLine(persisted) === liveLast) return true;
   }
   return false;
+}
+
+/** One run of an error message: plain text, or a link. */
+export interface ErrorTextPart {
+  text: string;
+  /** Set on a link — always an absolute `http:` or `https:` URL. */
+  href?: string;
+}
+
+/** `http(s)://…` up to whitespace or a character that can't end a bare URL in prose. */
+const URL_RUN = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+/** Punctuation a sentence puts after a URL, not part of it. */
+const TRAILING_PUNCTUATION = /[.,;:!?)\]}]+$/;
+
+/**
+ * Split error text into plain runs and links, so a provider's "manage it at
+ * https://…" can be tapped. Text only — nothing is parsed as markdown or HTML —
+ * and only absolute `http(s)` URLs become links; the rest stays as written.
+ */
+export function linkifyErrorText(text: string): ErrorTextPart[] {
+  const parts: ErrorTextPart[] = [];
+  let last = 0;
+  for (const match of text.matchAll(URL_RUN)) {
+    const start = match.index ?? 0;
+    const raw = match[0];
+    const trailing = TRAILING_PUNCTUATION.exec(raw)?.[0] ?? "";
+    const candidate = raw.slice(0, raw.length - trailing.length);
+    let href: string | undefined;
+    try {
+      const url = new URL(candidate);
+      if (url.protocol === "http:" || url.protocol === "https:") href = url.href;
+    } catch {
+      href = undefined;
+    }
+    if (!href) continue;
+    if (start > last) parts.push({ text: text.slice(last, start) });
+    parts.push({ text: candidate, href });
+    last = start + candidate.length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last) });
+  return parts;
 }
