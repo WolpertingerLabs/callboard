@@ -44,7 +44,10 @@
  *   recovers from a failed or overflowing response. The transcript is the
  *   record of what happened, not of what the model is shown next, so the
  *   original entry still renders; pi's own HTML export makes the same call.
- *   Callboard never issues an edit of its own.
+ *   Callboard never issues an edit of its own. The one thing an omission
+ *   does change is whether a failed attempt gets a `session_error` row: an
+ *   attempt pi omitted was retried, so it did not end the turn (see
+ *   {@link findTerminalErrorEntries}).
  *
  * @see plans/pi-adapter.md (Decision 1)
  * @see plans/pi-spike-findings.md (§5 — the format, round-tripped)
@@ -57,6 +60,7 @@ import { attachmentPreviewText } from "shared/types/index.js";
 import { createLogger } from "../../../utils/logger.js";
 import { storeBase64Image } from "../../../services/image-storage.js";
 import { resolvePiSessionsRoot } from "./paths.js";
+import { formatProviderError } from "../../providerError.js";
 
 const log = createLogger("pi-session-parser");
 
@@ -178,16 +182,74 @@ export function parsePiSession(filePath: string): ParsedMessage[] {
   // walks every session id on the chat, and a fork adds one), and pi's entry ids
   // are only unique within a file.
   const sessionId = header?.id ?? filePath;
-  for (const entry of entries) out.push(...projectEntry(entry, sessionId));
+  const terminalErrors = findTerminalErrorEntries(entries);
+  for (const entry of entries) out.push(...projectEntry(entry, sessionId, terminalErrors));
   return out;
 }
 
-function projectEntry(entry: SessionEntry, sessionId: string): ParsedMessage[] {
+/**
+ * Ids of the `stopReason: "error"` entries that ended their turn — the ones
+ * that get a `session_error` row.
+ *
+ * Not every error entry did. pi's auto-retry writes the failed attempt to the
+ * file and then tries again, so a turn that recovered still carries its failed
+ * attempts. Two things mark an attempt that was not the end:
+ *
+ * - pi omitted it from the model's context with a `context_edit` whose
+ *   `replacement` is `null` (`AgentSession._omitRecoveryAttempt`, written for
+ *   every attempt it retries and for an overflow it recovers by compacting);
+ * - another assistant entry follows it before the next user entry — the turn
+ *   went on.
+ *
+ * Either one rules the entry out. What is left matches what the live run
+ * reported: the run's error is its last assistant message's.
+ */
+function findTerminalErrorEntries(entries: SessionEntry[]): Set<string> {
+  const omitted = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type === "context_edit" && entry.replacement === null) omitted.add(entry.targetId);
+  }
+  const terminal = new Set<string>();
+  let pending: string | undefined;
+  for (const entry of entries) {
+    if (entry.type !== "message") continue;
+    const message = entry.message as PiAgentMessage;
+    if (message?.role === "user") {
+      pending = undefined;
+    } else if (message?.role === "assistant") {
+      if (pending) terminal.delete(pending);
+      pending = undefined;
+      if (message.stopReason === "error" && !omitted.has(entry.id)) {
+        terminal.add(entry.id);
+        pending = entry.id;
+      }
+    }
+  }
+  return terminal;
+}
+
+function projectEntry(entry: SessionEntry, sessionId: string, terminalErrors: ReadonlySet<string>): ParsedMessage[] {
   const timestamp = entry.timestamp;
 
   switch (entry.type) {
-    case "message":
-      return projectMessage(entry.message as PiAgentMessage, timestamp, entryGenerationKey(sessionId, entry.id));
+    case "message": {
+      const out = projectMessage(entry.message as PiAgentMessage, timestamp, entryGenerationKey(sessionId, entry.id));
+      // The run's provider error, where the live run put it: after whatever the
+      // failed generation managed to write. Same text as the live error (see
+      // `providerError.ts`), so the frontend's live bubble and this row are
+      // recognisably one error. A system row: it is not something the model
+      // said, and nothing that rebuilds model context reads system rows.
+      if (terminalErrors.has(entry.id)) {
+        out.push({
+          role: "system",
+          type: "system",
+          subtype: "session_error",
+          content: formatProviderError((entry.message as PiAgentMessage).errorMessage),
+          timestamp,
+        });
+      }
+      return out;
+    }
 
     // Both carry the usage of the LLM call that *wrote the summary* —
     // `CompactionEntry.usage` / `BranchSummaryEntry.usage`, documented in pi as
@@ -277,6 +339,8 @@ interface PiAgentMessage {
   stopReason?: string;
   /** The provider's own response id, when the provider returned one. */
   responseId?: string;
+  /** `AssistantMessage.errorMessage` — the provider's failure, on a `stopReason: "error"` entry. */
+  errorMessage?: string;
 }
 
 /**

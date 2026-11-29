@@ -55,6 +55,8 @@ import { createLogger } from "../../../utils/logger.js";
 import { DATA_DIR } from "../../../utils/paths.js";
 
 import { collaborationArguments, translateCollaborationMessage } from "./collaboration.js";
+import { codexModelNotFoundMessage } from "./modelNotFound.js";
+import { formatProviderError } from "../../providerError.js";
 
 const log = createLogger("codex-session-parser");
 
@@ -658,6 +660,27 @@ export function parseCodexRollout(filePath: string): ParsedMessage[] {
           type: "system",
           content: "Interrupted by user",
           subtype: "interrupted",
+          ...(typeof line.timestamp === "string" && { timestamp: line.timestamp }),
+        });
+      }
+      continue;
+    }
+
+    // A turn that failed at the provider. The CLI writes the failure once, on
+    // the turn's closing `task_complete`, as `error.message` — the same text
+    // its live `error` / `turn.failed` events carried. Projected onto the
+    // `session_error` row the live run's error bubble is, worded by the same
+    // formatter, so a reload shows what the run showed. The CLI's
+    // "Reconnecting... n/m" retry notices are live-only and never land here.
+    if (line.type === "event_msg" && line.payload?.type === "task_complete") {
+      const error = line.payload.error as { message?: unknown } | null | undefined;
+      const raw = error && typeof error === "object" && typeof error.message === "string" ? error.message : undefined;
+      if (raw !== undefined) {
+        messages.push({
+          role: "system",
+          type: "system",
+          subtype: "session_error",
+          content: codexModelNotFoundMessage(raw, currentModel ? { requestedModel: currentModel } : {}) ?? formatProviderError(raw),
           ...(typeof line.timestamp === "string" && { timestamp: line.timestamp }),
         });
       }

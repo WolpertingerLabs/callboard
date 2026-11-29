@@ -87,6 +87,7 @@
  */
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { AgentEvent, AgentResultStatus, TokenUsage } from "../../ports/events.js";
+import { formatProviderError } from "../../providerError.js";
 
 /** The adapter tag on `adapter_specific` events. */
 export const PI_ADAPTER = "pi";
@@ -246,7 +247,16 @@ export interface PiTurnAccounting {
   usage?: TokenUsage;
   /** `stopReason` of the last assistant message. */
   stopReason?: string;
-  /** `errorMessage` of the last assistant message that carried one. */
+  /**
+   * `errorMessage` of the **last** assistant message — cleared by a later one
+   * that carried none.
+   *
+   * Last, not "last that carried one": pi's auto-retry persists and emits the
+   * failed attempt (`message_end` with `stopReason: "error"`) before it sleeps
+   * and tries again (`AgentSession._prepareRetry`), so a turn whose retry
+   * succeeded still has the failed attempt's message in its stream. Keeping it
+   * reported that recovered turn as a failure.
+   */
   errorMessage?: string;
   /** True once an `agent_end` said a retry is coming. */
   sawRetry?: boolean;
@@ -271,7 +281,7 @@ export function recordTerminalSignal(acc: PiTurnAccounting, event: AgentSessionE
     if (message?.role !== "assistant") return acc;
     if (message.usage) acc.usage = addUsage(acc.usage, translateUsage(message.usage));
     if (message.stopReason) acc.stopReason = message.stopReason;
-    if (message.errorMessage) acc.errorMessage = message.errorMessage;
+    acc.errorMessage = message.errorMessage || undefined;
   } else if (event.type === "agent_end") {
     if ((event as { willRetry?: boolean }).willRetry) acc.sawRetry = true;
   }
@@ -297,7 +307,9 @@ export function recordTerminalSignal(acc: PiTurnAccounting, event: AgentSessionE
 export function buildTerminalResult(acc: PiTurnAccounting): AgentEvent & { type: "result" } {
   const aborted = acc.stopReason === "aborted";
   const status: AgentResultStatus = aborted ? "success" : acc.stopReason === "error" || acc.errorMessage ? "error" : "success";
-  const reason = aborted ? undefined : acc.errorMessage;
+  // The provider's own words, unwrapped and masked — the same text the
+  // transcript parser puts in the reload's `session_error` row.
+  const reason = aborted || status !== "error" ? undefined : formatProviderError(acc.errorMessage);
   return {
     type: "result",
     status,
