@@ -57,6 +57,9 @@ import { heldRouter } from "./routes/held.js";
 import { backgroundTasksRouter } from "./routes/background-tasks.js";
 import { initHeldMessageDispatcher } from "./services/held-message-dispatcher.js";
 import { isChatArchived } from "./services/chat-archived.js";
+import { sweepInterruptedRuns, runStartupRecovery } from "./services/interrupted-runs.js";
+import { startDaemonHeartbeat, writeHeartbeat } from "./services/daemon-heartbeat.js";
+import { freezeRunMarkers } from "./services/run-markers.js";
 import { foldersRouter } from "./routes/folders.js";
 import { gitRouter } from "./routes/git.js";
 import { appPluginsRouter } from "./routes/app-plugins.js";
@@ -496,6 +499,18 @@ try {
   log.error(`Held-message dispatcher init failed: ${err.message}`);
 }
 
+// Chats whose run the previous process died with (a restart, crash or power
+// loss): flag them for the user, and settle the completion callbacks nothing
+// will ever answer. Before listen, before the job runner and the CLI watcher,
+// so no request or run can see half-swept state — though the sweep's own test
+// (a marker older than this boot, no live run) keeps it correct regardless.
+// Reads the previous heartbeat before this process writes its first.
+try {
+  sweepInterruptedRuns();
+} catch (err: any) {
+  log.error(`Interrupted-run sweep failed: ${err.message} — chats cut off by the restart are not flagged this boot`);
+}
+
 // Computer control refuses an archived chat. The check walks chat lineage,
 // which computer control cannot import without closing a cycle through
 // claude.ts, so it is handed in here.
@@ -513,6 +528,8 @@ server.on("error", (err) => {
 });
 server.once("listening", () => {
   log.info(`Backend running on http://localhost:${PORT}`);
+  // When the next boot should assume this process died, to within a minute.
+  startDaemonHeartbeat();
   // Managed Sandbox desktop containers a previous run left behind (a crash,
   // a kill -9) are removed now and every few minutes. Only this data
   // directory's own: see sandbox-containers.ts.
@@ -591,6 +608,7 @@ server.once("listening", () => {
     } catch (err: any) {
       log.error(`Event watcher init failed: ${err.message}`);
     }
+    startRecovery();
   } else {
     void (async () => {
       try {
@@ -610,13 +628,29 @@ server.once("listening", () => {
       } catch (err: any) {
         log.error(`Event watcher init failed: ${err.message}`);
       }
+      // Resumed agent runs may need the proxy tools, so after the daemon.
+      startRecovery();
     })();
   }
 });
 
+// Deliver the callbacks already due and (when enabled) auto-continue chats the
+// restart cut off — once automation is up. Once per process.
+let recoveryStarted = false;
+function startRecovery(): void {
+  if (recoveryStarted) return;
+  recoveryStarted = true;
+  void runStartupRecovery().catch((err: any) => log.error(`Startup recovery failed: ${err?.message ?? err}`));
+}
+
 // Graceful shutdown
 async function gracefulShutdown(signal: string) {
   log.info(`${signal} received, shutting down gracefully`);
+  // Every run still going is about to be cut off: keep their markers (a
+  // subprocess killed by the same signal would otherwise clear its own on the
+  // way out), and record when this process was last alive.
+  freezeRunMarkers();
+  writeHeartbeat();
   await closeComputerUseConnections();
   // Managed sandbox drains (bounded at 30 s each, in parallel) run inside the
   // computer-use dispose below; `callboard stop` waits 45 s before SIGKILL.

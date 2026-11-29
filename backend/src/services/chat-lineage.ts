@@ -194,6 +194,7 @@ function toNode(chat: Chat, meta: ChatMeta, budget?: LifecycleBudget): ChatTreeN
     ...(meta.childArchived === true && getParentChatId(meta) && { childArchived: true }),
     ...(typeof meta.lastReadAt === "string" && meta.lastReadAt && { lastReadAt: meta.lastReadAt }),
     ...summonOf(meta),
+    ...(chat.interruptedByRestartAt && { interruptedByRestartAt: chat.interruptedByRestartAt }),
     folder: chat.folder,
     createdAt: chat.created_at,
     updatedAt: chat.updated_at,

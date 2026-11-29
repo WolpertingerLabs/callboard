@@ -3,6 +3,7 @@ import { sessionRegistry } from "../services/session-registry.js";
 import { getServerBuildId } from "../services/build-identity.js";
 import { listAwaitingChatIds } from "../services/pending-requests.js";
 import { ancestorChatIds } from "../services/chat-lineage.js";
+import { interruptedCount } from "../services/interrupted-runs-state.js";
 export const sessionsRouter = Router();
 
 /**
@@ -19,6 +20,11 @@ export const sessionsRouter = Router();
  *   - awaitingInput (chat ids with a prompt or open approval waiting on the
  *     human) and awaitingBelow (their ancestors) alongside sessions, under
  *     the same version check
+ *   - interruptedCount (chats a restart cut off, still waiting on the user's
+ *     Continue or Dismiss) alongside sessions, under the same version check —
+ *     every change to it bumps the session version. Optional, like `build`
+ *     below: an old client ignores it, and a new client facing an old daemon
+ *     sees it absent, which it must read as "no information", not as 0
  *   - activeSummons included only when metadataVersion differs from client's `mv`
  *   - build included only when the daemon's build id differs from client's `b`
  *
@@ -111,6 +117,7 @@ sessionsRouter.get("/poll", (_req, res) => {
     const awaiting = awaitingSnapshot(sessionRegistry.version);
     result.awaitingInput = awaiting.awaitingInput;
     result.awaitingBelow = awaiting.awaitingBelow;
+    result.interruptedCount = interruptedCount();
   }
 
   // Include active summons only when metadata version changed (or first poll)

@@ -63,7 +63,18 @@ export interface PendingCallback {
    * "ready"    — child has completed; awaiting delivery (parent may be busy).
    */
   status: "waiting" | "ready";
+  /**
+   * Set when the callback was made ready without the child finishing: a
+   * Callboard restart cut it off and the user dismissed it
+   * (`interrupted_dismissed`), or it was already not running when the daemon
+   * booted and nothing will ever report it (`lost`). Only changes the
+   * notification's wording. Store-internal; absent ⇒ the child completed.
+   */
+  outcome?: CallbackOutcome;
 }
+
+/** Why a callback is ready although its child never finished — see {@link PendingCallback.outcome}. */
+export type CallbackOutcome = "interrupted_dismissed" | "lost";
 
 interface CallbackStore {
   callbacks: PendingCallback[];
@@ -191,18 +202,77 @@ export function registerCompletionCallback(input: RegisterCallbackInput): Callba
   };
 }
 
-/** Mark every callback waiting on `childChatId` as ready for delivery. Returns affected callbacks. */
+/**
+ * Mark every callback waiting on `childChatId` as ready for delivery. Returns affected callbacks.
+ *
+ * Only `waiting` callbacks move, so an `outcome` is never overridden in
+ * practice: a dismissed child's callbacks were already made ready by
+ * {@link settleCallbacksForChild}, and its later manual resume finds nothing
+ * waiting. Should one be waiting with an outcome anyway (a hand edit), it is
+ * cleared: the child did finish.
+ */
 export function markChildComplete(childChatId: string): PendingCallback[] {
   const store = readStore();
   const affected: PendingCallback[] = [];
   for (const cb of store.callbacks) {
     if (cb.childChatId === childChatId && cb.status === "waiting") {
       cb.status = "ready";
+      delete cb.outcome;
       affected.push(cb);
     }
   }
   if (affected.length) writeStore(store);
   return affected;
+}
+
+/**
+ * Make every callback waiting on the child ready with an `outcome`, for a
+ * child that will never finish (see {@link PendingCallback.outcome}). Takes
+ * every id the child may be registered under — chat id and session id, as
+ * {@link removeCallbacksForChild} does. Returns the affected callbacks.
+ */
+export function settleCallbacksForChild(childIds: string[], outcome: CallbackOutcome): PendingCallback[] {
+  const ids = new Set(childIds);
+  const store = readStore();
+  const affected: PendingCallback[] = [];
+  for (const cb of store.callbacks) {
+    if (ids.has(cb.childChatId) && cb.status === "waiting") {
+      cb.status = "ready";
+      cb.outcome = outcome;
+      affected.push(cb);
+    }
+  }
+  if (affected.length) writeStore(store);
+  return affected;
+}
+
+/**
+ * Boot-time pass over `waiting` callbacks, before any run can start: none of
+ * their children is live, so each is either
+ *  - `keep` — will still report: the child is flagged as cut off by the
+ *    restart (it reports when its resumed run stops, or as dismissed), or the
+ *    parent is a job's (delivering would start a run on a job step outside
+ *    the job's control — left as it always was);
+ *  - otherwise lost — nothing will ever report it, so it is made ready with
+ *    `outcome: "lost"` and the parent is told.
+ * Returns the callbacks made ready.
+ */
+export function settleOrphanedCallbacks(keep: (cb: PendingCallback) => boolean): PendingCallback[] {
+  const store = readStore();
+  const affected: PendingCallback[] = [];
+  for (const cb of store.callbacks) {
+    if (cb.status !== "waiting" || keep(cb)) continue;
+    cb.status = "ready";
+    cb.outcome = "lost";
+    affected.push(cb);
+  }
+  if (affected.length) writeStore(store);
+  return affected;
+}
+
+/** Every callback still waiting on its child. */
+export function listWaitingCallbacks(): PendingCallback[] {
+  return readStore().callbacks.filter((cb) => cb.status === "waiting");
 }
 
 /** All "ready" callbacks targeting the given parent chat. */

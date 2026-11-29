@@ -29,6 +29,7 @@ import { findChat } from "../utils/chat-lookup.js";
 import { executeAgent } from "./agent-executor.js";
 import {
   type CallbackKind,
+  type CallbackOutcome,
   markChildComplete,
   getReadyForParent,
   removeCallbacks,
@@ -38,6 +39,7 @@ import {
 } from "./session-callbacks.js";
 import { chatsWithNotices, dropChatNotices, peekChatNotices, recordNoticeDeliveryFailure, removeChatNotices, setChatNoticeWakeup } from "./chat-notices.js";
 import { isChatArchived } from "./chat-archived.js";
+import { isAwaitingRestartDecision } from "./interrupted-runs-state.js";
 import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { toPromptIterable } from "./session-spawn.js";
@@ -277,7 +279,12 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
   // Parent is mid-turn, or a turn is on its way (a superseding send, a held
   // message being started) — defer. It will be retried when the parent (or
   // any session) next stops.
-  if (isBusy(parentChatId)) return;
+  //
+  // A parent a restart cut off waits the same way, for the user's Continue
+  // or Dismiss (interrupted-runs.ts): delivering would resume it behind
+  // their back, whether or not they chose to. Continue starts it, and these
+  // deliver when that turn stops; Dismiss calls handleChatIdle for it.
+  if (isBusy(parentChatId) || isAwaitingRestartDecision(parentChatId)) return;
 
   if (!takeGuard(parentChatId, origin)) return;
   try {
@@ -288,6 +295,7 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
       ? buildNotification(
           childChatIds,
           ready.map((c) => c.kind ?? "spawned"),
+          ready.map((c) => c.outcome),
         )
       : "";
     const noticeIds = notices.map((n) => n.id);
@@ -351,18 +359,41 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
   }
 }
 
-function buildNotification(childChatIds: string[], kinds: CallbackKind[]): string {
+/**
+ * The callback prompt. Exported for tests.
+ *
+ * `outcomes[i]` is set for a child that never finished (see
+ * `PendingCallback.outcome`); those are listed apart from the completed ones,
+ * so the parent is never told cut-off work completed.
+ */
+export function buildNotification(childChatIds: string[], kinds: CallbackKind[], outcomes: (CallbackOutcome | undefined)[] = []): string {
+  const done: number[] = [];
+  const cutOff: number[] = [];
+  childChatIds.forEach((_, i) => (outcomes[i] ? cutOff : done).push(i));
+  const parts: string[] = [];
+  if (done.length) parts.push(completedHeader(done.map((i) => childChatIds[i]), done.map((i) => kinds[i])));
+  for (const i of cutOff) parts.push(cutOffLine(childChatIds[i], outcomes[i]!));
+  const guidance = done.length
+    ? "Use the read_session_messages tool with each chatId above to review the results, and get_session_status to confirm how each session finished. " +
+      "Then continue with whatever work depends on these results. If nothing further is needed, you can stop."
+    : "If nothing further is needed, you can stop.";
+  return [...parts, "", guidance].join("\n");
+}
+
+function completedHeader(childChatIds: string[], kinds: CallbackKind[]): string {
   const list = childChatIds.map((id) => `"${id}"`).join(", ");
   // A batch can mix the two — the parent spawned one child and sent a follow-up
   // to another, and both finished while it was busy. Only claim what is true.
   const uniform = kinds.every((k) => k === kinds[0]) ? kinds[0] : undefined;
   const one = uniform === "continued" ? "A session you sent a follow-up to" : uniform === "spawned" ? "A session you spawned" : "A session you are waiting on";
   const many = uniform === "continued" ? "sessions you sent follow-ups to" : uniform === "spawned" ? "sessions you spawned" : "sessions you are waiting on";
-  const header = childChatIds.length === 1 ? `🔔 ${one} has completed: ${list}.` : `🔔 ${childChatIds.length} ${many} have completed: ${list}.`;
-  return [
-    header,
-    "",
-    "Use the read_session_messages tool with each chatId above to review the results, and get_session_status to confirm how each session finished. " +
-      "Then continue with whatever work depends on these results. If nothing further is needed, you can stop.",
-  ].join("\n");
+  return childChatIds.length === 1 ? `🔔 ${one} has completed: ${list}.` : `🔔 ${childChatIds.length} ${many} have completed: ${list}.`;
+}
+
+function cutOffLine(childChatId: string, outcome: CallbackOutcome): string {
+  const why = outcome === "interrupted_dismissed" ? "dismissed by the user" : "it had already stopped reporting — likely an earlier restart";
+  return (
+    `🔔 Session "${childChatId}" was cut off when Callboard restarted and was not resumed (${why}). ` +
+    "Read its transcript with read_session_messages to see how far it got, and decide whether to redo that work."
+  );
 }

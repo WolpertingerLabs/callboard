@@ -275,6 +275,8 @@ agentSettingsRouter.put("/", requireSessionAuth, async (req: Request, res: Respo
     favoriteJobs,
     maxCallbackChainDepth,
     maxPendingCallbacks,
+    autoContinueInterruptedChats,
+    autoContinueInterruptedMaxAgeHours,
   } = body;
 
   // Empty strings clear an override; undefined leaves the field untouched.
@@ -609,6 +611,11 @@ agentSettingsRouter.put("/", requireSessionAuth, async (req: Request, res: Respo
       ...(Array.isArray(favoriteJobs) && { favoriteJobs: normalizeIdList(favoriteJobs) }),
       ...(maxCallbackChainDepth !== undefined && { maxCallbackChainDepth: normalizeCount(maxCallbackChainDepth) }),
       ...(maxPendingCallbacks !== undefined && { maxPendingCallbacks: normalizeCount(maxPendingCallbacks) }),
+      // Off when absent, so "change nothing" for anything but a boolean — a
+      // stray value must never switch automatic resumes on.
+      ...(typeof autoContinueInterruptedChats === "boolean" && { autoContinueInterruptedChats }),
+      // Hours, clamped at 0 (= never); empty or non-finite clears it back to the default.
+      ...(autoContinueInterruptedMaxAgeHours !== undefined && { autoContinueInterruptedMaxAgeHours: normalizeNumber(autoContinueInterruptedMaxAgeHours) }),
     });
     // Handle proxy mode switching — starts/stops the managed local daemon as
     // needed and resets cached ProxyClient instances. Only when the endpoint actually

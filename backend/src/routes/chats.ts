@@ -90,6 +90,7 @@ import { parseIntParam } from "../utils/query-params.js";
 import { heldMessageService } from "../services/held-message-service.js";
 import { appPluginInScope } from "../services/space-agent-scope.js";
 import { childrenByParent, stampChildrenBeforeDelete } from "../services/session-caller.js";
+import { continueInterrupted, dismissInterrupted, listInterrupted, MAX_INTERRUPTED_BATCH } from "../services/interrupted-runs.js";
 export { clearChatListCache, clearListCaches };
 
 const log = createLogger("chats");
@@ -284,6 +285,90 @@ function discoverSessionsPaginated(limit: number, offset: number): { sessions: D
   const { sessions } = discoverChatCorpus(providers);
   return { sessions: sessions.slice(offset, offset + limit), total: sessions.length };
 }
+
+// ── Chats a Callboard restart cut off (services/interrupted-runs.ts) ──
+// Before `/:id`, so "interrupted" is never read as a chat id.
+
+/** The chat ids of a Continue/Dismiss body, deduplicated — or null when the body is invalid. */
+function interruptedBatchIds(body: unknown): string[] | null {
+  const chatIds = (body as { chatIds?: unknown } | null)?.chatIds;
+  if (!Array.isArray(chatIds) || chatIds.length === 0 || chatIds.length > MAX_INTERRUPTED_BATCH) return null;
+  if (chatIds.some((id) => typeof id !== "string" || id.length === 0)) return null;
+  return [...new Set(chatIds as string[])];
+}
+
+chatsRouter.get("/interrupted", (_req, res) => {
+  // #swagger.tags = ['Chats']
+  // #swagger.summary = 'List chats a Callboard restart cut off'
+  // #swagger.description = 'Chats whose run was going when the previous daemon process stopped (a restart, crash or power loss), and that nobody has continued or dismissed since. Grouped by lineage root. Each item carries the estimated cut-off time, the tool call that was left without a result (when the transcript shows one), and the exact prompt Continue would send it now. Job chats, archived trees, retired harnesses and native Codex children are never listed.'
+  /* #swagger.responses[200] = { description: "InterruptedRunsResponse: { groups: [{ rootChatId, rootTitle, chats: InterruptedChatItem[] }], total }" } */
+  try {
+    res.json(listInterrupted());
+  } catch (err: any) {
+    log.error(`Listing interrupted chats failed: ${err.message}`);
+    res.status(500).json({ error: "Failed to list interrupted chats" });
+  }
+});
+
+chatsRouter.post("/interrupted/continue", (req, res) => {
+  // #swagger.tags = ['Chats']
+  // #swagger.summary = 'Continue chats a Callboard restart cut off'
+  // #swagger.description = 'Validates now and starts the accepted chats in the background: leaves first (a chat resumes before the chats waiting on it), three at a time, two seconds apart. Each start runs every check a send does (branch drift is never acknowledged); a refusal leaves the chat listed with continueError. A chat whose relatives were cut off too gets a restart briefing instead of the plain Continue prompt.'
+  /* #swagger.requestBody = {
+    required: true,
+    content: {
+      "application/json": {
+        schema: {
+          type: "object",
+          required: ["chatIds"],
+          properties: {
+            chatIds: { type: "array", items: { type: "string" }, description: "Chat ids to continue (1–200)" }
+          }
+        }
+      }
+    }
+  } */
+  /* #swagger.responses[202] = { description: "ContinueInterruptedResponse: { accepted: string[], skipped: [{ chatId, reason: not_interrupted | not_found | running | already_continuing }] }" } */
+  /* #swagger.responses[400] = { description: "chatIds must be a non-empty array of at most 200 strings" } */
+  const chatIds = interruptedBatchIds(req.body);
+  if (!chatIds) return res.status(400).json({ error: `chatIds must be a non-empty array of at most ${MAX_INTERRUPTED_BATCH} strings` });
+  try {
+    res.status(202).json(continueInterrupted(chatIds, "user"));
+  } catch (err: any) {
+    log.error(`Continuing interrupted chats failed: ${err.message}`);
+    res.status(500).json({ error: "Failed to continue interrupted chats" });
+  }
+});
+
+chatsRouter.post("/interrupted/dismiss", (req, res) => {
+  // #swagger.tags = ['Chats']
+  // #swagger.summary = 'Dismiss chats a Callboard restart cut off'
+  // #swagger.description = 'Clears the cut-off flag without resuming. Completion callbacks waiting on a dismissed chat are delivered to their parents as cut off and not resumed, and callbacks held for the dismissed chat itself are delivered now.'
+  /* #swagger.requestBody = {
+    required: true,
+    content: {
+      "application/json": {
+        schema: {
+          type: "object",
+          required: ["chatIds"],
+          properties: {
+            chatIds: { type: "array", items: { type: "string" }, description: "Chat ids to dismiss (1–200)" }
+          }
+        }
+      }
+    }
+  } */
+  /* #swagger.responses[200] = { description: "DismissInterruptedResponse: { dismissed: string[], skipped: [{ chatId, reason }], settledCallbacks: number }" } */
+  /* #swagger.responses[400] = { description: "chatIds must be a non-empty array of at most 200 strings" } */
+  const chatIds = interruptedBatchIds(req.body);
+  if (!chatIds) return res.status(400).json({ error: `chatIds must be a non-empty array of at most ${MAX_INTERRUPTED_BATCH} strings` });
+  try {
+    res.json(dismissInterrupted(chatIds));
+  } catch (err: any) {
+    log.error(`Dismissing interrupted chats failed: ${err.message}`);
+    res.status(500).json({ error: "Failed to dismiss interrupted chats" });
+  }
+});
 
 // Search chat contents using grep for performance
 chatsRouter.get("/search", async (req, res) => {
