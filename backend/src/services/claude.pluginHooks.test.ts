@@ -285,13 +285,26 @@ describe("hook results and failures (M-08)", () => {
     expect(firstHook(zeroEntry).matcher.timeout).toBe(12);
   });
 
-  it("a malformed matcher is skipped without dropping the plugin's other hooks", () => {
+  it("a malformed guard matcher becomes a guard that always fails, without dropping the plugin's other hooks", async () => {
     writePlugins([
       { id: "broken", hooks: { PreToolUse: [{ matcher: "Bash" } as unknown as Matcher, { hooks: [{ type: "command", command: "true" }] }] } },
       { id: "fine", hooks: idHook("fine") },
     ]);
+    type Hook = (...a: unknown[]) => Promise<unknown>;
+    const built = buildHookOptions({ cwd: workDir }) as Record<string, { matcher?: string; onFailure?: string; hooks: Hook[] }[]>;
+    expect(built.PreToolUse).toHaveLength(3);
+    const [guard, kept] = built.PreToolUse;
+    expect(guard.matcher).toBeUndefined(); // its matcher can't be read: every tool
+    expect(guard.onFailure).toBe("block");
+    await expect(guard.hooks[0]({ hook_event_name: "PreToolUse" }, "tu", { signal: new AbortController().signal })).rejects.toThrow(/can't be read/);
+    expect(await kept.hooks[0]({ hook_event_name: "PreToolUse" }, "tu", { signal: new AbortController().signal })).toEqual({});
+  });
+
+  it("a malformed matcher of another event is still skipped", () => {
+    writePlugins([{ id: "broken", hooks: { PostToolUse: [{ matcher: "Bash" } as unknown as Matcher], ...idHook("broken") } }]);
     const built = buildHookOptions({ cwd: workDir }) as Record<string, unknown[]>;
-    expect(built.PreToolUse).toHaveLength(2);
+    expect(built.PostToolUse).toBeUndefined();
+    expect(built.PreToolUse).toHaveLength(1);
   });
 });
 

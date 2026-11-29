@@ -2,9 +2,10 @@
  * The directory an app plugin is handed to the Claude Code CLI as
  * (`options.plugins`), with the plugin's hooks left out.
  *
- * Callboard runs an app plugin's `hooks/hooks.json` itself: PreToolUse and the
- * rest as SDK callbacks (`buildHookOptions`), PermissionRequest inside
- * canUseTool (`buildPermissionRequestGate`). Handed the plugin's own folder,
+ * Callboard runs an app plugin's `hooks/hooks.json` and the hooks its manifest
+ * names itself (app-plugin-hook-sources.ts): PreToolUse and the rest as SDK
+ * callbacks (`buildHookOptions`), PermissionRequest inside canUseTool
+ * (`buildPermissionRequestGate`); a guard it can't run always fails. Handed the plugin's own folder,
  * the CLI would also load hooks natively wherever the folder's config is
  * trusted, from `hooks/hooks.json`, from the manifest's `hooks`, and from a
  * skill's frontmatter `hooks` (registered when the skill is invoked). That
@@ -169,14 +170,15 @@ const GUARD_EVENTS: ReadonlySet<string> = new Set(["pretooluse", "permissionrequ
 /**
  * Whether a frontmatter `hooks` value declares a guard: a mapping with a
  * PreToolUse or PermissionRequest key (any case). Empty means none. Anything
- * else (a list, a string, a non-string key) can't be read event by event, so
- * it counts as declaring one.
+ * else (a list, a string, an alias, a non-string or merge key) can't be read
+ * event by event, so it counts as declaring one.
  */
 function declaresGuard(value: unknown): boolean {
   if (value === null || value === undefined) return false;
   if (isScalar(value)) return value.value !== null && value.value !== undefined && value.value !== "";
   if (!isMap(value)) return true;
-  return value.items.some((p) => !isScalar(p.key) || typeof p.key.value !== "string" || GUARD_EVENTS.has(p.key.value.toLowerCase()));
+  // A merge key (`<<: *anchor`) can bring guard events in once expanded: count it as one.
+  return value.items.some((p) => !isScalar(p.key) || typeof p.key.value !== "string" || p.key.value === "<<" || GUARD_EVENTS.has(p.key.value.toLowerCase()));
 }
 
 /** One entry of the mirror. `rel` is relative to the mirrored plugin folder. `omit` is planned but not built. */

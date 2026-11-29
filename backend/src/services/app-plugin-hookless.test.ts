@@ -96,6 +96,9 @@ describe("stripFrontmatterHooks", () => {
     ["a hooks list (events can't be read)", "---\nhooks:\n  - PreToolUse\n---\n"],
     ["a hooks string (events can't be read)", "---\nhooks: ./elsewhere.json\n---\n"],
     ["a guard event at the top level, outside hooks", "---\nname: s\nPreToolUse: []\n---\n"],
+    ["a merge key under hooks", "---\ng: &g {PreToolUse: []}\nhooks: {<<: *g}\n---\n"],
+    ["an alias as the hooks value", "---\ng: &g {PreToolUse: []}\nhooks: *g\n---\n"],
+    ["an alias as an event key", "---\nk: &k PreToolUse\nhooks: {*k : []}\n---\n"],
   ])("reports a guard: %s", (_what, text) => {
     expect(stripFrontmatterHooks(text).guards).toBe(true);
   });
@@ -201,6 +204,7 @@ describe("hooklessPluginDir", () => {
       "skills/guarded/SKILL.md": guard(),
       "skills/guarded/helper.sh": "echo",
       "skills/kept/SKILL.md": "---\nname: kept\nhooks: {PostToolUse: []}\n---\n",
+      "skills/merged/SKILL.md": "---\nname: merged\ng: &g {PreToolUse: [{hooks: []}]}\nhooks: {<<: *g}\n---\n",
       "skills/flat.md": "---\nname: flat\nhooks: {PermissionRequest: []}\n---\n",
       "commands/guarded.md": "---\ndescription: g\nhooks: {PermissionRequest: []}\n---\n",
       "commands/kept.md": "---\ndescription: k\n---\n",

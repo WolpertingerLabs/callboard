@@ -19,7 +19,7 @@ process.env.CALLBOARD_DATA_DIR = mkdtempSync(join(tmpdir(), "callboard-hook-stdi
 const hooks: { current: Record<string, unknown[]> } = { current: {} };
 vi.mock("./app-plugins.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./app-plugins.js")>()),
-  getEnabledAppPlugins: () => [{ id: "p", pluginPath: "/tmp", manifest: { name: "p" }, hooksConfig: { hooks: hooks.current } }],
+  getEnabledAppPlugins: () => [{ id: "p", pluginPath: process.env.CALLBOARD_DATA_DIR!, manifest: { name: "p" }, hooksConfig: { hooks: hooks.current } }],
 }));
 
 const { buildHookOptions } = await import("./claude-session-options.js");

@@ -26,6 +26,7 @@ import { customSkillsService, CUSTOM_SKILLS_PLUGIN_NAME } from "./custom-skills-
 import { appPluginInScope, scopedAppPlugins } from "./space-agent-scope.js";
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { hooklessPluginDir } from "./app-plugin-hookless.js";
+import { pluginHookSources } from "./app-plugin-hook-sources.js";
 import { createLogger } from "../utils/logger.js";
 
 // Same module label as claude.ts so these lines read exactly as before the move.
@@ -515,33 +516,26 @@ export function effectiveOnFailure(event: string, value: unknown, label: string)
   return BLOCK_BY_DEFAULT_EVENTS.has(event) ? "block" : undefined;
 }
 
-/** One hook matcher as a plugin's `hooks.json` writes it. */
-interface RawMatcher {
-  matcher?: unknown;
-  hooks: { type?: unknown; command?: unknown; timeout?: unknown }[];
-  timeout?: unknown;
-  onFailure?: unknown;
+/** One hook of a matcher: a command callboard runs, or one it can't run (a guard that always fails). */
+type HookEntry = { command: string; timeout: number } | { unsupported: string; type: string };
+
+/** One matcher from any of a plugin's hook sources, its hooks normalised. */
+interface PluginMatcher {
+  plugin: ReturnType<typeof scopedAppPlugins>[number];
+  pluginName: string;
+  event: string;
+  matcher: unknown;
+  onFailure: unknown;
+  entries: HookEntry[];
 }
 
-/** A plugin's hook matchers for each event, malformed ones dropped (with a warning). */
-function* pluginMatchers(
-  scope: SpaceAgentScope | undefined,
-): Generator<{ plugin: ReturnType<typeof scopedAppPlugins>[number]; pluginName: string; event: string; matcher: RawMatcher }> {
-  for (const plugin of scopedAppPlugins(scope)) {
-    if (!plugin.hooksConfig?.hooks) continue;
-    const pluginName = plugin.manifest?.name ?? plugin.id;
-    for (const [event, matchers] of Object.entries(plugin.hooksConfig.hooks)) {
-      if (!Array.isArray(matchers)) continue;
-      for (const matcher of matchers as unknown[]) {
-        // One malformed matcher must not drop every other plugin's hooks.
-        if (!matcher || typeof matcher !== "object" || !Array.isArray((matcher as { hooks?: unknown }).hooks)) {
-          log.warn(`Skipping a malformed hook matcher in ${pluginName}/${event}`);
-          continue;
-        }
-        yield { plugin, pluginName, event, matcher: matcher as RawMatcher };
-      }
-    }
-  }
+/** Log lines already written about hooks callboard can't run, so each is written once per daemon. */
+const loggedUnsupported = new Set<string>();
+
+function logOnce(key: string, message: string): void {
+  if (loggedUnsupported.has(key)) return;
+  loggedUnsupported.add(key);
+  log.warn(message);
 }
 
 /**
@@ -557,15 +551,121 @@ export function hookTimeoutSeconds(entry: unknown, matcher: unknown): number {
   return valid(entry) ? entry : valid(matcher) ? matcher : DEFAULT_HOOK_TIMEOUT_S;
 }
 
-/** The runnable command hooks of a matcher: `${CLAUDE_PLUGIN_ROOT}` resolved, each with its own timeout. */
-function matcherCommands(matcher: RawMatcher, pluginPath: string): { command: string; timeout: number }[] {
-  const commands: { command: string; timeout: number }[] = [];
-  for (const entry of matcher.hooks) {
-    if (entry && entry.type === "command" && typeof entry.command === "string" && entry.command) {
-      commands.push({ command: entry.command.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginPath), timeout: hookTimeoutSeconds(entry.timeout, matcher.timeout) });
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Every hook matcher of the plugins in scope, from every source
+ * (app-plugin-hook-sources.ts), each hook either a command to run or one
+ * callboard can't run.
+ *
+ * A PreToolUse or PermissionRequest hook callboard can't run (a type other
+ * than `command`, an unreadable entry or matcher, hooks `modules`, a source
+ * that can't be read) is kept as a guard that always fails: it blocks every
+ * matching call unless its matcher says `"onFailure": "continue"`. Where the
+ * matcher can't be read, the guard covers every tool. Hooks for other events
+ * that can't run are dropped. Each is logged once.
+ */
+function* pluginMatchers(scope: SpaceAgentScope | undefined): Generator<PluginMatcher> {
+  for (const plugin of scopedAppPlugins(scope)) {
+    const pluginName = plugin.manifest?.name ?? plugin.id;
+    const failingGuards = function* (where: string, reason: string, type: string): Generator<PluginMatcher> {
+      for (const event of BLOCK_BY_DEFAULT_EVENTS) {
+        logOnce(
+          `${pluginName}|${where}|${event}|${reason}`,
+          `Plugin hook ${pluginName}/${event} (${where}, every tool): ${reason}, so every tool call is blocked`,
+        );
+        yield { plugin, pluginName, event, matcher: undefined, onFailure: undefined, entries: [{ unsupported: reason, type }] };
+      }
+    };
+    for (const source of pluginHookSources(plugin)) {
+      if (source.unusable) {
+        yield* failingGuards(source.where, source.unusable, "unreadable");
+        continue;
+      }
+      if (!isPlainObject(source.hooks)) {
+        yield* failingGuards(source.where, `the hooks in ${source.where} are not an object`, "unreadable");
+        continue;
+      }
+      for (const [event, matchers] of Object.entries(source.hooks)) {
+        const guard = BLOCK_BY_DEFAULT_EVENTS.has(event);
+        const where = `${source.where}, ${event}`;
+        if (!Array.isArray(matchers)) {
+          if (guard) {
+            logOnce(
+              `${pluginName}|${where}|list`,
+              `Plugin hook ${pluginName}/${event} (${source.where}): its matchers are not a list, so every tool call is blocked`,
+            );
+            yield {
+              plugin,
+              pluginName,
+              event,
+              matcher: undefined,
+              onFailure: undefined,
+              entries: [{ unsupported: "its matchers can't be read", type: "unreadable" }],
+            };
+          } else logOnce(`${pluginName}|${where}|list`, `Plugin hook ${pluginName}/${event} (${source.where}): its matchers are not a list; dropped`);
+          continue;
+        }
+        for (const [i, raw] of (matchers as unknown[]).entries()) {
+          // One malformed matcher must not drop every other plugin's hooks.
+          if (!isPlainObject(raw) || !Array.isArray(raw.hooks)) {
+            if (guard) {
+              logOnce(
+                `${pluginName}|${where}|${i}`,
+                `Plugin hook ${pluginName}/${event} (${source.where}, matcher #${i + 1}): the matcher can't be read, so every tool call is blocked`,
+              );
+              yield {
+                plugin,
+                pluginName,
+                event,
+                matcher: undefined,
+                onFailure: undefined,
+                entries: [{ unsupported: "a hook matcher can't be read", type: "unreadable" }],
+              };
+            } else logOnce(`${pluginName}|${where}|${i}`, `Skipping a malformed hook matcher in ${pluginName}/${event} (${source.where})`);
+            continue;
+          }
+          const matcherText = JSON.stringify(raw.matcher ?? "*");
+          const continues = guard && raw.onFailure === "continue";
+          const entries: HookEntry[] = [];
+          for (const [j, entry] of (raw.hooks as unknown[]).entries()) {
+            const e = isPlainObject(entry) ? entry : undefined;
+            if (e && e.type === "command" && typeof e.command === "string" && e.command) {
+              entries.push({ command: e.command.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, plugin.pluginPath), timeout: hookTimeoutSeconds(e.timeout, raw.timeout) });
+              continue;
+            }
+            const type = !e ? "unreadable" : typeof e.type === "string" ? e.type : JSON.stringify(e.type ?? null);
+            const reason = !e
+              ? "the hook entry can't be read"
+              : e.type === "command"
+                ? "the command hook has no command"
+                : `hook type ${type} is not supported`;
+            const key = `${pluginName}|${where}|${i}|${j}`;
+            const head = `Plugin hook ${pluginName}/${event} (${source.where}, matcher ${matcherText}, type ${type})`;
+            if (!guard) {
+              logOnce(key, `${head}: ${reason}; dropped`);
+              continue;
+            }
+            logOnce(
+              key,
+              continues
+                ? `${head}: ${reason}; its matcher's onFailure is "continue", so matching tool calls go ahead`
+                : `${head}: ${reason}, so matching tool calls are blocked`,
+            );
+            entries.push({ unsupported: reason, type });
+          }
+          if (entries.length > 0) yield { plugin, pluginName, event, matcher: raw.matcher, onFailure: raw.onFailure, entries };
+        }
+      }
     }
   }
-  return commands;
+}
+
+/** A HookCallback for a hook callboard can't run: it always fails, and the SDK applies the matcher's onFailure. */
+function createFailingHookCallback(label: string, reason: string): HookCallback {
+  return async () => {
+    throw new HookFailure(label, `can't run: ${reason}`);
+  };
 }
 
 export interface HookOptionsInput {
@@ -592,19 +692,19 @@ export function buildHookOptions(opts: HookOptionsInput): Partial<Record<HookEve
     const mergedHooks: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {};
     let hookCount = 0;
 
-    for (const { plugin, pluginName, event, matcher: m } of pluginMatchers(opts.scope)) {
+    for (const { plugin, pluginName, event, matcher, onFailure: rawOnFailure, entries } of pluginMatchers(opts.scope)) {
       if (event === "PermissionRequest") continue;
       const label = `${pluginName}/${event}`;
-      const commands = matcherCommands(m, plugin.pluginPath);
-      if (commands.length === 0) continue;
-      const callbacks = commands.map(({ command, timeout }) =>
-        createCommandHookCallback(command, plugin.pluginPath, opts.cwd, { plugin: pluginName, event }, timeout, opts.hookAskOverride),
+      const callbacks = entries.map((e) =>
+        "command" in e
+          ? createCommandHookCallback(e.command, plugin.pluginPath, opts.cwd, { plugin: pluginName, event }, e.timeout, opts.hookAskOverride)
+          : createFailingHookCallback(label, e.unsupported),
       );
       hookCount += callbacks.length;
-      const onFailure = effectiveOnFailure(event, m.onFailure, label);
-      const longest = Math.max(...commands.map((c) => c.timeout));
+      const onFailure = effectiveOnFailure(event, rawOnFailure, label);
+      const longest = Math.max(...entries.map((e) => ("command" in e ? e.timeout : DEFAULT_HOOK_TIMEOUT_S)));
       (mergedHooks[event as HookEvent] ??= []).push({
-        matcher: m.matcher as string | undefined,
+        matcher: matcher as string | undefined,
         hooks: callbacks,
         timeout: longest + SDK_MATCHER_TIMEOUT_MARGIN_S,
         ...(onFailure && { onFailure }),
@@ -704,15 +804,13 @@ export type PermissionRequestGate = (
  * allow, never widen it (as H-01 treats PreToolUse allows).
  */
 export function buildPermissionRequestGate(opts: { scope?: SpaceAgentScope; cwd: string }): PermissionRequestGate | undefined {
-  const hooks: { label: string; pluginPath: string; matcher: unknown; command: string; timeout?: number; onFailure: "continue" | "block" }[] = [];
+  const hooks: { label: string; pluginPath: string; matcher: unknown; entry: HookEntry; onFailure: "continue" | "block" }[] = [];
   try {
-    for (const { plugin, pluginName, event, matcher: m } of pluginMatchers(opts.scope)) {
+    for (const { plugin, pluginName, event, matcher, onFailure: rawOnFailure, entries } of pluginMatchers(opts.scope)) {
       if (event !== "PermissionRequest") continue;
       const label = `${pluginName}/${event}`;
-      const onFailure = effectiveOnFailure(event, m.onFailure, label) ?? "block";
-      for (const { command, timeout } of matcherCommands(m, plugin.pluginPath)) {
-        hooks.push({ label, pluginPath: plugin.pluginPath, matcher: m.matcher, command, timeout, onFailure });
-      }
+      const onFailure = effectiveOnFailure(event, rawOnFailure, label) ?? "block";
+      for (const entry of entries) hooks.push({ label, pluginPath: plugin.pluginPath, matcher, entry, onFailure });
     }
   } catch (error) {
     // Reading the plugins failed: callboard could not say which hooks exist, so
@@ -744,9 +842,10 @@ export function buildPermissionRequestGate(opts: { scope?: SpaceAgentScope; cwd:
             }
             return { behavior: "deny", message: `Plugin hook ${h.label} failed (${reason})`, interrupt: false };
           };
+          if (!("command" in h.entry)) return failed(`can't run: ${h.entry.unsupported}`);
           let run: HookRun;
           try {
-            run = await runHookCommand(h.command, h.pluginPath, opts.cwd, h.label, h.timeout, payload, signal);
+            run = await runHookCommand(h.entry.command, h.pluginPath, opts.cwd, h.label, h.entry.timeout, payload, signal);
           } catch (error) {
             return failed(error instanceof HookFailure ? error.reason : "could not run");
           }
