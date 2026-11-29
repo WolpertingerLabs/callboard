@@ -37,7 +37,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
-import { codexAllowsUnconfinedTools, resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
+import { codexAllowsUnconfinedTools, codexUnconfinedToolsBlocker, resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
 import { CODEX_TOOL_IDENTITY_NOTE, isCodexToolServerHandle, type CodexMcpServerConfig, type CodexToolServerHandle } from "./toolAdapter.js";
 import { OPENROUTER_CODEX_BASE_URL } from "../../../services/agent-settings.js";
 import { createLogger } from "../../../utils/logger.js";
@@ -198,6 +198,11 @@ export interface CodexOptionsExtras {
  * codex-execution-route.ts) left any process running, wrote
  * `packages/app-server-daemon`, or created a git worktree. The managed daemon
  * comes from interactive clients, not from the paths Callboard drives.
+ *
+ * Re-audited on 0.172.0 for the per-chat gates (`BUILTIN_FEATURE_GATES` in
+ * permissionAdapter.ts, which records each default-on feature and why it is or
+ * isn't gated): `remote_plugin`, `plugin_sharing`, `workspace_dependencies` and
+ * `skill_search` were added there, and so here.
  */
 export const LOCKDOWN_FEATURES = [
   "shell_tool",
@@ -215,6 +220,10 @@ export const LOCKDOWN_FEATURES = [
   "goals",
   "hooks",
   "skill_mcp_dependency_install",
+  "remote_plugin",
+  "plugin_sharing",
+  "workspace_dependencies",
+  "skill_search",
 ] as const;
 
 const BARE_TOML_KEY = /^[A-Za-z0-9_-]+$/;
@@ -393,20 +402,55 @@ export function userConfigMcpOverrides(
   globalCap?: SandboxMode,
 ): string[] {
   if (names === undefined || codexAllowsExternalMcp(permissions, globalCap)) return [];
+  const capOnly = codexUnconfinedToolsBlocker(permissions, globalCap) === "globalCap";
+  const forWhichChat = capOnly
+    ? "for a chat that Callboard's global Codex sandbox setting limits below danger-full-access"
+    : "for a chat that doesn't have File read, File write, Code execution and Web access all on Allow";
   if (names === null) {
-    throw new Error(
-      "Could not read the Codex configuration, so its MCP servers could not be switched off for a chat that doesn't have File read, File write, Code execution and Web access all on Allow. No Codex turn was started.",
-    );
+    throw new Error(`Could not read the Codex configuration, so its MCP servers could not be switched off ${forWhichChat}. No Codex turn was started.`);
   }
   const reserved = new Set<string>([...ownNames, CALLBOARD_UI_SERVER, "callboard_ui"]);
   const targets = names.filter((name) => !reserved.has(name));
   const unaddressable = targets.filter((name) => !BARE_TOML_KEY.test(name));
   if (unaddressable.length > 0) {
     throw new Error(
-      `Cannot disable the Codex MCP server(s) ${unaddressable.map((n) => JSON.stringify(n)).join(", ")} from the Codex config unless File read, File write, Code execution and Web access are all Allow. Rename them, or allow all four. No Codex turn was started.`,
+      `Cannot disable the Codex MCP server(s) ${unaddressable.map((n) => JSON.stringify(n)).join(", ")} from the Codex config ${forWhichChat}. ` +
+        `Rename them, or ${capOnly ? "set the global Codex sandbox setting (Settings → API → Codex) to danger-full-access" : "allow all four"}. No Codex turn was started.`,
     );
   }
   return targets.map((name) => `mcp_servers.${name}.enabled=false`);
+}
+
+/**
+ * Refuse the turn when the effective Codex config (the user's or a trusted
+ * project's `.codex/config.toml`) defines an MCP server under a name one of
+ * callboard's own in-process servers uses this turn (`ownNames`).
+ *
+ * Codex merges every config layer and every `-c` override key by key, inline
+ * tables included (checked on codex-cli 0.172.0 with `codex mcp list --json`):
+ * callboard's `command`/`args` replace the user's, but every key callboard
+ * doesn't set (`env`, `env_vars`, `cwd`, `startup_timeout_sec`,
+ * `enabled_tools`, …) is kept, and a `url` makes the whole config fail to load.
+ * So callboard's entry would run with the user's environment and working
+ * directory, outside the sandbox. Overriding each of those keys isn't
+ * reliable (the set grows with each CLI release, and an empty table merges as
+ * a no-op), so the turn is refused instead and the user renames the server.
+ *
+ * Applies whatever the chat's permissions, since callboard's own servers are
+ * offered to every chat. `null`/`undefined` names (config unreadable or not
+ * probed) can't be checked here; a chat that needs them is refused by
+ * {@link userConfigMcpOverrides}, and an all-Allow chat already runs the
+ * user's config servers unconfined.
+ */
+export function assertNoOwnServerCollisions(names: readonly string[] | null | undefined, ownNames: readonly string[]): void {
+  if (!names) return;
+  const own = new Set(ownNames);
+  const collisions = [...new Set(names.filter((name) => own.has(name)))];
+  if (collisions.length === 0) return;
+  throw new Error(
+    `Your Codex config defines MCP server(s) ${collisions.map((n) => JSON.stringify(n)).join(", ")} with a name Callboard uses for its own tools. ` +
+      "Codex would merge those settings into Callboard's server, so no Codex turn was started. Rename them in your Codex config (~/.codex/config.toml or the project's .codex/config.toml).",
+  );
 }
 
 /** Server names quoted in {@link withheldMcpServersNote}; anything else is only counted. */
@@ -734,8 +778,12 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   }
 
   // ── the user's own Codex-config MCP servers ──────────────────────
+  // Names backed by callboard's own in-process handles (incl. a direct-UI alias it owns).
+  const externalNames = new Set(Object.entries(gatedMcpServers ?? {}).flatMap(([name, value]) => (isCodexToolServerHandle(value) ? [] : [name])));
+  const ownHandleNames = Object.keys(mcpServersConfig ?? {}).filter((name) => !externalNames.has(name));
   let userConfigOverrides: string[];
   try {
+    assertNoOwnServerCollisions(extras.configMcpServerNames, ownHandleNames);
     userConfigOverrides = userConfigMcpOverrides(extras.configMcpServerNames, extras.permissions, Object.keys(mcpServersConfig ?? {}), extras.sandboxMode);
   } catch (error) {
     // As with the UI reservation: reap the in-process handles, since no query owns them yet.

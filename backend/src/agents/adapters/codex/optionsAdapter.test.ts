@@ -29,6 +29,7 @@ import {
   collectCodexMcpServers,
   userConfigMcpOverrides,
   withholdExternalMcpServers,
+  assertNoOwnServerCollisions,
   withheldMcpServersNote,
   resolveCodexInstructions,
   resolveSandboxAndApproval,
@@ -473,6 +474,62 @@ describe("userConfigMcpOverrides — the user's own Codex-config MCP servers", (
   it("fails closed on an unreadable config or a name -c cannot address", () => {
     expect(() => userConfigMcpOverrides(null, ALL_ASK, [])).toThrow(/could not be switched off/);
     expect(() => userConfigMcpOverrides(["has.dot"], ALL_ASK, [])).toThrow(/has\.dot/);
+  });
+
+  it("names the global sandbox setting, not the permissions, when only the cap blocks", () => {
+    const unreadable = () => userConfigMcpOverrides(null, ALLOW_ALL, [], "workspace-write");
+    expect(unreadable).toThrow(/global Codex sandbox setting limits below danger-full-access/);
+    expect(unreadable).not.toThrow(/File read, File write/);
+    const dotted = () => userConfigMcpOverrides(["has.dot"], ALLOW_ALL, [], "read-only");
+    expect(dotted).toThrow(/set the global Codex sandbox setting .* to danger-full-access/);
+    expect(dotted).not.toThrow(/allow all four/);
+    // A permission blocker still names the permissions, cap or not.
+    expect(() => userConfigMcpOverrides(null, ALL_ASK, [], "workspace-write")).toThrow(/File read, File write, Code execution and Web access all on Allow/);
+  });
+
+  describe("a config server with one of callboard's own names (merged by Codex, so refused)", () => {
+    it("assertNoOwnServerCollisions throws on any overlap and names only the colliding names", () => {
+      expect(() => assertNoOwnServerCollisions(["github", "callboard-tools"], ["callboard-tools", "computer_use"])).toThrow(
+        /defines MCP server\(s\) "callboard-tools" with a name Callboard uses/,
+      );
+      expect(() => assertNoOwnServerCollisions(["github"], ["callboard-tools"])).not.toThrow();
+      expect(() => assertNoOwnServerCollisions(null, ["callboard-tools"])).not.toThrow();
+      expect(() => assertNoOwnServerCollisions(undefined, ["callboard-tools"])).not.toThrow();
+    });
+
+    it.each([ALL_ASK, ALLOW_ALL])("translateCodexOptions refuses for every permission set and reaps the handles (%j)", (permissions) => {
+      const close = vi.fn(async () => {});
+      const handle = { ...fakeHandle("callboard-tools", "/s"), close };
+      const cuClose = vi.fn(async () => {});
+      const cu = { ...fakeHandle("computer_use", "/cu"), close: cuClose };
+      for (const colliding of ["callboard-tools", "computer_use"]) {
+        expect(() =>
+          translateCodexOptions({
+            mcpServers: { "callboard-tools": handle, computer_use: cu },
+            codex: { permissions, configMcpServerNames: ["user-db", colliding], uiAliasPresence: { "callboard-ui": false, callboard_ui: false } },
+          }),
+        ).toThrow(new RegExp(`"${colliding}" with a name Callboard uses`));
+      }
+      expect(close).toHaveBeenCalled();
+      expect(cuClose).toHaveBeenCalled();
+    });
+
+    it("a config server named like an own server that this chat doesn't have is not a collision", () => {
+      const handle = fakeHandle("callboard-tools", "/s");
+      const { codexOpts } = translateCodexOptions({
+        mcpServers: { "callboard-tools": handle },
+        codex: { permissions: ALL_ASK, configMcpServerNames: ["computer_use"], uiAliasPresence: { "callboard-ui": false, callboard_ui: false } },
+      });
+      expect(codexOpts.configOverrides).toContain("mcp_servers.computer_use.enabled=false");
+    });
+
+    it("an all-Allow chat's own third-party server sharing a config name is not refused (it is the user's, not callboard's)", () => {
+      const { codexOpts } = translateCodexOptions({
+        mcpServers: { github: { command: "uvx", args: ["gh-mcp"] } },
+        codex: { permissions: ALLOW_ALL, configMcpServerNames: ["github"] },
+      });
+      expect(codexOpts.config?.mcp_servers).toMatchObject({ github: { command: "uvx" } });
+    });
   });
 
   it("reaches configOverrides through translateCodexOptions, and a refusal reaps the handles", async () => {

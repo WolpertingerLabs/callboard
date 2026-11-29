@@ -293,15 +293,18 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     },
   );
 
-  it("an allow-all chat under a narrowing global cap probes and refuses an unreadable config", async () => {
+  it("an allow-all chat under a narrowing global cap probes and refuses an unreadable config, naming the setting", async () => {
     probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "x" } }];
-    await expect(
-      buildCodexExtras({
-        ...ctx({ proxyMode: "local", codexSandboxMode: "workspace-write" } as AgentSettings, { ...route, mcpServerNames: undefined }),
-        getDefaultPermissions: () => allowAll,
-      }),
-    ).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+    const attempt = buildCodexExtras({
+      ...ctx({ proxyMode: "local", codexSandboxMode: "workspace-write" } as AgentSettings, { ...route, mcpServerNames: undefined }),
+      getDefaultPermissions: () => allowAll,
+    });
+    await expect(attempt).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+    const message = await attempt.catch((error: Error) => error.message);
     expect(probe.calls).toBe(1);
+    expect(message).toContain("global Codex sandbox setting (Settings → API → Codex) limits this chat below danger-full-access");
+    expect(message).toContain("set the global Codex sandbox setting to danger-full-access");
+    expect(message).not.toContain("File read, File write");
   });
 
   it("doesn't probe again when every axis is Allow", async () => {

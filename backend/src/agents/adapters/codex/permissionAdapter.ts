@@ -98,14 +98,23 @@ export function resolveSandboxMode(perms: DefaultPermissions): SandboxMode {
  * are present at all, decided once per turn.
  */
 export function codexAllowsUnconfinedTools(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): boolean {
+  return codexUnconfinedToolsBlocker(permissions, globalCap) === undefined;
+}
+
+/**
+ * Why {@link codexAllowsUnconfinedTools} is false, so a refusal can name the
+ * right cause: `"permissions"` when any of the four built-in axes isn't Allow,
+ * `"globalCap"` when they all are but the global `codexSandboxMode` narrows the
+ * tier, `undefined` when nothing blocks.
+ */
+export function codexUnconfinedToolsBlocker(
+  permissions: DefaultPermissions | null | undefined,
+  globalCap?: SandboxMode,
+): "permissions" | "globalCap" | undefined {
   const p = normalizePermissions(permissions);
-  return (
-    p.fileRead === "allow" &&
-    p.fileWrite === "allow" &&
-    p.codeExecution === "allow" &&
-    p.webAccess === "allow" &&
-    stricterTier("danger-full-access", globalCap) === "danger-full-access"
-  );
+  if (p.fileRead !== "allow" || p.fileWrite !== "allow" || p.codeExecution !== "allow" || p.webAccess !== "allow") return "permissions";
+  if (stricterTier("danger-full-access", globalCap) !== "danger-full-access") return "globalCap";
+  return undefined;
 }
 
 /**
@@ -121,7 +130,14 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
  * means off throughout:
  *  - `hooks` runs configured commands, `apps` (ChatGPT connectors) and
  *    `plugins` bring their own tools, `skill_mcp_dependency_install` installs
- *    packages, and `tool_suggest` offers to install plugins. They run outside
+ *    packages, and `tool_suggest` offers to install plugins. `remote_plugin`
+ *    and `plugin_sharing` fetch, install and share plugins through the ChatGPT
+ *    backend; with `workspace_dependencies` the model may get
+ *    `load_workspace_dependencies` (the binary's skill prompts say it returns a
+ *    runtime for skill scripts); `skill_search` is skill-catalog search.
+ *    Those four added no tool in a clean `CODEX_HOME` on 0.172.0
+ *    (`codex debug prompt-input`), so what they reach depends on what is
+ *    installed; they are gated with the rest rather than trusted. They run outside
  *    Codex's sandbox and none of their calls is visible to callboard, so they
  *    are offered only when the shell itself would be unconfined: all four
  *    built-in axes Allow and no narrower global cap
@@ -149,9 +165,36 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
  * Left on deliberately: `image_generation` (it runs on OpenAI's side and
  * returns an image; it reads nothing local and runs nothing), `goals` (it
  * only records the model's plan), and the deprecated `multi_agent`, which no
- * longer gates anything. Sub-features such as `browser_use_full_cdp_access`
- * and `remote_plugin` only refine a parent switched off here. All of these
- * are still off under lockdown.
+ * longer gates anything. All three are still off under lockdown.
+ *
+ * Audit of codex-cli 0.172.0's other default-on features (`codex features
+ * list` with an empty `CODEX_HOME`; each toggled off and the model-visible
+ * tool set compared with `codex debug prompt-input`, no model call). None adds
+ * a tool that runs code, reaches the network or reads files outside the
+ * sandbox, so none is gated:
+ *  - `sleep_tool` adds `clock.sleep`, which only waits.
+ *  - `code_mode_host`, `code_mode_interrupt`, `code_mode_host_output_truncation`
+ *    host and shape code mode's `exec`; the tools it calls are the nested ones
+ *    above, each under its own flag and the sandbox. Turning the host off
+ *    changed no tool, and the direct-UI split relies on code mode.
+ *  - `incremental_tools*`, `deferred_tool_world_state`, `mcp_lazy_stdio_startup`,
+ *    `content_item_kinds`, `retain_client_tool_outputs`, `untrusted_as_tool_output`,
+ *    `prediction_preserve_parent_tools` change how tools and results are
+ *    delivered, not which exist.
+ *  - `unified_exec_tty` and `write_stdin_approval` refine `unified_exec`;
+ *    `browser_use_full_cdp_access` and `browser_annotation_api` refine the
+ *    browser tools; `shell_snapshot` captures the shell's environment for the
+ *    shell tool. Each only acts when its parent (off above) is on.
+ *  - `tool_call_mcp_elicitation` and `auth_elicitation` are MCP elicitation and
+ *    sign-in prompts for servers that are themselves gated.
+ *  - `guardian_approval` is the automated reviewer; `approvals_reviewer` is
+ *    always `"user"`, and exec mode refuses approvals anyway.
+ *  - `in_app_*`, `tui_workspace`, `cli_daybreak`, `mentions_v2` are desktop-app
+ *    and TUI surfaces `codex exec` doesn't offer; `fast_mode`, `ultrafast_mode`,
+ *    `reasoning_effort_override`, `api_key_*`, `bedrock_setup_wizard`,
+ *    `enable_request_compression`, `system_proxy_fallback`,
+ *    `unbounded_connection_retries`, the image budgets and `daemon_auto_start`
+ *    (see `LOCKDOWN_FEATURES`) are model, transport or setup settings.
  *
  * Every gated name is also in `LOCKDOWN_FEATURES` (a test checks).
  */
@@ -159,7 +202,20 @@ export const BUILTIN_FEATURE_GATES: readonly {
   features: readonly string[];
   allowed: (perms: DefaultPermissions, globalCap?: SandboxMode) => boolean;
 }[] = [
-  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"], allowed: (p, cap) => codexAllowsUnconfinedTools(p, cap) },
+  {
+    features: [
+      "hooks",
+      "apps",
+      "plugins",
+      "skill_mcp_dependency_install",
+      "tool_suggest",
+      "remote_plugin",
+      "plugin_sharing",
+      "workspace_dependencies",
+      "skill_search",
+    ],
+    allowed: (p, cap) => codexAllowsUnconfinedTools(p, cap),
+  },
   { features: ["browser_use", "browser_use_external", "in_app_browser"], allowed: codexBrowserAllowed },
   { features: ["computer_use"], allowed: () => false },
   { features: ["view_image"], allowed: (p) => p.fileRead === "allow" },

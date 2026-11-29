@@ -12,6 +12,7 @@ import {
   BUILTIN_FEATURE_GATES,
   codexAllowsUnconfinedTools,
   codexPolicyNote,
+  codexUnconfinedToolsBlocker,
   EXEC_FEATURES,
   hasAnyAsk,
   resolveCodexPolicy,
@@ -48,7 +49,17 @@ function* everyCombination(): Generator<[DefaultPermissions, SandboxMode | undef
             for (const cap of CAPS) yield [perms({ fileRead, fileWrite, codeExecution, webAccess, browserControl: control, computerControl: control }), cap];
 }
 
-const UNCONFINED_FEATURES = ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"];
+const UNCONFINED_FEATURES = [
+  "hooks",
+  "apps",
+  "plugins",
+  "skill_mcp_dependency_install",
+  "tool_suggest",
+  "remote_plugin",
+  "plugin_sharing",
+  "workspace_dependencies",
+  "skill_search",
+];
 
 const ALLOW_ALL = perms({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" });
 const ALL_ASK = perms({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" });
@@ -126,6 +137,10 @@ describe("resolveCodexPolicy — named rows", () => {
           "features.plugins": false,
           "features.skill_mcp_dependency_install": false,
           "features.tool_suggest": false,
+          "features.remote_plugin": false,
+          "features.plugin_sharing": false,
+          "features.workspace_dependencies": false,
+          "features.skill_search": false,
           "features.browser_use": false,
           "features.browser_use_external": false,
           "features.in_app_browser": false,
@@ -258,6 +273,15 @@ describe("codexAllowsUnconfinedTools", () => {
 
   it("an unknown cap is ignored", () => {
     expect(codexAllowsUnconfinedTools(ALLOW_ALL, "bogus" as SandboxMode)).toBe(true);
+  });
+
+  it("names the blocker: permissions first, then the global cap", () => {
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL)).toBeUndefined();
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "danger-full-access")).toBeUndefined();
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "workspace-write")).toBe("globalCap");
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "read-only")).toBe("globalCap");
+    expect(codexUnconfinedToolsBlocker({ ...ALLOW_ALL, webAccess: "ask" }, "workspace-write")).toBe("permissions");
+    expect(codexUnconfinedToolsBlocker(null)).toBe("permissions");
   });
 });
 

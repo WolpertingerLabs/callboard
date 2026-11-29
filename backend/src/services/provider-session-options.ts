@@ -13,7 +13,7 @@ import { CALLBOARD_SERVER_KEYS, type GateContext } from "../agents/permissions/c
 import { CALLBOARD_UI_SERVER } from "shared/types/callboard-ui-tools.js";
 import { normalizePermissions, type AgentSettings, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
-import { codexPolicyNote } from "../agents/adapters/codex/permissionAdapter.js";
+import { codexPolicyNote, codexUnconfinedToolsBlocker } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
@@ -78,12 +78,13 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // defines, by name, so it needs that list. The axes default to Ask, so this
   // is most Codex chats: one failed probe
   // (a slow first start, a busy machine) is retried once before refusing.
-  if (!codexAllowsExternalMcp(normalizePermissions(getDefaultPermissions()), agentSettings.codexSandboxMode) && codexRoute.mcpServerNames === undefined) {
+  const blocker = codexUnconfinedToolsBlocker(normalizePermissions(getDefaultPermissions()), agentSettings.codexSandboxMode);
+  if (blocker && codexRoute.mcpServerNames === undefined) {
     log.warn(`Codex chat ${trackingId}: ${describeCodexProbeFailure(codexRoute.probeFailure)}; retrying once`);
     await new Promise((resolve) => setTimeout(resolve, CODEX_ROUTE_RETRY_DELAY_MS));
     codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
     if (codexRoute.mcpServerNames === undefined) {
-      const error = new CodexConfigUnreadableError(codexRoute.probeFailure);
+      const error = new CodexConfigUnreadableError(codexRoute.probeFailure, blocker);
       log.error(`Codex chat ${trackingId}: ${error.message}`);
       throw error;
     }
@@ -238,16 +239,25 @@ export const CODEX_ROUTE_RETRY_DELAY_MS = 500;
 
 /**
  * Refusal for a Codex chat whose effective Codex config can't be read when the
- * chat doesn't have every built-in axis on Allow. Its message is shown in the chat as is,
- * so it says what failed and what the user can do.
+ * chat doesn't have every built-in axis on Allow, or the global sandbox setting
+ * narrows it (`blocker`). Its message is shown in the chat as is, so it says what
+ * failed and what the user can do.
  */
 export class CodexConfigUnreadableError extends Error {
-  constructor(readonly failure: CodexProbeFailure | undefined) {
+  constructor(
+    readonly failure: CodexProbeFailure | undefined,
+    blocker: "permissions" | "globalCap" = "permissions",
+  ) {
+    const why =
+      blocker === "globalCap"
+        ? "because Callboard's global Codex sandbox setting (Settings → API → Codex) limits this chat below danger-full-access"
+        : "because this chat doesn't have File read, File write, Code execution and Web access all on Allow";
+    const remedy = blocker === "globalCap" ? "set the global Codex sandbox setting to danger-full-access" : "set all four to Allow for this chat";
     super(
       `Couldn't start this Codex chat: ${describeCodexProbeFailure(failure)}. ` +
-        "Callboard needs to read your Codex config to switch off the MCP servers it defines, because this chat doesn't have File read, File write, Code execution and Web access all on Allow. " +
+        `Callboard needs to read your Codex config to switch off the MCP servers it defines, ${why}. ` +
         "To fix it, run `codex mcp list` to check that your Codex config loads, check the Codex executable in Settings → API → Codex, " +
-        "or, if you trust the MCP servers in your Codex config, set all four to Allow for this chat (with no narrower global Codex sandbox setting).",
+        `or, if you trust the MCP servers in your Codex config, ${remedy}.`,
     );
     this.name = "CodexConfigUnreadableError";
   }
