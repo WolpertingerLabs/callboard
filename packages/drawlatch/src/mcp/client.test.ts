@@ -76,3 +76,26 @@ describe('createChannelClient', () => {
     },
   );
 });
+
+describe('caller key directory', () => {
+  it('refuses a symlinked caller key dir before reading a key or sending anything', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-client-outside-'));
+    try {
+      fs.symlinkSync(outside, path.join(configDir, 'keys', 'callers', 'linked'));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const readSpy = vi.spyOn(fs, 'readFileSync');
+      const client = createChannelClient({ callerAlias: 'linked', log: () => undefined });
+      const err = await client.send('list_routes', {}).catch((e: unknown) => e as Error);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/Refusing caller keys for "linked"/);
+      expect((err as Error).message).not.toContain(outside);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(
+        readSpy.mock.calls.some(([p]) => String(p).includes(`${path.sep}callers${path.sep}`)),
+      ).toBe(false);
+    } finally {
+      fs.rmSync(path.join(configDir, 'keys', 'callers', 'linked'), { force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
