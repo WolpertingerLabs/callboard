@@ -1,28 +1,40 @@
 /**
  * H-05 / M-08 regression, through the production path and the **real** Claude
- * Code CLI: app-plugin hooks are SDK callbacks, so what decides whether they
- * run (and what their failures do) is callboard's options plus the CLI's
- * handling of them. This drives `sendMessage` with the real Claude Code
- * adapter against a loopback stand-in for the Anthropic API that makes the
- * model issue one scripted Bash call, then looks for the marker files the hook
- * and the tool would write.
+ * Code CLI: what decides whether app-plugin hooks run, and what their failures
+ * do, is callboard's options plus the CLI's handling of them. This drives
+ * `sendMessage` with the real Claude Code adapter against a loopback stand-in
+ * for the Anthropic API that makes the model issue one scripted Bash call, then
+ * looks for the marker files the hook and the tool would write.
  *
  * - A space whose plugin list leaves the probe plugin out runs none of its
  *   hooks (under Deny, where the SDK copy is the only copy); the same chat in
  *   an unrestricted space does (positive control).
- * - A PreToolUse matcher with `onFailure: "block"` whose command fails blocks
- *   the call; without it the call runs (positive control). Exit 2 blocks.
- * - A resumed session with a `"block"` matcher still starts and still blocks.
+ * - PreToolUse (SDK callbacks) and PermissionRequest (run in canUseTool) hooks
+ *   that fail block the call unless the matcher says `"onFailure": "continue"`:
+ *   a non-zero exit, malformed output, a timeout, an early close with a
+ *   non-zero exit. Explicit `"block"` and exit 2 block; success, an early close
+ *   with exit 0 and explicit `"continue"` let the call run (positive controls).
+ *   PermissionRequest runs under the Allow policy, canUseTool's fastest answer.
+ * - A resumed session blocks with a failing hook and runs with a passing one.
+ * - In a trusted folder the CLI loads no copy of the plugin's hooks of its own
+ *   (the plugin reaches it without them, app-plugin-hookless.ts), and still
+ *   loads the plugin's skill; without the mirror, it would (positive control).
+ * - Our matcher rules agree with the CLI's for each pattern tried.
  *
- * The tool cases use code execution Allow in an untrusted folder: locked down,
- * so the CLI loads no hooks of its own and only the SDK callback runs.
+ * Abort, spawn errors and over-buffer output are unit-tested only
+ * (claude.pluginHooks.test.ts, claude-session-options.permissionGate.test.ts).
  *
- * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / data dir, a bogus API key and a
- * loopback API, the CLI from the SDK's platform package. No network.
+ * The tool cases use code execution Allow in an untrusted folder unless they
+ * say otherwise: locked down, so the CLI loads no hooks of its own and only
+ * callboard's copy runs. Each hook marks which copy ran it: only the CLI's
+ * sets `CLAUDE_PLUGIN_DATA`.
+ *
+ * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / CODEX_HOME / data dir, a bogus API
+ * key and a loopback API, the CLI from the SDK's platform package. No network.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentProvider, AgentQueryRequest } from "../agents/ports/AgentProvider.js";
@@ -35,6 +47,13 @@ const configDir = join(home, ".claude");
 const pluginDir = join(root, "probe-plugin");
 for (const d of [dataDir, configDir, pluginDir]) mkdirSync(d, { recursive: true });
 process.env.CALLBOARD_DATA_DIR = dataDir;
+
+/** `mirror: false` hands the CLI the plugin's own folder, hooks and all: the native-copy positive control. */
+const state = { mirror: true };
+vi.mock("./app-plugin-hookless.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./app-plugin-hookless.js")>();
+  return { ...real, hooklessPluginDir: (path: string) => (state.mirror ? real.hooklessPluginDir(path) : path) };
+});
 
 vi.mock("./quick-completion.js", () => ({
   generateChatTitle: async () => null,
@@ -57,9 +76,22 @@ const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { ClaudeCodeAdapter } = await import("../agents/adapters/claude-code/ClaudeCodeAdapter.js");
 const { createSpace } = await import("./space-store.js");
 const { chatFileService } = await import("./chat-file-service.js");
+const { trustFolder, untrustFolder } = await import("./repo-config-trust.js");
+const { hookMatcherSelects } = await import("./claude-session-options.js");
 
-/** The probe plugin, as a scan would have stored it: written to the real `app-plugins.json`, not mocked. */
+/**
+ * The probe plugin, as a scan would have stored it: written to the real
+ * `app-plugins.json`, not mocked, and to the plugin folder itself
+ * (`hooks/hooks.json`, a manifest and a skill), which is what the CLI would
+ * load natively.
+ */
 function writeProbePlugin(hooks: Record<string, unknown[]>): void {
+  mkdirSync(join(pluginDir, ".claude-plugin"), { recursive: true });
+  mkdirSync(join(pluginDir, "hooks"), { recursive: true });
+  mkdirSync(join(pluginDir, "skills", "probe-skill"), { recursive: true });
+  writeFileSync(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pluginhooks-probe" }));
+  writeFileSync(join(pluginDir, "hooks", "hooks.json"), JSON.stringify({ hooks }));
+  writeFileSync(join(pluginDir, "skills", "probe-skill", "SKILL.md"), "---\nname: probe-skill\ndescription: probe\n---\nprobe\n");
   const plugin = {
     id: "probe",
     pluginPath: pluginDir,
@@ -146,7 +178,13 @@ beforeAll(async () => {
   for (const k of Object.keys(process.env)) {
     if (/^(ANTHROPIC_|OPENROUTER_|CLAUDE_CODE_|AWS_|GOOGLE_|CLOUD_ML_)/.test(k) || k === "CLAUDECODE" || /_PROXY$/i.test(k)) delete process.env[k];
   }
-  Object.assign(process.env, { HOME: home, CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: "sk-invalid", ANTHROPIC_BASE_URL: api.url });
+  Object.assign(process.env, {
+    HOME: home,
+    CLAUDE_CONFIG_DIR: configDir,
+    CODEX_HOME: join(home, ".codex"),
+    ANTHROPIC_API_KEY: "sk-invalid",
+    ANTHROPIC_BASE_URL: api.url,
+  });
   const real = new ClaudeCodeAdapter();
   const provider: AgentProvider = {
     kind: "claude-code",
@@ -231,62 +269,192 @@ describe("app-plugin hooks follow the space's plugin scope (H-05), real CLI", ()
   }, 120_000);
 });
 
-describe("PreToolUse failures and blocking (M-08), real CLI", () => {
-  /** A probe plugin whose PreToolUse hook on Bash runs `hookCommand`; the scripted Bash call touches `ran`. */
-  function toolCase(hookCommand: string, matcherExtra: Record<string, unknown> = {}) {
+type Guard = "PreToolUse" | "PermissionRequest";
+
+/** Marks which copy ran the hook: the CLI's own sets `CLAUDE_PLUGIN_DATA`, callboard's doesn't. */
+const tagCopy = (markers: string, event: Guard) =>
+  `if [ -n "$CLAUDE_PLUGIN_DATA" ]; then touch "${markers}/native-${event}"; else touch "${markers}/sdk-${event}"; fi`;
+
+/** A probe plugin with one `event` hook on Bash that marks its copy, then runs `body`; the scripted Bash call touches `ran`. */
+function guardCase(event: Guard, body: string, matcherExtra: Record<string, unknown> = {}) {
+  const { repo, markers } = makeCase();
+  const ran = join(markers, "ran");
+  writeProbePlugin({ [event]: [{ matcher: "Bash", hooks: [{ type: "command", command: `${tagCopy(markers, event)}; ${body}` }], ...matcherExtra }] });
+  api.command = `touch "${ran}"`;
+  return {
+    repo,
+    ran,
+    sdkRan: () => existsSync(join(markers, `sdk-${event}`)),
+    nativeRan: () => existsSync(join(markers, `native-${event}`)),
+  };
+}
+
+type Case = ReturnType<typeof guardCase>;
+type Turn = Awaited<ReturnType<typeof runTurn>>;
+
+function expectBlocked(c: Case, r: Turn): void {
+  expect(r.outcome).toBe("done");
+  expect(r.results.length).toBeGreaterThan(0); // the model did make the call
+  expect(c.sdkRan()).toBe(true); // and the hook ran
+  expect(existsSync(c.ran)).toBe(false);
+}
+
+function expectRan(c: Case, r: Turn): void {
+  expect(r.outcome).toBe("done");
+  expect(c.sdkRan()).toBe(true);
+  expect(existsSync(c.ran)).toBe(true);
+}
+
+const preToolUseDeny = `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"json says no"}}'`;
+const permissionDeny = `printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"json says no"}}}'`;
+const permissionAllow = `printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'`;
+
+for (const event of ["PreToolUse", "PermissionRequest"] as const) {
+  describe(`${event} hook failures block by default (M-08), real CLI`, () => {
+    it.each([
+      ["a non-zero exit", "exit 1", {}],
+      ["malformed output", "echo '{bad'", {}],
+      ["a timeout", "sleep 5", { timeout: 1 }],
+      ["an early close with a non-zero exit", "exec 0<&-; exit 1", {}],
+      ['an explicit "block"', "exit 1", { onFailure: "block" }],
+    ])(
+      "%s blocks the call",
+      async (_what, body, extra) => {
+        const c = guardCase(event, body, extra);
+        expectBlocked(c, await runTurn(c.repo, ALLOW));
+      },
+      90_000,
+    );
+
+    it("exit 2 blocks the call, with stderr as the reason the model reads", async () => {
+      const c = guardCase(event, "echo 'blocked by probe guard' >&2; exit 2");
+      const r = await runTurn(c.repo, ALLOW);
+      expectBlocked(c, r);
+      expect(r.results.join("\n")).toContain("blocked by probe guard");
+    }, 90_000);
+
+    it("a JSON deny blocks the call", async () => {
+      const c = guardCase(event, event === "PreToolUse" ? preToolUseDeny : permissionDeny);
+      const r = await runTurn(c.repo, ALLOW);
+      expectBlocked(c, r);
+      expect(r.results.join("\n")).toContain("json says no");
+    }, 90_000);
+
+    it.each([
+      ["a hook that succeeds", "exit 0", {}],
+      ["an early close with exit 0", "exec 0<&-; exit 0", {}],
+      ['an explicit "continue" on a non-zero exit', "exit 1", { onFailure: "continue" }],
+      // Our kill fires before the SDK's own timeout, so "continue" holds here too.
+      ['an explicit "continue" on a timeout', "sleep 5", { onFailure: "continue", timeout: 1 }],
+    ])(
+      "positive control: %s lets the call run",
+      async (_what, body, extra) => {
+        const c = guardCase(event, body, extra);
+        expectRan(c, await runTurn(c.repo, ALLOW));
+      },
+      90_000,
+    );
+
+    it("a resumed session blocks with a failing hook, and runs with a passing one", async () => {
+      for (const [body, blocks] of [
+        ["exit 1", true],
+        ["exit 0", false],
+      ] as const) {
+        const c = guardCase(event, body);
+        api.command = null; // turn 1: no tool call
+        const first = await runTurn(c.repo, ALLOW);
+        expect(first.outcome).toBe("done");
+        const chat = chatFileService.getAllChats().find((ch) => ch.folder === c.repo);
+        expect(chat).toBeDefined();
+        api.command = `touch "${c.ran}"`;
+        const second = await runTurn(c.repo, ALLOW, { chatId: chat!.id });
+        if (blocks) expectBlocked(c, second);
+        else expectRan(c, second);
+      }
+    }, 180_000);
+  });
+}
+
+describe("PermissionRequest hooks narrow, never widen (real CLI)", () => {
+  it("a hook's allow under code execution Deny is still denied", async () => {
+    const c = guardCase("PermissionRequest", permissionAllow);
+    await runTurn(c.repo, DENY);
+    expect(c.sdkRan()).toBe(true);
+    expect(existsSync(c.ran)).toBe(false);
+  }, 90_000);
+
+  it("positive control: the same allow under Allow runs", async () => {
+    const c = guardCase("PermissionRequest", permissionAllow);
+    expectRan(c, await runTurn(c.repo, ALLOW));
+  }, 90_000);
+});
+
+describe("a trusted folder: the CLI loads no copy of an app plugin's hooks (real CLI)", () => {
+  it.each(["PreToolUse", "PermissionRequest"] as const)(
+    "a failing %s hook blocks, run once by callboard; the plugin's skill still loads",
+    async (event) => {
+      const c = guardCase(event, "exit 1");
+      trustFolder(c.repo);
+      try {
+        const r = await runTurn(c.repo, ALLOW);
+        expectBlocked(c, r);
+        expect(c.nativeRan()).toBe(false);
+        const commands = JSON.parse(readFileSync(join(dataDir, "slash-commands.json"), "utf8"))[c.repo] as string[];
+        expect(commands).toContain("pluginhooks-probe:probe-skill");
+      } finally {
+        untrustFolder(c.repo);
+      }
+    },
+    90_000,
+  );
+
+  it("positive control: handed the plugin's own folder, the CLI runs its copy too", async () => {
+    const c = guardCase("PreToolUse", "exit 1");
+    trustFolder(c.repo);
+    state.mirror = false;
+    try {
+      const r = await runTurn(c.repo, ALLOW);
+      expect(c.nativeRan()).toBe(true);
+      expectBlocked(c, r); // callboard's copy still blocks
+    } finally {
+      state.mirror = true;
+      untrustFolder(c.repo);
+    }
+  }, 90_000);
+});
+
+describe("hook matchers: callboard's rules agree with the CLI's (real CLI)", () => {
+  it("selects Bash for exactly the patterns the CLI's PreToolUse matching does", async () => {
+    const patterns = [
+      "Bash",
+      "bash",
+      "Bas",
+      "ash",
+      "B.s",
+      "Ba.*",
+      "^Bash$",
+      "Bash|Edit",
+      "Edit|Bash",
+      "Edit",
+      "*",
+      "",
+      "Ba*",
+      "mcp__x__.*",
+      "Bash ",
+      ".*sh",
+      "B[a]sh",
+    ];
     const { repo, markers } = makeCase();
-    const ran = join(markers, "ran");
-    writeProbePlugin({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hookCommand }], ...matcherExtra }] });
-    api.command = `touch "${ran}"`;
-    return { repo, ran };
-  }
-
-  it("positive control: a hook that exits 0 lets the call run", async () => {
-    const { repo, ran } = toolCase("exit 0");
+    writeProbePlugin({
+      PreToolUse: patterns.map((matcher, i) => ({ matcher, hooks: [{ type: "command", command: `touch "${markers}/m-${i}"` }] })),
+    });
+    api.command = "true";
     const r = await runTurn(repo, ALLOW);
     expect(r.outcome).toBe("done");
-    expect(existsSync(ran)).toBe(true);
+    const cli = Object.fromEntries(patterns.map((p, i) => [p, existsSync(join(markers, `m-${i}`))]));
+    const ours = Object.fromEntries(patterns.map((p) => [p, hookMatcherSelects(p, "Bash")]));
+    expect(cli.Bash).toBe(true); // the probe works at all
+    expect(cli.Edit).toBe(false);
+    expect(ours).toEqual(cli);
   }, 90_000);
-
-  it('onFailure "block": a hook that exits 1 blocks the call', async () => {
-    const { repo, ran } = toolCase("exit 1", { onFailure: "block" });
-    const r = await runTurn(repo, ALLOW);
-    expect(r.outcome).toBe("done");
-    expect(r.results.length).toBeGreaterThan(0); // the model did make the call
-    expect(existsSync(ran)).toBe(false);
-  }, 90_000);
-
-  it("positive control: without onFailure the same failing hook is reported and the call runs", async () => {
-    const { repo, ran } = toolCase("exit 1");
-    const r = await runTurn(repo, ALLOW);
-    expect(r.outcome).toBe("done");
-    expect(existsSync(ran)).toBe(true);
-    // Recorded: the SDK's failure warning does not reach callboard's stream
-    // (the daemon log has "Plugin hook … failed"); the turn runs normally.
-    const types = r.events.map((e) => e.type);
-    expect(types).toContain("tool_result");
-    expect(types).not.toContain("error");
-  }, 90_000);
-
-  it("exit 2 blocks the call, with stderr as the reason the model reads", async () => {
-    const { repo, ran } = toolCase("echo 'blocked by probe guard' >&2; exit 2");
-    const r = await runTurn(repo, ALLOW);
-    expect(r.outcome).toBe("done");
-    expect(existsSync(ran)).toBe(false);
-    expect(r.results.join("\n")).toContain("blocked by probe guard");
-  }, 90_000);
-
-  it('a resumed session with an onFailure "block" matcher starts, and still blocks', async () => {
-    const { repo, ran } = toolCase("exit 1", { onFailure: "block" });
-    api.command = null; // turn 1: no tool call
-    const first = await runTurn(repo, ALLOW);
-    expect(first.outcome).toBe("done");
-    const chat = chatFileService.getAllChats().find((c) => c.folder === repo);
-    expect(chat).toBeDefined();
-    api.command = `touch "${ran}"`;
-    const second = await runTurn(repo, ALLOW, { chatId: chat!.id });
-    expect(second.outcome).toBe("done");
-    expect(second.results.length).toBeGreaterThan(0);
-    expect(existsSync(ran)).toBe(false);
-  }, 120_000);
 });

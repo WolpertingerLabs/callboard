@@ -55,6 +55,11 @@ vi.mock("./proxy-singleton.js", async (importOriginal) => ({
 }));
 /** App-wide plugins for the current case (B4): their hooks reach the CLI as SDK hooks and as a plugin dir. */
 const appPlugins = vi.hoisted(() => ({ list: [] as unknown[] }));
+// The plugin folder reaches the CLI as is, hooks and all. In production an app
+// plugin's hooks are left out of it (app-plugin-hookless.ts, M-08), but a
+// per-directory plugin's folder still reaches the CLI with its hooks/hooks.json,
+// and the scan must cover that path; this fixture keeps it testable.
+vi.mock("./app-plugin-hookless.js", () => ({ hooklessPluginDir: (path: string) => path }));
 vi.mock("./app-plugins.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./app-plugins.js")>()),
   getEnabledAppPlugins: () => appPlugins.list,

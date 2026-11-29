@@ -7,7 +7,12 @@
  * - A hook command runs in the chat's folder, with the agent's filtered
  *   environment (no daemon secrets), `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PROJECT_DIR`.
  * - Exit 2 blocks; any other failure throws, so the SDK applies the matcher's
- *   `onFailure` (passed through; unset stays unset, unknown means "block").
+ *   `onFailure`: always set on PreToolUse, `"block"` unless the plugin says
+ *   `"continue"` (unknown means "block"); other events keep the SDK default.
+ * - The SDK's matcher timeout outlasts every hook's own, so our kill fires first.
+ * - PermissionRequest hooks are not SDK hooks (they run in canUseTool:
+ *   claude-session-options.permissionGate.test.ts), and only Claude Code chats
+ *   get that gate.
  * - Code execution Deny does not turn an in-scope plugin's hooks off.
  */
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -57,7 +62,7 @@ const preToolUse = (command: string, extra: Partial<Matcher> = {}): Record<strin
 });
 
 let counter = 0;
-async function run(opts: Record<string, unknown>): Promise<Record<string, any>> {
+async function run(opts: Record<string, unknown>, kind?: "claude-code" | "pi"): Promise<Record<string, any>> {
   const sessionId = `pluginhooks-sess-${++counter}`;
   const events: AgentEvent[] = [
     { type: "session_started", sessionId },
@@ -65,7 +70,7 @@ async function run(opts: Record<string, unknown>): Promise<Record<string, any>> 
     { type: "result", status: "success" },
   ];
   const provider = new MockAgentProvider({ events });
-  setAgentProviderForTesting(provider);
+  setAgentProviderForTesting(provider, kind);
   const emitter = await sendMessage({ prompt: "go", folder: workDir, ...opts } as never);
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("session did not finish within 10s")), 10_000);
@@ -206,18 +211,28 @@ describe("hook results and failures (M-08)", () => {
     });
     const prompt = firstHook({ UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo nope >&2; exit 2" }] }] }, "UserPromptSubmit");
     expect(await prompt.call()).toEqual({ decision: "block", reason: "nope" });
-    const permission = firstHook({ PermissionRequest: [{ hooks: [{ type: "command", command: "exit 2" }] }] }, "PermissionRequest");
-    expect(await permission.call()).toEqual({
-      hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "Blocked by a plugin hook" } },
-    });
+  });
+
+  it("PermissionRequest hooks are not registered with the SDK", () => {
+    writePlugins([{ id: "solo", hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: "exit 2" }] }], ...preToolUse("true") } }]);
+    const built = buildHookOptions({ cwd: workDir }) as Record<string, unknown>;
+    expect(Object.keys(built)).toEqual(["PreToolUse"]);
   });
 
   it.each([
     ["a non-zero exit", "exit 1", /exited with code 1/],
     ["malformed JSON", "echo '{bad'", /malformed output/],
     ["JSON with trailing text", `echo '{"a":1} and more'`, /malformed output/],
+    ["output over the buffer", "head -c 2000000 /dev/zero | tr '\\0' a", /more output than callboard reads/],
+    ["a command execFile refuses outright (NUL byte)", "true\0false", /could not run/],
   ])("%s throws, so the SDK applies onFailure", async (_what, command, message) => {
     await expect(firstHook(preToolUse(command)).call()).rejects.toThrow(message);
+  });
+
+  it("a spawn error throws", async () => {
+    writePlugins([{ id: "solo", hooks: preToolUse("true") }]);
+    const hook = (buildHookOptions({ cwd: join(workDir, "missing") }) as any).PreToolUse[0].hooks[0];
+    await expect(hook({ hook_event_name: "PreToolUse" }, undefined, { signal: new AbortController().signal })).rejects.toThrow(/could not run \(ENOENT\)/);
   });
 
   it("a timeout throws", async () => {
@@ -237,11 +252,33 @@ describe("hook results and failures (M-08)", () => {
     await expect(call(already.signal)).rejects.toThrow(/aborted/);
   }, 15_000);
 
-  it("onFailure is passed through; unset stays unset; an unknown value fails closed", () => {
+  it("PreToolUse onFailure: unset and unknown are block; explicit values pass through; other events keep the SDK default", () => {
+    expect(firstHook(preToolUse("true")).matcher.onFailure).toBe("block");
     expect(firstHook(preToolUse("true", { onFailure: "block" })).matcher.onFailure).toBe("block");
     expect(firstHook(preToolUse("true", { onFailure: "continue" })).matcher.onFailure).toBe("continue");
-    expect(firstHook(preToolUse("true")).matcher).not.toHaveProperty("onFailure");
     expect(firstHook(preToolUse("true", { onFailure: "explode" })).matcher.onFailure).toBe("block");
+    const post = { PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] };
+    expect(firstHook(post, "PostToolUse").matcher).not.toHaveProperty("onFailure");
+    expect(firstHook({ UserPromptSubmit: [{ hooks: [{ type: "command", command: "true" }] }] }, "UserPromptSubmit").matcher).not.toHaveProperty("onFailure");
+  });
+
+  it("the SDK's matcher timeout is the longest hook timeout plus 5 s", () => {
+    expect(firstHook(preToolUse("true")).matcher.timeout).toBe(65);
+    expect(firstHook(preToolUse("true", { timeout: 10 })).matcher.timeout).toBe(15);
+    const mixed = {
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          timeout: 10,
+          hooks: [
+            { type: "command", command: "true", timeout: 3 },
+            { type: "command", command: "true", timeout: 30 },
+            { type: "command", command: "true" },
+          ],
+        },
+      ],
+    };
+    expect(firstHook(mixed).matcher.timeout).toBe(35);
   });
 
   it("a malformed matcher is skipped without dropping the plugin's other hooks", () => {
@@ -251,5 +288,21 @@ describe("hook results and failures (M-08)", () => {
     ]);
     const built = buildHookOptions({ cwd: workDir }) as Record<string, unknown[]>;
     expect(built.PreToolUse).toHaveLength(2);
+  });
+});
+
+describe("PermissionRequest hooks gate canUseTool in Claude Code chats only", () => {
+  const ALLOW = { fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" };
+  it.each([
+    ["claude-code", "deny"],
+    ["pi", "allow"],
+  ] as const)("%s: a hook's deny under a policy allow → %s", async (kind, expected) => {
+    writePlugins([
+      { id: "solo", hooks: { PermissionRequest: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo 'gate says no' >&2; exit 2" }] }] } },
+    ]);
+    const options = await run({ defaultPermissions: ALLOW, ...(kind === "pi" && { provider: "pi" }) }, kind);
+    const r = await options.canUseTool("Bash", { command: "ls" }, { signal: new AbortController().signal, toolUseID: "toolu_1" });
+    expect(r.behavior).toBe(expected);
+    if (expected === "deny") expect(r.message).toBe("gate says no");
   });
 });
