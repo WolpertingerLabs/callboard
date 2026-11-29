@@ -171,6 +171,7 @@ describe("cramhouse = one artifact + one storage key per deck", () => {
       content_type: "html",
       storage_key: "cramhouse-birds-of-western-europe",
       storage_access: "readwrite",
+      storage_write_approved: true,
     });
 
     const served = await server.request("GET", `/api/artifacts/${render.artifact_id}/versions/${render.version}/render?bridge=${TOKEN}&sha256=${render.sha256}`);

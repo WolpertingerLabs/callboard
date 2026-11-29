@@ -91,7 +91,7 @@ import type { DefaultPermissions } from "shared/types/index.js";
 import { normalizePermissions } from "shared/types/index.js";
 import { categorizeClaudeTool } from "../agents/adapters/claude-code/permissionAdapter.js";
 import { decidePermission } from "../agents/permissions/ToolPermissionPolicy.js";
-import { GIT_FIXED_ARGS } from "../utils/git-inert.js";
+import { GIT_FIXED_ARGS, inertEnv } from "../utils/git-inert.js";
 import type { SpawnSettingsContributor } from "./claude-spawn-options.js";
 
 /** Claude Code built-ins callboard gates on a permission axis. All are current names (SDK `BUILTIN_TOOL_NAMES`). */
@@ -419,14 +419,16 @@ const DESCENDANT_BUDGET_MS = 1_500;
 /**
  * Run git with a hard timeout (SIGKILL: a hung git must not outlive it). Rejects on any failure.
  * Behind the daemon's fixed inert args (no hooks, no fsmonitor): `ls-files` runs
- * the repository's fsmonitor otherwise, on every spawn's scan.
+ * the repository's fsmonitor otherwise, on every spawn's scan. And without the
+ * daemon's own `GIT_*` environment ({@link inertEnv}): `GIT_CONFIG_PARAMETERS`
+ * would undo those args, `GIT_DIR`/`GIT_INDEX_FILE` would list another repository.
  */
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
       [...GIT_FIXED_ARGS, "-C", cwd, ...args],
-      { encoding: "utf8", timeout: GIT_LIST_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 },
+      { encoding: "utf8", timeout: GIT_LIST_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024, env: inertEnv() },
       (err, stdout) => (err ? reject(err) : resolve(stdout)),
     ).stdin?.end();
   });

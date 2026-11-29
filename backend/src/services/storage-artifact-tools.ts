@@ -20,8 +20,8 @@ import { closeSync, readFileSync } from "fs";
 import { z } from "zod";
 import { defineTool, jsonError, jsonResult } from "../agents/ports/tools.js";
 import type { AnyToolDefinition, ToolCallResult } from "../agents/ports/tools.js";
-import { ARTIFACT_CONTENT_TYPES, ARTIFACT_STORAGE_ACCESS } from "shared/types/index.js";
-import type { RenderArtifactToolResult } from "shared/types/index.js";
+import { ARTIFACT_CONTENT_TYPES, ARTIFACT_STORAGE_ACCESS, minArtifactStorageAccess } from "shared/types/index.js";
+import type { ArtifactStorageAccess, RenderArtifactToolResult } from "shared/types/index.js";
 import {
   STORAGE_MAX_ITEM_BYTES,
   STORAGE_MAX_ITEMS_PER_KEY,
@@ -82,6 +82,31 @@ function isTextual(mimeType: string): boolean {
 }
 
 const MB = (n: number) => `${n / 1024 / 1024}MB`;
+
+/**
+ * The storage access artifact `id` currently declares, or `undefined` when it
+ * cannot be read. The `render_artifact` gate's lookup (`GateContext`,
+ * agents/permissions/callboardToolPolicy.ts): unknown reads as readwrite there.
+ */
+export function artifactStorageAccessOf(id: string): ArtifactStorageAccess | undefined {
+  try {
+    return getArtifact(id).storageAccess;
+  } catch {
+    return undefined;
+  }
+}
+
+const RENDER_ARTIFACT_DESCRIPTION =
+  "Render an artifact in the chat UI. HTML runs in a sandboxed frame that cannot fetch or load remote resources; SVG shows as an image; markdown is " +
+  "rendered as a document. Pass storage_key to bind ONE existing storage key to this render: the artifact then reads (and, if its storage_access is " +
+  "readwrite, writes) that key's items through window.callboard.storage. Binding requires the artifact's storage_access to be read or readwrite. " +
+  "A readwrite binding lets the rendered document change and delete that key's items, so it needs this chat's File Write permission (it is refused " +
+  'under deny and prompts under ask); pass storage_access: "read" to bind read-only instead, which needs only File Read. Without storage_access the ' +
+  "binding takes the artifact's declared access. Each time the render is shown it is granted at most the artifact's CURRENT storage_access and what " +
+  "this chat's permissions then allow, and nothing if that version has since been deleted or replaced; while it is shown, lowering either takes effect " +
+  "at the next write (and within seconds for reads). " +
+  "Every render bound to a key is an independent live instance: two chat bubbles bound readwrite to the same key do not see each other's writes " +
+  "until reloaded, and the last write wins — render once and reuse that bubble rather than stacking several live copies.";
 
 export function buildStorageArtifactTools(): AnyToolDefinition[] {
   return [
@@ -321,17 +346,17 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
 
     defineTool(
       "render_artifact",
-      "Render an artifact in the chat UI. HTML runs in a sandboxed frame that cannot fetch or load remote resources; SVG shows as an image; markdown is " +
-        "rendered as a document. Pass storage_key to bind ONE existing storage key to this render: the artifact then reads (and, if its storage_access is " +
-        "readwrite, writes) that key's items through window.callboard.storage. Binding requires the artifact's storage_access to be read or readwrite; each " +
-        "time the render is shown it is granted at most the artifact's CURRENT storage_access, and nothing if that version has since been deleted or replaced; " +
-        "while it is shown, lowering the artifact's storage_access or deleting it takes effect at the next write (and within seconds for reads). " +
-        "Every render bound to a key is an independent live instance: two chat bubbles bound readwrite to the same key do not see each other's writes " +
-        "until reloaded, and the last write wins — render once and reuse that bubble rather than stacking several live copies.",
+      RENDER_ARTIFACT_DESCRIPTION,
       {
         id: z.string().describe("The artifact id"),
         version: z.number().int().positive().optional().describe("A specific version (default: current)"),
         storage_key: z.string().optional().describe("An existing storage key to bind to this render"),
+        storage_access: z
+          .enum(["read", "readwrite"])
+          .optional()
+          .describe(
+            "With storage_key: the access this render asks for (default: the artifact's declared access). readwrite needs File Write; read needs only File Read",
+          ),
         caption: z.string().optional().describe("Optional caption shown below the artifact"),
         display_mode: z.enum(["inline", "fullscreen"]).optional().describe("inline = compact view in chat flow; fullscreen = expanded modal view"),
       },
@@ -343,6 +368,9 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
           if (!pinned) {
             return jsonError(`Version ${version} of artifact "${args.id}" not found (kept versions: ${artifact.versions.map((v) => v.version).join(", ")})`);
           }
+          if (args.storage_access !== undefined && args.storage_key === undefined) {
+            return jsonError("storage_access applies only to a storage binding — pass storage_key too, or leave storage_access out");
+          }
           if (args.storage_key !== undefined) {
             if (artifact.storageAccess === "none") {
               return jsonError(
@@ -351,6 +379,13 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
             }
             if (!storageKeyExists(args.storage_key)) return jsonError(`Storage key not found: ${args.storage_key}`);
           }
+          // Never more than the artifact declares, nor than was asked for. Every
+          // engine runs this handler behind guardSpecByPolicy, whose gate made a
+          // readwrite binding (asked for, or the declared default) need File
+          // Write — so a readwrite result here was allowed or approved, and
+          // says so for the browser bridge's per-write policy check.
+          const access: ArtifactStorageAccess =
+            args.storage_key !== undefined ? minArtifactStorageAccess(args.storage_access ?? artifact.storageAccess, artifact.storageAccess) : "none";
           const result: RenderArtifactToolResult = {
             type: "render_artifact",
             artifact_id: artifact.id,
@@ -360,9 +395,10 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
             name: artifact.name,
             content_type: artifact.contentType,
             ...(args.storage_key !== undefined ? { storage_key: args.storage_key } : {}),
-            // The ceiling for this render: the artifact's declared access when bound, nothing when not.
-            // The host re-reads the artifact on every mount and grants the lesser of this and the then-current declared access.
-            storage_access: args.storage_key !== undefined ? artifact.storageAccess : "none",
+            // The ceiling for this render: the requested (default: declared) access when bound, nothing when not.
+            // The host re-reads the artifact on every mount and grants the lesser of this, the then-current declared access and the chat's policy.
+            storage_access: access,
+            ...(access === "readwrite" ? { storage_write_approved: true } : {}),
             ...(args.caption ? { caption: args.caption } : {}),
             ...(args.display_mode ? { display_mode: args.display_mode } : {}),
           };
