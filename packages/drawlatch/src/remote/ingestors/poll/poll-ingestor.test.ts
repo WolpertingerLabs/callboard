@@ -614,7 +614,8 @@ describe('PollIngestor', () => {
       expect(ingestor.getStatus().state).toBe('reconnecting');
       const error = ingestor.getStatus().error ?? '';
       expect(error).toContain('redirect not followed');
-      expect(error).toContain('https://evil.example/?k=${API_KEY}');
+      // Origin and path only: the query (here an echoed secret) is dropped.
+      expect(error).toContain('(Location: https://evil.example/)');
       expect(error).not.toContain('secret-key-123');
       await ingestor.stop();
     });
@@ -741,7 +742,7 @@ describe('PollIngestor', () => {
       await ingestor.start();
 
       expect(ingestor.getStatus().state).toBe('reconnecting');
-      expect(ingestor.getStatus().error).toBe('Network error');
+      expect(ingestor.getStatus().error).toBe('request failed: Error: Network error');
       await ingestor.stop();
     });
 
@@ -1049,7 +1050,8 @@ describe('PollIngestor — OAuth2 token injection', () => {
     await ingestor.start();
     const error = ingestor.getStatus().error ?? '';
     expect(error).not.toContain('leaky-token-value');
-    expect(error).toContain('${OAUTH2_ACCESS_TOKEN_0}');
+    // Cut out as a request header value before the secret scrub sees it.
+    expect(error).toContain('socket hang up sending [redacted]');
     await ingestor.stop();
   });
 

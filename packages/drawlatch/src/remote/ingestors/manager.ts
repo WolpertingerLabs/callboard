@@ -249,7 +249,7 @@ export class IngestorManager {
       (effectiveConfig as any)._resolvedRouteHeaders = resolvedRoute.headers;
       IngestorManager.attachOAuth2(effectiveConfig, resolvedRoute, parseKey(key).caller);
     }
-    IngestorManager.attachWebhookAllowlist(effectiveConfig, resolvedRoute);
+    IngestorManager.attachAllowlist(effectiveConfig, resolvedRoute);
 
     const ingestor = createIngestor(
       connectionAlias,
@@ -286,8 +286,7 @@ export class IngestorManager {
    * to Claude Code remote triggers.
    */
   /**
-   * For a poll ingestor, attach the route's allowlist; on an oauth2 route,
-   * also attach the resolved route (whose
+   * For a poll ingestor on an oauth2 route, attach the resolved route (whose
    * full `secrets` carry the signer-only oauth2 credentials the listener's own
    * secret map leaves out) and the caller, so the poller can mint tokens
    * through the shared TokenManager under the same identity as http_request.
@@ -297,11 +296,6 @@ export class IngestorManager {
     resolvedRoute: ResolvedRoute,
     caller: string,
   ): void {
-    // Every poll URL is checked against the connection's allowlist: listener
-    // params (agent-settable through set_listener_params) are substituted
-    // into it.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- private property consumed by poll factory
-    (effectiveConfig as any)._allowedEndpoints = resolvedRoute.allowedEndpoints;
     if (!resolvedRoute.oauth2) return;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- private property consumed by poll factory
     (effectiveConfig as any)._oauth2Route = resolvedRoute;
@@ -310,15 +304,21 @@ export class IngestorManager {
   }
 
   /**
-   * Give a webhook listener's lifecycle requests (list / register /
-   * unregister) the connection's allowlist. Their URLs carry agent-set
-   * listener params (GitHub's repoFilter) and upstream-supplied webhook IDs.
-   * A copy of the webhook block, so a shared template object isn't mutated.
+   * Give a listener the connection's allowlist. A poll URL is checked against
+   * it (listener params, agent-settable through set_listener_params, are
+   * substituted into it), and so is every redirect hop of a poll, a Slack
+   * apps.connections.open call, or a webhook lifecycle request (list /
+   * register / unregister), whose URLs carry agent-set listener params
+   * (GitHub's repoFilter) and upstream-supplied webhook IDs.
+   * `effectiveConfig` is already a merged copy; the webhook block is copied
+   * too, so a shared template object isn't mutated.
    */
-  private static attachWebhookAllowlist(
+  private static attachAllowlist(
     effectiveConfig: IngestorConfig,
     resolvedRoute: ResolvedRoute,
   ): void {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- private property consumed by the poll and Slack factories
+    (effectiveConfig as any)._allowedEndpoints = resolvedRoute.allowedEndpoints;
     if (!effectiveConfig.webhook) return;
     effectiveConfig.webhook = {
       ...effectiveConfig.webhook,
@@ -688,7 +688,7 @@ export class IngestorManager {
       (effectiveConfig as any)._resolvedRouteHeaders = resolvedRoute.headers;
       IngestorManager.attachOAuth2(effectiveConfig, resolvedRoute, callerAlias);
     }
-    IngestorManager.attachWebhookAllowlist(effectiveConfig, resolvedRoute);
+    IngestorManager.attachAllowlist(effectiveConfig, resolvedRoute);
 
     const ingestor = createIngestor(
       connectionAlias,
@@ -864,7 +864,9 @@ export class IngestorManager {
     templateConfig: IngestorConfig,
     overrides?: IngestorOverrides,
   ): IngestorConfig {
-    if (!overrides) return templateConfig;
+    // A shallow copy even without overrides: the caller attaches per-route
+    // private properties (_allowedEndpoints…) to the result.
+    if (!overrides) return { ...templateConfig };
 
     // Deep-copy to avoid mutating the shared template
     const merged: IngestorConfig = {

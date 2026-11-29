@@ -27,7 +27,12 @@
  *
  * A hop that fails any of these is not an error: the 3xx itself is returned,
  * `Location` and all, and the caller decides what to do with it.
+ *
+ * Route-credentialed callers pass endpointPolicy() as `isAllowed`, so every
+ * hop is checked against the route's allowlist, not just the first URL.
  */
+
+import { isEndpointAllowed, pathHasDotSegment } from './url-policy.js';
 
 /**
  * Default hop limit. Lower than fetch()'s 20: the APIs drawlatch proxies
@@ -69,6 +74,13 @@ export interface SafeFetchOptions {
   maxRedirects?: number;
   /** fetch() to use. Defaults to the global; injectable for tests. */
   fetchImpl?: typeof fetch;
+  /**
+   * Rethrow a fetch() rejection as a FetchFailedError, which describes the
+   * failure without quoting the request's URL, headers or body. For callers that log or report the
+   * error as-is (listeners, trigger dispatch). The proxy leaves this off: it
+   * scrubs and classifies the original error itself.
+   */
+  redactErrors?: boolean;
 }
 
 export interface SafeFetchResult {
@@ -108,6 +120,97 @@ export function sameOriginAs(url: string): (target: URL) => boolean {
 }
 
 /**
+ * The redirect policy for a request on a connection route: every hop must
+ * pass the checks the first URL had to (normalizeOutboundUrl). Its path may
+ * have no dot segment in any form pathHasDotSegment counts: URL parsing
+ * resolves a literal `..` or `%2e%2e`, but `..%2F` and `..%5C` survive it and
+ * an upstream that decodes them would route elsewhere. And it must match the
+ * route's `allowedEndpoints`, inclusions and `!` exclusions alike. With
+ * `sameOriginAs`, every hop must also stay on that URL's origin.
+ *
+ * One policy for every route-credentialed request — the proxy
+ * (executeProxyRequest), polls, webhook lifecycle requests, and Slack's
+ * apps.connections.open — so a same-origin redirect can't reach a path the
+ * route excludes. A hop the policy refuses is never sent: safeFetch returns
+ * the 3xx instead, so no credential goes to it.
+ */
+export function endpointPolicy(
+  allowedEndpoints: string[],
+  opts: { sameOriginAs?: string } = {},
+): (target: URL) => boolean {
+  const origin = opts.sameOriginAs !== undefined ? new URL(opts.sameOriginAs) : undefined;
+  return (target) =>
+    (origin === undefined || isSameOrigin(origin, target)) &&
+    !pathHasDotSegment(target.href) &&
+    isEndpointAllowed(target.href, allowedEndpoints);
+}
+
+/**
+ * A fetch() rejection with nothing request-derived in it.
+ *
+ * undici's messages can quote the request: `Failed to parse URL from <url>`,
+ * an invalid header *value*, and the like, and the real reason often sits on
+ * `cause`. The URL, headers and body are the resolved forms, so they can
+ * carry secrets. The message here keeps each error's name and message down
+ * the cause chain (`TypeError: fetch failed ← Error: connect ECONNREFUSED
+ * 127.0.0.1:443`), with the request URL, every http(s) URL, and every request
+ * header value and string body cut out, and drops the chain itself. `name`
+ * is the top-level error's, so `TimeoutError` / `AbortError` checks still
+ * work.
+ */
+export class FetchFailedError extends Error {
+  constructor(err: unknown, request: RequestParts) {
+    super(`request failed: ${describeFetchError(err, request)}`);
+    this.name = err instanceof Error ? err.name : 'FetchFailedError';
+  }
+}
+
+/** The parts of a request a fetch error message may quote. */
+export interface RequestParts {
+  url: string;
+  headers: Record<string, string>;
+  body?: unknown;
+}
+
+const REDACTED = '[redacted]';
+/** Longest message kept per error, after redaction. */
+const MAX_ERROR_PART = 300;
+
+/** Each error in the cause chain as `name: message`, request parts cut out. */
+export function describeFetchError(err: unknown, request: RequestParts): string {
+  // Longest first, so a value that contains another is cut whole.
+  const literals = [
+    request.url,
+    ...Object.values(request.headers),
+    // `Bearer <token>`: the credential alone, too.
+    ...Object.values(request.headers).map((v) => v.slice(v.lastIndexOf(' ') + 1)),
+    ...(typeof request.body === 'string' ? [request.body] : []),
+  ]
+    .filter((v) => v.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  const redact = (text: string): string => {
+    let out = text;
+    for (const literal of literals) out = out.split(literal).join(REDACTED);
+    out = out.replace(/\bhttps?:\/\/[^\s"'<>]*/gi, '[url]');
+    return out.length > MAX_ERROR_PART ? `${out.slice(0, MAX_ERROR_PART)}…` : out;
+  };
+
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  for (let e: unknown = err, depth = 0; depth < 4 && !seen.has(e); depth++) {
+    seen.add(e);
+    if (!(e instanceof Error)) {
+      if (depth === 0) parts.push(redact(String(e)));
+      break;
+    }
+    const name = /^[A-Za-z]{1,64}$/.test(e.name) ? e.name : 'Error';
+    parts.push(e.message ? `${name}: ${redact(e.message)}` : name);
+    e = e.cause;
+  }
+  return parts.join(' ← ');
+}
+
+/**
  * Where a redirect response may be followed to, or null when it must be
  * returned as-is: no or unparseable `Location`, a non-http(s) target, an
  * https → http downgrade, or a target `isAllowed` rejects.
@@ -142,13 +245,21 @@ export async function safeFetch(url: string, options: SafeFetchOptions): Promise
   const doFetch = options.fetchImpl ?? fetch;
 
   for (;;) {
-    const response = await doFetch(currentHref, {
-      method,
-      headers,
-      body,
-      redirect: 'manual',
-      signal: options.signal,
-    });
+    let response: Response;
+    try {
+      response = await doFetch(currentHref, {
+        method,
+        headers,
+        body,
+        redirect: 'manual',
+        signal: options.signal,
+      });
+    } catch (err) {
+      if (options.redactErrors) {
+        throw new FetchFailedError(err, { url: currentHref, headers, body });
+      }
+      throw err;
+    }
 
     if (!current || !REDIRECT_STATUSES.has(response.status) || redirects >= maxRedirects) {
       return { response, url: currentHref, redirects };

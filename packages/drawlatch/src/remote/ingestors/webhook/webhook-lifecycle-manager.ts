@@ -14,14 +14,18 @@
  * href in the connection's `allowedEndpoints`), because it carries agent-set
  * listener params (GitHub's `repoFilter`) and upstream-supplied webhook IDs.
  * A refused URL raises LifecycleUrlError and nothing is sent. Requests go
- * through `safeFetch()`, which follows a redirect only on the request URL's
- * own origin, so resolved credentials never reach another host.
+ * through `safeFetch()` under endpointPolicy(): a redirect is followed only on
+ * the request URL's own origin and only to a URL the allowlist accepts, so
+ * resolved credentials never reach another host or an excluded path.
+ *
+ * Logs and errors never show a resolved URL or header; fetch failures are
+ * redacted (FetchFailedError) and everything else is scrubbed.
  */
 
 import type { WebhookLifecycleConfig, WebhookRegistrationState } from './lifecycle-types.js';
 import { resolvePlaceholders, scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { safeFetch, sameOriginAs } from '../../safe-fetch.js';
+import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
 import { normalizeOutboundUrl } from '../../url-policy.js';
 
 const log = createLogger('webhook-lifecycle');
@@ -176,7 +180,10 @@ export class WebhookLifecycleManager {
               await this.unregister(staleId, { throwOnRefusedUrl: true });
             } catch (err) {
               if (err instanceof LifecycleUrlError) throw err;
-              log.warn(`Failed to clean up stale webhook ${staleId}:`, err);
+              log.warn(
+                `Failed to clean up stale webhook ${staleId}:`,
+                this.scrub(err instanceof Error ? err.message : String(err)),
+              );
             }
           }
         }
@@ -229,7 +236,7 @@ export class WebhookLifecycleManager {
       const { response: resp } = await safeFetch(url, {
         method: this.config.unregister.method,
         headers,
-        isAllowed: sameOriginAs(url),
+        ...this.fetchPolicy(url),
       });
 
       if (!resp.ok) {
@@ -254,6 +261,15 @@ export class WebhookLifecycleManager {
     return scrubSecrets(text, this.secrets);
   }
 
+  /** safeFetch options shared by every lifecycle request: redirects only to
+   *  same-origin, allowlisted URLs, and fetch failures with no request text. */
+  private fetchPolicy(url: string): { isAllowed: (target: URL) => boolean; redactErrors: true } {
+    return {
+      isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: url }),
+      redactErrors: true,
+    };
+  }
+
   /** Fetch the list of existing webhooks from the external service. */
   private async listWebhooks(): Promise<Record<string, unknown>[]> {
     const listConfig = this.config.list!;
@@ -263,7 +279,7 @@ export class WebhookLifecycleManager {
     const { response: resp } = await safeFetch(url, {
       method: listConfig.method,
       headers,
-      isAllowed: sameOriginAs(url),
+      ...this.fetchPolicy(url),
     });
 
     if (!resp.ok) {
@@ -322,7 +338,7 @@ export class WebhookLifecycleManager {
 
     const { response: resp } = await safeFetch(url, {
       ...fetchOptions,
-      isAllowed: sameOriginAs(url),
+      ...this.fetchPolicy(url),
     });
 
     if (!resp.ok) {
