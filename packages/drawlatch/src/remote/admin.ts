@@ -41,7 +41,11 @@ import { validateGoogleSelection } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
 import { callerFingerprint } from '../shared/crypto/key-manager.js';
 import { getTunnelUrl } from './tunnel-state.js';
-import { listenerFieldsFor, projectListenerParams } from './listener-redaction.js';
+import {
+  listenerFieldsFor,
+  projectListenerParams,
+  scrubCallerListenerSecrets,
+} from './listener-redaction.js';
 import { mountAdminMutations, type AdminMutationDeps } from './admin-mutations.js';
 import { mountAdminGoogle } from './admin-google.js';
 import { mountAdminVault } from './admin-vault.js';
@@ -376,9 +380,12 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ── /admin/ingestors ───────────────────────────────────────────────────
   router.get('/ingestors', (_req, res) => {
     const statuses = deps.ingestorManager().getAllStatuses();
+    const config = deps.loadConfig();
     // getAllStatuses already augments with callerAlias; connection and
-    // instanceId come from base IngestorStatus.
-    const out: AdminIngestor[] = statuses.map((s: IngestorStatus & { callerAlias: string }) => ({
+    // instanceId come from base IngestorStatus. Error text is scrubbed of
+    // the caller's write-only listener params (listener-redaction.ts).
+    const scrubbed = statuses.map((s) => scrubCallerListenerSecrets(config, s.callerAlias, s));
+    const out: AdminIngestor[] = scrubbed.map((s: IngestorStatus & { callerAlias: string }) => ({
       callerAlias: s.callerAlias,
       connection: s.connection,
       ...(s.instanceId !== undefined && { instanceId: s.instanceId }),
@@ -398,11 +405,16 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // ── /admin/callers/:alias/ingestors ──────────────────────────────────────
   // Per-caller ingestor statuses (the Logs viewer's status cards).
   router.get('/callers/:alias/ingestors', (req, res) => {
-    if (!(req.params.alias in deps.loadConfig().callers)) {
+    const config = deps.loadConfig();
+    if (!(req.params.alias in config.callers)) {
       res.status(404).json({ error: `Unknown caller: ${req.params.alias}` });
       return;
     }
-    const statuses = deps.ingestorManager().getStatuses(req.params.alias);
+    const statuses = scrubCallerListenerSecrets(
+      config,
+      req.params.alias,
+      deps.ingestorManager().getStatuses(req.params.alias),
+    );
     const out: AdminIngestor[] = statuses.map((s: IngestorStatus) => ({
       callerAlias: req.params.alias,
       connection: s.connection,

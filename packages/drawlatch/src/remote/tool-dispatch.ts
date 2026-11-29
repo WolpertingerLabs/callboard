@@ -1830,7 +1830,9 @@ export const toolHandlers: Record<string, ToolHandler> = {
     // A secret read back as the redaction marker and written back unchanged
     // keeps the stored value rather than becoming the marker. Omitted keys
     // keep theirs too (the merge below); clearing takes an explicit null or ''.
-    const incoming = withoutRedactedMarkers(params);
+    const prepared = withoutRedactedMarkers(params, route.listenerConfig.fields);
+    if ('error' in prepared) return { success: false, connection, error: prepared.error };
+    const incoming = prepared.params;
 
     // Load config, modify, save
     const config = loadRemoteConfig();

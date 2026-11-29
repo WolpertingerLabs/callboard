@@ -22,6 +22,7 @@ import {
   LISTENER_PARAM_REDACTED,
   projectListenerParams,
   scrubListenerSecrets,
+  secretParamValues,
 } from './listener-redaction.js';
 import {
   LISTENER_SCRUBBED_TOOLS,
@@ -436,5 +437,169 @@ describe('a running listener scrubs its secret params from events', () => {
     expect(text).not.toContain(SENTINEL);
     expect(text).toContain('room-1');
     await manager.stopOne('c', 'hook');
+  });
+});
+
+describe('review follow-ups: markers, numeric secrets, duplicate declarations', () => {
+  let dir: string;
+  const NUMERIC_SECRET = 918273645;
+
+  function ctx(manager?: IngestorManager): ToolContext {
+    return {
+      callerAlias: 'bob',
+      ingestorManager:
+        manager ??
+        ({
+          has: () => false,
+          getStatuses: () => [
+            {
+              connection: 'dup',
+              state: 'error',
+              error: `pin ${NUMERIC_SECRET} rejected; dup ${SENTINEL} too`,
+            },
+          ],
+        } as unknown as IngestorManager),
+      refreshRoutes: () => undefined,
+      origin: 'agent',
+    };
+  }
+
+  function routes() {
+    return resolveRoutes(resolveCallerRoutes(loadRemoteConfig(), 'bob'), {}, 'bob');
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-listener-followups-'));
+    process.env.MCP_CONFIG_DIR = dir;
+    saveRemoteConfig({
+      host: '127.0.0.1',
+      port: 0,
+      connectors: [
+        {
+          alias: 'dup',
+          name: 'Dup (test fixture)',
+          allowedEndpoints: [],
+          listenerConfig: {
+            name: 'Dup Listener',
+            fields: [
+              { key: 'board', label: 'Board', type: 'text' },
+              { key: 'tags', label: 'Tags', type: 'text[]' },
+              { key: 'pin', label: 'PIN', type: 'secret' },
+              { key: 'short', label: 'Short', type: 'secret' },
+              // Declared twice: once non-secret, once secret. Secret wins.
+              { key: 'token', label: 'Token', type: 'text', default: DEFAULT_SENTINEL },
+              { key: 'token', label: 'Token', type: 'secret' },
+            ],
+          },
+        },
+      ],
+      callers: {
+        bob: {
+          connections: ['dup'],
+          ingestorOverrides: {
+            dup: {
+              params: {
+                board: 'b-1',
+                tags: ['t-1'],
+                pin: NUMERIC_SECRET,
+                short: 42,
+                token: SENTINEL,
+              },
+            },
+          },
+        },
+      },
+      rateLimitPerMinute: 60,
+    });
+  });
+
+  afterEach(() => {
+    delete process.env.MCP_CONFIG_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function storedParams() {
+    return loadRemoteConfig().callers.bob.ingestorOverrides?.dup.params;
+  }
+
+  it('refuses the marker on a non-secret field, and stores nothing', async () => {
+    const before = storedParams();
+    for (const params of [
+      { board: LISTENER_PARAM_REDACTED },
+      { tags: ['ok', LISTENER_PARAM_REDACTED] },
+      { board: LISTENER_PARAM_REDACTED, pin: 1234 },
+    ]) {
+      const result = (await dispatchTool(
+        'set_listener_params',
+        { connection: 'dup', params },
+        routes(),
+        ctx(),
+      )) as { success: boolean; error?: string };
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/reserved for write-only/);
+      expect(storedParams()).toEqual(before);
+    }
+  });
+
+  it('a key declared both secret and non-secret is treated as secret', async () => {
+    const read = (await dispatchTool(
+      'get_listener_params',
+      { connection: 'dup' },
+      routes(),
+      ctx(),
+    )) as {
+      params: Record<string, unknown>;
+      defaults: Record<string, unknown>;
+    };
+    expectNoSentinel(read);
+    expect(read.params.token).toBe(LISTENER_PARAM_REDACTED);
+    expect(read.params.board).toBe('b-1');
+    expect(read.defaults.token).toBe(LISTENER_PARAM_REDACTED);
+
+    const configs = (await dispatchTool('list_listener_configs', {}, routes(), ctx())) as {
+      fields: { key: string; default?: unknown }[];
+    }[];
+    expectNoSentinel(configs);
+
+    // The marker on that key is the write-only round trip: dropped, not refused.
+    const write = (await dispatchTool(
+      'set_listener_params',
+      { connection: 'dup', params: { token: LISTENER_PARAM_REDACTED, board: 'b-2' } },
+      routes(),
+      ctx(),
+    )) as { success: boolean };
+    expect(write.success).toBe(true);
+    expect(storedParams()).toMatchObject({ token: SENTINEL, board: 'b-2' });
+  });
+
+  it('numeric secrets are redacted and scrubbed from text by their decimal form', async () => {
+    const read = (await dispatchTool(
+      'get_listener_params',
+      { connection: 'dup' },
+      routes(),
+      ctx(),
+    )) as {
+      params: Record<string, unknown>;
+    };
+    expect(read.params.pin).toBe(LISTENER_PARAM_REDACTED);
+    // Below the scrubber's floor, but structured redaction has no floor.
+    expect(read.params.short).toBe(LISTENER_PARAM_REDACTED);
+    expect(JSON.stringify(read)).not.toContain(String(NUMERIC_SECRET));
+
+    const status = await dispatchTool('ingestor_status', {}, routes(), ctx());
+    const text = JSON.stringify(status);
+    expect(text).not.toContain(String(NUMERIC_SECRET));
+    expect(text).toContain('rejected');
+    expectNoSentinel(status);
+
+    expect(
+      secretParamValues({ pin: NUMERIC_SECRET, token: SENTINEL, board: 'b-1', ok: true }, [
+        { key: 'pin', label: 'PIN', type: 'secret' },
+        { key: 'token', label: 'Token', type: 'text' },
+        { key: 'token', label: 'Token', type: 'secret' },
+        { key: 'board', label: 'Board', type: 'text' },
+        { key: 'ok', label: 'Ok', type: 'secret' },
+      ]),
+    ).toEqual({ 'listener.pin': String(NUMERIC_SECRET), 'listener.token': SENTINEL });
   });
 });

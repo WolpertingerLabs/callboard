@@ -1020,6 +1020,7 @@ export default function ListenerConfigPanel({
                             key={field.key}
                             field={field}
                             value={formValues[field.key]}
+                            original={originalValues[field.key]}
                             options={dynamicOptions[field.key]}
                             loadingOptions={loadingOptions === field.key}
                             optionsError={optionErrors[field.key]}
@@ -1185,6 +1186,8 @@ function CreateInstanceForm({
 interface FieldControlProps {
   field: ListenerField;
   value: unknown;
+  /** The value as loaded, before any edit in this form. */
+  original?: unknown;
   options?: FieldOption[];
   loadingOptions: boolean;
   optionsError?: string;
@@ -1200,6 +1203,7 @@ function asStringArray(value: unknown): string[] {
 function FieldControl({
   field,
   value,
+  original,
   options,
   loadingOptions,
   optionsError,
@@ -1391,6 +1395,16 @@ function FieldControl({
             aria-required={field.required || undefined}
             onChange={(e) => onChange(e.target.value)}
           />
+        )}
+
+        {field.type === "secret" && original === REDACTED && value === "" && (
+          <div className="dl-lcp-clear-warning" role="status">
+            <AlertTriangle size={11} aria-hidden="true" />
+            <span>Saving will clear the stored secret.</span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => onChange(REDACTED)}>
+              Keep it
+            </button>
+          </div>
         )}
 
         {field.type === "text[]" && (

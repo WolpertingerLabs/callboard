@@ -89,13 +89,13 @@ Listeners start when the daemon starts, for every caller connection that has an 
 
 ### Secret-typed params are write-only
 
-A field with `type: "secret"` can be written but never read back. Every listener tool, and the dashboard, returns a stored value as `"[redacted]"`; an unset one (`null`, `""`, absent) comes back as it is, so you can tell whether it is set. A key the connection's schema doesn't declare, or any key of a connection whose schema can't be found, is treated the same way. A secret field's schema `default` is masked in `list_listener_configs` and `get_listener_params`.
+A field with `type: "secret"` can be written but never read back. Every listener tool, and the dashboard, returns a stored value as `"[redacted]"`; an unset one (`null`, `""`, absent) comes back as it is, so you can tell whether it is set. A key the connection's schema doesn't declare, or any key of a connection whose schema can't be found, is treated the same way. A key that any field of the schema declares secret is secret, even if another field declares it with a different type. A secret field's schema `default` is masked in `list_listener_configs` and `get_listener_params`.
 
-`set_listener_params` merges: a key you leave out keeps its stored value, and so does one you send back as `"[redacted]"`. To clear a value, send `null` or `""`.
+`set_listener_params` merges: a key you leave out keeps its stored value, and so does a secret one you send back as `"[redacted]"`. To clear a value, send `null` or `""`. `"[redacted]"` can't be stored in a non-secret field (alone or as a `text[]` item): the call fails and nothing is saved. In the dashboard, emptying a stored secret's field shows a warning that saving will clear it.
 
-The results and errors of the listener tools (`get_listener_params`, `set_listener_params`, `list_listener_instances`, `delete_listener_instance`, `list_listener_configs`, `resolve_listener_options`, `control_listener`, `test_ingestor`, `ingestor_status`, `poll_events`, `wait_for_events`) also have every stored write-only value of four or more characters replaced with a `${listener:<connection>…}` placeholder wherever it appears (in any of the encoded forms [scrubbing](README.md#header-only-secrets) recognises), for example in an ingestor's error text or an event an upstream echoed.
+The results and errors of the listener tools (`get_listener_params`, `set_listener_params`, `list_listener_instances`, `delete_listener_instance`, `list_listener_configs`, `resolve_listener_options`, `control_listener`, `test_ingestor`, `ingestor_status`, `poll_events`, `wait_for_events`) also have every stored write-only value of four or more characters (a number counts in its decimal form) replaced with a `${listener:<connection>…}` placeholder wherever it appears (in any of the encoded forms [scrubbing](README.md#header-only-secrets) recognises), for example in an ingestor's error text or an event an upstream echoed.
 
-A running listener also scrubs its own secret-typed param values from every event before buffering it, replacing them with `${listener.<key>}`, so triggers and the dashboard's event stream don't see them either.
+A running listener also scrubs its own secret-typed param values from every event before buffering it, replacing them with `${listener.<key>}`, so triggers and the dashboard's event stream don't see them either. The dashboard's ingestor status lists are scrubbed the same way as `ingestor_status`.
 
 ## Per-caller listener settings
 
