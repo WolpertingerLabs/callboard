@@ -133,6 +133,9 @@ export const PROTECTED_DATA_DIR_ENTRIES: readonly DataDirEntry[] = [
   { name: "app-plugins.json", kind: "file", class: "trust" },
   { name: "custom-skills", kind: "dir", class: "trust", readable: true },
   { name: "custom-skills-scoped", kind: "dir", class: "trust", readable: true },
+  // The hook-stripped mirror of each app plugin the CLI is handed
+  // (app-plugin-hookless.ts): its skills are read by path; a write would change a plugin.
+  { name: "plugin-hookless", kind: "dir", class: "trust", readable: true },
   { name: "sandbox-desktop", kind: "dir", class: "trust" },
   { name: "sandbox-desktop.json", kind: "file", class: "trust" },
   { name: "slash-commands.json", kind: "file", class: "trust" },
