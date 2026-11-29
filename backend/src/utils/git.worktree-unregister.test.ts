@@ -132,15 +132,20 @@ describe("detachMissingWorktree", () => {
 
   it("negative control: git's own `worktree remove` of the same path deletes the case-sibling", () => {
     // Why git is not asked. Same set-up as above, but the removal is left to
-    // git's path matching — and it picks the sibling.
+    // git's path matching. Which of two matching entries git takes first
+    // depends on directory order, so the target's own entry is pointed
+    // elsewhere: the case-sibling is then the only entry git can match, and it
+    // takes it — a path validated as `wt-foo` removes `wt-Foo`'s checkout.
     const sibling = populatedWorktree("wt-Foo");
     const a = addWorktree("wt-foo");
     git(["config", "core.ignorecase", "true"], repo);
     renameSync(a, join(root, "wt-foo.trash"));
+    writeFileSync(join(admin("wt-foo"), "gitdir"), `${join(root, "unrelated", ".git")}\n`);
 
     git(["worktree", "remove", a], repo);
 
     expect(existsSync(join(sibling, "work.txt"))).toBe(false);
+    expect(existsSync(admin("wt-Foo"))).toBe(false);
     expect(existsSync(admin("wt-foo"))).toBe(true);
   });
 
