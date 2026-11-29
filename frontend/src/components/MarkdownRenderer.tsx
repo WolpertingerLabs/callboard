@@ -5,6 +5,8 @@ import rehypeHighlight from 'rehype-highlight';
 import 'highlight.js/styles/github.css';
 import 'highlight.js/styles/github-dark.css';
 import CopyButton from './CopyButton';
+import MarkdownImage from './MarkdownImage';
+import { markdownUrlTransform } from '../utils/markdownImages';
 import rehypeResponsiveTables from './markdownTables';
 import './MarkdownRenderer.css';
 
@@ -142,6 +144,9 @@ const components: Components = {
     </a>
   ),
 
+  // Remote images wait for a click; see MarkdownImage and utils/markdownImages.ts.
+  img: ({ src, alt, title }) => <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} title={title} />,
+
   // Custom styling for horizontal rules
   hr: ({ ...props }) => (
     <hr
@@ -196,7 +201,12 @@ const components: Components = {
 function MarkdownRenderer({ content, className }: Props) {
   return (
     <div className={className}>
-      <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={components}
+        urlTransform={markdownUrlTransform}
+      >
         {content}
       </ReactMarkdown>
     </div>

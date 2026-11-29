@@ -2,7 +2,7 @@ import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { themeFileService } from "../services/theme-file-service.js";
 import { generateThemeCSS } from "../services/quick-completion.js";
-import { prepareThemeWrite, describeFailures } from "../services/theme-write.js";
+import { prepareThemeWrite, describeFailures, UnsafeThemeValueError } from "../services/theme-write.js";
 import type { PreparedThemeWrite } from "../services/theme-write.js";
 import type { CustomTheme } from "shared/types/index.js";
 
@@ -97,6 +97,10 @@ themesRouter.post("/", async (req: Request, res: Response, next: NextFunction): 
       }
     }
   } catch (err) {
+    if (err instanceof UnsafeThemeValueError) {
+      res.status(400).json({ error: err.message, variables: err.variables });
+      return;
+    }
     next(err);
   }
 });
@@ -184,6 +188,10 @@ themesRouter.put("/:name", async (req, res, next): Promise<void> => {
       res.status(500).json({ error: "Failed to update theme", details: err.message });
     }
   } catch (err) {
+    if (err instanceof UnsafeThemeValueError) {
+      res.status(400).json({ error: err.message, variables: err.variables });
+      return;
+    }
     next(err);
   }
 });

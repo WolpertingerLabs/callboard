@@ -29,15 +29,27 @@ describe("markdownToHtml", () => {
 
   it("strips unsafe URLs from links, images and autolinks", () => {
     // The autolink keeps its text; only the attribute goes.
-    expect(markdownToHtml("[c](javascript:alert(1)) ![i](javascript:x) <javascript:alert(2)>")).toBe(
-      '<p><a>c</a> <img alt="i"> <a>javascript:alert(2)</a></p>',
-    );
+    expect(markdownToHtml("[c](javascript:alert(1)) ![i](javascript:x) <javascript:alert(2)>")).toBe("<p><a>c</a> i <a>javascript:alert(2)</a></p>");
   });
 
   it("keeps ordinary https, mailto and relative URLs", () => {
-    expect(markdownToHtml("[a](https://x.dev) [b](mailto:a@b.c) [c](./docs/x.md#y) ![d](/img.png)")).toBe(
-      '<p><a href="https://x.dev">a</a> <a href="mailto:a@b.c">b</a> <a href="./docs/x.md#y">c</a> <img src="/img.png" alt="d"></p>',
+    expect(markdownToHtml("[a](https://x.dev) [b](mailto:a@b.c) [c](./docs/x.md#y) ![d](/api/images/abc)")).toBe(
+      '<p><a href="https://x.dev">a</a> <a href="mailto:a@b.c">b</a> <a href="./docs/x.md#y">c</a> <img src="/api/images/abc" alt="d"></p>',
     );
+  });
+
+  it("copies a remote image as a link, never an <img> that would load where it is pasted", () => {
+    const html = markdownToHtml(
+      "![chart](https://img.example/c.png?q=1&r=2) ![](//cdn.example/x.png) ![p](/api/files/serve?url=https%3A%2F%2Fevil.example%2Fa.png)",
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toBe(
+      '<p><a href="https://img.example/c.png?q=1&amp;r=2">chart</a> <a href="http://cdn.example/x.png">http://cdn.example/x.png</a> <a href="https://evil.example/a.png">p</a></p>',
+    );
+  });
+
+  it("copies an image that never loads on screen as its alt text", () => {
+    expect(markdownToHtml("![local path](/etc/passwd) ![x](ftp://h/x.png)")).toBe("<p>local path x</p>");
   });
 
   it("drops the footnotes' screen-reader heading and backref links", () => {

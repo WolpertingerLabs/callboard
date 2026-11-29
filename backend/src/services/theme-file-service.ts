@@ -4,6 +4,8 @@ import { DATA_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import type { CustomTheme, ThemeListItem } from "shared/types/index.js";
 import { auditTheme } from "./theme-contrast.js";
+import { withoutUnsafeThemeValues } from "./theme-variables.js";
+import { assertSafeThemeValues } from "./theme-write.js";
 
 const log = createLogger("theme-file-service");
 const THEMES_DIR = join(DATA_DIR, "themes");
@@ -22,6 +24,23 @@ function themePath(name: string): string {
   return join(THEMES_DIR, `${sanitizeFilename(name)}.json`);
 }
 
+/**
+ * A theme read from disk, minus any value that could make the browser fetch
+ * something (see `isUnsafeThemeValue`). Every write path refuses those, but a
+ * file written before that rule, or edited by hand, may still carry one. The
+ * offending variables are dropped with a warning and the rest of the theme is
+ * kept: they fall back to the built-in value, the same as any variable a
+ * theme leaves out.
+ */
+function loadedTheme(theme: CustomTheme, file: string): CustomTheme {
+  const dark = withoutUnsafeThemeValues(theme.dark);
+  const light = withoutUnsafeThemeValues(theme.light);
+  const removed = [...new Set([...dark.removed, ...light.removed])];
+  if (removed.length === 0) return theme;
+  log.warn(`Theme file "${file}": ignoring ${removed.length} variable(s) whose value could load an external resource — ${removed.join(", ")}`);
+  return { ...theme, dark: dark.kept, light: light.kept };
+}
+
 class ThemeFileService {
   listThemes(): ThemeListItem[] {
     ensureThemesDir();
@@ -31,7 +50,7 @@ class ThemeFileService {
         .map((f): ThemeListItem | null => {
           try {
             const content = readFileSync(join(THEMES_DIR, f), "utf8");
-            const theme: CustomTheme = JSON.parse(content);
+            const theme = loadedTheme(JSON.parse(content), f);
             return {
               name: theme.name,
               createdAt: theme.createdAt,
@@ -58,7 +77,7 @@ class ThemeFileService {
     try {
       if (!existsSync(filepath)) return null;
       const content = readFileSync(filepath, "utf8");
-      return JSON.parse(content);
+      return loadedTheme(JSON.parse(content), `${sanitizeFilename(name)}.json`);
     } catch (err: any) {
       log.error(`Failed to read theme "${name}": ${err.message}`);
       return null;
@@ -66,6 +85,8 @@ class ThemeFileService {
   }
 
   createTheme(theme: CustomTheme): void {
+    // Callers have been through prepareThemeWrite; this is the last line for any that has not.
+    assertSafeThemeValues(theme.dark, theme.light);
     ensureThemesDir();
     const filepath = themePath(theme.name);
     if (existsSync(filepath)) {
@@ -76,6 +97,7 @@ class ThemeFileService {
   }
 
   updateTheme(name: string, theme: CustomTheme): void {
+    assertSafeThemeValues(theme.dark, theme.light);
     ensureThemesDir();
     const filepath = themePath(name);
     if (!existsSync(filepath)) {

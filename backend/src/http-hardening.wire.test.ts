@@ -188,6 +188,10 @@ describe("hardening headers", () => {
     expect(res.headers["x-frame-options"]).toBe("SAMEORIGIN");
     expect(res.headers["content-security-policy"]).toBe(DEFAULT_CSP);
     expect(DEFAULT_CSP).toContain("frame-ancestors 'self'");
+    // The remote-image backstop: nothing the SPA renders loads from another origin.
+    expect(DEFAULT_CSP).toContain("img-src 'self' data: blob:");
+    expect(DEFAULT_CSP).toContain("media-src 'self' data: blob:");
+    expect(DEFAULT_CSP).not.toMatch(/https?:|\*/);
     expect(res.headers["referrer-policy"]).toBe("same-origin");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
     expect(res.headers["x-powered-by"]).toBeUndefined();
