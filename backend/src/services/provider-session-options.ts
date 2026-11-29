@@ -46,8 +46,9 @@ export interface ProviderOptionsContext {
   additionalInstructions?: string;
   /**
    * Names of the enabled third-party MCP servers (not Callboard's own). Codex
-   * leaves them out unless the chat allows code execution, and the model is
-   * told which ones and why (`withheldMcpServersNote`).
+   * leaves them out unless the chat has File read, File write, Code execution
+   * and Web access all on Allow (and the global `codexSandboxMode` doesn't
+   * narrow it), and the model is told which ones and why (`withheldMcpServersNote`).
    */
   externalMcpServerNames?: readonly string[];
   /** Session facts for Callboard tool gates (pi's pass 1 uses the same object as pass 2). */
@@ -72,11 +73,12 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // key or from an ambient OpenRouter setup — see isCodexRoutedThroughOpenRouter
   // for why the env case additionally requires an explicit endpoint override.
   codexRoute ??= await resolveCodexExecutionRoute(agentSettings, folder);
-  // A chat that doesn't allow code execution must switch off every MCP server
-  // the user's Codex config defines, by name, so it needs that list. Code
-  // execution defaults to Ask, so this is most Codex chats: one failed probe
+  // A chat that doesn't allow every built-in axis (or whose tier the global
+  // cap narrows) must switch off every MCP server the user's Codex config
+  // defines, by name, so it needs that list. The axes default to Ask, so this
+  // is most Codex chats: one failed probe
   // (a slow first start, a busy machine) is retried once before refusing.
-  if (!codexAllowsExternalMcp(normalizePermissions(getDefaultPermissions())) && codexRoute.mcpServerNames === undefined) {
+  if (!codexAllowsExternalMcp(normalizePermissions(getDefaultPermissions()), agentSettings.codexSandboxMode) && codexRoute.mcpServerNames === undefined) {
     log.warn(`Codex chat ${trackingId}: ${describeCodexProbeFailure(codexRoute.probeFailure)}; retrying once`);
     await new Promise((resolve) => setTimeout(resolve, CODEX_ROUTE_RETRY_DELAY_MS));
     codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
@@ -127,13 +129,15 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // run never falls back to the user's own config.toml defaults.
   const permissions = normalizePermissions(getDefaultPermissions());
   // Third-party MCP servers are left out of the thread unless this same
-  // snapshot allows code execution (translateCodexOptions decides from
+  // snapshot allows every built-in axis under the cap (translateCodexOptions decides from
   // `codex.permissions` below); say which, so the model can tell the user.
   // The user's own Codex-config servers are switched off by name in the same
   // case (translateCodexOptions), so they are named here too. Callboard's own
   // server names are not: callboard supplies those itself.
   const configServerNames = (codexRoute.mcpServerNames ?? []).filter((name) => !CALLBOARD_OWN_SERVER_NAMES.has(name));
-  const withheldNote = codexAllowsExternalMcp(permissions) ? undefined : withheldMcpServersNote([...(ctx.externalMcpServerNames ?? []), ...configServerNames]);
+  const withheldNote = codexAllowsExternalMcp(permissions, agentSettings.codexSandboxMode)
+    ? undefined
+    : withheldMcpServersNote([...(ctx.externalMcpServerNames ?? []), ...configServerNames]);
   // What the policy turned off in Codex and which permission turns it back on.
   const policyNote = codexPolicyNote(permissions, agentSettings.codexSandboxMode);
   const notes = [policyNote, withheldNote].filter(Boolean).join("\n\n") || undefined;
@@ -163,7 +167,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
     }),
     reasoningRoute: reasoningTarget.route === "openrouter" ? "openrouter" : reasoningTarget.route === "codex" ? "native" : "unknown",
     permissions,
-    // `null` (unreadable) makes a chat without Code execution fail closed.
+    // `null` (unreadable) makes a chat that isn't all-Allow fail closed.
     configMcpServerNames: codexRoute.mcpServerNames ?? null,
     ...developerInstructionsFor(codexRoute, ctx.additionalInstructions, notes, trackingId),
   };
@@ -234,16 +238,16 @@ export const CODEX_ROUTE_RETRY_DELAY_MS = 500;
 
 /**
  * Refusal for a Codex chat whose effective Codex config can't be read when the
- * chat doesn't allow code execution. Its message is shown in the chat as is,
+ * chat doesn't have every built-in axis on Allow. Its message is shown in the chat as is,
  * so it says what failed and what the user can do.
  */
 export class CodexConfigUnreadableError extends Error {
   constructor(readonly failure: CodexProbeFailure | undefined) {
     super(
       `Couldn't start this Codex chat: ${describeCodexProbeFailure(failure)}. ` +
-        "Callboard needs to read your Codex config to switch off the MCP servers it defines, because this chat's Code execution permission isn't Allow. " +
+        "Callboard needs to read your Codex config to switch off the MCP servers it defines, because this chat doesn't have File read, File write, Code execution and Web access all on Allow. " +
         "To fix it, run `codex mcp list` to check that your Codex config loads, check the Codex executable in Settings → API → Codex, " +
-        "or, if you trust the MCP servers in your Codex config, set Code execution to Allow for this chat.",
+        "or, if you trust the MCP servers in your Codex config, set all four to Allow for this chat (with no narrower global Codex sandbox setting).",
     );
     this.name = "CodexConfigUnreadableError";
   }

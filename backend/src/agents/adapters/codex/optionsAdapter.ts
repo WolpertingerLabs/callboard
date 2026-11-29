@@ -37,7 +37,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
-import { resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
+import { codexAllowsUnconfinedTools, resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
 import { CODEX_TOOL_IDENTITY_NOTE, isCodexToolServerHandle, type CodexMcpServerConfig, type CodexToolServerHandle } from "./toolAdapter.js";
 import { OPENROUTER_CODEX_BASE_URL } from "../../../services/agent-settings.js";
 import { createLogger } from "../../../utils/logger.js";
@@ -163,8 +163,9 @@ export interface CodexOptionsExtras {
    * `[mcp_servers]` tables, from the route probe's config/read); `null` when
    * that config could not be read. Codex starts these itself, outside the
    * sandbox, and calls their tools with no hook callboard can see, so a chat
-   * whose Code execution isn't Allow gets each one disabled by name
-   * ({@link userConfigMcpOverrides}). Absent ⇒ none known (tests, legacy callers).
+   * that doesn't have File read, File write, Code execution and Web access all
+   * on Allow (with no narrower global `sandboxMode`) gets each one disabled by
+   * name ({@link userConfigMcpOverrides}). Absent ⇒ none known (tests, legacy callers).
    */
   configMcpServerNames?: string[] | null;
   /**
@@ -376,7 +377,8 @@ export function collectCodexMcpServers(
 
 /**
  * `mcp_servers.<name>.enabled=false` for every server in the user's own Codex
- * config, when the chat doesn't allow code execution — the same rule as the
+ * config, unless the chat allows every built-in axis and the global cap doesn't
+ * narrow it ({@link codexAllowsExternalMcp}) — the same rule as the
  * third-party servers callboard passes in ({@link withholdExternalMcpServers})
  * and the same override lockdown uses. Names callboard supplies itself
  * (`ownNames`: its in-process servers, which check the policy per call) and
@@ -388,11 +390,12 @@ export function userConfigMcpOverrides(
   names: string[] | null | undefined,
   permissions: DefaultPermissions | null | undefined,
   ownNames: readonly string[],
+  globalCap?: SandboxMode,
 ): string[] {
-  if (names === undefined || codexAllowsExternalMcp(permissions)) return [];
+  if (names === undefined || codexAllowsExternalMcp(permissions, globalCap)) return [];
   if (names === null) {
     throw new Error(
-      "Could not read the Codex configuration, so its MCP servers could not be switched off for a chat whose Code execution is not Allow. No Codex turn was started.",
+      "Could not read the Codex configuration, so its MCP servers could not be switched off for a chat that doesn't have File read, File write, Code execution and Web access all on Allow. No Codex turn was started.",
     );
   }
   const reserved = new Set<string>([...ownNames, CALLBOARD_UI_SERVER, "callboard_ui"]);
@@ -400,7 +403,7 @@ export function userConfigMcpOverrides(
   const unaddressable = targets.filter((name) => !BARE_TOML_KEY.test(name));
   if (unaddressable.length > 0) {
     throw new Error(
-      `Cannot disable the Codex MCP server(s) ${unaddressable.map((n) => JSON.stringify(n)).join(", ")} from the Codex config for a chat whose Code execution is not Allow. Rename them, or allow Code execution. No Codex turn was started.`,
+      `Cannot disable the Codex MCP server(s) ${unaddressable.map((n) => JSON.stringify(n)).join(", ")} from the Codex config unless File read, File write, Code execution and Web access are all Allow. Rename them, or allow all four. No Codex turn was started.`,
     );
   }
   return targets.map((name) => `mcp_servers.${name}.enabled=false`);
@@ -411,9 +414,12 @@ const SAFE_SERVER_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 /** At most this many names are listed; the rest are counted. Keeps the note under ~2 KiB. */
 const MAX_NAMED_SERVERS = 20;
 
-/** Whether a Codex chat under `permissions` is given third-party MCP servers — see {@link withholdExternalMcpServers}. */
-export function codexAllowsExternalMcp(permissions: DefaultPermissions | null | undefined): boolean {
-  return permissions?.codeExecution === "allow";
+/**
+ * Whether a Codex chat under `permissions` (and the global `sandboxMode` cap) is given third-party
+ * and Codex-config MCP servers — see {@link withholdExternalMcpServers} and {@link codexAllowsUnconfinedTools}.
+ */
+export function codexAllowsExternalMcp(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): boolean {
+  return codexAllowsUnconfinedTools(permissions, globalCap);
 }
 
 /**
@@ -437,22 +443,26 @@ export function withheldMcpServersNote(withheld: readonly string[]): string | un
   ];
   return (
     `These MCP servers are configured (in Callboard or the user's Codex config) but are not available in this chat: ${parts.join(", and ")}. ` +
-    "Callboard cannot ask before each of their tool calls on Codex, so it only offers them when the chat's Code execution permission is Allow. " +
+    "Callboard cannot ask before each of their tool calls on Codex, and they run outside Codex's sandbox, so it only offers them when File read, File write, Code execution and Web access are all Allow (and Callboard's global Codex sandbox setting doesn't narrow them). " +
     "If the user asks for one of them, tell them that."
   );
 }
 
 /**
- * Leave third-party MCP servers out of a Codex chat that does not allow
- * `codeExecution`.
+ * Leave third-party MCP servers out of a Codex chat unless File read, File
+ * write, Code execution and Web access are all Allow and the global cap doesn't
+ * narrow the tier ({@link codexAllowsUnconfinedTools}).
  *
- * Codex connects to an external server itself and calls its tools with no
- * per-call hook callboard can see, so the chat's policy cannot be checked call
- * by call. A server chooses its own tool names, so there is nothing to
- * categorize them by either: what one can do is whatever its author built, the
- * reach of `codeExecution`. On Claude Code such calls are gated at
- * `codeExecution` per call; on Codex the only gate available is whether the
- * server is there at all. Callboard's own in-process handles always stay —
+ * Codex connects to an external server itself, runs it outside its sandbox,
+ * and calls its tools with no per-call hook callboard can see, so the chat's
+ * policy cannot be checked call by call. A server chooses its own tool names,
+ * so there is nothing to categorize them by either: what one can do is
+ * whatever its author built, which can exercise every axis. On Claude Code
+ * such calls are gated at `codeExecution` per call, which suffices there
+ * because Claude Code has no OS sandbox (Code execution Allow already gives an
+ * unconfined shell). On Codex the shell is confined by the tier and the
+ * network switch, so the only gate available is whether the server is there
+ * at all, and it is offered only when the shell itself would be unconfined. Callboard's own in-process handles always stay —
  * their handlers check the policy (`guardSpecByPolicy`).
  *
  * `null`/absent permissions read as "ask" on every axis — left out.
@@ -463,8 +473,9 @@ export function withheldMcpServersNote(withheld: readonly string[]): string | un
 export function withholdExternalMcpServers(
   mcpServers: ClaudeShapedOptions["mcpServers"],
   permissions: DefaultPermissions | null | undefined,
+  globalCap?: SandboxMode,
 ): { mcpServers: ClaudeShapedOptions["mcpServers"]; withheld: string[] } {
-  if (!mcpServers || codexAllowsExternalMcp(permissions)) return { mcpServers, withheld: [] };
+  if (!mcpServers || codexAllowsExternalMcp(permissions, globalCap)) return { mcpServers, withheld: [] };
   const kept: Record<string, unknown> = {};
   const withheld: string[] = [];
   for (const [name, value] of Object.entries(mcpServers)) {
@@ -667,9 +678,9 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     // the second guard, so a caller that passes them anyway still gets no split.
     !extras.subscriptionViaOpenRouter &&
     extras.reasoningRoute !== "openrouter";
-  const { mcpServers: gatedMcpServers, withheld } = withholdExternalMcpServers(opts.mcpServers, extras.permissions);
+  const { mcpServers: gatedMcpServers, withheld } = withholdExternalMcpServers(opts.mcpServers, extras.permissions, extras.sandboxMode);
   if (withheld.length > 0) {
-    log.warn(`translateCodexOptions — third-party MCP servers left out (this chat does not allow codeExecution): ${withheld.join(", ")}`);
+    log.warn(`translateCodexOptions — third-party MCP servers left out (this chat doesn't allow every axis): ${withheld.join(", ")}`);
   }
   const { config: mcpServersConfig, handles: toolServerHandles } = collectCodexMcpServers(gatedMcpServers, directUi);
   if (mcpServersConfig) {
@@ -725,7 +736,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   // ── the user's own Codex-config MCP servers ──────────────────────
   let userConfigOverrides: string[];
   try {
-    userConfigOverrides = userConfigMcpOverrides(extras.configMcpServerNames, extras.permissions, Object.keys(mcpServersConfig ?? {}));
+    userConfigOverrides = userConfigMcpOverrides(extras.configMcpServerNames, extras.permissions, Object.keys(mcpServersConfig ?? {}), extras.sandboxMode);
   } catch (error) {
     // As with the UI reservation: reap the in-process handles, since no query owns them yet.
     for (const handle of new Set(toolServerHandles)) void handle.close().catch(() => {});

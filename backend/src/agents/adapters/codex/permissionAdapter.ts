@@ -25,7 +25,7 @@
  * | `features.shell_tool`, `features.unified_exec` | off unless `codeExecution` is allow                                   |
  * | `networkAccessEnabled`                         | `false` unless `webAccess` is allow (never forced to `true`)          |
  * | `webSearchMode`                                | `"disabled"` unless `webAccess` is allow                              |
- * | other built-ins ({@link BUILTIN_FEATURE_GATES}) | off unless the axes they reach are allow (see that table)             |
+ * | other built-ins ({@link BUILTIN_FEATURE_GATES}) | off unless the axes they reach are allow (see that table); hooks, apps, plugins, skill installs and tool suggestions need all four ({@link codexAllowsUnconfinedTools}) |
  *
  * Every Codex tier lets commands run (`read-only` only blocks writes and
  * network), so the tier alone can't keep a shell from a chat that doesn't
@@ -81,6 +81,34 @@ export function resolveSandboxMode(perms: DefaultPermissions): SandboxMode {
 }
 
 /**
+ * True only when File read, File write, Code execution and Web access are all
+ * Allow and the global `codexSandboxMode` cap doesn't narrow the tier, i.e.
+ * when Codex's own shell would run unconfined (`danger-full-access`).
+ *
+ * This is the one state in which Codex gets tools that run **outside** its
+ * sandbox and that callboard can't check per call: third-party and
+ * `config.toml` MCP servers, and the `hooks`, `apps`, `plugins`,
+ * `skill_mcp_dependency_install` and `tool_suggest` features. Such a tool can
+ * reach every axis (files, network, processes), so offering it to a chat whose
+ * shell is confined would undo the confinement. Claude Code can gate these
+ * tools at Code execution alone, per call, because it has no OS sandbox: there
+ * Code execution Allow already gives an unconfined shell. On Codex the tier
+ * blocks writes and network for the shell, so Code execution Allow does not
+ * imply File write or Web access, and the only control is whether these tools
+ * are present at all, decided once per turn.
+ */
+export function codexAllowsUnconfinedTools(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): boolean {
+  const p = normalizePermissions(permissions);
+  return (
+    p.fileRead === "allow" &&
+    p.fileWrite === "allow" &&
+    p.codeExecution === "allow" &&
+    p.webAccess === "allow" &&
+    stricterTier("danger-full-access", globalCap) === "danger-full-access"
+  );
+}
+
+/**
  * Codex features that give the model a shell. Off unless the chat's
  * `codeExecution` is allow. Every name here is also in the options adapter's
  * `LOCKDOWN_FEATURES` (a test checks), so the two lists stay in step.
@@ -93,8 +121,13 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
  * means off throughout:
  *  - `hooks` runs configured commands, `apps` (ChatGPT connectors) and
  *    `plugins` bring their own tools, `skill_mcp_dependency_install` installs
- *    packages, and `tool_suggest` offers to install plugins: all code
- *    execution in effect, the same rule as third-party MCP servers.
+ *    packages, and `tool_suggest` offers to install plugins. They run outside
+ *    Codex's sandbox and none of their calls is visible to callboard, so they
+ *    are offered only when the shell itself would be unconfined: all four
+ *    built-in axes Allow and no narrower global cap
+ *    ({@link codexAllowsUnconfinedTools}), the same rule as third-party MCP
+ *    servers. (Claude Code gates its third-party tools per call at Code
+ *    execution instead; that suffices there because it has no OS sandbox.)
  *  - The browser tools need Browser control **and** Web access. This is
  *    deliberately stricter than callboard's managed browser
  *    (`computerUseScopeError` in services/computer-use-policy.ts needs Browser
@@ -122,8 +155,11 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
  *
  * Every gated name is also in `LOCKDOWN_FEATURES` (a test checks).
  */
-export const BUILTIN_FEATURE_GATES: readonly { features: readonly string[]; allowed: (perms: DefaultPermissions) => boolean }[] = [
-  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"], allowed: (p) => p.codeExecution === "allow" },
+export const BUILTIN_FEATURE_GATES: readonly {
+  features: readonly string[];
+  allowed: (perms: DefaultPermissions, globalCap?: SandboxMode) => boolean;
+}[] = [
+  { features: ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"], allowed: (p, cap) => codexAllowsUnconfinedTools(p, cap) },
   { features: ["browser_use", "browser_use_external", "in_app_browser"], allowed: codexBrowserAllowed },
   { features: ["computer_use"], allowed: () => false },
   { features: ["view_image"], allowed: (p) => p.fileRead === "allow" },
@@ -161,7 +197,7 @@ export function resolveCodexPolicy(permissions: DefaultPermissions | null | unde
     for (const feature of EXEC_FEATURES) config[`features.${feature}`] = false;
   }
   for (const gate of BUILTIN_FEATURE_GATES) {
-    if (!gate.allowed(perms)) for (const feature of gate.features) config[`features.${feature}`] = false;
+    if (!gate.allowed(perms, globalCap)) for (const feature of gate.features) config[`features.${feature}`] = false;
   }
 
   const webAllowed = perms.webAccess === "allow";
@@ -182,10 +218,16 @@ export function resolveCodexPolicy(permissions: DefaultPermissions | null | unde
 export function codexPolicyNote(permissions: DefaultPermissions | null | undefined, globalCap?: SandboxMode): string | undefined {
   const perms = normalizePermissions(permissions);
   const off: string[] = [];
-  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution), and Codex's hooks, apps, plugins and tool suggestions are off too");
+  if (perms.codeExecution !== "allow") off.push("you have no shell (Code execution)");
   if (perms.fileWrite !== "allow") off.push("Codex's own file edits are blocked (File write)");
   if (perms.webAccess !== "allow") off.push("you have no network access or web search (Web access)");
   if (perms.fileRead !== "allow") off.push("Codex's image viewer is off (File read)");
+  if (!codexAllowsUnconfinedTools(perms, globalCap)) {
+    off.push(
+      "Codex's hooks, apps, plugins, tool suggestions and skill dependency installs are off, as are MCP servers from plugins and the user's Codex config " +
+        "(they run outside the sandbox, so they need File read, File write, Code execution and Web access all on Allow, with no narrower global sandbox setting)",
+    );
+  }
   const browserOff = !codexBrowserAllowed(perms);
   // The browser line alone only earns a note when the user meant to allow
   // that control: with Browser control on Deny there is nothing to explain.

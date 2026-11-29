@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentSettings } from "shared";
+import type { AgentSettings, DefaultPermissions } from "shared";
 import type { CodexExecutionRoute } from "./codex-execution-route.js";
 
 // Every case hands buildCodexExtras its route; the resolver only runs for the
@@ -82,16 +82,16 @@ describe("buildCodexExtras — subscription via OpenRouter", () => {
 });
 
 describe("buildCodexExtras — third-party MCP servers left out (H-01)", () => {
-  const perms = (codeExecution: "allow" | "ask" | "deny") =>
-    ({
-      fileRead: "allow",
-      fileWrite: "allow",
-      codeExecution,
-      webAccess: "allow",
-      browserControl: "deny",
-      computerControl: "deny",
-      sandboxControl: "deny",
-    }) as const;
+  const perms = (codeExecution: "allow" | "ask" | "deny", overrides: Partial<DefaultPermissions> = {}): DefaultPermissions => ({
+    fileRead: "allow",
+    fileWrite: "allow",
+    codeExecution,
+    webAccess: "allow",
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+    ...overrides,
+  });
   const route: CodexExecutionRoute = {
     ...subRoute,
     subscriptionViaOpenRouter: undefined,
@@ -110,7 +110,24 @@ describe("buildCodexExtras — third-party MCP servers left out (H-01)", () => {
     const extras = await build(level);
     expect(extras.developerInstructions).toMatch(/^operator's own\n\n/);
     expect(extras.developerInstructions).toContain('not available in this chat: "github", "linear"');
-    expect(extras.developerInstructions).toContain("Code execution permission is Allow");
+    expect(extras.developerInstructions).toContain("File read, File write, Code execution and Web access are all Allow");
+  });
+
+  const OTHER_AXES = (["fileRead", "fileWrite", "webAccess"] as const).flatMap((axis) => (["ask", "deny"] as const).map((level) => [axis, level] as const));
+
+  it.each(OTHER_AXES)("Code execution allow with %s %s: the servers are named as withheld", async (axis, level) => {
+    const extras = await buildCodexExtras({
+      ...ctx({ proxyMode: "local" } as AgentSettings, route),
+      getDefaultPermissions: () => perms("allow", { [axis]: level }),
+      externalMcpServerNames: ["github", "linear"],
+    });
+    expect(extras.developerInstructions).toContain('not available in this chat: "github", "linear"');
+  });
+
+  it("an allow-all chat under a narrowing global cap: the servers are named as withheld", async () => {
+    const extras = await build("allow", { agentSettings: { proxyMode: "local", codexSandboxMode: "workspace-write" } as AgentSettings });
+    expect(extras.developerInstructions).toContain('not available in this chat: "github", "linear"');
+    expect(extras.developerInstructions).toContain("hooks, apps, plugins");
   });
 
   it("codeExecution allow: no note", async () => {
@@ -118,7 +135,7 @@ describe("buildCodexExtras — third-party MCP servers left out (H-01)", () => {
   });
 
   it("no third-party servers: no servers note", async () => {
-    expect((await build("deny", { externalMcpServerNames: [] })).developerInstructions).not.toContain("MCP servers");
+    expect((await build("deny", { externalMcpServerNames: [] })).developerInstructions).not.toContain("These MCP servers");
   });
 
   it("composes with another addition (the aside instruction)", async () => {
@@ -205,7 +222,7 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     expect(extras.developerInstructions).not.toContain('"computer_use"');
   });
 
-  it("says nothing about them when Code execution is Allow", async () => {
+  it("says nothing about them when every axis is Allow", async () => {
     const extras = await buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, route), getDefaultPermissions: () => allowAll });
     expect(extras.developerInstructions).toBeUndefined();
   });
@@ -228,7 +245,8 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     expect(message).toContain("the Codex config could not be read (a value has the wrong type in `model`)");
     expect(message).toContain("`codex mcp list`");
     expect(message).toContain("Codex executable in Settings → API → Codex");
-    expect(message).toContain("set Code execution to Allow for this chat");
+    expect(message).toContain("File read, File write, Code execution and Web access all on Allow");
+    expect(message).toContain("set all four to Allow for this chat");
     expect(message).not.toMatch(/\n\s+at /);
   });
 
@@ -259,7 +277,34 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     expect(logged.join("\n")).toContain("in `mcp_servers.s.env`");
   });
 
-  it("doesn't probe again when Code execution is Allow", async () => {
+  it.each((["fileRead", "fileWrite", "webAccess"] as const).flatMap((axis) => (["ask", "deny"] as const).map((level) => [axis, level] as const)))(
+    "Code execution allow with %s %s: passes the names through, and retries then refuses an unreadable config",
+    async (axis, level) => {
+      const p = { ...allowAll, [axis]: level };
+      const ok = await buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, route), getDefaultPermissions: () => p });
+      expect(ok.configMcpServerNames).toEqual(["user-db", "callboard-tools", "computer_use"]);
+      expect(ok.developerInstructions).toContain('not available in this chat: "user-db"');
+      probe.calls = 0;
+      probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "x" } }];
+      await expect(
+        buildCodexExtras({ ...ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }), getDefaultPermissions: () => p }),
+      ).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+      expect(probe.calls).toBe(1);
+    },
+  );
+
+  it("an allow-all chat under a narrowing global cap probes and refuses an unreadable config", async () => {
+    probe.next = [{ route: "unknown", injectedOpenRouter: false, probeFailure: { kind: "config", message: "x" } }];
+    await expect(
+      buildCodexExtras({
+        ...ctx({ proxyMode: "local", codexSandboxMode: "workspace-write" } as AgentSettings, { ...route, mcpServerNames: undefined }),
+        getDefaultPermissions: () => allowAll,
+      }),
+    ).rejects.toBeInstanceOf(CodexConfigUnreadableError);
+    expect(probe.calls).toBe(1);
+  });
+
+  it("doesn't probe again when every axis is Allow", async () => {
     const extras = await buildCodexExtras({
       ...ctx({ proxyMode: "local" } as AgentSettings, { ...route, mcpServerNames: undefined }),
       getDefaultPermissions: () => allowAll,
