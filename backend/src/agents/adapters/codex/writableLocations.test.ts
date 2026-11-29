@@ -1,17 +1,18 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { planSwapSafeWritables, strictlyInside, swappableLocations } from "./writableLocations.js";
+import { pinsFor, planSwapSafeWritables, strictlyInside, swappableLocations } from "./writableLocations.js";
 
-// Outside /tmp, so "not under /tmp" cases really aren't.
-mkdirSync(join(homedir(), ".cache"), { recursive: true });
-const base = mkdtempSync(join(homedir(), ".cache", "writable-locations-"));
-const underTmp = mkdtempSync("/tmp/writable-locations-");
-afterAll(() => {
-  rmSync(base, { recursive: true, force: true });
-  rmSync(underTmp, { recursive: true, force: true });
-});
+// A stand-in for /tmp inside a scratch dir, handed to the planner: nothing
+// here depends on where HOME or the real /tmp are.
+const scratch = mkdtempSync(join(tmpdir(), "writable-locations-"));
+const fakeTmp = join(scratch, "tmp");
+const base = join(scratch, "base");
+mkdirSync(fakeTmp, { recursive: true });
+mkdirSync(base, { recursive: true });
+const underTmp = mkdtempSync(join(fakeTmp, "u-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const repo = join(base, "repo");
 mkdirSync(join(repo, "sub"), { recursive: true });
 
@@ -25,37 +26,40 @@ describe("parent-writable detection", () => {
   });
 
   it("finds a location nested in another: the chat's folder under /tmp, $TMPDIR under /tmp, a root inside the folder", () => {
-    expect(swappableLocations(join(underTmp, "w"), undefined, {}).map((s) => [s.inner.kind, s.outer.kind])).toEqual([["cwd", "slash_tmp"]]);
-    expect(swappableLocations(repo, join(underTmp, "t"), {}).map((s) => [s.inner.kind, s.outer.kind])).toEqual([["tmpdir", "slash_tmp"]]);
-    expect(swappableLocations(repo, undefined, { writableRoots: [join(repo, "sub")] }).map((s) => [s.inner.kind, s.outer.kind])).toEqual([["root", "cwd"]]);
+    expect(swappableLocations(join(underTmp, "w"), undefined, {}, fakeTmp).map((s) => [s.inner.kind, s.outer.kind])).toEqual([["cwd", "slash_tmp"]]);
+    expect(swappableLocations(repo, join(underTmp, "t"), {}, fakeTmp).map((s) => [s.inner.kind, s.outer.kind])).toEqual([["tmpdir", "slash_tmp"]]);
+    expect(swappableLocations(repo, undefined, { writableRoots: [join(repo, "sub")] }, fakeTmp).map((s) => [s.inner.kind, s.outer.kind])).toEqual([
+      ["root", "cwd"],
+    ]);
     // Positive control: nothing nested.
-    expect(swappableLocations(repo, undefined, { writableRoots: [join(base, "elsewhere")] })).toEqual([]);
-    expect(swappableLocations(repo, "/tmp", {})).toEqual([]);
+    expect(swappableLocations(repo, undefined, { writableRoots: [join(base, "elsewhere")] }, fakeTmp)).toEqual([]);
+    expect(swappableLocations(repo, fakeTmp, {}, fakeTmp)).toEqual([]);
   });
 });
 
 describe("planSwapSafeWritables", () => {
   it("chat folder under /tmp: /tmp is excluded, the folder stays", () => {
-    const p = planSwapSafeWritables({ cwd: join(underTmp, "w") });
+    const p = planSwapSafeWritables({ slashTmp: fakeTmp, cwd: join(underTmp, "w") });
     expect(p.workspaceWrite).toEqual({ excludeSlashTmp: true });
     expect(p.unprotectable).toBeUndefined();
     expect(p.changes.join("\n")).toMatch(/excluded \/tmp/);
   });
 
   it("$TMPDIR nested under /tmp: /tmp is excluded, $TMPDIR stays", () => {
-    const p = planSwapSafeWritables({ cwd: repo, tmpdir: join(underTmp, "t") });
+    const p = planSwapSafeWritables({ slashTmp: fakeTmp, cwd: repo, tmpdir: join(underTmp, "t") });
     expect(p.workspaceWrite).toEqual({ excludeSlashTmp: true });
     expect(p.unprotectable).toBeUndefined();
   });
 
   it("chat folder under $TMPDIR: $TMPDIR is excluded", () => {
-    const p = planSwapSafeWritables({ cwd: join(base, "t", "w"), tmpdir: join(base, "t") });
+    const p = planSwapSafeWritables({ slashTmp: fakeTmp, cwd: join(base, "t", "w"), tmpdir: join(base, "t") });
     expect(p.workspaceWrite).toEqual({ excludeTmpdirEnvVar: true });
     expect(p.unprotectable).toBeUndefined();
   });
 
   it("a writable root inside the folder, inside another root, or equal to the folder is dropped; one containing the folder too", () => {
     const p = planSwapSafeWritables({
+      slashTmp: fakeTmp,
       cwd: repo,
       workspaceWrite: { networkAccess: true, writableRoots: [join(repo, "sub"), repo, join(base, "a"), join(base, "a", "b"), base, join(base, "z")] },
     });
@@ -64,15 +68,39 @@ describe("planSwapSafeWritables", () => {
     expect(p.unprotectable).toBeUndefined();
     expect(p.changes).toHaveLength(4);
     // And what's left has no nested location.
-    expect(swappableLocations(repo, undefined, p.workspaceWrite)).toEqual([]);
+    expect(swappableLocations(repo, undefined, p.workspaceWrite, fakeTmp)).toEqual([]);
   });
 
   it("$TMPDIR inside the chat's folder can't be fixed here: unprotectable, with the reason", () => {
-    const p = planSwapSafeWritables({ cwd: repo, tmpdir: join(repo, "tmp") });
+    const p = planSwapSafeWritables({ slashTmp: fakeTmp, cwd: repo, tmpdir: join(repo, "tmp") });
     expect(p.unprotectable).toMatch(/\$TMPDIR .* is inside the chat's folder/);
   });
 
   it("a plain chat (folder outside /tmp, $TMPDIR=/tmp, no roots) is unchanged", () => {
-    expect(planSwapSafeWritables({ cwd: repo, tmpdir: "/tmp" })).toEqual({ workspaceWrite: {}, changes: [] });
+    expect(planSwapSafeWritables({ slashTmp: fakeTmp, cwd: repo, tmpdir: fakeTmp })).toEqual({ workspaceWrite: {}, changes: [] });
+  });
+});
+
+describe("pinsFor (#646 review B3)", () => {
+  const home = join(base, "home");
+  const data = join(home, ".callboard");
+  mkdirSync(join(data, "operator"), { recursive: true });
+
+  it("a root inside the chat's folder, and its ancestors there, are pinned; the folder itself isn't", () => {
+    expect(pinsFor([data], home, undefined, { excludeSlashTmp: true }, fakeTmp)).toEqual([data]);
+    expect(pinsFor([data], base, undefined, { excludeSlashTmp: true }, fakeTmp).sort()).toEqual([data, home].sort());
+  });
+
+  it("a root inside a writable root is pinned; a root that is a writable location, or outside them all, isn't", () => {
+    expect(pinsFor([data], join(base, "elsewhere"), undefined, { excludeSlashTmp: true, writableRoots: [home] }, fakeTmp)).toEqual([data]);
+    expect(pinsFor([data], data, undefined, { excludeSlashTmp: true }, fakeTmp)).toEqual([]);
+    expect(pinsFor([data], join(base, "elsewhere"), undefined, { excludeSlashTmp: true }, fakeTmp)).toEqual([]);
+  });
+
+  it("a root under /tmp (or $TMPDIR) is pinned while that stays writable", () => {
+    const tdata = join(underTmp, ".callboard");
+    // Its parent (a directory under /tmp) is pinned too: renaming it would carry the root away.
+    expect(pinsFor([tdata], join(base, "elsewhere"), undefined, {}, fakeTmp).sort()).toEqual([tdata, underTmp].sort());
+    expect(pinsFor([tdata], join(base, "elsewhere"), undefined, { excludeSlashTmp: true }, fakeTmp)).toEqual([]);
   });
 });

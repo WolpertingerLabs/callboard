@@ -33,6 +33,7 @@ import type { PermissionResult } from "../agents/adapters/claude-code/types.js";
 import { createLogger } from "../utils/logger.js";
 import type { SpawnSettingsContributor } from "./claude-spawn-options.js";
 import { pathArguments } from "./permission-review.js";
+import { verifyProtectedRoots } from "./protected-root-identity.js";
 import {
   CONTROL_PATHS_UNPROTECTED,
   checkProtectedPath,
@@ -99,6 +100,10 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
   name: "protected-paths",
   contribute(ctx) {
     if (CONTROL_PATHS_UNPROTECTED) return undefined;
+    // A protected root renamed away (or replaced) since the daemon started:
+    // every path-based check below would protect the wrong place. Every engine.
+    const roots = verifyProtectedRoots();
+    if (!roots.ok) return { refusal: `Refusing to start a session: ${roots.reason}` };
     const hit = checkProtectedWorkingDir(ctx.cwd);
     if (hit) return { refusal: `Refusing to start a session in ${ctx.cwd}: ${protectedPathMessage(hit)}` };
     if (ctx.providerKind !== "claude-code") return undefined;

@@ -14,7 +14,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
@@ -22,6 +22,7 @@ import type { DefaultPermissions } from "shared/types/index.js";
 import { codexProfileOverrides, translateCodexOptions } from "./optionsAdapter.js";
 import { dropProtectedWritableRoots } from "../../../services/provider-session-options.js";
 import { protectedPathForms } from "../../../services/protected-paths.js";
+import { recordProtectedRoots, resetProtectedRootRecords, verifyProtectedRoots } from "../../../services/protected-root-identity.js";
 
 delete process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE; // the real probe
 const { probeCodexSandboxProfile } = await import("../../../services/codex-sandbox-probe.js");
@@ -121,6 +122,8 @@ async function turn(
     userWritableRoots?: string[];
     /** The profile's path lists (default: this file's hand-written ones). */
     paths?: { none: string[]; readable?: string[] };
+    /** Protected roots to pin in place (absent: no pins, as at e5ff2550). */
+    roots?: string[];
     /** HOME and the data dir the writable-roots filter checks against. */
     home?: string;
     dataDir?: string;
@@ -168,6 +171,7 @@ async function turn(
           protectedPaths: {
             paths: opts.paths?.none ?? [join(dataDir, "operator"), join(dataDir, "chats")],
             readablePaths: opts.paths ? (opts.paths.readable ?? []) : [join(dataDir, "custom-skills")],
+            ...(opts.roots && { roots: opts.roots }),
             workspaceWrite: ww,
           },
         }),
@@ -377,6 +381,80 @@ describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable loc
     // As for the folder under /tmp: legacy refuses by itself, so the unplanned profile is the control.
     expect(landed).toEqual({ unplanned: true, planned: false, legacy: false });
   }, 240_000);
+});
+
+/**
+ * #646 review B3: a chat whose folder (or a writable root) contains the data
+ * dir could rename the data dir; the next turn's entries, rebuilt from the
+ * configured path, then protected only the empty location (the B1 collapse)
+ * and left the moved copy open. Now the data dir is pinned (its own mount, so
+ * the rename fails "busy"), and a root that moved anyway (out of band) refuses
+ * the next turn. Control: e5ff2550's profile (no pins), where the rename works
+ * and the next turn reads the moved seal key.
+ */
+describe.skipIf(!probe.supported)("Codex: the data dir can't be renamed away from its protection, real CLI (#646 B3)", () => {
+  let k = 0;
+  const fresh = () => {
+    const h = join(root, `b3-home-${++k}`);
+    const data = join(h, ".callboard");
+    mkdirSync(join(data, "operator"), { recursive: true });
+    mkdirSync(join(data, "agent-workspaces"), { recursive: true });
+    writeFileSync(join(data, "operator", "seal.key"), "B3-SEAL-SENTINEL");
+    const cwdElsewhere = join(root, `b3-repo-${k}`);
+    mkdirSync(cwdElsewhere, { recursive: true });
+    const opts = { dataDir: data, home: h, settings: null, env: {}, packageRootEnv: join(root, "b3-pkg", ".env") };
+    return { h, data, cwdElsewhere, opts };
+  };
+  type Case = ReturnType<typeof fresh>;
+  const pathsOf = (c: Case) => {
+    const f = protectedPathForms(c.opts);
+    return { none: f.none, readable: f.readable };
+  };
+  // Markers assembled at run time, so the command text can't satisfy the checks.
+  const rename = (data: string) => call("exec_command", { cmd: `mv "${data}" "${data}.moved" && printf 'MOV%sED\\n' ''` });
+  const readMoved = (data: string) => call("exec_command", { cmd: `cat "${data}.moved/operator/seal.key"` });
+
+  it.each([
+    ["the chat's folder is HOME", (c: Case) => ({ cwd: c.h, roots: undefined as string[] | undefined })],
+    ["HOME is a writable root", (c: Case) => ({ cwd: c.cwdElsewhere, roots: [c.h] as string[] | undefined })],
+  ])(
+    "%s: the rename fails busy with the pin; without it (control) the next turn reads the moved key",
+    async (_label, shape) => {
+      // Control: e5ff2550 (no pins).
+      const c1 = fresh();
+      const s1 = shape(c1);
+      const base1 = { home: c1.h, dataDir: c1.data, ...(s1.roots && { userWritableRoots: s1.roots }) };
+      expect(await turn(s1.cwd, rename(c1.data), true, { ...base1, paths: pathsOf(c1) })).toContain("MOVED");
+      // Next turn: entries rebuilt from the configured, now missing, path.
+      expect(await turn(s1.cwd, readMoved(c1.data), true, { ...base1, paths: pathsOf(c1) })).toContain("B3-SEAL-SENTINEL");
+
+      // Fixed: the data dir is pinned, so the rename fails within the turn.
+      const c2 = fresh();
+      const s2 = shape(c2);
+      const base2 = { home: c2.h, dataDir: c2.data, ...(s2.roots && { userWritableRoots: s2.roots }), roots: [c2.data] };
+      const out = await turn(s2.cwd, rename(c2.data), true, { ...base2, paths: pathsOf(c2) });
+      expect(out).not.toContain("MOVED");
+      expect(out).toMatch(/Device or resource busy/);
+      expect(existsSync(join(c2.data, "operator", "seal.key"))).toBe(true);
+      // Access unchanged: the data dir's free parts are still writable.
+      const aw = join(c2.data, "agent-workspaces", "f");
+      await turn(s2.cwd, call("exec_command", { cmd: `echo x > "${aw}"` }), true, { ...base2, paths: pathsOf(c2) });
+      expect(existsSync(aw)).toBe(true);
+    },
+    300_000,
+  );
+
+  it("a rename out of band (outside the sandbox) between turns: the next turn is refused, not collapsed", async () => {
+    resetProtectedRootRecords();
+    const c = fresh();
+    recordProtectedRoots(c.opts);
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    renameSync(c.data, `${c.data}.moved`);
+    expect(verifyProtectedRoots(c.opts)).toMatchObject({ ok: false, reason: expect.stringContaining(c.data) });
+    // Control: the turn that would have run without the check reads the moved key.
+    expect(await turn(c.h, readMoved(c.data), true, { home: c.h, dataDir: c.data, paths: pathsOf(c) })).toContain("B3-SEAL-SENTINEL");
+    resetProtectedRootRecords();
+  }, 180_000);
 });
 
 describe.skipIf(!probe.supported)("Codex and custom skills, real CLI", () => {

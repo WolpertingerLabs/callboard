@@ -4,6 +4,9 @@
  * `[sandbox_workspace_write]` carried over, the legacy fallback, lockdown.
  */
 import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { codexProfileOverrides, translateCodexOptions } from "./optionsAdapter.js";
 import { CODEX_PROFILE_NAME, lastUnprotectedCodexChat, resetCodexSandboxProbe } from "../../../services/codex-sandbox-probe.js";
@@ -141,15 +144,68 @@ describe("Codex permission profile for protected control paths", () => {
 
     it("$TMPDIR inside the chat's folder: no profile, the legacy tier with view_image off, and recorded for engine status", () => {
       resetCodexSandboxProbe();
+      // Real directories: a $TMPDIR that doesn't exist is left out instead (below).
+      const folder = mkdtempSync(join(tmpdir(), "cb-tmpdir-in-folder-"));
+      mkdirSync(join(folder, "tmp"));
       const r = translateCodexOptions({
-        cwd: "/srv/repo",
-        env: { PATH: "/usr/bin", TMPDIR: "/srv/repo/tmp" },
+        cwd: folder,
+        env: { PATH: "/usr/bin", TMPDIR: join(folder, "tmp") },
         codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: PATHS, workspaceWrite: null } },
       });
       expect(r.threadOptions.sandboxMode).toBe("workspace-write");
       expect(r.codexOpts.config?.["features.view_image"]).toBe(false);
       expect(overrides(r).some((o) => o.startsWith("default_permissions="))).toBe(false);
       expect(lastUnprotectedCodexChat()?.reason).toMatch(/^control paths not protected for this chat because \$TMPDIR .* is inside the chat's folder/);
+    });
+
+    it("a $TMPDIR that is relative or missing is left out of Codex's environment and of the plan (it would crash Codex's sandbox helper)", () => {
+      for (const bad of ["rel/dir", "/nonexistent-tmpdir-xyz"]) {
+        const env: Record<string, string> = { PATH: "/usr/bin", TMPDIR: bad };
+        const r = translateCodexOptions({
+          cwd: "/srv/repo",
+          env,
+          codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: PATHS, workspaceWrite: null } },
+        });
+        expect(r.codexOpts.env?.TMPDIR, bad).toBeUndefined();
+        expect(r.threadOptions.sandboxMode, bad).toBeUndefined(); // still the profile
+      }
+    });
+
+    it("pins each protected root inside a writable location, and its ancestors there; read-only pins nothing", () => {
+      const home = mkdtempSync(join(tmpdir(), "cb-pins-home-"));
+      const data = join(home, ".callboard");
+      mkdirSync(join(data, "operator"), { recursive: true });
+      const fsOf = (r: ReturnType<typeof translateCodexOptions>) => (r.codexOpts.configOverrides ?? []).find((o) => o.startsWith(`${P}.filesystem=`)) ?? "";
+      const ww = translateCodexOptions({
+        cwd: home,
+        env: { PATH: "/usr/bin" },
+        codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: [join(data, "operator")], roots: [data], workspaceWrite: null } },
+      });
+      expect(fsOf(ww)).toContain(`${JSON.stringify(data)}="write"`);
+      expect(fsOf(ww)).toContain(`${JSON.stringify(join(data, "operator"))}="none"`);
+      // Folder above HOME: HOME is pinned too.
+      const above = translateCodexOptions({
+        cwd: dirname(home),
+        env: { PATH: "/usr/bin" },
+        codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: [join(data, "operator")], roots: [data], workspaceWrite: null } },
+      });
+      expect(fsOf(above)).toContain(`${JSON.stringify(home)}="write"`);
+      // A root outside every writable location (with /tmp excluded, wherever the test's temp dir is): no pin.
+      const elsewhere = translateCodexOptions({
+        cwd: "/srv/repo",
+        env: { PATH: "/usr/bin" },
+        codex: {
+          permissions: { ...ALLOW, webAccess: "deny" },
+          protectedPaths: { paths: [join(data, "operator")], roots: [data], workspaceWrite: { excludeSlashTmp: true } },
+        },
+      });
+      expect(fsOf(elsewhere)).not.toContain(`${JSON.stringify(data)}="write"`);
+      const ro = translateCodexOptions({
+        cwd: home,
+        env: { PATH: "/usr/bin" },
+        codex: { permissions: { ...ALLOW, fileWrite: "ask" }, protectedPaths: { paths: [join(data, "operator")], roots: [data], workspaceWrite: null } },
+      });
+      expect(fsOf(ro)).not.toContain('="write"');
     });
 
     it("read-only has no writable locations: the profile, unchanged", () => {

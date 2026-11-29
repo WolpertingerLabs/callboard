@@ -213,25 +213,51 @@ export const PACKAGE_ROOT_ENV = resolve(dirname(fileURLToPath(import.meta.url)),
  * production's the dev one's), the package root's `.env`, the configured MCP
  * config dirs, `MCP_CONFIG_DIR` and `~/.drawlatch`.
  */
-export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
+/** This daemon's data dir, then `~/.callboard` and `~/.callboard-dev` when they aren't it. */
+function dataDirsFor(opts: ProtectedEntryOptions): string[] {
   const home = opts.home ?? homedir();
   const dataDirs = [resolve(opts.dataDir ?? DATA_DIR)];
   for (const other of [".callboard", ".callboard-dev"]) {
     const d = resolve(join(home, other));
     if (!dataDirs.includes(d)) dataDirs.push(d);
   }
+  return dataDirs;
+}
+
+/** The drawlatch directories outside the data dirs: configured MCP config dirs, `MCP_CONFIG_DIR`, `~/.drawlatch`. */
+function extraDirsFor(opts: ProtectedEntryOptions): string[] {
+  const home = opts.home ?? homedir();
+  const settings = opts.settings === undefined ? liveSettings() : opts.settings;
+  const env = opts.env ?? process.env;
+  const out: string[] = [];
+  for (const p of [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")]) {
+    if (typeof p !== "string" || !p || p.includes("\0")) continue;
+    const abs = resolve(expandHome(p, home));
+    if (!out.includes(abs)) out.push(abs);
+  }
+  return out;
+}
+
+/**
+ * The directories every protected entry hangs from: the data dirs
+ * (`DATA_DIR`, `~/.callboard`, `~/.callboard-dev`) and the drawlatch dirs
+ * outside them. Moving one of these (or one of its ancestors) moves its
+ * entries out from under every path-based check, so engine sandboxes pin them
+ * in place and the daemon checks their identity before each confined spawn
+ * (protected-root-identity.ts).
+ */
+export function protectedRoots(opts: ProtectedEntryOptions = {}): string[] {
+  return [...new Set([...dataDirsFor(opts), ...extraDirsFor(opts)])];
+}
+
+export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
+  const dataDirs = dataDirsFor(opts);
   const out: ProtectedEntry[] = [];
   for (const d of dataDirs)
     for (const e of PROTECTED_DATA_DIR_ENTRIES)
       out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
   out.push({ path: opts.packageRootEnv ?? PACKAGE_ROOT_ENV, kind: "file", class: "secrets" });
-  const settings = opts.settings === undefined ? liveSettings() : opts.settings;
-  const env = opts.env ?? process.env;
-  const extraDirs = [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")];
-  for (const p of extraDirs) {
-    if (typeof p !== "string" || !p || p.includes("\0")) continue;
-    out.push({ path: resolve(expandHome(p, home)), kind: "dir", class: "drawlatch" });
-  }
+  for (const p of extraDirsFor(opts)) out.push({ path: p, kind: "dir", class: "drawlatch" });
   return out;
 }
 

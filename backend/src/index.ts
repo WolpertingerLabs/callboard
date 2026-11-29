@@ -42,6 +42,7 @@ if (existsSync(ENV_FILE)) {
 ensureInstanceName();
 
 import { warnIfControlPathsUnprotected } from "./services/protected-paths.js";
+import { recordProtectedRoots } from "./services/protected-root-identity.js";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } from "./utils/client-ip.js";
@@ -520,6 +521,8 @@ server.once("listening", () => {
   log.info(`Log level: ${process.env.LOG_LEVEL || "info"}`);
   log.info(`Config: ${ENV_FILE}`);
   warnIfControlPathsUnprotected();
+  // Where the protected roots are now: every confined spawn checks they haven't moved.
+  recordProtectedRoots();
 
   if (__isFirstRun) {
     log.warn(`First run detected — created ${ENV_FILE}`);

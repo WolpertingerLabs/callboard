@@ -1,6 +1,6 @@
 import type { CodexSandboxWorkspaceWrite, CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
 import { CODEX_PROFILE_NAME, recordUnprotectedCodexChat } from "../../../services/codex-sandbox-probe.js";
-import { planSwapSafeWritables } from "./writableLocations.js";
+import { pinsFor, planSwapSafeWritables } from "./writableLocations.js";
 import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from "shared/types/callboard-ui-tools.js";
 /**
  * Options translation: Claude-SDK-shaped {@link AgentQueryRequest.options} →
@@ -34,9 +34,9 @@ import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from 
  * @see plans/codex-adapter-job.md (Step 5 options-perms)
  * @see plans/codex-spike-findings.md (§2 option→flag mapping, §2.3 env)
  */
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
 import { codexAllowsUnconfinedTools, codexUnconfinedToolsBlocker, resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
@@ -188,7 +188,18 @@ export interface CodexOptionsExtras {
    * Codex ignores those legacy keys under one. Absent ⇒ the legacy tiers
    * (`--sandbox`), as before: the operator opt-out, or tests.
    */
-  protectedPaths?: { paths: string[]; readablePaths?: string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null };
+  protectedPaths?: {
+    paths: string[];
+    readablePaths?: string[];
+    /**
+     * The existing protected roots (data dirs, drawlatch dirs; lexical and
+     * real forms). One inside a writable location is pinned in place with its
+     * own entry, as are its ancestors there, so it can't be renamed away
+     * from its entries ({@link pinsFor}).
+     */
+    roots?: string[];
+    workspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  };
   /**
    * This Codex binary can't run a permission profile on this host
    * (services/codex-sandbox-probe.ts): the legacy tiers are used, with
@@ -196,6 +207,19 @@ export interface CodexOptionsExtras {
    * commands and `apply_patch` in that fallback can still reach them.
    */
   sandboxProfileUnavailable?: boolean;
+}
+
+/** $TMPDIR values already reported as unusable, so each is logged once. */
+const reportedTmpdirs = new Set<string>();
+
+/** An absolute path to an existing directory. */
+function usableTmpdir(p: string): boolean {
+  if (!isAbsolute(p)) return false;
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -220,7 +244,14 @@ export interface CodexOptionsExtras {
  */
 export function codexProfileOverrides(
   tier: "read-only" | "workspace-write",
-  opts: { webAllowed: boolean; paths: readonly string[]; readablePaths?: readonly string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null },
+  opts: {
+    webAllowed: boolean;
+    paths: readonly string[];
+    readablePaths?: readonly string[];
+    /** Directories inside a writable location given their own `write` entry, so they are mount points that can't be renamed. */
+    pinnedPaths?: readonly string[];
+    workspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  },
 ): string[] {
   const ww = tier === "workspace-write" ? opts.workspaceWrite : undefined;
   const fs = new Map<string, string>();
@@ -229,6 +260,9 @@ export function codexProfileOverrides(
     if (ww.excludeSlashTmp) fs.set(":slash_tmp", "read");
     if (ww.excludeTmpdirEnvVar) fs.set(":tmpdir", "read");
   }
+  // Pins: their access is unchanged (they sit inside a writable location), but
+  // each is now its own mount point, so a rename fails "busy" (measured).
+  if (tier === "workspace-write") for (const p of opts.pinnedPaths ?? []) if (!fs.has(p)) fs.set(p, "write");
   // Readable protected entries (custom skills): reads, no writes — measured
   // inside a writable cwd and through a symlink. After the writable roots so
   // they win; `none` last, so a protected path that is also a writable root
@@ -897,15 +931,30 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     // could be swapped for a link into a protected path mid-session
     // (writableLocations.ts). Make the plan swap-safe, or give up on the profile.
     let unprotectable: string | undefined;
+    let pinnedPaths: string[] = [];
+    // A $TMPDIR that is relative or doesn't exist makes Codex's sandbox helper
+    // panic under a profile (measured): leave it out of Codex's environment,
+    // and out of the plan.
+    let tmpdir = (env ? env.TMPDIR : process.env.TMPDIR) || undefined;
+    if (extras.protectedPaths && tmpdir && !usableTmpdir(tmpdir)) {
+      if (!reportedTmpdirs.has(tmpdir)) {
+        reportedTmpdirs.add(tmpdir);
+        log.warn(`translateCodexOptions — $TMPDIR (${tmpdir}) is relative or doesn't exist; it is left out of Codex's environment for profile runs`);
+      }
+      if (env) delete env.TMPDIR;
+      tmpdir = undefined;
+    }
     if (extras.protectedPaths && sandboxMode === "workspace-write") {
       const plan = planSwapSafeWritables({
         cwd: cwd ?? process.cwd(),
-        tmpdir: (env ? env.TMPDIR : process.env.TMPDIR) || undefined,
+        tmpdir,
         workspaceWrite,
       });
       for (const c of plan.changes) log.info(`translateCodexOptions — protected control paths: ${c}`);
       unprotectable = plan.unprotectable;
       workspaceWrite = plan.workspaceWrite;
+      pinnedPaths = pinsFor(extras.protectedPaths.roots ?? [], cwd ?? process.cwd(), tmpdir, plan.workspaceWrite);
+      if (pinnedPaths.length > 0) log.info(`translateCodexOptions — protected control paths: pinned in place ${pinnedPaths.join(", ")}`);
     }
     if (extras.protectedPaths && !unprotectable) {
       if (extras.protectedPaths.workspaceWrite === undefined && sandboxMode === "workspace-write")
@@ -918,6 +967,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
           webAllowed: networkAccessEnabled === undefined,
           paths: extras.protectedPaths.paths,
           ...(extras.protectedPaths.readablePaths && { readablePaths: extras.protectedPaths.readablePaths }),
+          pinnedPaths,
           workspaceWrite,
         }),
       ];

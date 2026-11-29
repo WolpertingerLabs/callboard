@@ -40,6 +40,8 @@ export interface SwapSafeInput {
   tmpdir?: string;
   /** The user's `[sandbox_workspace_write]` (writable roots already filtered for protected paths). */
   workspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  /** Where `/tmp` is (tests). */
+  slashTmp?: string;
 }
 
 export interface SwapSafePlan {
@@ -51,7 +53,7 @@ export interface SwapSafePlan {
   unprotectable?: string;
 }
 
-const SLASH_TMP = "/tmp";
+const DEFAULT_SLASH_TMP = "/tmp";
 
 /** `realpath` of the longest existing prefix, the rest appended. */
 function real(p: string): string {
@@ -96,10 +98,10 @@ interface Location {
 }
 
 /** The workspace-write profile's writable locations under `ww`. */
-function locations(cwd: string, tmpdir: string | undefined, ww: CodexSandboxWorkspaceWrite): Location[] {
+function locations(cwd: string, tmpdir: string | undefined, ww: CodexSandboxWorkspaceWrite, slashTmp = DEFAULT_SLASH_TMP): Location[] {
   const out: Location[] = [{ kind: "cwd", path: cwd }];
   for (const r of ww.writableRoots ?? []) out.push({ kind: "root", path: r });
-  if (!ww.excludeSlashTmp) out.push({ kind: "slash_tmp", path: SLASH_TMP });
+  if (!ww.excludeSlashTmp) out.push({ kind: "slash_tmp", path: slashTmp });
   if (!ww.excludeTmpdirEnvVar && tmpdir) out.push({ kind: "tmpdir", path: tmpdir });
   return out;
 }
@@ -108,8 +110,13 @@ const describe = (l: Location) =>
   l.kind === "cwd" ? `the chat's folder ${l.path}` : l.kind === "root" ? `writable root ${l.path}` : l.kind === "tmpdir" ? `$TMPDIR (${l.path})` : "/tmp";
 
 /** Every writable location that sits strictly inside another one: its parent is writable, so it can be swapped. */
-export function swappableLocations(cwd: string, tmpdir: string | undefined, ww: CodexSandboxWorkspaceWrite): { inner: Location; outer: Location }[] {
-  const all = locations(cwd, tmpdir, ww);
+export function swappableLocations(
+  cwd: string,
+  tmpdir: string | undefined,
+  ww: CodexSandboxWorkspaceWrite,
+  slashTmp = DEFAULT_SLASH_TMP,
+): { inner: Location; outer: Location }[] {
+  const all = locations(cwd, tmpdir, ww, slashTmp);
   const out: { inner: Location; outer: Location }[] = [];
   for (const inner of all)
     for (const outer of all) {
@@ -128,6 +135,7 @@ export function planSwapSafeWritables(input: SwapSafeInput): SwapSafePlan {
   const tmpdir = input.tmpdir ? resolve(input.tmpdir) : undefined;
   const ww: CodexSandboxWorkspaceWrite = { ...(input.workspaceWrite ?? {}) };
   const changes: string[] = [];
+  const SLASH_TMP = input.slashTmp ?? DEFAULT_SLASH_TMP;
 
   // Dedupe the user's roots, and drop one equal to the chat's folder (redundant).
   let roots = [...new Set((ww.writableRoots ?? []).map((r) => resolve(r)))];
@@ -160,7 +168,7 @@ export function planSwapSafeWritables(input: SwapSafeInput): SwapSafePlan {
   // A user root nested inside any other writable location: dropped (writable through that one anyway).
   for (const r of [...roots]) {
     const rest = roots.filter((o) => o !== r);
-    const outer = locations(cwd, tmpdir, { ...ww, writableRoots: rest }).find((l) => strictlyInside(r, l.path));
+    const outer = locations(cwd, tmpdir, { ...ww, writableRoots: rest }, SLASH_TMP).find((l) => strictlyInside(r, l.path));
     if (!outer) continue;
     roots = rest;
     changes.push(`dropped writable root ${r}: it is inside ${describe(outer)}, so it could be swapped for a link (and is writable through it anyway)`);
@@ -169,7 +177,7 @@ export function planSwapSafeWritables(input: SwapSafeInput): SwapSafePlan {
   else delete ww.writableRoots;
 
   // Whatever is still nested can't be fixed here.
-  const left = swappableLocations(cwd, tmpdir, ww);
+  const left = swappableLocations(cwd, tmpdir, ww, SLASH_TMP);
   if (left.length > 0) {
     const { inner, outer } = left[0];
     return {
@@ -179,4 +187,38 @@ export function planSwapSafeWritables(input: SwapSafeInput): SwapSafePlan {
     };
   }
   return { workspaceWrite: ww, changes };
+}
+
+/**
+ * Every directory the profile must pin in place (give its own entry, so it is
+ * a mount point the agent can't rename): each existing protected root that
+ * sits strictly inside a writable location, and each of its ancestors that
+ * does (#646 review B3). Renaming any of them would carry the protected
+ * entries out from under their `none` entries. A root that *is* a writable
+ * location is a mount point already.
+ */
+export function pinsFor(
+  roots: readonly string[],
+  cwd: string,
+  tmpdir: string | undefined,
+  ww: CodexSandboxWorkspaceWrite,
+  slashTmp = DEFAULT_SLASH_TMP,
+): string[] {
+  const writable = locations(resolve(cwd), tmpdir ? resolve(tmpdir) : undefined, ww, slashTmp).map((l) => l.path);
+  const pins = new Set<string>();
+  for (const root of roots) {
+    for (const w of writable) {
+      for (const wf of forms(w)) {
+        // Walk up from the root while still strictly inside this writable location.
+        let cur = resolve(root);
+        while (cur !== wf && cur.startsWith(wf.endsWith(sep) ? wf : wf + sep)) {
+          pins.add(cur);
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    }
+  }
+  return [...pins];
 }

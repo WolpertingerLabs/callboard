@@ -28,7 +28,9 @@ import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
-import { CONTROL_PATHS_UNPROTECTED, protectedPathForms, writableRootConflict, type ProtectedEntryOptions } from "./protected-paths.js";
+import { CONTROL_PATHS_UNPROTECTED, protectedPathForms, protectedRoots, writableRootConflict, type ProtectedEntryOptions } from "./protected-paths.js";
+import { verifyProtectedRoots } from "./protected-root-identity.js";
+import { existsSync, realpathSync } from "node:fs";
 
 const log = createLogger("claude");
 
@@ -209,10 +211,36 @@ export async function codexProtectedPathFields(
   route: CodexExecutionRoute,
 ): Promise<Pick<CodexOptionsExtras, "protectedPaths" | "sandboxProfileUnavailable">> {
   if (CONTROL_PATHS_UNPROTECTED) return {};
+  // Before every Codex turn (lockdown runs too): a protected root that moved
+  // would leave the moved copy outside every entry. Refuse, never collapse.
+  const roots = verifyProtectedRoots();
+  if (!roots.ok) throw new Error(`Refusing to start this Codex turn: ${roots.reason}`);
   const probe = await probeCodexSandboxProfile(codexBinary);
   if (!probe.supported) return { sandboxProfileUnavailable: true };
   const forms = protectedPathForms();
-  return { protectedPaths: { paths: forms.none, readablePaths: forms.readable, workspaceWrite: dropProtectedWritableRoots(route.sandboxWorkspaceWrite) } };
+  return {
+    protectedPaths: {
+      paths: forms.none,
+      readablePaths: forms.readable,
+      roots: existingRootForms(),
+      workspaceWrite: dropProtectedWritableRoots(route.sandboxWorkspaceWrite),
+    },
+  };
+}
+
+/** Each existing protected root, in its lexical and real form: what the profile pins in place. */
+function existingRootForms(): string[] {
+  const out = new Set<string>();
+  for (const r of protectedRoots()) {
+    if (!existsSync(r)) continue;
+    out.add(r);
+    try {
+      out.add(realpathSync.native(r));
+    } catch {
+      /* lexical only */
+    }
+  }
+  return [...out];
 }
 
 /** Writable roots already reported, so each is logged once per daemon. */
