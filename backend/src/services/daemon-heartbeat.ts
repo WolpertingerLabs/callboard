@@ -11,7 +11,13 @@
  * Provider-agnostic, and it costs the boot one small read rather than a
  * transcript read per cut-off chat.
  *
- * File: { pid, bootedAt, lastAliveAt } (ISO times).
+ * File: { pid, bootedAt, lastAliveAt, cleanExitAt? } (ISO times).
+ * `cleanExitAt` is written immediately before a graceful shutdown's
+ * `process.exit`, whose exit hooks (the SDKs') stop the provider subprocesses.
+ * Its absence on the previous file means that process died some other way
+ * (SIGKILL — including a shutdown that hung past `callboard stop`'s wait —
+ * a crash, a power loss), when its provider subprocesses may have outlived it
+ * (provider-process.ts).
  */
 import { existsSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
@@ -30,6 +36,8 @@ export interface DaemonHeartbeat {
   pid?: number;
   bootedAt?: string;
   lastAliveAt?: string;
+  /** Set immediately before a graceful shutdown's `process.exit`. */
+  cleanExitAt?: string;
 }
 
 function heartbeatPath(): string {
@@ -57,6 +65,7 @@ export function readPreviousHeartbeat(): DaemonHeartbeat | null {
           ...(typeof p.pid === "number" && { pid: p.pid }),
           ...(typeof p.bootedAt === "string" && { bootedAt: p.bootedAt }),
           ...(typeof p.lastAliveAt === "string" && !Number.isNaN(Date.parse(p.lastAliveAt)) && { lastAliveAt: p.lastAliveAt }),
+          ...(typeof p.cleanExitAt === "string" && !Number.isNaN(Date.parse(p.cleanExitAt)) && { cleanExitAt: p.cleanExitAt }),
         };
       }
     }
@@ -66,12 +75,24 @@ export function readPreviousHeartbeat(): DaemonHeartbeat | null {
   return previous;
 }
 
-/** Record that this process is alive now. Never throws. */
-export function writeHeartbeat(): void {
+let cleanExitAt: string | undefined;
+
+/**
+ * Record that this process is alive now — and, with `cleanExit`, that it is
+ * about to `process.exit` from a graceful shutdown (kept on any later write).
+ * Never throws.
+ */
+export function writeHeartbeat(opts: { cleanExit?: boolean } = {}): void {
   readPreviousHeartbeat();
+  if (opts.cleanExit && !cleanExitAt) cleanExitAt = new Date().toISOString();
   try {
     if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
-    const beat: DaemonHeartbeat = { pid: process.pid, bootedAt: new Date(BOOT_AT).toISOString(), lastAliveAt: new Date().toISOString() };
+    const beat: DaemonHeartbeat = {
+      pid: process.pid,
+      bootedAt: new Date(BOOT_AT).toISOString(),
+      lastAliveAt: new Date().toISOString(),
+      ...(cleanExitAt && { cleanExitAt }),
+    };
     atomicWriteFileSync(heartbeatPath(), JSON.stringify(beat), { fsync: false });
   } catch (err) {
     log.warn(`Could not write the daemon heartbeat: ${err instanceof Error ? err.message : err}`);
@@ -93,4 +114,5 @@ export function resetDaemonHeartbeatForTesting(): void {
   if (timer) clearInterval(timer);
   timer = null;
   previous = undefined;
+  cleanExitAt = undefined;
 }

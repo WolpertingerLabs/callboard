@@ -48,6 +48,7 @@ vi.mock("./claude.js", () => ({
 }));
 
 const { startChatTurn, NOTHING_TO_SEND } = await import("./chat-turn.js");
+const interruptedState = await import("./interrupted-runs-state.js");
 
 function setChat(meta: Record<string, unknown>) {
   state.chat = { id: "c1", session_id: "s1", folder: "/repo", metadata: JSON.stringify({ provider: "claude-code", ...meta }) };
@@ -64,6 +65,19 @@ beforeEach(() => {
 });
 
 describe("startChatTurn", () => {
+  it("refuses while the previous daemon's process for the chat is still being stopped — and sends nothing", async () => {
+    setChat({ lastBranch: "main" });
+    interruptedState.orphanedRuns.add("c1");
+    try {
+      const refused = await startChatTurn({ chatId: "c1", prompt: "hi" });
+      expect(refused).toMatchObject({ ok: false, status: 409, body: { error: "previous_run_alive" } });
+      expect(state.writes).toEqual([]);
+      expect(state.sends).toEqual([]);
+    } finally {
+      interruptedState.orphanedRuns.clear();
+    }
+  });
+
   it("records the branch and per-message settings, then sends", async () => {
     setChat({ lastBranch: "main" });
     const result = await startChatTurn({

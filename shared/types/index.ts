@@ -253,6 +253,7 @@ export type {
   InterruptedRunGroup,
   InterruptedRunsResponse,
   InterruptedSkipReason,
+  AutoContinueSkipReason,
   ContinueInterruptedResponse,
   DismissInterruptedResponse,
 } from "./interruptedRuns.js";

@@ -5,10 +5,11 @@
  * ## What is flagged, and when
  *
  * `run-markers.ts` keeps `Chat.runStartedAt` on a record for exactly as long
- * as a web run is registered. Nothing in this process can have started a run
- * before {@link sweepInterruptedRuns} runs (it is called before `listen`), so a
- * record whose marker predates this boot ({@link BOOT_AT}) and has no live
- * registry entry was left behind by the previous process: that run was cut off.
+ * as a web run is registered. {@link sweepInterruptedRuns} runs before
+ * `listen`, so a marker on a record whose run did not register in this
+ * process (judged in memory, not by timestamp, so clock skew can't hide one)
+ * and that has no live registry entry was left behind by the previous
+ * process: that run was cut off.
  * The sweep moves the marker to `Chat.interruptedByRestartAt` — the estimated
  * cut-off time — and the chat is *flagged* until its next run registers (the
  * user's send, Continue) or the user dismisses it. A flag nobody resolved
@@ -20,6 +21,26 @@
  *  - a retired harness: it cannot be resumed;
  *  - a native Codex child: read-only.
  *
+ * ## A process that outlived the daemon
+ *
+ * A daemon that dies without a graceful shutdown (SIGKILL, crash, OOM) leaves
+ * its Claude Code / Codex CLIs running: they keep executing the tool call
+ * they were in and keep writing to the transcript. Resuming then would run
+ * the work twice and fork the transcript. Each spawn is therefore recorded
+ * (`Chat.runProcess`, provider-process.ts), and the sweep stops a recorded
+ * process that is still the previous run's — for every left-running chat,
+ * flagged or not. Until it is gone the chat is in `orphanedRuns`: Continue
+ * skips it (`previous_run_alive`), auto-continue waits (bounded) and then
+ * skips it, and every send path refuses it (`assertNoOrphanedRun` in
+ * `sendMessage`, a 409 from `startChatTurn`).
+ *
+ * With no record (pi, which runs in this process but whose tool commands
+ * may not; a platform without `/proc`; a run from before this existed),
+ * nothing can be checked. Conservatively: no auto-continue after an unclean
+ * exit (the previous heartbeat has no `cleanExitAt`) or while the transcript
+ * has been written since this boot, and the Review list says
+ * `mayStillBeRunning`. Manual Continue stays allowed.
+ *
  * ## Continue
  *
  * Bulk Continue goes through `startChatTurn`, so it gets every check a user's
@@ -27,8 +48,9 @@
  * refusal leaves the chat flagged with `continueError`. Starts are ordered
  * leaves first (a parent resumes after the children it was waiting on, so its
  * briefing can say they are running again), in waves of up to
- * {@link RESUME_WAVE_SIZE}, one depth per wave, {@link RESUME_WAVE_GAP_MS} apart. That caps the spawn burst, not concurrency:
- * restoring the runs the user had going is the point.
+ * {@link RESUME_WAVE_SIZE}, one depth per wave, {@link RESUME_WAVE_GAP_MS}
+ * apart. That caps the spawn burst, not concurrency: restoring the runs the
+ * user had going is the point.
  *
  * A chat whose relatives (lineage descendants, or chats it holds an
  * onComplete callback on) were cut off too gets a briefing
@@ -39,9 +61,16 @@
  *
  * A flagged parent's callbacks wait for the decision (`tryDeliver`). A
  * flagged child's callbacks wait for its resumed run to stop — or are settled
- * as `interrupted_dismissed` on Dismiss. A callback waiting on a child that is
- * neither flagged nor job-owned will never be answered, so the sweep settles
- * it as `lost`, and {@link runStartupRecovery} delivers what is ready.
+ * as `interrupted_dismissed` on Dismiss (which wakes the parents, never the
+ * dismissed chat itself).
+ *
+ * A `waiting` callback on a child that is neither flagged nor job-owned will
+ * never be answered — but only one the previous process could have been
+ * running the child of is settled as `lost`: registered during its lifetime
+ * (its heartbeat's `bootedAt`), or on a child it left mid-run. Older entries
+ * are left exactly as they were, and nothing is settled for a deleted,
+ * archived or job-owned parent. {@link runStartupRecovery} delivers, on the
+ * same bound, the callbacks the previous process left ready.
  */
 import type {
   ContinueInterruptedResponse,
@@ -61,10 +90,14 @@ import { isRetiredProvider } from "../agents/ports/AgentProvider.js";
 import { nativeAgentForChat } from "./codex-native-agents.js";
 import { startChatTurn, type ChatTurnResult } from "./chat-turn.js";
 import { handleChatIdle } from "./session-completion-handler.js";
-import { listWaitingCallbacks, parentsWithReadyCallbacks, settleCallbacksForChild, settleOrphanedCallbacks } from "./session-callbacks.js";
+import { listReadyCallbacks, listWaitingCallbacks, settleCallbacksForChild, settleOrphanedCallbacks } from "./session-callbacks.js";
 import { getAgentSettings } from "./agent-settings.js";
 import { BOOT_AT, readPreviousHeartbeat } from "./daemon-heartbeat.js";
-import { autoSkipReasons, bootInterrupted, continueErrors, continuing, flagged, noteResolved } from "./interrupted-runs-state.js";
+import { autoSkipReasons, bootInterrupted, continueErrors, continuing, flagged, noteResolved, orphanedRuns, uncertainRuns } from "./interrupted-runs-state.js";
+import { forgetRunsForTesting, runStartedInThisProcess } from "./run-markers.js";
+import { isRecordedProcessAlive, terminateOrphan, type ProviderProcessRecord } from "./provider-process.js";
+import { statSync } from "fs";
+import { findChat } from "../utils/chat-lookup.js";
 import { readChatSessionMessages } from "../utils/chat-lookup.js";
 import { resolveWorktreeToMainRepoCached } from "../utils/git.js";
 import { parseChatMetadataRecord } from "../utils/chat-metadata.js";
@@ -101,6 +134,16 @@ interface Deps {
   waveGapMs: number;
   startTimeoutMs: number;
   autoContinueDelayMs: number;
+  /** Whether a recorded provider process is still the previous run's, alive. */
+  isProcessAlive: (rec: ProviderProcessRecord) => boolean;
+  /** Stop it (SIGTERM, then SIGKILL); true once it is gone. */
+  terminateOrphan: (rec: ProviderProcessRecord) => Promise<boolean>;
+  /** Most the startup auto-continue waits for those kills. */
+  orphanWaitMs: number;
+  /** Most it then waits for a flagged chat's live registry entry (a `cli` session on the old transcript) to lapse. */
+  idleWaitMs: number;
+  /** mtime of the chat's current transcript, or undefined when unknown. */
+  transcriptMtimeMs: (chatId: string) => number | undefined;
 }
 
 const defaultDeps: Deps = {
@@ -117,6 +160,18 @@ const defaultDeps: Deps = {
   waveGapMs: RESUME_WAVE_GAP_MS,
   startTimeoutMs: RESUME_START_TIMEOUT_MS,
   autoContinueDelayMs: AUTO_CONTINUE_DELAY_MS,
+  isProcessAlive: isRecordedProcessAlive,
+  terminateOrphan: (rec) => terminateOrphan(rec),
+  orphanWaitMs: 30_000,
+  idleWaitMs: 45_000,
+  transcriptMtimeMs: (chatId) => {
+    try {
+      const path = findChat(chatId, false)?.session_log_path;
+      return typeof path === "string" && path ? statSync(path).mtimeMs : undefined;
+    } catch {
+      return undefined;
+    }
+  },
 };
 
 let deps: Deps = { ...defaultDeps };
@@ -238,25 +293,46 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
   const bootAt = deps.bootAt;
   const prev = readPreviousHeartbeat();
   const prevAlive = prev?.lastAliveAt ? Date.parse(prev.lastAliveAt) : undefined;
+  // The previous process ran its exit hooks (which stop the SDKs' CLIs) only
+  // if it wrote this right before exiting. No heartbeat at all — the first
+  // boot with this code — proves nothing either way.
+  const prevExitedCleanly = !!prev?.cleanExitAt;
   const { chats, read } = snapshotReader();
   const newlyFlagged: string[] = [];
+  /** Every chat whose run the previous process left registered, flagged or not. */
+  const leftRunningIds = new Set<string>();
   let cleared = 0;
 
   for (const chat of chats) {
-    const leftRunning = chat.runStartedAt !== undefined && !(Date.parse(chat.runStartedAt) >= bootAt) && !isLive(chat);
+    // A marker is the previous process's unless a run registered here since —
+    // judged in memory, not by comparing timestamps, so a clock stepped back
+    // across the restart cannot hide a cut-off run.
+    const leftRunning = chat.runStartedAt !== undefined && !runStartedInThisProcess(chat) && !isLive(chat);
     const carried = !leftRunning && chat.interruptedByRestartAt !== undefined && !isLive(chat);
     if (!leftRunning && !carried) continue;
     try {
+      if (leftRunning) {
+        leftRunningIds.add(chat.id);
+        // Its CLI may have outlived the previous daemon. Stopped whether or not
+        // the chat is flagged: a job step is about to be resumed by the job
+        // runner, and an archived chat's orphan is still spending.
+        if (chat.runProcess) {
+          // Checkable: alive (and being stopped) or gone, never "uncertain".
+          recordedRuns.add(chat.id);
+          stopOrphanIfAlive(chat.id, chat.runProcess);
+        } else if (!prevExitedCleanly) uncertainRuns.add(chat.id);
+      }
       const excluded = exclusionReason(chat, read);
       if (excluded) {
-        chatFileService.setRunState(chat.id, { clear: ["runStartedAt", "interruptedByRestartAt"] });
+        chatFileService.setRunState(chat.id, { clear: ["runStartedAt", "interruptedByRestartAt", "runProcess"] });
+        uncertainRuns.delete(chat.id);
         cleared++;
         log.info(`Chat ${chat.id} was cut off by the restart but is not flagged (${excluded})`);
         continue;
       }
       if (leftRunning) {
         const at = new Date(estimateCutoff(Date.parse(chat.runStartedAt!), prevAlive, bootAt)).toISOString();
-        chatFileService.setRunState(chat.id, { set: { interruptedByRestartAt: at }, clear: ["runStartedAt"] });
+        chatFileService.setRunState(chat.id, { set: { interruptedByRestartAt: at }, clear: ["runStartedAt", "runProcess"] });
         newlyFlagged.push(chat.id);
       }
       flagged.add(chat.id);
@@ -280,20 +356,74 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
     bootInterrupted.set(id, { chatId: id, title: titleOf(read(id)), relatedParents: related, resolution: "pending" });
   }
 
-  // Callbacks nothing will ever answer: the child is not running (nothing is,
-  // yet), not flagged, and not a job's (the job runner may resume it).
+  // Callbacks nothing will ever answer, settled as `lost` — but only those
+  // the previous process could actually have been running the child of:
+  // registered during its lifetime, or a child it left mid-run. An older
+  // `waiting` entry (a crash before this feature existed, a key mismatch) is
+  // left exactly as it was: settling it would resume a long-idle parent with
+  // nobody opting in, and tell it something false. Never for a parent that is
+  // gone, archived (delivery would un-archive it) or a job's.
+  const prevBootedAt = prev?.bootedAt ? Date.parse(prev.bootedAt) : NaN;
   const lost = settleOrphanedCallbacks((cb) => {
     const child = idOf(cb.childChatId);
-    return flagged.has(child) || isJobOwned(child, read) || isJobOwned(idOf(cb.parentChatId), read) || sessionRegistry.has(cb.childChatId);
+    const parent = read(cb.parentChatId);
+    if (flagged.has(child) || isJobOwned(child, read) || sessionRegistry.has(cb.childChatId)) return true;
+    if (!parent || isJobOwned(parent.id, read) || isChatArchived(parent.id, read)) return true;
+    const fromPreviousLifetime = Number.isFinite(prevBootedAt) && cb.createdAt >= prevBootedAt;
+    return !(fromPreviousLifetime || leftRunningIds.has(child));
   });
+  for (const cb of lost) startupDeliveries.add(cb.id);
 
-  if (newlyFlagged.length || cleared || lost.length || flagged.size) {
+  if (newlyFlagged.length || cleared || lost.length || flagged.size || orphanedRuns.size) {
     log.info(
-      `Restart sweep: ${newlyFlagged.length} chat(s) newly flagged as cut off, ${flagged.size} flagged in all, ${cleared} cut-off run(s) not flagged, ${lost.length} orphaned callback(s) settled`,
+      `Restart sweep: ${newlyFlagged.length} chat(s) newly flagged as cut off, ${flagged.size} flagged in all, ${cleared} cut-off run(s) not flagged, ` +
+        `${lost.length} orphaned callback(s) settled, ${orphanedRuns.size} provider process(es) from the previous daemon being stopped` +
+        (uncertainRuns.size ? `, ${uncertainRuns.size} with no process record after an unclean exit` : ""),
     );
   }
   if (flagged.size) sessionRegistry.bumpVersion();
   return { flagged: newlyFlagged, cleared };
+}
+
+/**
+ * Left-running chats whose provider process was recorded, so whether it
+ * outlived the daemon was checked (and, if it had, it was stopped). The
+ * transcript-mtime fallback does not apply to them: a CLI's last words on
+ * SIGTERM land after this boot, and say nothing about it still running.
+ */
+const recordedRuns = new Set<string>();
+
+/** Kills started by the sweep, by chat — `runStartupRecovery` waits (bounded) for them. */
+const orphanKills = new Map<string, Promise<void>>();
+
+/**
+ * Callbacks the sweep itself made ready (`lost`): the only ones, besides those
+ * registered during the previous process's lifetime, that startup delivers.
+ */
+const startupDeliveries = new Set<string>();
+
+/** If `rec` names a live process from the previous daemon, mark the chat and stop it in the background. */
+function stopOrphanIfAlive(chatId: string, rec: ProviderProcessRecord): void {
+  if (!deps.isProcessAlive(rec)) return;
+  orphanedRuns.add(chatId);
+  log.warn(`Chat ${chatId}: its provider process (pid ${rec.pid}) outlived the previous daemon — stopping it before the chat can be resumed`);
+  const kill = deps
+    .terminateOrphan(rec)
+    .then((gone) => {
+      if (gone) log.info(`Chat ${chatId}: the previous daemon's provider process is gone`);
+      else log.warn(`Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot`);
+      return gone;
+    })
+    .catch((err) => {
+      log.error(`Stopping the previous provider process of ${chatId} failed: ${err instanceof Error ? err.message : err}`);
+      return false;
+    })
+    .then((gone) => {
+      // Unresumable only while something is alive; re-checked, never assumed.
+      if (gone || !deps.isProcessAlive(rec)) orphanedRuns.delete(chatId);
+      sessionRegistry.bumpVersion();
+    });
+  orphanKills.set(chatId, kill);
 }
 
 // ── Review list ─────────────────────────────────────────────────────
@@ -382,6 +512,8 @@ export function listInterrupted(): InterruptedRunsResponse {
       ...(continuing.has(id) && { continuing: true }),
       ...(error && { continueError: error }),
       ...(skip && { autoContinueSkippedReason: skip }),
+      ...(orphanedRuns.has(id) && { previousRunAlive: true }),
+      ...(!orphanedRuns.has(id) && mayStillBeRunning(id) && { mayStillBeRunning: true }),
     };
     // Lineage, never cwd or workspace: the point is "this tree was cut off".
     const rootId = walkToRootId(id, read);
@@ -403,12 +535,18 @@ export function listInterrupted(): InterruptedRunsResponse {
 
 type Validated = { ok: true; chat: Chat } | { ok: false; reason: InterruptedSkipReason };
 
-function validate(chatId: string): Validated {
+/**
+ * `forResume` adds the check that only matters for starting a run: the
+ * previous daemon's process for the chat must be gone. Dismiss starts
+ * nothing, so it may go ahead while that process is still being stopped.
+ */
+function validate(chatId: string, forResume: boolean): Validated {
   const chat = chatFileService.getChat(chatId);
   if (!chat) return { ok: false, reason: "not_found" };
   // Before the flag check: a batch start that has registered already cleared the flag.
   if (continuing.has(chat.id)) return { ok: false, reason: "already_continuing" };
   if (!flagged.has(chat.id)) return { ok: false, reason: "not_interrupted" };
+  if (forResume && orphanedRuns.has(chat.id)) return { ok: false, reason: "previous_run_alive" };
   if (isLive(chat) || sessionRegistry.isStarting(chat.id)) return { ok: false, reason: "running" };
   return { ok: true, chat };
 }
@@ -418,13 +556,32 @@ function refusalMessage(body: Record<string, unknown>): string {
   return typeof msg === "string" && msg ? msg : "The chat could not be continued.";
 }
 
+/** An auto-continue that never registered did not use the run's one try: give it back, and say why. */
+function refundAutoContinue(chatId: string, spent: number | undefined): void {
+  try {
+    chatFileService.setRunState(chatId, spent ? { set: { restartAutoContinues: spent } } : { clear: ["restartAutoContinues"] });
+  } catch (err) {
+    log.warn(`Refunding the auto-continue of ${chatId} failed: ${err instanceof Error ? err.message : err}`);
+  }
+  autoSkipReasons.set(chatId, "auto_continue_refused");
+}
+
 async function startOne(chatId: string, origin: "user" | "auto"): Promise<void> {
   try {
     // The user may have sent a message (or dismissed it) while it was queued.
     if (!flagged.has(chatId) || sessionRegistry.has(chatId) || sessionRegistry.isStarting(chatId)) return;
+    if (orphanedRuns.has(chatId)) {
+      continueErrors.set(chatId, "The run from before the restart is still being stopped. Try again in a few seconds.");
+      if (origin === "auto") autoSkipReasons.set(chatId, "previous_run_alive");
+      return;
+    }
+    // Spent before the start, so a crash during it still counts: a run cut off
+    // again must not be auto-continued a second time. Refunded below if the
+    // start is refused or fails, since then no run happened.
+    let spentBefore: number | undefined;
     if (origin === "auto") {
-      const n = chatFileService.getChat(chatId)?.restartAutoContinues ?? 0;
-      chatFileService.setRunState(chatId, { set: { restartAutoContinues: n + 1 } });
+      spentBefore = chatFileService.getChat(chatId)?.restartAutoContinues;
+      chatFileService.setRunState(chatId, { set: { restartAutoContinues: (spentBefore ?? 0) + 1 } });
     }
     continueErrors.delete(chatId);
     const prompt = promptFor(chatId);
@@ -441,30 +598,45 @@ async function startOne(chatId: string, origin: "user" | "auto"): Promise<void> 
       const result = await Promise.race([starting, timeout]);
       if (result === "timed_out") {
         timedOut = true;
+        // It stops holding up the queue, but it is still on its way: the chat
+        // keeps reading as starting (the token is released only when it
+        // settles), so a user send or a held message can't race it.
         log.warn(`Continuing ${chatId} did not start within ${deps.startTimeoutMs}ms — moving on; it may still start`);
         starting.then(
           (late) => {
-            if (!late.ok) continueErrors.set(chatId, refusalMessage(late.body));
+            sessionRegistry.clearStarting(chatId, token);
+            if (!late.ok) {
+              continueErrors.set(chatId, refusalMessage(late.body));
+              if (origin === "auto") refundAutoContinue(chatId, spentBefore);
+              if (!sessionRegistry.has(chatId)) sessionRegistry.notifyStartAbandoned(chatId);
+            }
             sessionRegistry.bumpVersion();
           },
           (err) => {
+            sessionRegistry.clearStarting(chatId, token);
             continueErrors.set(chatId, err instanceof Error ? err.message : String(err));
+            if (origin === "auto") refundAutoContinue(chatId, spentBefore);
+            if (!sessionRegistry.has(chatId)) sessionRegistry.notifyStartAbandoned(chatId);
             sessionRegistry.bumpVersion();
           },
         );
       } else if (!result.ok) {
         continueErrors.set(chatId, refusalMessage(result.body));
+        if (origin === "auto") refundAutoContinue(chatId, spentBefore);
         log.info(`Continuing ${chatId} refused (${result.status}): ${refusalMessage(result.body)}`);
       } else {
         started = true;
       }
     } catch (err) {
       continueErrors.set(chatId, err instanceof Error && err.message ? err.message : "The chat could not be continued.");
+      if (origin === "auto") refundAutoContinue(chatId, spentBefore);
       log.warn(`Continuing ${chatId} failed: ${err instanceof Error ? err.message : err}`);
     } finally {
-      sessionRegistry.clearStarting(chatId, token);
-      // Anything held while this read as starting is due again (a held message).
-      if (!started && !timedOut && !sessionRegistry.has(chatId)) sessionRegistry.notifyStartAbandoned(chatId);
+      if (!timedOut) {
+        sessionRegistry.clearStarting(chatId, token);
+        // Anything held while this read as starting is due again (a held message).
+        if (!started && !sessionRegistry.has(chatId)) sessionRegistry.notifyStartAbandoned(chatId);
+      }
     }
   } catch (err) {
     log.error(`Continuing ${chatId} failed: ${err instanceof Error ? err.message : err}`);
@@ -489,7 +661,7 @@ export function continueInterrupted(chatIds: string[], origin: "user" | "auto" =
   const accepted: Chat[] = [];
   const skipped: ContinueInterruptedResponse["skipped"] = [];
   for (const requested of new Set(chatIds)) {
-    const v = validate(requested);
+    const v = validate(requested, true);
     if (!v.ok) skipped.push({ chatId: requested, reason: v.reason });
     else if (accepted.some((c) => c.id === v.chat.id)) continue;
     else accepted.push(v.chat);
@@ -513,9 +685,13 @@ export function continueInterrupted(chatIds: string[], origin: "user" | "auto" =
 }
 
 /**
- * Dismiss flagged chats: the flag goes, callbacks waiting on them are settled
- * as `interrupted_dismissed`, and the parents (and the chats themselves, whose
- * own callbacks were held for the decision) get their deliveries now.
+ * Dismiss flagged chats: the flag goes, and callbacks waiting on them are
+ * settled as `interrupted_dismissed` and delivered to their parents now.
+ *
+ * The dismissed chat itself is NOT woken: Dismiss means "don't resume this",
+ * and waking it would deliver any callback it holds — starting the very turn
+ * the user declined. Its own ready callbacks wait for its next stop, as any
+ * idle chat's do.
  */
 export function dismissInterrupted(chatIds: string[]): DismissInterruptedResponse {
   const dismissed: string[] = [];
@@ -523,7 +699,7 @@ export function dismissInterrupted(chatIds: string[]): DismissInterruptedRespons
   const wake = new Set<string>();
   let settledCallbacks = 0;
   for (const requested of new Set(chatIds)) {
-    const v = validate(requested);
+    const v = validate(requested, false);
     if (!v.ok) {
       skipped.push({ chatId: requested, reason: v.reason });
       continue;
@@ -540,8 +716,8 @@ export function dismissInterrupted(chatIds: string[]): DismissInterruptedRespons
     const settled = settleCallbacksForChild([chat.id, chat.session_id].filter(Boolean), "interrupted_dismissed");
     settledCallbacks += settled.length;
     for (const cb of settled) wake.add(cb.parentChatId);
-    wake.add(chat.id);
   }
+  for (const id of dismissed) wake.delete(id);
   if (dismissed.length) sessionRegistry.bumpVersion();
   for (const id of wake) {
     void Promise.resolve()
@@ -556,17 +732,39 @@ export function dismissInterrupted(chatIds: string[]): DismissInterruptedRespons
 let recoveryStarted = false;
 
 /**
- * After automation is up: deliver callbacks already ready (until now they
- * waited for some unrelated chat to stop), and — when the setting is on —
- * auto-continue the chats cut off recently enough. Runs once per process.
+ * Parents the startup may deliver to: ready callbacks registered during the
+ * previous process's lifetime, or settled by this boot's sweep — never older
+ * ones (they wait for the parent's next stop, as they always did), and never
+ * to a parent that is gone (no replacement agent chat is spawned from here)
+ * or archived (delivery would un-archive it).
+ */
+function startupDeliveryParents(): string[] {
+  const prev = readPreviousHeartbeat();
+  const prevBootedAt = prev?.bootedAt ? Date.parse(prev.bootedAt) : NaN;
+  const out = new Set<string>();
+  for (const cb of listReadyCallbacks()) {
+    const recent = startupDeliveries.has(cb.id) || (Number.isFinite(prevBootedAt) && cb.createdAt >= prevBootedAt);
+    if (!recent || out.has(cb.parentChatId)) continue;
+    const parent = chatFileService.getChat(cb.parentChatId);
+    if (!parent || isChatArchived(parent.id)) continue;
+    out.add(cb.parentChatId);
+  }
+  return [...out];
+}
+
+/**
+ * After automation is up: deliver the callbacks the previous process left
+ * ready (bounded, see {@link startupDeliveryParents}), and — when the setting
+ * is on — auto-continue the chats cut off recently enough, once any provider
+ * process the previous daemon left running for them has been stopped. Runs
+ * once per process.
  */
 export async function runStartupRecovery(): Promise<void> {
   if (recoveryStarted) return;
   recoveryStarted = true;
 
-  let delivering = 0;
-  for (const parent of parentsWithReadyCallbacks()) {
-    delivering++;
+  const parents = startupDeliveryParents();
+  for (const parent of parents) {
     void Promise.resolve()
       .then(() => deps.handleChatIdle(parent))
       .catch((err) => log.error(`Startup delivery to ${parent} failed: ${err instanceof Error ? err.message : err}`));
@@ -576,13 +774,40 @@ export async function runStartupRecovery(): Promise<void> {
   const maxAgeHours = settings.autoContinueInterruptedMaxAgeHours ?? DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS;
   const auto = settings.autoContinueInterruptedChats === true && maxAgeHours > 0;
   log.info(
-    `Startup recovery: ${delivering} parent(s) with ready callbacks, ${flagged.size} chat(s) cut off by the restart, auto-continue ${auto ? `on (≤ ${maxAgeHours} h)` : "off"}`,
+    `Startup recovery: ${parents.length} parent(s) with ready callbacks from the previous run, ${flagged.size} chat(s) cut off by the restart, auto-continue ${auto ? `on (≤ ${maxAgeHours} h)` : "off"}`,
   );
   if (!auto || flagged.size === 0) return;
 
-  await deps.sleep(deps.autoContinueDelayMs);
+  // Never before the previous daemon's processes are gone (bounded: a
+  // process that won't die keeps its chat out, below).
+  const kills = [...orphanKills.values()];
+  await Promise.all([deps.sleep(deps.autoContinueDelayMs), Promise.race([Promise.allSettled(kills), deps.sleep(deps.orphanWaitMs)])]);
+  // A transcript the previous process's CLI was still writing (even its last
+  // words on SIGTERM) makes the CLI watcher register the chat as a running
+  // `cli` session until that goes quiet. Give such entries time to lapse
+  // (bounded) rather than skip the chat as `running`; one still live after
+  // that is left for the user.
+  const busy = () => [...flagged].some((id) => !orphanedRuns.has(id) && sessionRegistry.has(id));
+  for (let waited = 0; busy() && waited < deps.idleWaitMs; waited += 1000) await deps.sleep(1000);
   const eligible = autoContinueCandidates(maxAgeHours);
-  if (eligible.length) continueInterrupted(eligible, "auto");
+  if (!eligible.length) return;
+  const { skipped } = continueInterrupted(eligible, "auto");
+  for (const s of skipped) {
+    log.info(`Auto-continue skipped ${s.chatId}: ${s.reason}`);
+    autoSkipReasons.set(s.chatId, s.reason === "previous_run_alive" ? "previous_run_alive" : "may_still_be_running");
+  }
+}
+
+/**
+ * Whether the previous run's process might still be going, for a chat with no
+ * process record: after an unclean exit, or when its transcript has been
+ * written since this boot (only a process from before can have written it).
+ */
+function mayStillBeRunning(chatId: string): boolean {
+  if (uncertainRuns.has(chatId)) return true;
+  if (!bootInterrupted.has(chatId) || recordedRuns.has(chatId)) return false;
+  const mtime = deps.transcriptMtimeMs(chatId);
+  return mtime !== undefined && mtime >= deps.bootAt && !sessionRegistry.has(chatId);
 }
 
 /** Flagged chats the auto-continue may start now; records why it passes the others over. */
@@ -594,15 +819,27 @@ function autoContinueCandidates(maxAgeHours: number): string[] {
     if (!chat?.interruptedByRestartAt) continue;
     if (now - Date.parse(chat.interruptedByRestartAt) > maxAgeHours * 3_600_000) autoSkipReasons.set(id, "too_old");
     else if ((chat.restartAutoContinues ?? 0) >= MAX_AUTO_CONTINUES_PER_RUN) autoSkipReasons.set(id, "already_auto_continued");
+    else if (orphanedRuns.has(id)) autoSkipReasons.set(id, "previous_run_alive");
+    else if (isLive(chat)) autoSkipReasons.set(id, "may_still_be_running");
+    else if (mayStillBeRunning(id)) autoSkipReasons.set(id, "may_still_be_running");
     else out.push(id);
   }
   if (autoSkipReasons.size) sessionRegistry.bumpVersion();
   return out;
 }
 
+/** Tests only: resolves once every orphan kill the sweep started has finished. */
+export async function waitForOrphanKillsForTesting(): Promise<void> {
+  await Promise.allSettled([...orphanKills.values()]);
+}
+
 /** Tests only. */
 export function resetInterruptedRunsForTesting(): void {
   recoveryStarted = false;
   lastToolMemo.clear();
+  orphanKills.clear();
+  startupDeliveries.clear();
+  recordedRuns.clear();
+  forgetRunsForTesting();
   deps = { ...defaultDeps };
 }

@@ -24,7 +24,16 @@ process.env.CALLBOARD_DATA_DIR = tmpRoot;
 const { chatFileService } = await import("./chat-file-service.js");
 const { sessionRegistry } = await import("./session-registry.js");
 const { resetDaemonHeartbeatForTesting } = await import("./daemon-heartbeat.js");
-const { sweepInterruptedRuns, setInterruptedRunsDepsForTesting, resetInterruptedRunsForTesting, estimateCutoff } = await import("./interrupted-runs.js");
+const {
+  sweepInterruptedRuns,
+  setInterruptedRunsDepsForTesting,
+  resetInterruptedRunsForTesting,
+  estimateCutoff,
+  listInterrupted,
+  continueInterrupted,
+  waitForOrphanKillsForTesting,
+} = await import("./interrupted-runs.js");
+const { runStartedInThisProcess } = await import("./run-markers.js");
 const state = await import("./interrupted-runs-state.js");
 const callbacks = await import("./session-callbacks.js");
 
@@ -35,7 +44,11 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const heartbeatPath = join(tmpRoot, "daemon-heartbeat.json");
 const chatsDir = join(tmpRoot, "chats");
 
-function chat(id: string, meta: Record<string, unknown> = {}, run: { runStartedAt?: string; interruptedByRestartAt?: string } = {}): void {
+function chat(
+  id: string,
+  meta: Record<string, unknown> = {},
+  run: { runStartedAt?: string; interruptedByRestartAt?: string; runProcess?: { pid: number; startTime: string; marker: string } } = {},
+): void {
   chatFileService.upsertChat(id, "/tmp/folder", id, { metadata: JSON.stringify({ provider: "claude-code", ...meta }) });
   if (Object.keys(run).length) chatFileService.setRunState(id, { set: run });
 }
@@ -102,16 +115,22 @@ describe("sweepInterruptedRuns", () => {
     expect(state.interruptedCount()).toBe(0);
   });
 
-  it("ignores a run started in this process, and one with a live registry entry", () => {
-    chat("fresh", {}, { runStartedAt: iso(BOOT + 1000) });
+  it("ignores a chat with a live registry entry, and remembers runs that registered in this process", () => {
     chat("live", {}, { runStartedAt: iso(BOOT - 1000) });
     sessionRegistry.register("live", { type: "web", emitter: new EventEmitter() });
     try {
       expect(sweepInterruptedRuns().flagged).toEqual([]);
-      expect(rec("fresh").runStartedAt).toBe(iso(BOOT + 1000));
+      expect(runStartedInThisProcess(rec("live"))).toBe(true);
     } finally {
       sessionRegistry.unregister("live");
     }
+  });
+
+  it("flags a previous process's marker even when it is dated after this boot (clock stepped back)", () => {
+    chat("skewed", {}, { runStartedAt: iso(BOOT + 3_600_000) });
+    expect(sweepInterruptedRuns().flagged).toEqual(["skewed"]);
+    // Dated no later than this boot.
+    expect(rec("skewed").interruptedByRestartAt).toBe(iso(BOOT));
   });
 
   it("is idempotent", () => {
@@ -142,6 +161,8 @@ describe("sweepInterruptedRuns", () => {
   });
 
   it("settles waiting callbacks: a flagged child's stay, a lost child's become ready, a job parent's stay", () => {
+    // Registered during the previous process's lifetime.
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(Date.now() - 60_000), lastAliveAt: iso(Date.now() - 1000) }));
     chat("parent");
     chat("flagged-child", { parentChatId: "parent" }, { runStartedAt: iso(BOOT - 1000) });
     chat("gone-child", { parentChatId: "parent" });
@@ -159,5 +180,142 @@ describe("sweepInterruptedRuns", () => {
         .map((c) => c.childChatId)
         .sort(),
     ).toEqual(["flagged-child", "job-child"]);
+  });
+
+  it("leaves a waiting callback from before the previous process alone (no lost settlement)", () => {
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(Date.now() + 60_000), lastAliveAt: iso(Date.now() + 120_000) }));
+    chat("parent");
+    chat("old-child", { parentChatId: "parent" });
+    callbacks.registerCompletionCallback({ childChatId: "old-child", parentChatId: "parent", kind: "spawned" });
+    sweepInterruptedRuns();
+    expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["old-child"]);
+    expect(callbacks.getReadyForParent("parent")).toEqual([]);
+  });
+
+  it("settles nothing as lost with no previous heartbeat, unless the child had a run marker", () => {
+    chat("parent");
+    chat("quiet-child", { parentChatId: "parent" });
+    chat("cut-child", { parentChatId: "parent", provider: "cline" }, { runStartedAt: iso(BOOT - 1000) }); // cut off, not resumable
+    callbacks.registerCompletionCallback({ childChatId: "quiet-child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "cut-child", parentChatId: "parent", kind: "spawned" });
+    sweepInterruptedRuns();
+    expect(callbacks.getReadyForParent("parent").map((c) => [c.childChatId, c.outcome])).toEqual([["cut-child", "lost"]]);
+    expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["quiet-child"]);
+  });
+
+  it("never settles as lost for a deleted or archived parent", () => {
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(Date.now() - 60_000), lastAliveAt: iso(Date.now() - 1000) }));
+    chat("root");
+    chat("archived-parent", { parentChatId: "root", childArchived: true });
+    chat("child-a");
+    chat("child-b");
+    callbacks.registerCompletionCallback({ childChatId: "child-a", parentChatId: "archived-parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child-b", parentChatId: "deleted-parent", kind: "spawned" });
+    sweepInterruptedRuns();
+    expect(
+      callbacks
+        .listWaitingCallbacks()
+        .map((c) => c.childChatId)
+        .sort(),
+    ).toEqual(["child-a", "child-b"]);
+  });
+});
+
+describe("provider processes the previous daemon left running", () => {
+  const proc = { pid: 4242, startTime: "123", marker: "m-1" };
+
+  it("stops a live one, refuses Continue until it is gone, and clears the record", async () => {
+    let alive = true;
+    let release!: () => void;
+    const killed = new Promise<void>((r) => (release = r));
+    setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      isProcessAlive: () => alive,
+      terminateOrphan: async () => {
+        await killed;
+        alive = false;
+        return true;
+      },
+    });
+    chat("orphaned", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    expect(rec("orphaned").runProcess).toBeUndefined();
+    expect(state.orphanedRuns.has("orphaned")).toBe(true);
+    expect(continueInterrupted(["orphaned"])).toEqual({ accepted: [], skipped: [{ chatId: "orphaned", reason: "previous_run_alive" }] });
+    expect(listInterrupted().groups[0].chats[0]).toMatchObject({ chatId: "orphaned", previousRunAlive: true });
+    expect(() => state.assertNoOrphanedRun("orphaned")).toThrow(state.PreviousRunAliveError);
+
+    release();
+    await waitForOrphanKillsForTesting();
+    expect(state.orphanedRuns.has("orphaned")).toBe(false);
+    expect(listInterrupted().groups[0].chats[0].previousRunAlive).toBeUndefined();
+  });
+
+  it("stops one for a chat that is not flagged too (a job's), without flagging it", async () => {
+    const terminate = vi.fn(async () => true);
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => true, terminateOrphan: terminate });
+    chat("job-step", { jobRunId: "r" }, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    await waitForOrphanKillsForTesting();
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(state.interruptedCount()).toBe(0);
+  });
+
+  it("does nothing for a recorded process that is no longer the previous run's", () => {
+    const terminate = vi.fn(async () => true);
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => false, terminateOrphan: terminate });
+    chat("dead", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    expect(terminate).not.toHaveBeenCalled();
+    expect(state.orphanedRuns.size).toBe(0);
+    expect(state.uncertainRuns.size).toBe(0);
+  });
+
+  it("marks a chat with no process record as uncertain after an unclean exit, not after a clean one", () => {
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, transcriptMtimeMs: () => undefined });
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(BOOT - 7200_000), lastAliveAt: iso(BOOT - 60_000) }));
+    chat("pi-chat", { provider: "pi" }, { runStartedAt: iso(BOOT - 1000) });
+    sweepInterruptedRuns();
+    expect(state.uncertainRuns.has("pi-chat")).toBe(true);
+    expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBe(true);
+
+    resetDaemonHeartbeatForTesting();
+    resetInterruptedRunsForTesting();
+    state.resetInterruptedStateForTesting();
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, transcriptMtimeMs: () => undefined });
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(BOOT - 7200_000), lastAliveAt: iso(BOOT - 60_000), cleanExitAt: iso(BOOT - 60_000) }));
+    chat("pi-chat-2", { provider: "pi" }, { runStartedAt: iso(BOOT - 1000) });
+    sweepInterruptedRuns();
+    expect(state.uncertainRuns.size).toBe(0);
+    expect(
+      listInterrupted()
+        .groups.flatMap((g) => g.chats)
+        .find((c) => c.chatId === "pi-chat-2")!.mayStillBeRunning,
+    ).toBeUndefined();
+  });
+
+  it("warns when the transcript was written after this boot, even after a clean exit", () => {
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, transcriptMtimeMs: () => BOOT + 5000 });
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(BOOT - 7200_000), lastAliveAt: iso(BOOT - 60_000), cleanExitAt: iso(BOOT - 60_000) }));
+    chat("written", { provider: "codex" }, { runStartedAt: iso(BOOT - 1000) });
+    sweepInterruptedRuns();
+    expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBe(true);
+  });
+
+  it("does not warn for a recorded process that was stopped, even though its last words reached the transcript after boot", async () => {
+    let alive = true;
+    setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      transcriptMtimeMs: () => BOOT + 2000,
+      isProcessAlive: () => alive,
+      terminateOrphan: async () => {
+        alive = false;
+        return true;
+      },
+    });
+    chat("stopped", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    await waitForOrphanKillsForTesting();
+    expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBeUndefined();
   });
 });

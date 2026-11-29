@@ -270,6 +270,11 @@ export function settleOrphanedCallbacks(keep: (cb: PendingCallback) => boolean):
   return affected;
 }
 
+/** Every callback ready for delivery. */
+export function listReadyCallbacks(): PendingCallback[] {
+  return readStore().callbacks.filter((cb) => cb.status === "ready");
+}
+
 /** Every callback still waiting on its child. */
 export function listWaitingCallbacks(): PendingCallback[] {
   return readStore().callbacks.filter((cb) => cb.status === "waiting");

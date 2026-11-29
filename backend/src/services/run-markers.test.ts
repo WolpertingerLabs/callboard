@@ -74,6 +74,17 @@ describe("run markers", () => {
     expect(chatFileService.getChat(id)!.updated_at).toBe("2020-01-01T00:00:00.000Z");
   });
 
+  it("the stop's write reads the record by session id, with no scan, for a chat whose id is not its session id", () => {
+    const created = chatFileService.createChat("/tmp/folder", `sess-${++n}`);
+    expect(created.id).not.toBe(created.session_id);
+    sessionRegistry.register(created.id, web());
+    expect(chatFileService.getChat(created.id)!.runStartedAt).toEqual(expect.any(String));
+    probe.readdirCalls = 0;
+    sessionRegistry.unregister(created.id);
+    expect(probe.readdirCalls).toBe(0);
+    expect(chatFileService.getChatBySessionId(created.session_id)!.runStartedAt).toBeUndefined();
+  });
+
   it("ignores CLI sessions", () => {
     const id = makeChat();
     sessionRegistry.register(id, { type: "cli" });
@@ -96,8 +107,8 @@ describe("run markers", () => {
     const spy = vi.spyOn(chatFileService, "setRunState");
     sessionRegistry.register(id, web());
     expect(spy.mock.calls.map((c) => c[1])).toEqual([
-      { clear: ["runStartedAt", "restartAutoContinues"] },
-      { set: { runStartedAt: expect.any(String) }, clear: ["interruptedByRestartAt"] },
+      { clear: ["runStartedAt", "restartAutoContinues", "runProcess"] },
+      { set: { runStartedAt: expect.any(String) }, clear: ["interruptedByRestartAt", "runProcess"] },
     ]);
     spy.mockRestore();
     expect(chatFileService.getChat(id)!.runStartedAt).toEqual(expect.any(String));

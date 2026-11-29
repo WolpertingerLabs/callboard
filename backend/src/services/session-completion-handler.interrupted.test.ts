@@ -20,6 +20,8 @@ const { sessionRegistry } = await import("./session-registry.js");
 const { initSessionCompletionHandler, handleChatIdle, buildNotification } = await import("./session-completion-handler.js");
 const state = await import("./interrupted-runs-state.js");
 const callbacks = await import("./session-callbacks.js");
+const runMarkers = await import("./run-markers.js");
+const ir = await import("./interrupted-runs.js");
 
 afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
 
@@ -88,5 +90,44 @@ describe("buildNotification", () => {
       'Session "lost" was cut off when Callboard restarted and was not resumed (it had already stopped reporting — likely an earlier restart).',
     );
     expect(lines[2]).toContain("Read its transcript with read_session_messages");
+  });
+});
+
+describe("a child stopping during a shutdown", () => {
+  it("leaves its callback waiting, and the next boot settles it as a flagged child's", async () => {
+    chatFileService.upsertChat("kid", "/tmp/folder", "kid", { metadata: JSON.stringify({ provider: "claude-code", parentChatId: "parent" }) });
+    callbacks.registerCompletionCallback({ childChatId: "kid", parentChatId: "parent", kind: "spawned" });
+    sessionRegistry.register("kid", { type: "web", emitter: new EventEmitter() });
+    runMarkers.freezeRunMarkers();
+    try {
+      // The shutdown signal reached the CLI too: the run unwinds and unregisters.
+      sessionRegistry.unregister("kid");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["kid"]);
+      expect(chatFileService.getChat("kid")!.runStartedAt).toEqual(expect.any(String)); // frozen
+    } finally {
+      // The next process: nothing frozen, nothing started here yet.
+      runMarkers.resetRunMarkersForTesting();
+      runMarkers.initRunMarkerRecorder();
+    }
+    ir.resetInterruptedRunsForTesting();
+    ir.sweepInterruptedRuns();
+    expect(state.isAwaitingRestartDecision("kid")).toBe(true);
+    expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["kid"]);
+    expect(callbacks.getReadyForParent("parent")).toEqual([]);
+  });
+
+  it("delivers nothing while shutting down", async () => {
+    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
+    callbacks.markChildComplete("child");
+    runMarkers.freezeRunMarkers();
+    try {
+      await handleChatIdle("parent");
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      runMarkers.resetRunMarkersForTesting();
+      runMarkers.initRunMarkerRecorder();
+    }
   });
 });
