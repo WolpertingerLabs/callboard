@@ -6,16 +6,21 @@
  * - the alias must be a string of at most MAX_CALLER_ALIAS_CHARS that matches
  *   CALLER_ALIAS_REGEX, so it is one plain path segment;
  * - the result must not be a symlink, live or dangling;
- * - if it exists, its resolved parent must be the resolved root. A symlinked
- *   root is accepted: only the per-caller entry is checked.
+ * - if it exists, its resolved parent must be the resolved root.
  *
- * Writes into a caller directory go through `writeNewFile` (O_EXCL|O_NOFOLLOW)
- * or `replaceFile` (a new temp file renamed into place, which replaces a
- * symlink rather than following it).
+ * Writes into a caller directory go through `writeNewFile` (O_EXCL|O_NOFOLLOW),
+ * `replaceFile` or `replaceFiles` (new temp files renamed into place, which
+ * replace a symlink rather than following it).
  *
- * Node has no openat(), so a narrow race remains between checking the
- * directory and opening a file in it. Anyone able to win it can already write
- * into the config dir.
+ * Accepted limits, each needing write access to the config dir already:
+ * - The root itself (keys/callers, or a co-located callboard's callers dir) is
+ *   operator-controlled, not caller-derived, so a symlinked root is followed by
+ *   design, as callboard's own helper does. Only the per-caller entry is checked.
+ * - Hard links are not detected: a file hard-linked to an outside inode is
+ *   still read, or appended to by the audit log. Rename-based replacement is
+ *   unaffected, since it swaps the directory entry.
+ * - Node has no openat(), so a narrow race remains between checking the
+ *   directory and opening a file in it.
  *
  * Errors are `UnsafeCallerPathError` and never include a path.
  */
@@ -125,6 +130,50 @@ export function replaceFile(dir: string, name: string, data: string | Buffer, mo
     fs.renameSync(tmp, path.join(dir, name));
   } catch (err) {
     fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+export interface FileToWrite {
+  name: string;
+  data: string | Buffer;
+  mode: number;
+}
+
+/**
+ * Replace several files in `dir` together: every new file is written to a
+ * temp file first, and only once all are written are they renamed into place.
+ * If any write fails, the temp files are removed and nothing in `dir` has
+ * changed. A target that exists and is neither a file nor a symlink (a
+ * directory, say) is refused before anything is written. Symlinks at a target
+ * are replaced, not followed.
+ */
+export function replaceFiles(dir: string, files: readonly FileToWrite[]): void {
+  for (const f of files) {
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.lstatSync(path.join(dir, f.name));
+    } catch (err) {
+      if (errnoCode(err) !== 'ENOENT') throw err;
+    }
+    if (stat && !stat.isFile() && !stat.isSymbolicLink()) {
+      throw new UnsafeCallerPathError(`${f.name} is not a regular file`);
+    }
+  }
+  const staged: { tmp: string; target: string }[] = [];
+  try {
+    for (const f of files) {
+      const tmp = path.join(dir, `.${f.name}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+      writeNewFile(tmp, f.data, f.mode);
+      staged.push({ tmp, target: path.join(dir, f.name) });
+    }
+    while (staged.length > 0) {
+      const next = staged[0];
+      fs.renameSync(next.tmp, next.target);
+      staged.shift();
+    }
+  } catch (err) {
+    for (const { tmp } of staged) fs.rmSync(tmp, { force: true });
     throw err;
   }
 }

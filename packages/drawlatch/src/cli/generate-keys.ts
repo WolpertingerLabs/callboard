@@ -26,7 +26,7 @@ import {
   getConfigDir,
   CALLER_ALIAS_REGEX,
 } from '../shared/config.js';
-import { callerChildPath, ensureCallerDir, writeNewFile } from '../shared/caller-paths.js';
+import { callerChildPath, ensureCallerDir, replaceFiles } from '../shared/caller-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -52,17 +52,22 @@ Keys are saved as PEM files:
 }
 
 /**
- * A caller's keys go only into a real `keys/callers/<alias>/` directory, and
- * each file is created new: a symlink there, dangling or not, is refused.
+ * A caller's keys go only into a real `keys/callers/<alias>/` directory (a
+ * symlinked or otherwise unsafe one is refused). Existing public keys, from a
+ * bundle-issued caller say, are overwritten as before, but by rename, so a
+ * symlinked key file is replaced rather than written through. All four files
+ * are staged before any is renamed into place, so a failure changes nothing.
  */
 function callerKeyWriter(alias: string): (bundle: ReturnType<typeof generateKeyBundle>) => void {
   return (bundle) => {
     const dir = ensureCallerDir(getCallerKeysDir(), alias);
     const s = serializeKeyBundle(bundle);
-    writeNewFile(path.join(dir, 'signing.pub.pem'), s.signing.publicKey, 0o644);
-    writeNewFile(path.join(dir, 'exchange.pub.pem'), s.exchange.publicKey, 0o644);
-    writeNewFile(path.join(dir, 'signing.key.pem'), s.signing.privateKey, 0o600);
-    writeNewFile(path.join(dir, 'exchange.key.pem'), s.exchange.privateKey, 0o600);
+    replaceFiles(dir, [
+      { name: 'signing.pub.pem', data: s.signing.publicKey, mode: 0o644 },
+      { name: 'exchange.pub.pem', data: s.exchange.publicKey, mode: 0o644 },
+      { name: 'signing.key.pem', data: s.signing.privateKey, mode: 0o600 },
+      { name: 'exchange.key.pem', data: s.exchange.privateKey, mode: 0o600 },
+    ]);
   };
 }
 
@@ -135,6 +140,10 @@ if (args[0] === 'caller') {
     callerDir = callerChildPath(getCallerKeysDir(), alias);
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
+    console.error(
+      `   keys/callers/${alias} must be a real directory, not a symlink. Replace it with one ` +
+        '(drawlatch never follows it), then run this again.',
+    );
     process.exit(1);
   }
   generateAndSave(callerDir, `caller — alias "${alias}"`, callerKeyWriter(alias));

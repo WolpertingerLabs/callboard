@@ -11,6 +11,7 @@ import {
   isValidCallerAlias,
   removeCallerDir,
   replaceFile,
+  replaceFiles,
   writeNewFile,
 } from './caller-paths.js';
 import { migrateKeyLayout } from './migrations.js';
@@ -183,6 +184,52 @@ describe('replaceFile', () => {
     expect(fs.readFileSync(path.join(root, 'f'), 'utf8')).toBe('new');
     expect(fs.readFileSync(path.join(outside, 'marker'), 'utf8')).toBe('marker');
     expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+  });
+});
+
+describe('replaceFiles', () => {
+  const files = [
+    { name: 'a.pub.pem', data: 'A', mode: 0o644 },
+    { name: 'b.key.pem', data: 'B', mode: 0o600 },
+    { name: 'c.key.pem', data: 'C', mode: 0o600 },
+  ];
+
+  it('replaces existing files and symlinks together, following none', () => {
+    fs.writeFileSync(path.join(root, 'a.pub.pem'), 'old');
+    fs.symlinkSync(path.join(outside, 'marker'), path.join(root, 'b.key.pem'));
+    fs.symlinkSync(path.join(outside, 'missing'), path.join(root, 'c.key.pem'));
+    replaceFiles(root, files);
+    for (const f of files) {
+      expect(fs.lstatSync(path.join(root, f.name)).isFile()).toBe(true);
+      expect(fs.readFileSync(path.join(root, f.name), 'utf8')).toBe(f.data);
+      expect(fs.statSync(path.join(root, f.name)).mode & 0o777).toBe(f.mode);
+    }
+    expect(fs.readdirSync(root).sort()).toEqual(['a.pub.pem', 'b.key.pem', 'c.key.pem']);
+    expect(fs.readFileSync(path.join(outside, 'marker'), 'utf8')).toBe('marker');
+    expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+  });
+
+  it('refuses a directory at a target before writing anything', () => {
+    fs.writeFileSync(path.join(root, 'a.pub.pem'), 'old');
+    fs.mkdirSync(path.join(root, 'c.key.pem'));
+    expect(() => replaceFiles(root, files)).toThrow(UnsafeCallerPathError);
+    expect(fs.readdirSync(root).sort()).toEqual(['a.pub.pem', 'c.key.pem']);
+    expect(fs.readFileSync(path.join(root, 'a.pub.pem'), 'utf8')).toBe('old');
+  });
+
+  it('changes nothing when a staged write fails', () => {
+    fs.writeFileSync(path.join(root, 'a.pub.pem'), 'old');
+    const realWrite = fs.writeFileSync;
+    let calls = 0;
+    vi.spyOn(fs, 'writeFileSync').mockImplementation(
+      (...args: Parameters<typeof fs.writeFileSync>) => {
+        if (++calls === 3) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        return realWrite(...args);
+      },
+    );
+    expect(() => replaceFiles(root, files)).toThrow(/disk full/);
+    expect(fs.readdirSync(root)).toEqual(['a.pub.pem']);
+    expect(fs.readFileSync(path.join(root, 'a.pub.pem'), 'utf8')).toBe('old');
   });
 });
 

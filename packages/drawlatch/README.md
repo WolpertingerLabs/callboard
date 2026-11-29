@@ -176,7 +176,7 @@ The daemon re-reads `remote.config.json` for each new session and after dashboar
 | `oauth2Overrides` | Per-connection [OAuth2](#oauth2-token-minting) settings: `{ "<alias>": { "scopes": [...], "subject": "user@example.com" } }`. `scopes` narrows the requested scopes and must be a non-empty subset of the connection's `oauth2.scopes`. `subject` is the user a `jwt_bearer` (service-account) connection acts as, through domain-wide delegation; it replaces a connector's `oauth2.subject`. An invalid entry drops that connection for this caller and is logged at boot. Only `remote.config.json` sets it: no tool can write it, and the dashboard only displays it. Doesn't apply to `google` (use `google` below): an `oauth2Overrides.google` entry drops it. |
 | `google` | The built-in [`google`](CONNECTIONS.md#google) connection's selection: `{ "auth": "user" \| "service-account", "services": { "<service>": "<level>", … }, "subject"?: "user@example.com" }`. Services are `gmail`, `calendar`, `drive`, `sheets`, `docs`, `slides`; each has its own levels, and `subject` (service-account only) is the user to act as through domain-wide delegation. Admin config only: no tool reads or writes it. Set it here or in the dashboard's [Google services editor](#admin-dashboard), which writes only this key. Without it, or with an invalid block, `google` is dropped for this caller and the reason is logged at boot. It's kept while `google` is disabled. |
 
-Caller public keys are read from `keys/callers/<alias>/`. Aliases must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$` and be at most 128 characters. Each caller's key directory (`keys/callers/<alias>/`, and `callers/<alias>/` in a co-located callboard's keys dir) and audit directory (`audit/<alias>/`) must be a real directory under its root: drawlatch refuses a symlink there, even a dangling one, and creates key files without following symlinks.
+Caller public keys are read from `keys/callers/<alias>/`. Aliases must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$` and be at most 128 characters. Each caller's key directory (`keys/callers/<alias>/`, and `callers/<alias>/` in a co-located callboard's keys dir) and audit directory (`audit/<alias>/`) must be a real directory under its root: drawlatch refuses a symlink there, even a dangling one, and creates or replaces key files without following symlinks. Two limits, both needing write access to the config dir already: the root itself (`keys/callers/`, or the co-located callboard's `callers/`) is operator-controlled and is followed if it is a symlink, by design; and hard-linked files are not detected.
 
 ### Secrets
 
@@ -664,7 +664,7 @@ Write endpoints (`…` = `/callers/:alias/connections/:connection`):
 | --- | --- |
 | `POST /callers` `{alias, name?, connections?}` | Create a caller with a keypair on drawlatch's disk |
 | `POST /callers/:alias/issue` `{connections?, endpointUrl?, passphrase?, name?}` | Issue or rotate a credential bundle (10/min) |
-| `DELETE /callers/:alias` | Delete a caller, its keys, its [vault](#vault) items, and the secrets recorded in its `env` map (set via the dashboard or `set_secrets`; hand-added `.env` lines remain). `default` is protected |
+| `DELETE /callers/:alias` | Delete a caller, its keys, its [vault](#vault) items, and the secrets recorded in its `env` map (set via the dashboard or `set_secrets`; hand-added `.env` lines remain). `default` is protected. If the key directory is unsafe (a symlink, or a hand-edited alias that isn't a valid caller path), everything else is still deleted, the directory is left in place without being followed, and the response includes a `warning` |
 | `PUT /callers/:alias/self-manage` `{enabled}` | Set the caller's `selfManage` flag (applies immediately). `GET /callers` reports it |
 | `PUT /tunnel` `{enabled}` | Persist the tunnel flag (applies on restart) |
 | `PUT /callers/:alias/google` `{auth, services, subject?}` | Set the caller's [Google selection](CONNECTIONS.md#google). Validated like `remote.config.json` (same messages, `400`); `404` for an unknown caller. Writes only `callers.<alias>.google`, applies to open sessions, writes a `google_selection` audit line, and returns the `GET` shape. Doesn't enable `google` |
@@ -710,7 +710,8 @@ config                   Show effective config and per-caller secret status (--p
 doctor                   Check config, keys, required secrets, dropped connections, custom
                          connectors' withheld secrets, the vault and daemon health; exits 1
                          if any check fails
-generate-keys caller [alias]   Caller keypair in keys/callers/<alias>/ (default alias "default")
+generate-keys caller [alias]   Caller keypair in keys/callers/<alias>/ (default alias "default");
+                               replaces existing public keys, refuses if a private key is there
 generate-keys server           Server keypair in keys/server/
 generate-keys show <path>      Fingerprint of an existing keypair
 issue-caller <alias>     Issue a caller credential bundle (for Callboard)

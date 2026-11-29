@@ -1,8 +1,9 @@
 /**
  * Every caller-provisioning path refuses an unsafe caller key directory (a
  * symlink, live or dangling, or a traversal alias) before it changes anything:
- * no file is written outside the config dir, remote.config.json is unchanged,
- * and deletion removes nothing.
+ * no file is written outside the config dir and remote.config.json is
+ * unchanged. Deletion still removes the config entry and vault items, leaves
+ * the unsafe key directory in place without following it, and says so.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
@@ -159,28 +160,64 @@ describe.each(TARGETS)('a %s symlinked caller key dir', (_label, target) => {
     unchanged();
   });
 
-  it('deleteCaller refuses it, leaving config, vault items and target intact', async () => {
+  it('deleteCaller removes config and vault but leaves the link, following nothing', async () => {
     createCallerWithKeys('victim', { connections: [] });
     await createItem('victim', { name: 'gh', kind: 'token', values: { value: 'fake' } }, 'agent');
     fs.rmSync(path.join(callersDir(), 'victim'), { recursive: true });
-    const unchanged = plant(callersDir(), 'victim', target());
-    expect(() => deleteCaller('victim')).toThrow(/Invalid caller path/);
-    unchanged();
+    fs.symlinkSync(target(), path.join(callersDir(), 'victim'));
+    const before = snapshot(outside);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result = deleteCaller('victim');
+    expect(result.keysDir).toBe('left-unsafe');
+    expect(result.warning).toMatch(
+      /removed from config and vault.*left in place because it is unsafe/,
+    );
+    expect(result.warning).not.toContain(tmp);
+    expect(snapshot(outside)).toEqual(before);
+    expect(fs.lstatSync(path.join(callersDir(), 'victim')).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+    expect(Object.hasOwn(loadRemoteConfig().callers, 'victim')).toBe(false);
     resetVaultCache();
-    expect(listItems('victim', {}).items.map((i) => i.name)).toEqual(['gh']);
+    expect(listItems('victim', {}).items).toEqual([]);
+  });
+
+  it('deleteCaller reports a link planted after its first check, following nothing', () => {
+    createCallerWithKeys('victim', { connections: [] });
+    const keyDir = path.join(callersDir(), 'victim');
+    const before = snapshot(outside);
+    // saveRemoteConfig runs between the two checks: swap the dir for a link then.
+    const realMkdir = fs.mkdirSync;
+    vi.spyOn(fs, 'mkdirSync').mockImplementation(((p: fs.PathLike, o?: fs.MakeDirectoryOptions) => {
+      if (String(p) === dir && fs.lstatSync(keyDir).isDirectory()) {
+        fs.rmSync(keyDir, { recursive: true });
+        fs.symlinkSync(target(), keyDir);
+      }
+      return realMkdir(p, o);
+    }) as typeof fs.mkdirSync);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result = deleteCaller('victim');
+    expect(result).toMatchObject({ alias: 'victim', keysDir: 'left-unsafe' });
+    expect(result.warning).toMatch(/left in place because it is unsafe/);
+    expect(fs.lstatSync(keyDir).isSymbolicLink()).toBe(true);
+    expect(snapshot(outside)).toEqual(before);
+    expect(Object.hasOwn(loadRemoteConfig().callers, 'victim')).toBe(false);
   });
 });
 
 describe('caller key paths', () => {
-  it('deleteCaller refuses a traversal alias from a hand-edited config', () => {
+  it('deleteCaller removes a hand-edited traversal alias from config, touching no path', () => {
     const config = loadRemoteConfig();
     config.callers['../../outside'] = { connections: [] };
     saveRemoteConfig(config);
     const before = snapshot(outside);
-    const configText = readConfigFile();
-    expect(() => deleteCaller('../../outside')).toThrow(/Invalid caller path/);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result = deleteCaller('../../outside');
+    expect(result.keysDir).toBe('left-unsafe');
+    expect(result.warning).toMatch(/left in place/);
     expect(snapshot(outside)).toEqual(before);
-    expect(readConfigFile()).toBe(configText);
+    expect(fs.existsSync(outside)).toBe(true);
+    expect(Object.hasOwn(loadRemoteConfig().callers, '../../outside')).toBe(false);
+    expect(Object.keys(loadRemoteConfig().callers)).toEqual(['default']);
   });
 
   it('a real caller is still created, issued and deleted', () => {
@@ -204,7 +241,7 @@ describe('caller key paths', () => {
       'exchange.pub.pem',
       'signing.pub.pem',
     ]);
-    deleteCaller('alice');
+    expect(deleteCaller('alice')).toEqual({ alias: 'alice', keysDir: 'removed' });
     expect(fs.existsSync(path.join(callersDir(), 'alice'))).toBe(false);
     expect(Object.hasOwn(loadRemoteConfig().callers, 'alice')).toBe(false);
   });
@@ -277,25 +314,33 @@ describe('admin API and peer loading', () => {
     });
   });
 
-  it.each(TARGETS)('POST and DELETE /callers return 400 over a %s link', async (_label, target) => {
-    const unchanged = plant(callersDir(), 'linked', target());
-    await withAdmin(async (base) => {
-      const post = await fetch(`${base}/callers`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ alias: 'linked' }),
+  it.each(TARGETS)(
+    'POST /callers returns 400 over a %s link; DELETE warns',
+    async (_label, target) => {
+      const unchanged = plant(callersDir(), 'linked', target());
+      await withAdmin(async (base) => {
+        const post = await fetch(`${base}/callers`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ alias: 'linked' }),
+        });
+        expect(post.status).toBe(400);
+        unchanged();
+        const config = loadRemoteConfig();
+        config.callers.linked = { connections: [] };
+        saveRemoteConfig(config);
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const del = await fetch(`${base}/callers/linked`, { method: 'DELETE' });
+        expect(del.status).toBe(200);
+        const body = (await del.json()) as { deleted: string; warning?: string };
+        expect(body.deleted).toBe('linked');
+        expect(body.warning).toMatch(/left in place because it is unsafe/);
+        expect(Object.hasOwn(loadRemoteConfig().callers, 'linked')).toBe(false);
       });
-      expect(post.status).toBe(400);
-      unchanged();
-      const config = loadRemoteConfig();
-      config.callers.linked = { connections: [] };
-      saveRemoteConfig(config);
-      const del = await fetch(`${base}/callers/linked`, { method: 'DELETE' });
-      expect(del.status).toBe(400);
-      expect(Object.hasOwn(loadRemoteConfig().callers, 'linked')).toBe(true);
-    });
-    expect(fs.lstatSync(path.join(callersDir(), 'linked')).isSymbolicLink()).toBe(true);
-  });
+      expect(fs.lstatSync(path.join(callersDir(), 'linked')).isSymbolicLink()).toBe(true);
+      expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+    },
+  );
 
   it('loadCallerPeers skips a symlinked caller and loads the others', () => {
     createCallerWithKeys('alice', { connections: [] });
