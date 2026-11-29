@@ -184,7 +184,7 @@ describe("answering an approval clears the signal", () => {
     metadataEvents.length = 0;
     seedCache();
 
-    runner.respondToApproval(runId, "approve");
+    runner.respondToApproval(runId, "approve", undefined, "ui", "operator");
 
     // The run has already advanced past the approval by now, so naming the
     // representative *after* the fact would point at a different chat.
@@ -199,7 +199,7 @@ describe("answering an approval clears the signal", () => {
     metadataEvents.length = 0;
     seedCache();
 
-    runner.respondToApproval(runId, "reject", "no");
+    runner.respondToApproval(runId, "reject", "no", "ui", "operator");
 
     expect(store.getRun(runId)!.status).toBe("failed");
     expect(metadataEvents.some((e) => e.chatId === stepChatId && e.jobRunStatus === "failed")).toBe(true);

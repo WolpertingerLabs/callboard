@@ -1,7 +1,7 @@
 import { assertJobReasoningEfforts } from "../services/job-reasoning-validation.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
-import type { JobRunStatus } from "shared";
+import type { JobRun, JobRunStatus } from "shared";
 import {
   listJobs,
   getJob,
@@ -17,7 +17,36 @@ import {
   JobNotFoundError,
   JobConflictError,
 } from "../services/job-store.js";
-import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRunStep } from "../services/job-runner.js";
+import {
+  spawnJobRun,
+  respondToApproval,
+  cancelRun,
+  pauseRun,
+  resumeRun,
+  retryRunStep,
+  ensureApprovalGate,
+  JobApprovalForbiddenError,
+} from "../services/job-runner.js";
+import { issueApprovalToken, verifyApprovalToken } from "../services/job-approval-token.js";
+import { controlOriginError } from "../auth.js";
+import { createLogger } from "../utils/logger.js";
+
+const log = createLogger("jobs-route");
+
+/** Did a logged-in operator, rather than a bearer API key, send this request? */
+const isOperatorSession = (res: Response) => res.locals.authMethod === "session";
+
+/**
+ * A run as this caller may see it: a logged-in browser session waiting on a
+ * gate also gets the token that answers it, so a gate re-opened by a resume,
+ * a retry or a decision can be answered with the very next click.
+ */
+function runForCaller(run: JobRun, res: Response): JobRun {
+  const approvalToken = isOperatorSession(res) ? issueApprovalToken(ensureApprovalGate(run)) : undefined;
+  if (!approvalToken) return run;
+  res.setHeader("Cache-Control", "no-store");
+  return { ...run, approvalToken };
+}
 
 export const jobsRouter = Router();
 
@@ -30,6 +59,8 @@ function sendError(res: Response, err: any): void {
     res.status(400).json({ error: err.message, errors: err.errors });
   } else if (err instanceof JobNotFoundError) {
     res.status(404).json({ error: err.message });
+  } else if (err instanceof JobApprovalForbiddenError) {
+    res.status(403).json({ error: err.message });
   } else if (err instanceof JobConflictError) {
     res.status(409).json({ error: err.message });
   } else {
@@ -62,19 +93,57 @@ jobsRouter.get("/runs/:runId", (req, res): void => {
     res.status(404).json({ error: "Job run not found" });
     return;
   }
-  res.json({ run });
+  // Only a logged-in browser session gets the token that answers the gate.
+  res.json({ run: runForCaller(run, res) });
 });
 
+/**
+ * Approve or reject a run waiting at an approval step. This is the one place a
+ * gate is decided as the operator, so it requires all of: a cookie session
+ * (never a bearer key), a same-origin browser request, and the approval token
+ * from that session's `GET` of the run, which binds the decision to this run,
+ * step and gate instance and is spent by it. Agents can only reject, through
+ * their own tool, where rejecting fails the run.
+ */
 jobsRouter.post("/runs/:runId/approval", (req, res): void => {
   // #swagger.tags = ['Jobs']
-  // #swagger.summary = 'Approve or reject a run waiting at an approval step'
-  const { decision, comment } = req.body ?? {};
+  // #swagger.summary = 'Approve or reject a run waiting at an approval step (logged-in browser session only)'
+  const { decision, comment, approvalToken } = req.body ?? {};
   if (decision !== "approve" && decision !== "reject") {
     res.status(400).json({ error: 'decision must be "approve" or "reject"' });
     return;
   }
+  if (!isOperatorSession(res)) {
+    log.warn(`Refused a ${res.locals.authMethod ?? "unauthenticated"} attempt to ${decision} run ${req.params.runId}`);
+    res.status(403).json({ error: "Job approvals can only be decided by the user, logged in to Callboard in the browser — not with an API key." });
+    return;
+  }
+  const originError = controlOriginError(req);
+  if (originError) {
+    log.warn(`Refused a cross-origin attempt to ${decision} run ${req.params.runId}`);
+    res.status(403).json({ error: "Job approvals require a same-origin browser session." });
+    return;
+  }
+  const run = getRun(req.params.runId);
+  if (!run) {
+    res.status(404).json({ error: "Job run not found" });
+    return;
+  }
+  if (run.status === "waiting_approval") {
+    const check = verifyApprovalToken(run, approvalToken);
+    if (!check.ok) {
+      // Never log the token itself.
+      log.warn(`Refused an approval decision on run ${run.runId}: token ${check.reason}`);
+      res.status(409).json({
+        error: "This approval request has changed or expired. Review the run again and decide once more.",
+        code: "approval_token_stale",
+      });
+      return;
+    }
+  }
   try {
-    res.json({ run: respondToApproval(req.params.runId, decision, typeof comment === "string" ? comment : undefined, "ui") });
+    const decided = respondToApproval(run.runId, decision, typeof comment === "string" ? comment : undefined, "ui", "operator");
+    res.json({ run: runForCaller(decided, res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -84,7 +153,7 @@ jobsRouter.post("/runs/:runId/cancel", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Cancel a job run'
   try {
-    res.json({ run: cancelRun(req.params.runId) });
+    res.json({ run: runForCaller(cancelRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -94,7 +163,7 @@ jobsRouter.post("/runs/:runId/pause", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Pause a waiting/sleeping job run'
   try {
-    res.json({ run: pauseRun(req.params.runId) });
+    res.json({ run: runForCaller(pauseRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -104,7 +173,7 @@ jobsRouter.post("/runs/:runId/resume", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Resume a paused job run'
   try {
-    res.json({ run: resumeRun(req.params.runId) });
+    res.json({ run: runForCaller(resumeRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -114,7 +183,7 @@ jobsRouter.post("/runs/:runId/retry-step", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Retry the current step of a failed run'
   try {
-    res.json({ run: retryRunStep(req.params.runId) });
+    res.json({ run: runForCaller(retryRunStep(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -159,7 +228,7 @@ jobsRouter.post("/", async (req: Request, res: Response): Promise<void> => {
   // #swagger.summary = 'Create a job definition'
   try {
     await assertJobReasoningEfforts(req.body);
-    const job = createJob({ ...req.body, createdBy: { kind: "ui" } });
+    const job = createJob({ ...req.body, createdBy: { kind: "ui" } }, { gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
     sendError(res, err);
@@ -174,7 +243,7 @@ jobsRouter.post("/import", async (req: Request, res: Response): Promise<void> =>
   try {
     const { mode, ...rest } = req.body ?? {};
     await assertJobReasoningEfforts(rest.job ?? rest);
-    const job = importJobDefinition(rest, { mode, createdBy: { kind: "api" } });
+    const job = importJobDefinition(rest, { mode, createdBy: { kind: "api" }, gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
     if (err instanceof JobImportConflictError) {
@@ -194,7 +263,8 @@ jobsRouter.put("/:id", async (req, res): Promise<void> => {
   try {
     await assertJobReasoningEfforts(req.body);
     // The operator rewrote it: the job runs under the operator's authority again.
-    res.json({ job: updateJob(req.params.id, req.body, { principal: null }) });
+    // Only a logged-in operator's save lets its approval steps time out onward.
+    res.json({ job: updateJob(req.params.id, req.body, { principal: null, gateRoutesByOperator: isOperatorSession(res) }) });
   } catch (err: any) {
     sendError(res, err);
   }
