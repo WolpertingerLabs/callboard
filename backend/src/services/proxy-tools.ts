@@ -437,7 +437,8 @@ export function buildProxyToolsSpec(keyAlias: string): ToolServerSpec {
         "get_listener_params",
         "Read current listener parameter overrides for a connection. " +
           "Returns both the active parameter values and their schema defaults. " +
-          "Use this to populate configuration forms with actual values.",
+          "Use this to populate configuration forms with actual values. " +
+          'Secret-typed fields are write-only: a stored value reads back as "[redacted]".',
         {
           connection: z.string().describe('Connection alias (e.g., "trello", "discord-bot")'),
           instance_id: z.string().optional().describe("Instance ID for multi-instance listeners. Omit for single-instance."),
@@ -467,7 +468,8 @@ export function buildProxyToolsSpec(keyAlias: string): ToolServerSpec {
         "set_listener_params",
         "Set listener parameter overrides for a connection. " +
           "Validates params against the schema, merges with existing config, and persists. " +
-          "Supports create_instance flag for multi-instance listeners.",
+          "Supports create_instance flag for multi-instance listeners. " +
+          'A key you omit, or send as "[redacted]", keeps its stored value; send null or "" to clear one.',
         {
           connection: z.string().describe('Connection alias (e.g., "trello", "discord-bot")'),
           instance_id: z.string().optional().describe("Instance ID for multi-instance listeners. Omit for single-instance."),

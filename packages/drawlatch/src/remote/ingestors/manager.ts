@@ -41,6 +41,7 @@ import type {
 } from './types.js';
 import type { BaseIngestor } from './base-ingestor.js';
 import { createIngestor } from './registry.js';
+import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
 
 // Import providers so they self-register their factories.
@@ -262,7 +263,12 @@ export class IngestorManager {
     if (ingestor) {
       const { caller } = parseKey(key);
       ingestor.callerAlias = caller;
-      ingestor.setWithheldSecrets(withheldSecretValues(resolvedRoute));
+      ingestor.setWithheldSecrets({
+        ...withheldSecretValues(resolvedRoute),
+        // Secret-typed listener params are write-only (listener-redaction.ts):
+        // an upstream echoing one must not hand it to the agent in an event.
+        ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
+      });
       this.ingestors.set(key, ingestor);
 
       // Forward events to global listeners (SSE streams, etc.)
@@ -708,7 +714,10 @@ export class IngestorManager {
     }
 
     ingestor.callerAlias = callerAlias;
-    ingestor.setWithheldSecrets(withheldSecretValues(resolvedRoute));
+    ingestor.setWithheldSecrets({
+      ...withheldSecretValues(resolvedRoute),
+      ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
+    });
     this.ingestors.set(key, ingestor);
 
     // Forward events to global listeners (SSE streams, etc.)
