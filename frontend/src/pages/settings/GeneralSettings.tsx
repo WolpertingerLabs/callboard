@@ -696,12 +696,7 @@ export default function GeneralSettings() {
                     (drawlatchDashboardUrl ? (
                       <>
                         {" "}
-                        <a
-                          href={drawlatchDashboardUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}
-                        >
+                        <a href={drawlatchDashboardUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}>
                           Add it in the drawlatch dashboard
                         </a>
                         .
@@ -1139,8 +1134,8 @@ export default function GeneralSettings() {
             </label>
             <div id="unpinOnArchive-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
               <div>
-                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears
-                the pin on every pinned chat in that tree.
+                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears the
+                pin on every pinned chat in that tree.
               </div>
               <div style={{ marginTop: 6 }}>
                 Whichever way this is set, an archived conversation&rsquo;s chats leave the sidebar: it drops them from the list entirely unless the{" "}

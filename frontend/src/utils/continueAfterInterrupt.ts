@@ -14,7 +14,7 @@ import { withoutRideAlongBlock } from "shared/types/rideAlong.js";
 // The prompt text lives in shared (the daemon's restart recovery sends it too);
 // re-exported so the page and its tests keep importing it from here.
 export { CONTINUE_PROMPT } from "shared/types/continuePrompt.js";
-import { CONTINUE_PROMPTS, RESTART_CONTINUE_HEAD, isRestartContinuePrompt } from "shared/types/continuePrompt.js";
+import { CONTINUE_PROMPTS, RESTART_CONTINUE_HEAD, buildRestartContinuePrompt, type RestartBriefingChat } from "shared/types/continuePrompt.js";
 import type { Chat } from "shared/types/index.js";
 
 type PromptCandidate = Pick<ParsedMessage, "role" | "type" | "content" | "imageIds">;
@@ -27,37 +27,42 @@ function isPlainUserText(message: PromptCandidate): boolean {
 /**
  * True when a user message is a Continue prompt (ride-along notices aside):
  * the Continue button's {@link CONTINUE_PROMPT}, or a restart briefing the
- * daemon (or the button, after a restart) sent a chat whose relatives were
- * cut off too.
+ * daemon sent a chat whose relatives were cut off too.
  */
 export function isContinuePrompt(message: PromptCandidate): boolean {
   if (!isPlainUserText(message)) return false;
   const content = message.content ?? "";
-  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(content).trim()) || isRestartContinuePrompt(content);
+  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(content).trim()) || parseRestartBriefing(content) !== null;
 }
 
-/** True when a user message is a restart briefing — the "Continued after Callboard restarted" divider. */
+/** True when a user message is exactly a restart briefing — the "Continued after Callboard restarted" divider. */
 export function isRestartContinueMessage(message: PromptCandidate): boolean {
-  return isPlainUserText(message) && isRestartContinuePrompt(message.content ?? "");
+  return isPlainUserText(message) && parseRestartBriefing(message.content ?? "") !== null;
 }
 
-/** The chats a restart briefing names, by section, as their quoted titles (or ids). */
+/** The chats a restart briefing names, by section, as their titles (or ids when untitled). */
 export interface RestartBriefingSummary {
   resumed: string[];
   pending: string[];
   dismissed: string[];
 }
 
+type BriefingLists = Record<keyof RestartBriefingSummary, RestartBriefingChat[]>;
+
 /**
- * Read back the chat lists of a restart briefing (`buildRestartContinuePrompt`
- * in shared), for the divider's small print. Each section is recognised by
- * its fixed opening words, and each listed chat by its `- ` line; anything
- * else is ignored, so a reworded section reads as empty, never as wrong.
+ * Read a restart briefing back into the chats it lists, or null when `text`
+ * (ride-along notices aside) is not exactly one.
+ *
+ * "Exactly" is checked by rebuilding: the lists read out of the sections are
+ * fed back through the daemon's own `buildRestartContinuePrompt`, and the
+ * result must equal the text. So a briefing with anything else in it — a
+ * user's words merged into the same turn, a wording this bundle doesn't know
+ * — is not hidden behind the divider; it renders as the message it is.
  */
-export function summarizeRestartBriefing(text: string): RestartBriefingSummary {
-  const summary: RestartBriefingSummary = { resumed: [], pending: [], dismissed: [] };
-  const body = withoutRideAlongBlock(text).trimStart();
-  if (!body.startsWith(RESTART_CONTINUE_HEAD)) return summary;
+export function parseRestartBriefing(text: string): BriefingLists | null {
+  const body = withoutRideAlongBlock(text).trim();
+  if (!body.startsWith(RESTART_CONTINUE_HEAD)) return null;
+  const lists: BriefingLists = { resumed: [], pending: [], dismissed: [] };
   for (const section of body.split(/\n\n+/)) {
     const key = section.startsWith("These chats you were working with")
       ? "resumed"
@@ -69,13 +74,20 @@ export function summarizeRestartBriefing(text: string): RestartBriefingSummary {
     if (!key) continue;
     for (const line of section.split("\n")) {
       if (!line.startsWith("- ")) continue;
-      const item = line.slice(2).trim();
-      // `- "Title" (id)` or `- id`: show the title when there is one.
-      const titled = /^"(.*)" \([^()]*\)$/.exec(item);
-      summary[key].push(titled ? titled[1] : item);
+      const item = line.slice(2);
+      // `- "Title" (id)` or `- id`; an id never holds parentheses.
+      const titled = /^"(.*)" \(([^()]*)\)$/.exec(item);
+      lists[key].push(titled ? { chatId: titled[2], title: titled[1] } : { chatId: item, title: null });
     }
   }
-  return summary;
+  return buildRestartContinuePrompt(lists) === body ? lists : null;
+}
+
+/** The chats a restart briefing names, for the divider's small print; empty lists for anything that isn't one. */
+export function summarizeRestartBriefing(text: string): RestartBriefingSummary {
+  const lists = parseRestartBriefing(text);
+  const names = (chats: RestartBriefingChat[] = []) => chats.map((c) => c.title ?? c.chatId);
+  return { resumed: names(lists?.resumed), pending: names(lists?.pending), dismissed: names(lists?.dismissed) };
 }
 
 /**

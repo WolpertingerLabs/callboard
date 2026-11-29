@@ -135,6 +135,16 @@ describe("restart briefings", () => {
     expect(summarizeRestartBriefing(briefing)).toEqual({ resumed: ["Build the API"], pending: ["b2"], dismissed: ['Odd "quoted" (title)'] });
   });
 
+  it("is not a briefing with anything else in it, so the user's words are never hidden", () => {
+    expect(isContinuePrompt(user(`${briefing}\n\nAlso, please rename the file.`))).toBe(false);
+    expect(isRestartContinueMessage(user(`${briefing}\nand one more thing`))).toBe(false);
+    expect(isRestartContinueMessage(user(`${briefing.split("\n\n")[0]}\n\nsomething else entirely`))).toBe(false);
+  });
+
+  it("is a briefing with no relatives listed", () => {
+    expect(isRestartContinueMessage(user(buildRestartContinuePrompt({ resumed: [], pending: [], dismissed: [] })))).toBe(true);
+  });
+
   it("reads nothing out of a briefing with no relatives, or of other text", () => {
     expect(summarizeRestartBriefing(buildRestartContinuePrompt({ resumed: [], pending: [], dismissed: [] }))).toEqual({
       resumed: [],

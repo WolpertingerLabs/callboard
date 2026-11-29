@@ -84,14 +84,6 @@ export function useStaleBuildId(): string | null {
   return useSessionContext().staleBuildId;
 }
 
-/**
- * Hook for how many chats a restart cut off and still wait on the user, or
- * null when the daemon has not said (an older daemon never does).
- */
-export function useInterruptedCount(): number | null {
-  return useSessionContext().interruptedCount;
-}
-
 const POLL_INTERVAL_MS = 1_000;
 const FAILURE_THRESHOLD = 3;
 
@@ -219,6 +211,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
       } catch {
         if (!mounted) return;
+        // A failed poll is usually the daemon going down — a restart, a crash.
+        // The new process counts its versions from 0 again, so the version
+        // this tab holds can collide with the new daemon's and the reply would
+        // say "nothing changed" over a different registry (and a fresh
+        // `interruptedCount`, which matters most right after a restart). Ask
+        // without one next time: a single full payload after any failure.
+        lastVersionRef.current = undefined;
+        lastMetaVersionRef.current = undefined;
         consecutiveFailuresRef.current++;
         if (consecutiveFailuresRef.current >= FAILURE_THRESHOLD && connectedRef.current) {
           connectedRef.current = false;
