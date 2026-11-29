@@ -392,16 +392,151 @@ describe("the final copy", () => {
 });
 
 describe("endpoint mode", () => {
-  it("delivers only what is new or changed since the session opened (the outbox is shared)", async () => {
+  it("delivers only names that were not in the shared outbox when the session opened", async () => {
     const { deliveries } = await setup();
     const outbox = fakeOutbox({ "old.txt": "earlier session", "edited.txt": "before", "half.bin": "writing" });
     const ctx = context(outbox.source, { mode: "endpoint" });
     await deliveries.start(ctx);
+    // Positive control: a new name is delivered, live and at the end.
     outbox.set("new.txt", "mine");
+    // A name already there stays held back, however it changes.
     outbox.set("edited.txt", "after");
     const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
     expect(report.state).toBe("complete");
-    expect(report.files.map((f) => f.name).sort()).toEqual(["edited.txt", "new.txt"]);
+    expect(report.files.map((f) => f.name)).toEqual(["new.txt"]);
+    expect(report.refused).toEqual([]);
+  });
+
+  it("an entry still being written when the session opened never becomes deliverable once it settles", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox({ "old.txt": "writing" });
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    await deliveries.start(ctx);
+    outbox.set("old.txt", "another session's finished output");
+    await new Promise((r) => setTimeout(r, 60));
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report).toMatchObject({ state: "complete", files: [] });
+    expect(outbox.calls.get).toEqual([]);
+  });
+
+  it("a name removed and recreated after the session opened is still held back", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox({ "report.pdf": "earlier" });
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    await deliveries.start(ctx);
+    outbox.files.delete("report.pdf");
+    await new Promise((r) => setTimeout(r, 30));
+    outbox.set("report.pdf", "a replacement under the same name");
+    outbox.set("report-2.pdf", "a new name");
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report.files.map((f) => f.name)).toEqual(["report-2.pdf"]);
+    expect(outbox.calls.get).not.toContain("report.pdf");
+  });
+
+  it("a listing error at open delivers nothing, and syncing recovers once a complete baseline is taken", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox({ "old.txt": "earlier session" });
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    outbox.failList(new ComputerUseError("driver_error", "flaky"));
+    await deliveries.start(ctx);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(outbox.calls.list).toBeGreaterThan(1); // retried
+    expect(outbox.calls.get).toEqual([]);
+    // It lists again: what is there now is the baseline, and is never delivered.
+    outbox.failList();
+    await vi.waitFor(() => expect(outbox.calls.list).toBeGreaterThan(3), { timeout: 2_000 });
+    outbox.set("new.txt", "mine");
+    await vi.waitFor(async () => expect((await deliveries.whenEnded(ctx.sessionId, 0))?.files.map((f) => f.name)).toEqual(["new.txt"]), { timeout: 2_000 });
+    await expect(deliveries.drain(ctx, AbortSignal.timeout(5_000))).rejects.toThrow(/could not be listed when the session opened/);
+    expect(outbox.calls.get).not.toContain("old.txt");
+    const [s] = await deliveries.forChat(ctx.chatId, ctx);
+    expect(s).toMatchObject({ state: "incomplete", files: [expect.objectContaining({ name: "new.txt" })] });
+  });
+
+  it("a late baseline of an empty outbox holds nothing back, so the session completes", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox();
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    outbox.failList(new ComputerUseError("driver_error", "flaky"));
+    await deliveries.start(ctx);
+    outbox.failList();
+    await vi.waitFor(() => expect(outbox.calls.list).toBeGreaterThan(2), { timeout: 2_000 });
+    outbox.set("new.txt", "mine");
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report).toMatchObject({ state: "complete", files: [expect.objectContaining({ name: "new.txt" })] });
+  });
+
+  it("an outbox that can never be listed delivers nothing and ends incomplete, saying why", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox({ "old.txt": "earlier session" });
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    outbox.failList(new ComputerUseError("driver_error", "down"));
+    await deliveries.start(ctx);
+    outbox.set("new.txt", "mine");
+    await expect(deliveries.drain(ctx, AbortSignal.timeout(5_000))).rejects.toThrow(/could not be listed in full when the session opened, so nothing/);
+    expect(outbox.calls.get).toEqual([]);
+    const [s] = await deliveries.forChat(ctx.chatId, ctx);
+    expect(s).toMatchObject({ state: "incomplete", files: [], problem: expect.stringMatching(/nothing in it was copied/) });
+  });
+
+  it("a listing that may be cut short (the host's entry cap) is not a baseline: nothing is delivered until it is under the cap", async () => {
+    const { deliveries } = await setup();
+    const initial: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) initial[`f${String(i).padStart(3, "0")}.txt`] = `old ${i}`;
+    const outbox = fakeOutbox(initial);
+    const ctx = context(outbox.source, { mode: "endpoint" });
+    await deliveries.start(ctx);
+    // The host would list only the first 200 sorted names, so this one (and its neighbours) may be hidden.
+    outbox.set("zz-hidden.txt", "earlier session, beyond the cap");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(outbox.calls.list).toBeGreaterThan(1);
+    expect(outbox.calls.get).toEqual([]);
+    // Under the cap again: that listing is the baseline, everything in it held back.
+    outbox.files.delete("f000.txt");
+    outbox.files.delete("f001.txt");
+    await vi.waitFor(() => expect(outbox.calls.list).toBeGreaterThan(4), { timeout: 2_000 });
+    outbox.set("new.txt", "mine");
+    await expect(deliveries.drain(ctx, AbortSignal.timeout(5_000))).rejects.toThrow(/could not be listed when the session opened/);
+    expect(outbox.calls.get).toEqual(["new.txt"]);
+  });
+
+  it("refusals are bounded, however often refused names rotate", async () => {
+    const { deliveries } = await setup({ limits: { fileBytes: 1 } });
+    const outbox = fakeOutbox();
+    const ctx = context(outbox.source);
+    for (let round = 0; round < 3; round++) {
+      outbox.files.clear();
+      for (let i = 0; i < 150; i++) outbox.set(`r${round}-${i}.bin`, "too big");
+      await (deliveries as unknown as { runPass(l: unknown, s: AbortSignal): Promise<unknown> }).runPass(
+        await (deliveries as unknown as { attach(c: DeliveryContext, s: string): Promise<unknown> }).attach(ctx, "live"),
+        AbortSignal.timeout(5_000),
+      );
+    }
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report.refused).toHaveLength(200);
+    // The latest listing's refusals are all kept.
+    expect(report.refused.filter((r) => r.name.startsWith("r2-"))).toHaveLength(150);
+  });
+
+  it("the latest listing's refusals all fit even when it overlaps names refused earlier", async () => {
+    const { deliveries } = await setup({ limits: { fileBytes: 1 } });
+    const outbox = fakeOutbox();
+    const ctx = context(outbox.source);
+    const pass = async () =>
+      (deliveries as unknown as { runPass(l: unknown, s: AbortSignal): Promise<unknown> }).runPass(
+        await (deliveries as unknown as { attach(c: DeliveryContext, s: string): Promise<unknown> }).attach(ctx, "live"),
+        AbortSignal.timeout(5_000),
+      );
+    for (let i = 0; i < 199; i++) outbox.set(`a${i}.bin`, "too big");
+    await pass();
+    // Keep the first 99 (refused earliest, so oldest), and add 100 new: 199 refused names are listed now,
+    // and the final copy is the first pass to see them (the case no later pass repairs).
+    for (let i = 99; i < 199; i++) outbox.files.delete(`a${i}.bin`);
+    for (let i = 0; i < 100; i++) outbox.set(`b${i}.bin`, "too big");
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report.refused.length).toBeLessThanOrEqual(200);
+    const reported = new Set(report.refused.map((r) => r.name));
+    expect([...outbox.files.keys()].filter((name) => !reported.has(name))).toEqual([]);
   });
 
   it("withOutboxSync syncs a session and copies once more on close, and never removes, pauses or keeps anything", async () => {
@@ -438,6 +573,39 @@ describe("endpoint mode", () => {
     // A driver with no outbox is returned as it is.
     const plain = { kind: "native-desktop", probe: endpoint.probe, open: endpoint.open } as Driver;
     expect(withOutboxSync(plain, deliveries, () => undefined)).toBe(plain);
+  });
+
+  it("withOutboxSync runs the final copy before it releases the endpoint's session (its lease)", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox();
+    let closed = false;
+    const listedWhileClosed: boolean[] = [];
+    const endpoint = {
+      kind: "native-desktop",
+      endpoint: "x",
+      identity: async () => ({ instanceId: "i" }),
+      probe: async () => ({ available: true, kind: "native-desktop", capabilities: [] }),
+      open: async () => ({
+        observe: async () => ({}),
+        act: async () => {},
+        releaseInput: async () => {},
+        close: async () => {
+          closed = true;
+        },
+      }),
+      listOutbox: async (signal?: AbortSignal) => {
+        listedWhileClosed.push(closed);
+        return outbox.source.listOutbox(signal);
+      },
+      downloadOutboxFile: outbox.source.downloadOutboxFile,
+    } as unknown as Driver;
+    const wrapped = withOutboxSync(endpoint, deliveries, () => ({ folder: "/w" }));
+    const session = await wrapped.open({ sessionId: randomUUID(), ownerId: "chat-l", signal: new AbortController().signal } as never);
+    outbox.set("mine.txt", "x");
+    await session.close();
+    expect(closed).toBe(true);
+    expect(listedWhileClosed.length).toBeGreaterThan(1);
+    expect(listedWhileClosed.every((c) => !c)).toBe(true);
   });
 
   it("a failed final copy on an endpoint is recorded, and still nothing is removed", async () => {

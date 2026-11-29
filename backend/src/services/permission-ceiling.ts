@@ -38,6 +38,10 @@
  *   caller is itself allow-all on every built-in axis ({@link guardUnattendedTools}).
  * - `write_custom_skill`, which changes what later runs (allow-all ones
  *   included) are told — gated at fileWrite + codeExecution by the policy table.
+ * - `onComplete` callbacks (session-callbacks.ts) record the registering chat's
+ *   permissions and identity. A callback is delivered only to a parent with a
+ *   stored, readable record that runs as that identity; anything else is
+ *   dropped, never revived as a new (unattended) session.
  *
  * What is NOT covered:
  * - The unattended defaults themselves. Agents, cron jobs, triggers, job steps

@@ -122,6 +122,27 @@ describe("continue_chat", () => {
     expect(getReadyForParent(CALLER_CHAT_ID)[0]).toMatchObject({ kind: "continued", status: "ready" });
   });
 
+  it("records the caller's permissions and identity as the callback's ceiling", async () => {
+    stubSender();
+    const capped: DefaultPermissions = {
+      fileRead: "allow",
+      fileWrite: "ask",
+      codeExecution: "ask",
+      webAccess: "ask",
+      browserControl: "deny",
+      computerControl: "deny",
+      sandboxControl: "deny",
+    };
+
+    await continueChat(() => capped).handler({ chatId: CHILD_CHAT_ID, prompt: "carry on", onComplete: true });
+
+    expect(getReadyForParent(CALLER_CHAT_ID)).toEqual([]);
+    markChildComplete(CHILD_CHAT_ID);
+    expect(getReadyForParent(CALLER_CHAT_ID)[0].ceiling).toEqual({
+      permissions: capped,
+    });
+  });
+
   it("registers nothing when onComplete is not asked for", async () => {
     stubSender();
 
