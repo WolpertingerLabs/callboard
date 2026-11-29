@@ -3125,6 +3125,11 @@ initSessionCompletionHandler({ sendMessage, getActiveSession });
 import { initGitTrailRecorder, noteChatSession } from "./git-trail.js";
 initGitTrailRecorder();
 
+// Mark each chat's record while a web run is registered, so a run the process
+// dies with is found at the next boot (interrupted-runs.ts) — same seam.
+import { initRunMarkerRecorder } from "./run-markers.js";
+initRunMarkerRecorder();
+
 // And the PRs a chat's own transcript names, at every turn's end.
 import { initPrLinkRecorder } from "./chat-pr-links.js";
 initPrLinkRecorder();
