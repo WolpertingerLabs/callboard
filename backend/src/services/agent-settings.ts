@@ -34,7 +34,8 @@ import { migrateKeyLayout } from "@wolpertingerlabs/drawlatch/shared/migrations"
 import { DATA_DIR, ensureDataDir, DEFAULT_MCP_LOCAL_DIR, DEFAULT_MCP_REMOTE_DIR, LEGACY_MCP_LOCAL_DIR, LEGACY_MCP_REMOTE_DIR } from "../utils/paths.js";
 import { BINARY_OVERRIDE_PHRASING, checkBinaryPath, type BinaryPathCheck } from "../utils/binary-path.js";
 import { createLogger } from "../utils/logger.js";
-import { listAgents } from "./agent-file-service.js";
+import { createAgent, getAgent, listAgents, readLegacyBinding } from "./agent-file-service.js";
+import { callerGrantStoreExists, getCallerGrant, initCallerGrants, setCallerGrant, type CallerGrants } from "./caller-grants.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { getLatestAnthropicRoleModels } from "./openrouter-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
@@ -997,11 +998,8 @@ export function migrateDrawlatchKeyLayouts(): void {
 // ── Per-mode key alias helpers ───────────────────────────────────────
 
 /**
- * Resolve `mcpKeyAlias` on an agent based on the current proxy mode.
- *
- * Priority:
- *   1. Per-mode field matching current proxyMode (mcpKeyAliasLocal / mcpKeyAliasRemote)
- *   2. Legacy `mcpKeyAlias` field (old agents that haven't been migrated yet)
+ * Resolve `mcpKeyAlias` on an agent for the current proxy mode, from the
+ * operator's sealed grant store (caller-grants.ts) — never from agent.json.
  *
  * Returns a shallow copy with `mcpKeyAlias` set to the resolved value.
  */
@@ -1012,19 +1010,70 @@ export function resolveAgentKeyAlias(agent: AgentConfig): AgentConfig {
 }
 
 /**
- * Resolve an agent's caller alias for an EXPLICIT proxy mode (not the saved one).
- *
- *   - Per-mode field for that mode when either per-mode field is set.
- *   - Otherwise the legacy single `mcpKeyAlias` (applies to both modes).
- *
- * Used to associate agents with enrolled callers in a given mode's key store.
+ * An agent's caller alias for an EXPLICIT proxy mode (not the saved one): the
+ * operator's grant for that mode. Every reader of the binding goes through
+ * here.
  */
 function resolveAgentKeyAliasForMode(agent: AgentConfig, mode: "local" | "remote"): string | undefined {
-  const hasPerMode = agent.mcpKeyAliasLocal !== undefined || agent.mcpKeyAliasRemote !== undefined;
-  if (hasPerMode) {
-    return mode === "remote" ? agent.mcpKeyAliasRemote : agent.mcpKeyAliasLocal;
+  return getCallerGrant(agent.alias, mode);
+}
+
+/**
+ * The binding an agent.json carried before grants moved to the sealed store,
+ * for a mode: the per-mode field when either is set, else the legacy single
+ * `mcpKeyAlias` (both modes).
+ */
+function legacyBindingForMode(binding: Partial<AgentConfig>, mode: "local" | "remote"): string | undefined {
+  const hasPerMode = binding.mcpKeyAliasLocal !== undefined || binding.mcpKeyAliasRemote !== undefined;
+  const value = hasPerMode ? (mode === "remote" ? binding.mcpKeyAliasRemote : binding.mcpKeyAliasLocal) : binding.mcpKeyAlias;
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/**
+ * One-time move of agent ↔ caller bindings out of agent.json into the sealed
+ * grant store. Runs only when no store exists yet; carries over only callers
+ * fully enrolled in that mode, logging each grant kept or dropped; then
+ * rewrites each agent.json without the fields (getAgent ignores them anyway,
+ * so a crash between the two steps leaves them inert).
+ */
+export function migrateCallerBindings(): void {
+  if (callerGrantStoreExists()) return;
+  const grants: CallerGrants = {};
+  const aliases = listAgents().map((a) => a.alias);
+  const grantedAt = new Date().toISOString();
+  for (const alias of aliases) {
+    const binding = readLegacyBinding(alias);
+    if (!binding) continue;
+    const grant: { local?: string; remote?: string } = {};
+    for (const mode of ["local", "remote"] as const) {
+      const caller = legacyBindingForMode(binding, mode);
+      if (!caller) continue;
+      if (isCallerEnrolled(caller, mode)) {
+        grant[mode] = caller;
+        log.info(`Migrated caller binding: agent "${alias}" → "${caller}" (${mode} mode)`);
+      } else {
+        log.info(`Dropped caller binding: agent "${alias}" → "${caller}" (${mode} mode) — not an enrolled caller`);
+      }
+    }
+    if (grant.local !== undefined || grant.remote !== undefined) grants[alias] = { ...grant, grantedAt };
   }
-  return agent.mcpKeyAlias;
+  initCallerGrants(grants);
+  for (const alias of aliases) {
+    if (!readLegacyBinding(alias)) continue;
+    const agent = getAgent(alias);
+    if (agent) createAgent(agent);
+  }
+  log.info(`Caller grants moved to the operator store (${Object.keys(grants).length} agent(s) bound)`);
+}
+
+/**
+ * Record the operator's caller for `alias` in the active proxy mode (`""` or
+ * undefined clears it). Only `PUT /api/agents/:alias` calls this, after
+ * {@link assertCallerAssignable}.
+ */
+export function grantAgentCaller(alias: string, caller: string | undefined): void {
+  const { proxyMode } = loadSettings();
+  setCallerGrant(alias, proxyMode === "remote" ? "remote" : "local", caller || undefined);
 }
 
 /**
@@ -1201,8 +1250,9 @@ export class CallerNotAssignableError extends Error {
 
 /**
  * The agent ↔ caller binding decides which drawlatch identity, and so which
- * credentials, an agent's sessions run as. It is operator-only: the agent
- * tools cannot set it, imports arrive without it, and the authenticated HTTP
+ * credentials, an agent's sessions run as. It is operator-only and lives in
+ * the sealed grant store (caller-grants.ts), not agent.json: the agent tools
+ * cannot set it, imports arrive without it, and the authenticated HTTP
  * `PUT /api/agents/:alias` (the agent's Overview page) is the one writer.
  *
  * This is that writer's check, for the active proxy mode. An incoming value is
@@ -1227,40 +1277,6 @@ export function assertCallerAssignable(agent: AgentConfig, incoming: unknown): a
 export function stripCallerBinding<T extends Partial<AgentConfig>>(config: T): T {
   const { mcpKeyAlias: _a, mcpKeyAliasLocal: _l, mcpKeyAliasRemote: _r, ...rest } = config;
   return rest as T;
-}
-
-/**
- * Route an incoming `mcpKeyAlias` value to the correct per-mode field
- * and strip the transient `mcpKeyAlias` before persistence.
- *
- * Also migrates legacy agents: if the agent has only the old `mcpKeyAlias`
- * field, copies it to the per-mode field for the *other* mode so the
- * alias is preserved when switching back.
- */
-export function routeKeyAliasForPersist(agent: AgentConfig, incomingAlias: string | undefined): AgentConfig {
-  const { proxyMode } = loadSettings();
-  const copy = { ...agent };
-
-  // Migrate legacy: if no per-mode fields exist yet but old mcpKeyAlias does,
-  // seed both per-mode fields from it (the incoming alias will overwrite the current mode).
-  if (copy.mcpKeyAliasLocal === undefined && copy.mcpKeyAliasRemote === undefined && copy.mcpKeyAlias) {
-    copy.mcpKeyAliasLocal = copy.mcpKeyAlias;
-    copy.mcpKeyAliasRemote = copy.mcpKeyAlias;
-  }
-
-  // Route the incoming value to the active mode's field
-  if (incomingAlias !== undefined) {
-    if (proxyMode === "remote") {
-      copy.mcpKeyAliasRemote = incomingAlias || undefined;
-    } else {
-      copy.mcpKeyAliasLocal = incomingAlias || undefined;
-    }
-  }
-
-  // Strip the transient computed field — never persist it
-  delete copy.mcpKeyAlias;
-
-  return copy;
 }
 
 /**

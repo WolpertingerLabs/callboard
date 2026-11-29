@@ -30,8 +30,10 @@ vi.mock("./claude.js", () => ({ getActiveSession: () => undefined }));
 const { buildCallboardToolsSpec, setCallboardMessageSender } = await import("./callboard-tools.js");
 const { createAgent } = await import("./agent-file-service.js");
 const { getJob } = await import("./job-store.js");
+const { setCallerGrant } = await import("./caller-grants.js");
 
-createAgent({ name: "Bound", alias: "bound", description: "d", createdAt: 0, mcpKeyAliasLocal: "agent-caller" });
+createAgent({ name: "Bound", alias: "bound", description: "d", createdAt: 0 });
+setCallerGrant("bound", "local", "agent-caller");
 createAgent({ name: "Unbound", alias: "unbound", description: "d", createdAt: 0 });
 
 const ALLOW_ALL = { fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" } as never;

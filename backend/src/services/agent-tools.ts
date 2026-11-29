@@ -42,7 +42,7 @@ import { guardUnattendedTools } from "./permission-ceiling.js";
 
 import { createLogger } from "../utils/logger.js";
 
-import { resolveAgentKeyAlias, routeKeyAliasForPersist } from "./agent-settings.js";
+import { resolveAgentKeyAlias, stripCallerBinding } from "./agent-settings.js";
 import type { CronJob, Trigger, AgentConfig } from "shared";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
@@ -826,10 +826,9 @@ export function buildAgentToolsSpec(
               ...(args.userContext !== undefined && { userContext: args.userContext?.trim() || undefined }),
             };
 
-            // Keep the stored caller binding exactly as it is: no incoming
-            // value, so this only migrates a legacy single `mcpKeyAlias` into
-            // the per-mode fields and strips the transient field.
-            updated = routeKeyAliasForPersist(updated, undefined);
+            // The caller binding lives in the operator's grant store and is
+            // untouched here; agent.json never carries it.
+            updated = stripCallerBinding(updated);
 
             // Validate required fields after merge
             if (!updated.name || updated.name.length === 0 || updated.name.length > 128) {

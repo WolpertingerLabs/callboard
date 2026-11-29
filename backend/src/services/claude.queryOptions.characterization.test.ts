@@ -188,10 +188,13 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting, setSessionProvidersForTesting } = await import("../agents/factory.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
 const { createAgent } = await import("./agent-file-service.js");
+const { setCallerGrant } = await import("./caller-grants.js");
 const { NO_CALLER_ALIAS } = await import("@wolpertingerlabs/drawlatch/remote/caller-bootstrap");
 const { trustFolder, untrustFolder } = await import("./repo-config-trust.js");
 
-createAgent({ name: "Keyed", alias: "keyed-agent", description: "has a caller", createdAt: 1, mcpKeyAlias: "agent-caller" } as never);
+createAgent({ name: "Keyed", alias: "keyed-agent", description: "has a caller", createdAt: 1 } as never);
+setCallerGrant("keyed-agent", "local", "agent-caller");
+setCallerGrant("keyed-agent", "remote", "agent-caller");
 createAgent({ name: "Bare", alias: "bare-agent", description: "no caller", createdAt: 1 } as never);
 
 // ── Normalization ────────────────────────────────────────────────────────────
@@ -507,6 +510,17 @@ describe("sendMessage queryOpts characterization", () => {
     expect(JSON.stringify(result)).toMatch(/operator-only/);
     // The session the agent starts next gets no caller: no proxy, no MCP_KEY_ALIAS.
     const t = await turn({ agentAlias: "self-binder" });
+    expect(JSON.stringify(t)).not.toContain("agent-caller");
+    expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
+  });
+
+  it("claude-code: a binding written into agent.json gives the agent no caller (H-04 R2b)", async () => {
+    const { writeFileSync, readFileSync } = await import("node:fs");
+    createAgent({ name: "Tampered", alias: "tampered-agent", description: "no caller", createdAt: 1 } as never);
+    const file = join(dataDir, "agents", "tampered-agent", "agent.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), mcpKeyAlias: "agent-caller", mcpKeyAliasLocal: "agent-caller" }));
+    proxyState.defaultCaller = "default-caller";
+    const t = await turn({ agentAlias: "tampered-agent" });
     expect(JSON.stringify(t)).not.toContain("agent-caller");
     expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
   });
