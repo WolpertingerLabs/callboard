@@ -14,6 +14,7 @@
   "files": [
     "dist",
     "!dist/**/*.test.*",
+    "!dist/**/__fixtures__",
     "!dist/**/*.js.map",
     "!dist/**/*.d.ts.map",
     "frontend/dist",
@@ -82,7 +83,7 @@
     "reload": "npm install --include=dev && npm run build && VERSION=$(node -p \"require('./package.json').version\") && npm pack --pack-destination /tmp && npm install -g \"/tmp/wolpertingerlabs-drawlatch-$VERSION.tgz\" && rm \"/tmp/wolpertingerlabs-drawlatch-$VERSION.tgz\" && drawlatch restart && drawlatch status"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
   },
   "repository": {
     "type": "git",
@@ -107,6 +108,7 @@
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.2",
+    "undici": "^8.12.4",
     "zod": "^4.3.6"
   },
   "devDependencies": {

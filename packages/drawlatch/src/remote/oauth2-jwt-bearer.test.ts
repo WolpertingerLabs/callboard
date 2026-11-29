@@ -20,6 +20,9 @@ import {
 import { dispatchTool, executeProxyRequest, type ToolContext } from './tool-dispatch.js';
 import { TokenManager } from './oauth/token-manager.js';
 import { resetSharedTokenManager, setSharedTokenManager } from './oauth/shared-token-manager.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });

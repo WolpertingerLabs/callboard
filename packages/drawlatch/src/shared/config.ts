@@ -25,6 +25,7 @@ import {
 import { isSecretSetForCaller } from './env-utils.js';
 import { composeGoogleRoute, validateGoogleSelection } from './google.js';
 import { ownEntry } from './safe-keys.js';
+import { validateAllowPrivateNetwork, type AllowPrivateNetwork } from './egress-policy.js';
 import type { IngestorConfig } from '../remote/ingestors/types.js';
 import type { TriggerRule } from '../remote/triggers/types.js';
 import type {
@@ -594,6 +595,16 @@ export interface Route {
   /** Allowlisted URL patterns (glob). A request must match at least one pattern
    *  in this route's list to use this route. Empty = matches nothing. */
   allowedEndpoints: string[];
+  /** Custom connectors only (operator config): let this connection reach
+   *  internal addresses. By default drawlatch connects only to public
+   *  addresses, whatever a hostname resolves to. `true` opens loopback,
+   *  RFC 1918 private, carrier-grade NAT and IPv6 unique-local addresses; a
+   *  list of CIDRs opens exactly those ranges (the only way to reach
+   *  link-local). Applies to every connection the route makes: requests,
+   *  listeners, and its OAuth2 token endpoint. Refused on built-in
+   *  templates; an agent may not enable a connector that sets it. See
+   *  remote/egress-guard.ts. */
+  allowPrivateNetwork?: AllowPrivateNetwork | false;
   /** Whether to resolve ${VAR} placeholders in request bodies.
    *  Defaults to false — prevents agents from exfiltrating secrets by
    *  writing placeholder strings into API resources and reading them back. */
@@ -665,6 +676,8 @@ export interface ResolvedRoute {
    *  request body (tiers 1 and 2; see withheldSecretNames()). Names only. */
   withheldSecrets: string[];
   allowedEndpoints: string[];
+  /** Carried from a custom connector's config. See Route.allowPrivateNetwork. */
+  allowPrivateNetwork?: AllowPrivateNetwork | false;
   /** Whether to resolve ${VAR} placeholders in request bodies (default: false) */
   resolveSecretsInBody: boolean;
   /** Default + ceiling for the outbound fetch timeout in ms (carried from config).
@@ -1237,6 +1250,10 @@ export function resolveCallerRoutesChecked(
       if (custom && Object.hasOwn(custom, 'composed')) {
         throw new Error('composed is only allowed on built-in templates');
       }
+      if (Object.hasOwn(route, 'allowPrivateNetwork')) {
+        if (!custom) throw new Error('allowPrivateNetwork is only allowed on custom connectors');
+        validateAllowPrivateNetwork(route.allowPrivateNetwork);
+      }
       if (!custom && route.composed === 'google') {
         route = composeGoogleForCaller(route, caller, callerAlias, overrides);
       }
@@ -1767,6 +1784,9 @@ export function resolveRoutes(
       secrets: resolvedSecrets,
       withheldSecrets: [...withheldSecretNames(route)],
       allowedEndpoints: route.allowedEndpoints,
+      ...(route.allowPrivateNetwork !== undefined && {
+        allowPrivateNetwork: route.allowPrivateNetwork,
+      }),
       resolveSecretsInBody: route.resolveSecretsInBody ?? false,
       ...(route.requestTimeoutMs !== undefined && { requestTimeoutMs: route.requestTimeoutMs }),
       ...(route.testConnection !== undefined && { testConnection: route.testConnection }),

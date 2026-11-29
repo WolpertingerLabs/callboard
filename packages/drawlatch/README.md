@@ -252,11 +252,40 @@ With this connector, caller `default` reads `ADMIN_KEY` from `DEFAULT_ADMIN_KEY`
 | `placeholderSecrets` | Header secrets that requests may also reference as `${NAME}`, for an API that needs the same credential in a header and the URL or body. The upstream can echo these back. Releases only header-only secrets, not a `signatureSecret`, a `withheldSecrets` entry, or SigV4 signing keys. |
 | `resolveSecretsInBody` | Resolve `${VAR}` in request bodies. Default `false`, which stops an agent from writing a placeholder into a resource and reading the secret back. |
 | `requestTimeoutMs` | Default outbound timeout for this API, and the most a caller may request (see [Request timeouts](#request-timeouts)). |
+| `allowPrivateNetwork` | Let this connector reach internal addresses: `true`, or a list of CIDRs. Default: public addresses only. See [Private network access](#private-network-access). |
 | `name`, `description`, `docsUrl`, `openApiUrl` | Shown to agents by `list_routes`. |
 | `testConnection`, `ingestor`, `listenerConfig`, `testIngestor` | Credential test and event listener definitions. Built-in templates in `src/connections/` are the reference. |
 | `testConnections` | Several named credential tests instead of one: `[{ "name": "…", "url": "…", … }]`, each shaped like `testConnection`. `test_connection` runs them all and reports each under its name. |
 
 **Upgrading: URL matching.** Request URLs are matched, and sent, in the form the URL parser produces (see [Security model](#security-model)). A pattern's scheme and host are compared the same way (case-insensitive, `:443`/`:80` and a trailing dot ignored), so `https://API.example.com:443/**` keeps working. Paths and queries are not rewritten in patterns, though, and the parser percent-encodes some characters in requests: a space becomes `%20`, `{` and `}` become `%7B`/`%7D`, `"`, `<`, `>` and `` ` `` are encoded, and `'` is encoded in the query. A custom pattern that spells one of those literally (`https://api.example.com/search?q=a b*`) no longer matches; write the encoded form (`q=a%20b*`) or use a wildcard.
+
+#### Private network access
+
+The daemon resolves every hostname it connects to itself, checks every address the name resolves to (IPv4 and IPv6), and connects only to the addresses it checked. TLS still verifies the certificate against the hostname. By default only public addresses are allowed. Refused: loopback (`127.0.0.0/8`, `::1`), private (`10/8`, `172.16/12`, `192.168/16`), carrier-grade NAT (`100.64/10`), link-local (`169.254/16`, which holds the cloud metadata service, and `fe80::/10`), IPv6 unique-local (`fc00::/7`), multicast, broadcast, unspecified (`0.0.0.0/8`, `::`) and the other special-purpose ranges, including IPv4 addresses written as IPv4-mapped or NAT64 IPv6. If any address a name resolves to is refused, the connection is refused. The same check applies to IP-literal URLs, to every redirect hop, to listeners (polls, webhook auto-registration, the Slack and Discord sockets) and to OAuth2 token endpoints. A refused request fails with `Outbound connection refused: the upstream host resolves to a <kind> address`, naming no host or address.
+
+A custom connector for a service on your own network opts in with `allowPrivateNetwork`:
+
+```json
+{
+  "connectors": [
+    {
+      "alias": "nas",
+      "allowedEndpoints": ["http://nas.home.arpa:5000/api/**"],
+      "allowPrivateNetwork": ["192.168.1.0/24"]
+    }
+  ]
+}
+```
+
+- **A list of CIDRs** (`"192.168.1.0/24"`, `"127.0.0.1/32"`, `"fd00::/8"`) opens exactly those ranges. An IPv4 range also covers its IPv4-mapped IPv6 form. This is the only way to reach link-local addresses: list the exact address.
+- **`true`** opens loopback, private, carrier-grade NAT and unique-local addresses, but not link-local.
+- Unspecified, multicast and broadcast addresses are never allowed.
+
+Prefer the narrowest list that works. It applies to everything the connector connects to, including its listener and its OAuth2 token endpoint. Only the operator can set it: it is refused on built-in templates (and drops a connector whose value is invalid), no tool or dashboard page writes connectors, and on the agent path `set_connection_enabled` refuses to enable a connector that sets it, whatever `selfManage` says.
+
+**Upgrading: private network access.** Connections to internal addresses used to be allowed. A custom connector that points at a LAN, loopback or other internal service now fails until it sets `allowPrivateNetwork` as above. At startup the daemon logs a warning for each custom connector whose host (from `allowedEndpoints`, its OAuth2 `tokenUrl`, or its listener URL, wildcard-free hosts only) is an IP literal or resolves to an address it would refuse. The warning names the connector and the field, not the host or address. Built-in templates are unaffected.
+
+The daemon never uses `HTTP_PROXY` / `HTTPS_PROXY` for these connections.
 
 #### AWS SigV4 signing
 
@@ -739,6 +768,7 @@ vault git-credential <get|store|erase>
 ## Security model
 
 - **Endpoint allowlisting:** requests go only to URLs matching the caller's connections. A URL with a control character (tab, CR, LF, NUL, DEL), which URL parsing would silently delete, and a path with a `.` or `..` segment (including `%2e` forms, and `%2f`, `%5c`, or `\` as separators), are refused on every connection, since either would change the path after it was checked. The allowlist is matched against the URL as parsed, and that parsed form is exactly what is sent. Double-encoded forms (`%252e%252e`) and `..;` aren't resolved by drawlatch or fetch, so they reach the upstream as written. Poll listener URLs get the same checks after listener params are substituted ([INGESTORS.md](INGESTORS.md#polling)). Redirects are followed only to allowlisted URLs, never from `https` to `http`, and without credential headers across origins ([Redirects](#redirects)).
+- **Network egress:** hostnames are resolved by the daemon and every resolved address is checked before connecting, and the connection is pinned to those addresses, so DNS can't point an allowlisted name at loopback, the LAN, or the cloud metadata service, before or after the check. Internal addresses are reachable only through a custom connector the operator opened with `allowPrivateNetwork` ([Private network access](#private-network-access)).
 - **Per-caller isolation:** each caller sees only its connections, and secrets resolve only from its own `env` or `<ALIAS>_`-prefixed variables.
 - **No secrets on the client:** the MCP server never holds API credentials. Secret placeholders resolve server-side, in request bodies only when a connection opts in. Secrets a connection injects in its own headers can't be placed in a request at all, and are scrubbed from response bodies ([Header-only secrets](#header-only-secrets)).
 - **OAuth2:** on an [`oauth2`](#oauth2-token-minting) connection the agent never sees the client credentials, refresh token, service-account key, or minted access token, and only the operator chooses scopes and the user a service account acts as. The agent can't reconfigure that: on the agent path, `set_connection_enabled` refuses to enable any OAuth2 connection (one that reuses the same credentials at broader scopes, say) and `set_secrets` refuses to set or delete an OAuth2 credential, whatever `selfManage` says. The dashboard and admin API can. Set [`selfManage: false`](#callers) on these callers anyway, so the agent can't add other connections either. Scopes bound what a token can reach, not what the agent does with it. [AWS SigV4](#aws-sigv4-signing) connections get the same treatment: the agent can't enable one or set its signing keys.

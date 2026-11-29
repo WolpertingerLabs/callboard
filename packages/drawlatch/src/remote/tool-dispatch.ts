@@ -68,6 +68,7 @@ import {
 } from './oauth/authenticate.js';
 import { OAuth2ScopeError } from './oauth/token-manager.js';
 import type { IngestorManager } from './ingestors/index.js';
+import { egressPolicyFor } from '../shared/egress-policy.js';
 import { endpointPolicy, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
 import { waitForEvents } from './wait-for-events.js';
@@ -770,6 +771,9 @@ export async function executeProxyRequest(
         // has spent any of it.
         signal: AbortSignal.timeout(oauth2Route ? remainingMs() : effectiveTimeout),
         isAllowed: endpointPolicy(routeAllowlist),
+        // Every hop's addresses are checked: public only, unless the operator
+        // opened this connector to the private network.
+        egress: egressPolicyFor(matched.allowPrivateNetwork),
         crossOriginHeaders: crossOriginSafeHeaders(outboundHeaders, allSecrets()),
         bodyCarriesSecrets,
         // A signed request is never replayed, even same-origin: the signature
@@ -1004,7 +1008,23 @@ function assertAgentMayEnable(
   connection: string,
   context: ToolContext,
 ) {
-  if (context.origin === 'admin' || !daemonSignedConnection(config, connection)) return;
+  if (context.origin === 'admin') return;
+  // A connector that may reach internal addresses is the operator's to hand
+  // out: an agent that could enable one for itself would widen its own
+  // network reach. Own-property check, like the template refusal.
+  const custom = (config.connectors ?? []).find((c) => c.alias === connection);
+  if (
+    custom &&
+    Object.hasOwn(custom, 'allowPrivateNetwork') &&
+    custom.allowPrivateNetwork !== false
+  ) {
+    throw new Error(
+      `set_connection_enabled cannot enable "${connection}" from the agent: the connector ` +
+        'may reach private network addresses (allowPrivateNetwork). Ask the operator to ' +
+        'enable it (drawlatch dashboard or remote.config.json). Disabling is allowed.',
+    );
+  }
+  if (!daemonSignedConnection(config, connection)) return;
   throw new Error(
     `set_connection_enabled cannot enable "${connection}" from the agent: it is a ` +
       'daemon-signed connection (OAuth2 or AWS SigV4) that drawlatch authenticates with ' +

@@ -13,6 +13,7 @@
  *   - Rate-limits requests per session
  */
 
+import { connectorEgressWarnings } from './egress-guard.js';
 import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import express from 'express';
@@ -1129,6 +1130,12 @@ export function main(): void {
       console.error(`[remote] Warning: ${warning}`);
     }
   }
+  // Custom connectors whose hosts the egress guard would refuse. Resolved in
+  // the background so startup isn't held up by DNS.
+  void connectorEgressWarnings(config.connectors ?? []).then(
+    (warnings) => warnings.forEach((w) => console.error(`[remote] Warning: ${w}`)),
+    () => undefined,
+  );
 
   const serverKeysDirPath = getServerKeysDir();
   const requiredKeyFiles = [

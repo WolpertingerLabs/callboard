@@ -10,7 +10,10 @@
  *   3. Receive envelopes → acknowledge → buffer events
  *   4. Handle `disconnect` messages → reconnect
  *
- * Uses the native WebSocket API (Node 22+) and native fetch.
+ * Both the apps.connections.open call and the WebSocket go through the egress
+ * guard (egress-guard.ts) under the connection's egress policy. The socket URL
+ * comes from Slack's response, so it is used only when it is a `wss:` URL on
+ * the configured endpoint's own domain (ws-url.ts).
  *
  * @see https://docs.slack.dev/apis/events-api/using-socket-mode
  */
@@ -30,6 +33,9 @@ import {
 import { scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
 import { describeFetchError, endpointPolicy, safeFetch } from '../../safe-fetch.js';
+import { guardedWebSocket } from '../../egress-guard.js';
+import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
+import { isServiceWebSocketUrl } from '../ws-url.js';
 
 const log = createLogger('slack-sm');
 
@@ -48,6 +54,8 @@ export class SlackSocketModeIngestor extends BaseIngestor {
   private readonly eventFilter: string[];
   private readonly channelIds: Set<string>;
   private readonly userIds: Set<string>;
+  /** Which addresses Slack's hosts may resolve to (the route's policy). */
+  private readonly egress: EgressPolicy;
 
   constructor(
     connectionAlias: string,
@@ -56,10 +64,12 @@ export class SlackSocketModeIngestor extends BaseIngestor {
     bufferSize?: number,
     instanceId?: string,
     allowedEndpoints: string[] = [],
+    egress: EgressPolicy = PUBLIC_ONLY,
   ) {
     super(connectionAlias, 'websocket', secrets, bufferSize, instanceId);
     this.connectUrl = wsConfig.gatewayUrl;
     this.allowedEndpoints = allowedEndpoints;
+    this.egress = egress;
     this.eventFilter = wsConfig.eventFilter ?? [];
     this.channelIds = new Set(wsConfig.channelIds ?? []);
     this.userIds = new Set(wsConfig.userIds ?? []);
@@ -119,6 +129,7 @@ export class SlackSocketModeIngestor extends BaseIngestor {
     try {
       const { response } = await safeFetch(this.connectUrl, {
         isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: this.connectUrl }),
+        egress: this.egress,
         // The app token is a header; undici can quote a bad header value.
         redactErrors: true,
         method: 'POST',
@@ -148,6 +159,13 @@ export class SlackSocketModeIngestor extends BaseIngestor {
         return;
       }
 
+      if (!isServiceWebSocketUrl(this.connectUrl, body.url)) {
+        this.state = 'error';
+        this.errorMessage =
+          "apps.connections.open returned a socket URL that is not wss: on the endpoint's own domain; not connecting";
+        log.error(`${this.errorMessage} (${this.connectionAlias})`);
+        return;
+      }
       wsUrl = body.url;
     } catch (err) {
       this.state = 'error';
@@ -166,7 +184,7 @@ export class SlackSocketModeIngestor extends BaseIngestor {
 
   private connectWebSocket(url: string): void {
     try {
-      this.ws = new WebSocket(url);
+      this.ws = guardedWebSocket(url, this.egress);
     } catch (err) {
       this.state = 'error';
       // The URL Slack hands back carries a connection ticket: keep it out.
@@ -384,6 +402,7 @@ registerIngestorFactory(
       instanceId,
       // Attached by the manager (IngestorManager.attachAllowlist).
       (config as { _allowedEndpoints?: string[] })._allowedEndpoints ?? [],
+      (config as { _egress?: EgressPolicy })._egress ?? PUBLIC_ONLY,
     );
   },
 );

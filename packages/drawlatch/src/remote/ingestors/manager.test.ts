@@ -9,6 +9,11 @@ import type { RemoteServerConfig } from '../../shared/config.js';
 import type { IngestorConfig } from './types.js';
 import type { IngestorOverrides, ListenerConfigField } from '../../shared/config.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../egress-guard.js', async (importOriginal) =>
+  (await import('../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 describe('IngestorManager', () => {
   it('should return empty events for a caller with no ingestors', () => {
     const config: RemoteServerConfig = {

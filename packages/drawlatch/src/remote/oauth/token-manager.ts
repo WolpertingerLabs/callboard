@@ -47,6 +47,7 @@ import {
   type OAuth2Config,
 } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
+import { findEgressBlocked, PUBLIC_ONLY, type EgressPolicy } from '../../shared/egress-policy.js';
 import { safeFetch } from '../safe-fetch.js';
 import {
   INVALID_SERVICE_ACCOUNT_KEY_MESSAGE,
@@ -68,14 +69,14 @@ const log = createLogger('oauth');
  */
 export type SecretResolver = (secretName: string) => string | undefined;
 
-/** Injected `fetch` (defaults to the global). Lets tests stub deterministically. */
+/** Injected `fetch`, for tests: replaces the egress-guarded fetch (see safeFetch). */
 export type FetchFn = typeof fetch;
 
 /** Injected clock returning epoch milliseconds (defaults to `Date.now`). */
 export type ClockFn = () => number;
 
 export interface TokenManagerOptions {
-  /** HTTP client. Defaults to `globalThis.fetch`. */
+  /** HTTP client, for tests. Defaults to safeFetch's egress-guarded fetch. */
   fetchImpl?: FetchFn;
   /** Epoch-ms clock. Defaults to `Date.now`. */
   now?: ClockFn;
@@ -111,6 +112,13 @@ export interface GetAccessTokenOptions {
    * to it, under its own OAUTH2_TOKEN_TIMEOUT_MS ceiling.
    */
   timeoutMs?: number;
+  /**
+   * Which addresses the token endpoint may resolve to: the route's
+   * egressPolicyFor(allowPrivateNetwork). Default: public only. The policy
+   * of whichever request starts a refresh applies to it; every request for one
+   * connection carries the same one.
+   */
+  egress?: EgressPolicy;
 }
 
 /** A minted token plus what the provider says it covers. */
@@ -289,7 +297,7 @@ export function normalizeScopes(scopes: readonly string[] | undefined): string[]
 // ── TokenManager ────────────────────────────────────────────────────────────
 
 export class TokenManager {
-  private readonly fetchImpl: FetchFn;
+  private readonly fetchImpl: FetchFn | undefined;
   private readonly now: ClockFn;
 
   /** Cached tokens keyed by full identity (see prepare()). */
@@ -315,7 +323,7 @@ export class TokenManager {
   private readonly parsedKeys = new Map<string, ParsedServiceAccountKey>();
 
   constructor(options: TokenManagerOptions = {}) {
-    this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    this.fetchImpl = options.fetchImpl;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -359,7 +367,7 @@ export class TokenManager {
 
     let flight = this.inFlight.get(cacheKey);
     if (!flight) {
-      flight = this.refreshAndCache(key, oauth2, prepared)
+      flight = this.refreshAndCache(key, oauth2, prepared, options.egress ?? PUBLIC_ONLY)
         .catch((err: unknown) => {
           // Anything that isn't one of ours is unexpected; its message could
           // carry the request, so it is replaced, never passed through.
@@ -527,14 +535,15 @@ export class TokenManager {
     key: TokenKey,
     oauth2: OAuth2Config,
     p: PreparedRequest,
+    egress: EgressPolicy,
   ): Promise<OAuth2Token> {
-    if (oauth2.grant !== 'refresh_token') return this.requestToken(key, oauth2, p);
+    if (oauth2.grant !== 'refresh_token') return this.requestToken(key, oauth2, p, egress);
     // Read the rotation only once the queue reaches this request, after any
     // earlier request for this credential has stored its result. (Queueing
     // makes "the rotation changed during the call" impossible within this
     // process, so there is no retry-on-invalid_grant path.)
     return this.queued(p.credential, () =>
-      this.requestToken(key, oauth2, p, this.currentRefreshToken(p)),
+      this.requestToken(key, oauth2, p, egress, this.currentRefreshToken(p)),
     );
   }
 
@@ -553,6 +562,7 @@ export class TokenManager {
     key: TokenKey,
     oauth2: OAuth2Config,
     p: PreparedRequest,
+    egress: EgressPolicy,
     refreshToken?: string,
   ): Promise<OAuth2Token> {
     const body = new URLSearchParams();
@@ -604,16 +614,23 @@ export class TokenManager {
         // client credentials, and the token URL is fixed admin config.
         isAllowed: () => false,
         maxRedirects: 0,
-        fetchImpl: this.fetchImpl,
+        egress,
+        ...(this.fetchImpl && { fetchImpl: this.fetchImpl }),
       }));
     } catch (err) {
       // Never surface the underlying error: it may carry the request.
       const timedOut =
         err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      // EgressBlockedError's message is fixed text, naming no host or address.
+      const blocked = findEgressBlocked(err);
       throw new OAuth2RefreshError(
         key.connection,
         undefined,
-        timedOut ? `the token endpoint did not answer within ${OAUTH2_TOKEN_TIMEOUT_MS}ms` : '',
+        blocked
+          ? blocked.message
+          : timedOut
+            ? `the token endpoint did not answer within ${OAUTH2_TOKEN_TIMEOUT_MS}ms`
+            : '',
       );
     }
 

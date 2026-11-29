@@ -26,6 +26,7 @@ import type { WebhookLifecycleConfig, WebhookRegistrationState } from './lifecyc
 import { resolvePlaceholders, scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
 import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
+import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { normalizeOutboundUrl } from '../../url-policy.js';
 
 const log = createLogger('webhook-lifecycle');
@@ -82,6 +83,8 @@ export class WebhookLifecycleManager {
   private readonly config: WebhookLifecycleConfig;
   private readonly secrets: Record<string, string>;
   private readonly allowedEndpoints: string[];
+  /** Which addresses lifecycle URLs may resolve to (the route's policy). */
+  private readonly egress: EgressPolicy;
 
   constructor(
     config: WebhookLifecycleConfig,
@@ -89,10 +92,12 @@ export class WebhookLifecycleManager {
     /** The connection's allowlist. Empty allows any URL that passes the
      *  other checks (the manager always passes the route's list). */
     allowedEndpoints: string[] = [],
+    egress: EgressPolicy = PUBLIC_ONLY,
   ) {
     this.config = config;
     this.secrets = secrets;
     this.allowedEndpoints = allowedEndpoints;
+    this.egress = egress;
   }
 
   /** The URL to send, or LifecycleUrlError. `template` (unresolved) is what
@@ -262,10 +267,16 @@ export class WebhookLifecycleManager {
   }
 
   /** safeFetch options shared by every lifecycle request: redirects only to
-   *  same-origin, allowlisted URLs, and fetch failures with no request text. */
-  private fetchPolicy(url: string): { isAllowed: (target: URL) => boolean; redactErrors: true } {
+   *  same-origin, allowlisted URLs, the route's egress policy, and fetch
+   *  failures with no request text. */
+  private fetchPolicy(url: string): {
+    isAllowed: (target: URL) => boolean;
+    egress: EgressPolicy;
+    redactErrors: true;
+  } {
     return {
       isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: url }),
+      egress: this.egress,
       redactErrors: true,
     };
   }

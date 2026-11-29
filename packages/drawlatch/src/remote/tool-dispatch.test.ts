@@ -19,6 +19,11 @@ import {
 } from './tool-dispatch.js';
 import { LOCAL_TIMEOUT_SLACK_MS } from '../shared/config.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('./egress-guard.js', async (importOriginal) =>
+  (await import('./__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // ── resolveOutboundTimeout ─────────────────────────────────────────────────
 
 describe('resolveOutboundTimeout', () => {

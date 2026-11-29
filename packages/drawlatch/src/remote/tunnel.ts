@@ -10,6 +10,7 @@
  * TRELLO_CALLBACK_URL=${DRAWLATCH_TUNNEL_URL}/webhooks/trello in .env).
  */
 
+import { guardedFetch } from './egress-guard.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createLogger } from '../shared/logger.js';
 
@@ -180,7 +181,8 @@ export async function waitForTunnelReady(
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const resp = await fetch(`${tunnelUrl}${probePath}`, {
+      // Through the egress guard: the tunnel URL is public by construction.
+      const resp = await guardedFetch(`${tunnelUrl}${probePath}`, {
         method: 'GET',
         signal: AbortSignal.timeout(2000),
       });

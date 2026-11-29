@@ -18,6 +18,9 @@ import {
   normalizeOutboundUrl,
   pathHasDotSegment,
 } from './tool-dispatch.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 describe('dot segments in request paths', () => {
   let server: http.Server;

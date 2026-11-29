@@ -27,6 +27,9 @@ import { FetchFailedError, MAX_REDIRECTS, safeFetch } from '../safe-fetch.js';
 import type { PollIngestorConfig } from './types.js';
 import { executeProxyRequest } from '../tool-dispatch.js';
 import type { ResolvedRoute } from '../../shared/config.js';
+import { allowLoopbackUpstreams } from '../__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 // ── Local server ─────────────────────────────────────────────────────
 

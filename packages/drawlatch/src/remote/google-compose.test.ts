@@ -20,6 +20,11 @@ import { TokenManager } from './oauth/token-manager.js';
 import { resetSharedTokenManager, setSharedTokenManager } from './oauth/shared-token-manager.js';
 import { dispatchTool, type ToolContext } from './tool-dispatch.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('./egress-guard.js', async (importOriginal) =>
+  (await import('./__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 const S = 'https://www.googleapis.com/auth/';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SUBJECT = 'alice-sentinel@example.com';

@@ -12,6 +12,11 @@ import { SlackSocketModeIngestor } from './socket-mode.js';
 import type { WebSocketIngestorConfig } from '../types.js';
 import type { SlackEnvelope } from './types.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../../egress-guard.js', async (importOriginal) =>
+  (await import('../../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // ── Mock WebSocket ──────────────────────────────────────────────────────
 
 type MessageHandler = (event: { data: string }) => void;
@@ -177,6 +182,22 @@ describe('SlackSocketModeIngestor', () => {
         }),
       );
       expect(latestMockWs).not.toBeNull();
+    });
+
+    it.each([
+      'wss://evil.example/link/?ticket=t',
+      'ws://wss-primary.slack.com/link/?ticket=t',
+      'wss://slack.com.evil.example/link',
+    ])('should not connect to a socket URL off Slack (%s)', async (url) => {
+      mockConnectionsOpen(url);
+      latestMockWs = null;
+      const ingestor = createTestIngestor();
+      await ingestor.start();
+      expect(latestMockWs).toBeNull();
+      expect(ingestor.getStatus().state).toBe('error');
+      expect(ingestor.getStatus().error).toMatch(/not wss: on the endpoint's own domain/);
+      // The ticket-bearing URL is never echoed.
+      expect(ingestor.getStatus().error).not.toContain('evil');
     });
 
     it('should set state to connected on hello message', async () => {

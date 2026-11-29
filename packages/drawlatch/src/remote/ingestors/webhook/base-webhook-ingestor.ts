@@ -21,6 +21,7 @@
  * @see StripeWebhookIngestor
  */
 
+import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { BaseIngestor } from '../base-ingestor.js';
 import type { WebhookIngestorConfig, IngestorStatus } from '../types.js';
 import type { WebhookRegistrationState } from './lifecycle-types.js';
@@ -79,6 +80,7 @@ export abstract class WebhookIngestor extends BaseIngestor {
         secrets,
         // Attached by IngestorManager.attachWebhookAllowlist.
         (webhookConfig as { _allowedEndpoints?: string[] })._allowedEndpoints ?? [],
+        (webhookConfig as { _egress?: EgressPolicy })._egress ?? PUBLIC_ONLY,
       );
     } else {
       this.lifecycleManager = null;

@@ -19,6 +19,11 @@ import {
   type TokenManager,
 } from '../../oauth/token-manager.js';
 
+// This file stubs the global fetch/WebSocket; route the egress guard to them.
+vi.mock('../../egress-guard.js', async (importOriginal) =>
+  (await import('../../__fixtures__/stubbable-egress.js')).stubbable(await importOriginal()),
+);
+
 // ── Helpers ──────────────────────────────────────────────────────────
 
 /** Create a mock Response for fetch. */

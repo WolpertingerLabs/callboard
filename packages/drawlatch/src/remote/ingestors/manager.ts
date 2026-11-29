@@ -52,6 +52,7 @@ import './webhook/github-webhook-ingestor.js';
 import './webhook/stripe-webhook-ingestor.js';
 import './webhook/trello-webhook-ingestor.js';
 import './poll/poll-ingestor.js';
+import { egressPolicyFor } from '../../shared/egress-policy.js';
 
 // ── Key helpers ────────────────────────────────────────────────────────────
 
@@ -325,10 +326,16 @@ export class IngestorManager {
   ): void {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- private property consumed by the poll and Slack factories
     (effectiveConfig as any)._allowedEndpoints = resolvedRoute.allowedEndpoints;
+    // Which addresses the listener may connect to: public only, unless the
+    // operator opened this custom connector to the private network.
+    const egress = egressPolicyFor(resolvedRoute.allowPrivateNetwork);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any -- private property consumed by every listener factory
+    (effectiveConfig as any)._egress = egress;
     if (!effectiveConfig.webhook) return;
     effectiveConfig.webhook = {
       ...effectiveConfig.webhook,
       _allowedEndpoints: resolvedRoute.allowedEndpoints,
+      _egress: egress,
     } as typeof effectiveConfig.webhook;
   }
 

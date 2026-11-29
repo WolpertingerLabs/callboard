@@ -6,7 +6,7 @@ A connection is a built-in template that gives an API's allowed URL patterns, th
 { "callers": { "default": { "connections": ["github", "stripe"] } } }
 ```
 
-Then set the secrets for that caller. Caller `default` reads `GITHUB_TOKEN` from `DEFAULT_GITHUB_TOKEN`. See [README → Secrets](README.md#secrets) for how secrets resolve, and [README → Custom connectors](README.md#custom-connectors) to add an API or override a template (a custom connector with the same alias wins). Templates live in `src/connections/<category>/<name>.json`. A caller's own [vault](README.md#vault) items can be used on any connection it has enabled, as `${vault:<name>}` in a `secure_request` (another caller's item shared with it by a grant as `${vault:<owner>/<name>}`; [README → Using vault items in requests](README.md#using-vault-items-in-requests)); templates don't change.
+Then set the secrets for that caller. Caller `default` reads `GITHUB_TOKEN` from `DEFAULT_GITHUB_TOKEN`. See [README → Secrets](README.md#secrets) for how secrets resolve, and [README → Custom connectors](README.md#custom-connectors) to add an API or override a template (a custom connector with the same alias wins). Connections reach public addresses only; a custom connector for a self-hosted service on your own network (CircleCI server, a Mastodon or Firecrawl instance on the LAN) also needs [`allowPrivateNetwork`](README.md#private-network-access). Templates live in `src/connections/<category>/<name>.json`. A caller's own [vault](README.md#vault) items can be used on any connection it has enabled, as `${vault:<name>}` in a `secure_request` (another caller's item shared with it by a grant as `${vault:<owner>/<name>}`; [README → Using vault items in requests](README.md#using-vault-items-in-requests)); templates don't change.
 
 ## Available connections
 
@@ -407,7 +407,7 @@ Keys (`fc-…`) are at [firecrawl.dev](https://www.firecrawl.dev/app/api-keys).
 - **Allowlist:** `https://api.firecrawl.dev/**` allows every method and path, including team settings, job deletion, and billing reads. Narrow it with a custom connector if needed.
 - **Screenshots** are returned as Supabase URLs on another host, which the allowlist blocks. Fetch them outside the proxy.
 - **Timeouts:** Firecrawl allows up to 300 s per request, but drawlatch caps this connection at 120 s. Use crawl or batch jobs for longer work.
-- **Self-hosted** instances need a custom connector.
+- **Self-hosted** instances need a custom connector (with [`allowPrivateNetwork`](README.md#private-network-access) if the instance is on your own network).
 
 **Parallel.** The main endpoints:
 

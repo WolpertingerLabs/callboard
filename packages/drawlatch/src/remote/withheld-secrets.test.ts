@@ -32,6 +32,9 @@ import {
   matchRoute,
   type ToolContext,
 } from './tool-dispatch.js';
+import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
+
+allowLoopbackUpstreams();
 
 const TOKEN = 'ya29.header-only-token+/=value';
 const OTHER = 'plain-config-value-1234';
