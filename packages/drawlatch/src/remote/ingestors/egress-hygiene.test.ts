@@ -25,6 +25,8 @@ import { WebhookLifecycleManager } from './webhook/webhook-lifecycle-manager.js'
 import { SlackSocketModeIngestor } from './slack/socket-mode.js';
 import { FetchFailedError, MAX_REDIRECTS, safeFetch } from '../safe-fetch.js';
 import type { PollIngestorConfig } from './types.js';
+import { executeProxyRequest } from '../tool-dispatch.js';
+import type { ResolvedRoute } from '../../shared/config.js';
 
 // ── Local server ─────────────────────────────────────────────────────
 
@@ -499,5 +501,164 @@ describe('Slack apps.connections.open redirects: allowlist on every hop', () => 
     await ingestor.stop();
     expect(seen.map((s) => s.url)).toEqual(['/api/apps.connections.open']);
     expect(ingestor.getStatus().error).toContain('redirect not followed');
+  });
+});
+
+// ── 3. Redirect hops get the dot-segment check the first URL gets ─────
+
+describe('redirect hops: encoded dot segments are refused', () => {
+  // URL parsing resolves `..` and `%2e%2e`, but not these: they reach the
+  // upstream as written, and one that decodes `%2F` / `%5C` routes to /admin.
+  const DOTTED = [
+    ['encoded slash', '/api/..%2Fadmin'],
+    ['encoded backslash', '/api/..%5Cadmin'],
+    ['encoded dots and slash', '/api/%2e%2e%2Fadmin'],
+  ] as const;
+  const allowed = () => [`${base}/api/**`];
+  const credential = 'hop-credential';
+  const bodySecret = 'hop-body-secret';
+
+  /** Nothing past the first request: the dotted hop was never contacted. */
+  function expectOnlyFirst(firstPath: string): void {
+    expect(seen.map((s) => s.url)).toEqual([firstPath]);
+    for (const s of seen.slice(1)) {
+      expect(JSON.stringify(s.headers)).not.toContain(credential);
+      expect(s.body).not.toContain(bodySecret);
+    }
+  }
+
+  for (const [label, target] of DOTTED) {
+    it(`poll (${label}, 307)`, async () => {
+      handler = (req, res) =>
+        req.url === '/api/start' ? redirect(res, target, 307) : json(res, []);
+      const ingestor = new PollIngestor(
+        'custom',
+        { BODY: bodySecret },
+        { url: `${base}/api/start`, intervalMs: 60_000, method: 'POST', body: { s: '${BODY}' } },
+        { Authorization: `Bearer ${credential}` },
+        undefined,
+        undefined,
+        undefined,
+        allowed(),
+      );
+      await ingestor.start();
+      expect(ingestor.getStatus().error).toContain('redirect not followed');
+      await ingestor.stop();
+      expectOnlyFirst('/api/start');
+      expect(seen[0].body).toContain(bodySecret);
+    });
+
+    it(`webhook lifecycle list, register, unregister (${label}, 307)`, async () => {
+      handler = (req, res) =>
+        req.url.includes('..') || req.url.includes('%2e')
+          ? json(res, [])
+          : redirect(res, target, 307);
+      const mgr = new WebhookLifecycleManager(
+        {
+          list: {
+            method: 'GET',
+            url: `${base}/api/list`,
+            headers: { 'X-Key': '${KEY}' },
+            callbackUrlField: 'callbackURL',
+            idField: 'id',
+          },
+          register: {
+            method: 'POST',
+            url: `${base}/api/register`,
+            headers: { 'X-Key': '${KEY}' },
+            body: { secret: '${BODY}' },
+            idField: 'id',
+          },
+          unregister: {
+            method: 'DELETE',
+            url: `${base}/api/hooks/\${_webhookId}`,
+            headers: { 'X-Key': '${KEY}' },
+          },
+        },
+        { KEY: credential, BODY: bodySecret },
+        allowed(),
+      );
+      const state = await mgr.ensureRegistered('https://cb.example/hook');
+      await mgr.unregister('wh-1');
+      expect(state.registered).toBe(false);
+      expect(seen.map((s) => `${s.method} ${s.url}`)).toEqual([
+        'GET /api/list',
+        'POST /api/register',
+        'DELETE /api/hooks/wh-1',
+      ]);
+      for (const s of seen) {
+        expect(s.url).not.toContain('admin');
+      }
+    });
+
+    it(`Slack apps.connections.open (${label}, 307)`, async () => {
+      handler = (req, res) =>
+        req.url === '/api/apps.connections.open' ? redirect(res, target, 307) : json(res, {});
+      const ingestor = new SlackSocketModeIngestor(
+        'slack',
+        { SLACK_APP_TOKEN: credential },
+        { protocol: 'slack', gatewayUrl: `${base}/api/apps.connections.open` },
+        undefined,
+        undefined,
+        allowed(),
+      );
+      await ingestor.start();
+      await ingestor.stop();
+      expect(ingestor.getStatus().error).toContain('redirect not followed');
+      expectOnlyFirst('/api/apps.connections.open');
+    });
+
+    it(`proxy (${label}, 307)`, async () => {
+      handler = (req, res) =>
+        req.url === '/api/start' ? redirect(res, target, 307) : json(res, {});
+      const result = await executeProxyRequest(
+        { method: 'POST', url: `${base}/api/start`, body: { s: bodySecret } },
+        [proxyRoute()],
+      );
+      expect(result.status).toBe(307);
+      expectOnlyFirst('/api/start');
+      expect(seen[0].headers['x-api-key']).toBe(credential);
+    });
+  }
+
+  function proxyRoute(): ResolvedRoute {
+    return {
+      alias: 'test',
+      headers: { 'X-Api-Key': credential },
+      secrets: {},
+      allowedEndpoints: allowed(),
+      resolveSecretsInBody: false,
+    };
+  }
+
+  it('positive control: a normal allowed redirect is followed (proxy, Slack)', async () => {
+    handler = (req, res) => {
+      if (req.url === '/api/start') return redirect(res, '/api/next', 307);
+      if (req.url === '/api/apps.connections.open') return redirect(res, '/api/open2', 307);
+      return json(res, req.url === '/api/open2' ? { ok: false, error: 'stub' } : { done: true });
+    };
+    const result = await executeProxyRequest(
+      { method: 'POST', url: `${base}/api/start`, body: { s: bodySecret } },
+      [proxyRoute()],
+    );
+    expect(result.status).toBe(200);
+    expect(seen.map((s) => s.url)).toEqual(['/api/start', '/api/next']);
+    expect(seen[1].headers['x-api-key']).toBe(credential);
+    expect(seen[1].body).toContain(bodySecret);
+
+    seen = [];
+    const ingestor = new SlackSocketModeIngestor(
+      'slack',
+      { SLACK_APP_TOKEN: credential },
+      { protocol: 'slack', gatewayUrl: `${base}/api/apps.connections.open` },
+      undefined,
+      undefined,
+      allowed(),
+    );
+    await ingestor.start();
+    await ingestor.stop();
+    expect(seen.map((s) => s.url)).toEqual(['/api/apps.connections.open', '/api/open2']);
+    expect(seen[1].headers.authorization).toBe(`Bearer ${credential}`);
+    expect(ingestor.getStatus().error).toContain('stub');
   });
 });

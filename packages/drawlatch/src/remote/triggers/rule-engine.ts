@@ -15,6 +15,7 @@
 
 import type { IngestedEvent } from '../ingestors/types.js';
 import type { TriggerRule, TriggerDispatchResult } from './types.js';
+import { scrubSecrets } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
 import { safeFetch, sameOriginAs } from '../safe-fetch.js';
 
@@ -237,7 +238,9 @@ export class TriggerRuleEngine {
         });
         log.info(`${rule.name}: trigger ${triggerId} invoked successfully`);
       } else {
-        const errorBody = await response.text().catch(() => '');
+        // An upstream error body can echo the request, API key included.
+        // Scrubbed whole, then cut, so a secret straddling the cut is gone too.
+        const errorBody = scrubSecrets(await response.text().catch(() => ''), this.secrets);
         this.logDispatch({
           rule: rule.name,
           success: false,
@@ -251,7 +254,7 @@ export class TriggerRuleEngine {
         );
       }
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
+      const error = scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets);
       this.logDispatch({
         rule: rule.name,
         success: false,

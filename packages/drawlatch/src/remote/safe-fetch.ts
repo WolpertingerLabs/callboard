@@ -32,7 +32,7 @@
  * hop is checked against the route's allowlist, not just the first URL.
  */
 
-import { isEndpointAllowed } from './url-policy.js';
+import { isEndpointAllowed, pathHasDotSegment } from './url-policy.js';
 
 /**
  * Default hop limit. Lower than fetch()'s 20: the APIs drawlatch proxies
@@ -121,9 +121,12 @@ export function sameOriginAs(url: string): (target: URL) => boolean {
 
 /**
  * The redirect policy for a request on a connection route: every hop must
- * match the route's `allowedEndpoints` (inclusions and `!` exclusions alike,
- * via isEndpointAllowed), exactly as the first URL had to. With `sameOriginAs`,
- * every hop must also stay on that URL's origin.
+ * pass the checks the first URL had to (normalizeOutboundUrl). Its path may
+ * have no dot segment in any form pathHasDotSegment counts: URL parsing
+ * resolves a literal `..` or `%2e%2e`, but `..%2F` and `..%5C` survive it and
+ * an upstream that decodes them would route elsewhere. And it must match the
+ * route's `allowedEndpoints`, inclusions and `!` exclusions alike. With
+ * `sameOriginAs`, every hop must also stay on that URL's origin.
  *
  * One policy for every route-credentialed request — the proxy
  * (executeProxyRequest), polls, webhook lifecycle requests, and Slack's
@@ -138,6 +141,7 @@ export function endpointPolicy(
   const origin = opts.sameOriginAs !== undefined ? new URL(opts.sameOriginAs) : undefined;
   return (target) =>
     (origin === undefined || isSameOrigin(origin, target)) &&
+    !pathHasDotSegment(target.href) &&
     isEndpointAllowed(target.href, allowedEndpoints);
 }
 
