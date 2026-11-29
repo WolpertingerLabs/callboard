@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import type { InterruptedChatItem, InterruptedRunGroup, InterruptedSkipReason } from "shared/types/interruptedRuns.js";
 import { continueInterruptedChats, dismissInterruptedChats, getInterruptedChats } from "../api";
-import { useInterruptedCount } from "../contexts/SessionContext";
+import { useSessionContext } from "../contexts/SessionContext";
 import { formatRelativeTime } from "../utils/dateFormat";
 import { errorMessage } from "../utils/errorMessage";
 import ModalOverlay from "./ModalOverlay";
@@ -54,7 +54,7 @@ interface ActionResult {
  * and within a group a chat is indented by how many cut-off ancestors it has.
  */
 export default function InterruptedRunsModal({ onClose }: { onClose: () => void }) {
-  const count = useInterruptedCount();
+  const count = useSessionContext().interruptedCount ?? null;
   const [groups, setGroups] = useState<InterruptedRunGroup[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());

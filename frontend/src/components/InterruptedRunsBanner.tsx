@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { AlertTriangle, X } from "lucide-react";
-import { useInterruptedCount } from "../contexts/SessionContext";
+import { useSessionContext } from "../contexts/SessionContext";
 import { getInterruptedChats } from "../api";
 import { getDismissedInterruptedRuns, saveDismissedInterruptedRuns, type DismissedInterruptedRuns } from "../utils/localStorage";
 import InterruptedRunsModal from "./InterruptedRunsModal";
@@ -41,7 +41,9 @@ export function coveredByDismissal(dismissed: DismissedInterruptedRuns | null, c
  * flags something newer (see {@link coveredByDismissal}).
  */
 export default function InterruptedRunsBanner() {
-  const count = useInterruptedCount();
+  // Through `useSessionContext`, which every page this mounts in already
+  // reads, rather than its own hook. Missing (an older daemon) reads as null.
+  const count = useSessionContext().interruptedCount ?? null;
   const [dismissed, setDismissed] = useState<DismissedInterruptedRuns | null>(() => getDismissedInterruptedRuns());
   // The newest cut-off time, and the count it was read for. `newestAt` below is
   // `undefined` until the list for the current count has been read, and null
