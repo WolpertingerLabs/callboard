@@ -254,7 +254,10 @@ function discoverHooks(pluginSourcePath: string, marketplaceDir: string): Plugin
       hooks: parsed.hooks,
     };
   } catch (error) {
-    log.warn(`Failed to parse hooks.json at ${hooksJsonPath}: ${error}`);
+    // Not `${error}`: a JSON parse error quotes the file's text around the fault.
+    log.warn(
+      `Failed to parse hooks.json at ${hooksJsonPath}: ${error instanceof SyntaxError ? "invalid JSON" : ((error as { code?: string }).code ?? "unreadable")}`,
+    );
     return undefined;
   }
 }

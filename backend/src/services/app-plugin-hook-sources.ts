@@ -7,9 +7,11 @@
  *
  * - `hooks/hooks.json` as the last scan recorded it (`hooksConfig`); a rescan
  *   picks up edits, as before.
- * - The live `hooks/hooks.json`, checked for what the scan can't carry: a file
- *   that no longer parses, hooks `modules`, or guard hooks the scan never
- *   recorded. Each makes the source unusable.
+ * - The live `hooks/hooks.json`, compared with the scanned copy: a file that
+ *   no longer parses, has hooks `modules`, or whose hooks differ in any way
+ *   from what the scan recorded (an event, matcher, entry, command or
+ *   `onFailure`) makes the source unusable until a rescan. The live entries
+ *   are never run: they weren't reviewed by a scan.
  * - Every hooks file or inline hooks object the manifest's `hooks` names,
  *   read live at session start. A path must be relative, stay inside the
  *   plugin once symlinks are resolved, and name a regular file; a path that
@@ -32,7 +34,6 @@ export interface PluginHookSource {
 }
 
 const MAX_HOOKS_FILE_BYTES = 1024 * 1024;
-const GUARD_EVENTS = ["PreToolUse", "PermissionRequest"];
 
 const named = (entry: string, name: string) => entry.toLowerCase() === name;
 
@@ -59,6 +60,36 @@ function readJson(path: string): unknown {
   if (!st.isFile()) throw new Error("not a regular file");
   if (st.size > MAX_HOOKS_FILE_BYTES) throw new Error(`larger than ${MAX_HOOKS_FILE_BYTES} bytes`);
   return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+}
+
+/**
+ * An error, for a log line, without the file's content: a JSON parse error's
+ * message quotes the text around the fault, so only its position is kept.
+ *
+ * Exported for tests.
+ */
+export function describeReadError(error: unknown): string {
+  if (error instanceof SyntaxError) {
+    const at = /position (\d+)|line (\d+) column (\d+)/.exec(error.message);
+    if (!at) return "invalid JSON";
+    return at[1] !== undefined ? `invalid JSON at position ${at[1]}` : `invalid JSON at line ${at[2]} column ${at[3]}`;
+  }
+  const code = (error as { code?: unknown })?.code;
+  if (typeof code === "string") return code;
+  return error instanceof Error ? error.message : "unreadable";
+}
+
+/** JSON with object keys sorted, for comparing two parsed files. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    isObject(v)
+      ? Object.fromEntries(
+          Object.keys(v)
+            .sort()
+            .map((k) => [k, v[k]]),
+        )
+      : v,
+  );
 }
 
 /** Whether `path`, symlinks resolved, lies inside `root` (already real). */
@@ -93,11 +124,12 @@ export function pluginHookSources(plugin: { pluginPath: string; hooksConfig?: { 
     try {
       const live = fileSource("hooks/hooks.json", readJson(hooksJson));
       if (live.unusable) sources.push(live);
-      else if (scanned === undefined && isObject(live.hooks) && GUARD_EVENTS.some((e) => Object.hasOwn(live.hooks as object, e))) {
-        sources.push({ where: "hooks/hooks.json", unusable: "hooks/hooks.json has guard hooks the last scan didn't record; rescan the plugin" });
+      // An empty map and no scanned hooks agree; anything else must match exactly.
+      else if (canonical(live.hooks) !== canonical(scanned ?? {})) {
+        sources.push({ where: "hooks/hooks.json", unusable: "hooks/hooks.json differs from the last scan; rescan the plugin" });
       }
     } catch (error) {
-      sources.push({ where: "hooks/hooks.json", unusable: `hooks/hooks.json can't be read (${(error as Error).message})` });
+      sources.push({ where: "hooks/hooks.json", unusable: `hooks/hooks.json can't be read (${describeReadError(error)})` });
     }
   }
 
@@ -111,7 +143,7 @@ export function pluginHookSources(plugin: { pluginPath: string; hooksConfig?: { 
       for (const child of readdirSync(full)) if (named(child, "plugin.json")) manifests.push(join(dir, child));
     }
   } catch (error) {
-    return [...sources, { where: "the plugin folder", unusable: `the plugin folder can't be read (${(error as Error).message})` }];
+    return [...sources, { where: "the plugin folder", unusable: `the plugin folder can't be read (${describeReadError(error)})` }];
   }
   manifests = manifests.sort();
   for (const rel of manifests) {
@@ -119,7 +151,7 @@ export function pluginHookSources(plugin: { pluginPath: string; hooksConfig?: { 
     try {
       manifest = readJson(join(root, rel));
     } catch (error) {
-      sources.push({ where: rel, unusable: `${rel} can't be read (${(error as Error).message})` });
+      sources.push({ where: rel, unusable: `${rel} can't be read (${describeReadError(error)})` });
       continue;
     }
     if (!isObject(manifest)) {
@@ -155,6 +187,6 @@ function manifestItem(root: string, hooksJson: string, item: unknown): PluginHoo
     }
     return fileSource(where, readJson(path));
   } catch (error) {
-    return { where, unusable: `${where} can't be read (${(error as Error).message})` };
+    return { where, unusable: `${where} can't be read (${describeReadError(error)})` };
   }
 }

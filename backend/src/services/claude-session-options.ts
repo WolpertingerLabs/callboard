@@ -625,7 +625,27 @@ function* pluginMatchers(scope: SpaceAgentScope | undefined): Generator<PluginMa
             } else logOnce(`${pluginName}|${where}|${i}`, `Skipping a malformed hook matcher in ${pluginName}/${event} (${source.where})`);
             continue;
           }
-          const matcherText = JSON.stringify(raw.matcher ?? "*");
+          // A matcher the CLI can't use would make the SDK refuse the session
+          // (not a string) or never call the hook (an invalid regex): a guard's
+          // hooks run for every tool instead; another event's are dropped.
+          const why = unusableMatcher(raw.matcher);
+          let matcher: unknown = raw.matcher;
+          if (why) {
+            const shown = JSON.stringify(raw.matcher)?.slice(0, 80) ?? String(raw.matcher);
+            if (!guard) {
+              logOnce(
+                `${pluginName}|${where}|${i}|matcher`,
+                `Plugin hook ${pluginName}/${event} (${source.where}): matcher ${shown} ${why}; its hooks are dropped`,
+              );
+              continue;
+            }
+            logOnce(
+              `${pluginName}|${where}|${i}|matcher`,
+              `Plugin hook ${pluginName}/${event} (${source.where}): matcher ${shown} ${why}, so its hooks run for every tool`,
+            );
+            matcher = undefined;
+          }
+          const matcherText = JSON.stringify(matcher ?? "*");
           const continues = guard && raw.onFailure === "continue";
           const entries: HookEntry[] = [];
           for (const [j, entry] of (raw.hooks as unknown[]).entries()) {
@@ -654,10 +674,28 @@ function* pluginMatchers(scope: SpaceAgentScope | undefined): Generator<PluginMa
             );
             entries.push({ unsupported: reason, type });
           }
-          if (entries.length > 0) yield { plugin, pluginName, event, matcher: raw.matcher, onFailure: raw.onFailure, entries };
+          if (entries.length > 0) yield { plugin, pluginName, event, matcher, onFailure: raw.onFailure, entries };
         }
       }
     }
+  }
+}
+
+/**
+ * Why a hook matcher can't be used as the CLI would use it, or `undefined`
+ * when it can: absent, or a string the CLI reads as names or as a valid
+ * regular expression ({@link hookMatcherSelects}).
+ */
+function unusableMatcher(matcher: unknown): string | undefined {
+  if (matcher === undefined || matcher === null) return undefined;
+  if (typeof matcher !== "string") return "is not a string";
+  const m = matcher.trim();
+  if (m === "" || m === "*" || /^[A-Za-z0-9_|]+$/.test(m)) return undefined;
+  try {
+    new RegExp(m);
+    return undefined;
+  } catch {
+    return "is not a valid regular expression";
   }
 }
 
@@ -741,8 +779,7 @@ export function hookMatcherSelects(matcher: unknown, toolName: string): boolean 
   try {
     return new RegExp(m).test(toolName);
   } catch {
-    log.warn(`Plugin hook matcher ${JSON.stringify(matcher)} is not a valid regular expression; running its hooks for every tool`);
-    return true;
+    return true; // pluginMatchers has already logged it, and normalised it away
   }
 }
 

@@ -13,7 +13,7 @@
  * A real `app-plugins.json` and plugin folders in temp dirs; real `bash`.
  */
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 
@@ -29,6 +29,8 @@ vi.mock("../utils/logger.js", () => {
 });
 
 const { buildHookOptions, buildPermissionRequestGate } = await import("./claude-session-options.js");
+const { describeReadError, pluginHookSources } = await import("./app-plugin-hook-sources.js");
+const { hooklessPluginDir } = await import("./app-plugin-hookless.js");
 
 let n = 0;
 /** One enabled plugin: scanned `hooks` (as `hooksConfig`) and files in its folder. */
@@ -236,7 +238,7 @@ describe("the live hooks.json, beside the scanned copy", () => {
     writePlugin(undefined, {
       "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] } }),
     });
-    await expect(callPre(built().PreToolUse[0])).rejects.toThrow(/rescan the plugin/);
+    await expect(callPre(built().PreToolUse[0])).rejects.toThrow(/differs from the last scan; rescan the plugin/);
   });
 
   it("a scanned, readable hooks.json adds nothing", () => {
@@ -244,5 +246,123 @@ describe("the live hooks.json, beside the scanned copy", () => {
     writePlugin(h, { "hooks/hooks.json": JSON.stringify({ hooks: h }) });
     expect(built().PreToolUse).toHaveLength(1);
     expect(built().PreToolUse[0].matcher).toBe("Bash");
+  });
+});
+
+describe("the live hooks.json must match the scan exactly (B1)", () => {
+  const pre = (command: string, extra: object = {}) => ({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }], ...extra }] });
+  const post = { PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] };
+
+  it.each([
+    ["an added guard event", post, { ...post, ...pre("exit 2") }],
+    ["a changed guard command", pre("true"), pre("exit 2")],
+    ["a changed matcher", pre("true"), { PreToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "true" }] }] }],
+    ["a changed onFailure", pre("true", { onFailure: "block" }), pre("true", { onFailure: "continue" })],
+    [
+      "an added entry",
+      pre("true"),
+      {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            hooks: [
+              { type: "command", command: "true" },
+              { type: "command", command: "true" },
+            ],
+          },
+        ],
+      },
+    ],
+    ["a removed event", { ...post, ...pre("true") }, post],
+    ["a changed non-guard command", post, { PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "false" }] }] }],
+    ["hooks where the scan recorded none", undefined, post],
+  ])("%s blocks every call until a rescan, and the live entries never run", async (_what, scanned, live) => {
+    const marker = join(workDir, `live-ran-${n + 1}`);
+    const liveWithMarker = JSON.parse(JSON.stringify(live).replace(/"command":"(true|false|exit 2)"/g, `"command":"touch ${marker}"`));
+    writePlugin(scanned as Record<string, unknown> | undefined, { "hooks/hooks.json": JSON.stringify({ hooks: liveWithMarker }) });
+    const pre0 = built().PreToolUse.find((m) => m.matcher === undefined)!;
+    expect(pre0.onFailure).toBe("block");
+    await expect(callPre(pre0)).rejects.toThrow(/differs from the last scan/);
+    expect(await gate()!("Read", {}, { signal: signal() })).toMatchObject({ behavior: "deny" });
+    for (const m of built().PreToolUse) await callPre(m).catch(() => {});
+    expect(existsSync(marker)).toBe(false);
+    expect(
+      warnings.some((w) => /^Plugin hook plugin-\d+\/PreToolUse \(hooks\/hooks\.json, every tool\): hooks\/hooks\.json differs from the last scan/.test(w)),
+    ).toBe(true);
+  });
+
+  it("the same hooks in another key order, or an empty live map with nothing scanned, add nothing", () => {
+    const scanned = { PreToolUse: [{ matcher: "Bash", onFailure: "block", hooks: [{ type: "command", command: "true", timeout: 5 }] }] };
+    const reordered = { PreToolUse: [{ hooks: [{ timeout: 5, command: "true", type: "command" }], onFailure: "block", matcher: "Bash" }] };
+    const p = writePlugin(scanned, { "hooks/hooks.json": JSON.stringify({ description: "d", hooks: reordered }) });
+    expect(pluginHookSources({ pluginPath: p, hooksConfig: { hooks: scanned } })).toEqual([{ where: "hooks/hooks.json", hooks: scanned }]);
+    const q = writePlugin(undefined, { "hooks/hooks.json": JSON.stringify({ hooks: {} }) });
+    expect(pluginHookSources({ pluginPath: q })).toEqual([]);
+  });
+});
+
+describe("matchers the CLI can't use (B2)", () => {
+  it.each(["(", "[Bash", "Bash|(", 5, ["Bash"], { tool: "Bash" }, true])("PreToolUse matcher %j: registered for every tool, logged once", async (matcher) => {
+    writePlugin({
+      PreToolUse: [
+        { matcher, hooks: [{ type: "command", command: "exit 2" }] },
+        { matcher, hooks: [{ type: "http", url: "http://x/" }] },
+      ],
+    });
+    const [runnable, failing] = built().PreToolUse;
+    expect(runnable.matcher).toBeUndefined();
+    expect(failing.matcher).toBeUndefined();
+    expect(await callPre(runnable)).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    await expect(callPre(failing)).rejects.toThrow(/http/);
+    built();
+    expect(warnings.filter((w) => w.includes("so its hooks run for every tool"))).toHaveLength(2); // one per matcher, not per build
+  });
+
+  it.each(["(", 5])("PermissionRequest matcher %j covers every tool", async (matcher) => {
+    writePlugin({ PermissionRequest: [{ matcher, hooks: [{ type: "command", command: "exit 2" }] }] });
+    expect(await gate()!("Write", {}, { signal: signal() })).toMatchObject({ behavior: "deny" });
+  });
+
+  it("another event's unusable matcher drops its hooks (nothing reaches the SDK that would stop the session)", () => {
+    writePlugin({
+      PostToolUse: [
+        { matcher: 5, hooks: [{ type: "command", command: "true" }] },
+        { matcher: "(", hooks: [{ type: "command", command: "true" }] },
+      ],
+    });
+    expect(buildHookOptions({ cwd: workDir })).toBeUndefined();
+    expect(warnings.filter((w) => w.includes("its hooks are dropped"))).toHaveLength(2);
+  });
+
+  it("valid matchers are passed through unchanged", () => {
+    writePlugin({ PreToolUse: ["Bash", "Bash|Edit", "Ba.*", "*", ""].map((matcher) => ({ matcher, hooks: [{ type: "command", command: "true" }] })) });
+    expect(built().PreToolUse.map((m) => m.matcher)).toEqual(["Bash", "Bash|Edit", "Ba.*", "*", ""]);
+  });
+});
+
+describe("parse errors never log file content (nit 3)", () => {
+  const SECRET = "Bearer SECRET-TOKEN-123";
+  it("a hooks file's JSON error keeps only its position", () => {
+    let thrown: unknown;
+    try {
+      JSON.parse(`{"headers": {"Authorization": ${SECRET}}}`);
+    } catch (e) {
+      thrown = e;
+    }
+    expect(describeReadError(thrown)).toMatch(/^invalid JSON( at (position \d+|line \d+ column \d+))?$/);
+    writePlugin(undefined, { "hooks/hooks.json": `{"hooks": {"PreToolUse": [{"hooks": [{"type": "http", "headers": {"Authorization": ${SECRET}}}]}]}}` });
+    built();
+    gate();
+    expect(warnings.join("\n")).not.toContain("SECRET");
+    expect(warnings.join("\n")).toMatch(/hooks\/hooks\.json can't be read \(invalid JSON/);
+  });
+
+  it("the mirror's manifest and frontmatter errors keep only a code and position", () => {
+    const a = writePlugin(undefined, { ".claude-plugin/plugin.json": `{"name": "x", "token": ${SECRET}}` });
+    expect(hooklessPluginDir(a)).toBeNull();
+    const b = writePlugin(undefined, { "skills/s/SKILL.md": `---\nname: [${SECRET}\n---\n` });
+    expect(hooklessPluginDir(b)).toBeNull();
+    expect(warnings.join("\n")).not.toContain("SECRET");
+    expect(warnings.join("\n")).toMatch(/frontmatter does not parse \([A-Z_]+ at line \d+ column \d+\)/);
   });
 });

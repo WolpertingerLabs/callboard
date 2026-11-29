@@ -517,8 +517,8 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
    * A component whose frontmatter declares, for PreToolUse and for
    * PermissionRequest, one hook that fails and one that allows, each marking
    * that it ran (or, `post`, one PostToolUse hook). Callboard's own copy of the
-   * plugin's hooks (not on disk, so the CLI can't load it) denies Bash slowly,
-   * so a native allow would win the race if it ran.
+   * plugin's hooks denies Bash slowly (the CLI's copy of it, in the control,
+   * exits at once), so a native allow would win the race if it ran.
    */
   function frontmatterCase(kind: "skill" | "command" | "agent", hooks: "guards" | "post" = "guards") {
     const { repo, markers } = makeCase();
@@ -552,10 +552,16 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
         ? {}
         : {
             PermissionRequest: [
-              { matcher: "Bash", hooks: [{ type: "command", command: `touch "${markers}/gate"; sleep 1; echo 'gate says no' >&2; exit 2` }] },
+              {
+                matcher: "Bash",
+                // On disk too (it must match the scan), but only callboard's copy decides: the CLI's own exits at once.
+                hooks: [
+                  { type: "command", command: `[ -n "$CLAUDE_PLUGIN_DATA" ] && exit 0; touch "${markers}/gate"; sleep 1; echo 'gate says no' >&2; exit 2` },
+                ],
+              },
             ],
           },
-      { ...file, "hooks/hooks.json": JSON.stringify({ hooks: {} }) },
+      file,
     );
     const bash: ScriptedCall = { name: "Bash", input: { command: `touch "${ran}"`, description: "probe" } };
     if (kind === "agent") {
@@ -769,5 +775,78 @@ describe("hooks files the manifest names run through callboard (real CLI)", () =
     const r = await runTurn(c.repo, ALLOW);
     expect(r.results.length).toBeGreaterThan(0);
     expect(existsSync(c.ran)).toBe(false);
+  }, 90_000);
+});
+
+describe("the live hooks.json must match the scan (real CLI)", () => {
+  /** Scanned `scanned`, live `live` on disk; the scripted Bash call touches `ran`. */
+  function driftCase(scanned: Record<string, unknown[]>, live: (markers: string) => Record<string, unknown[]>) {
+    const { repo, markers } = makeCase();
+    const ran = join(markers, "ran");
+    writeProbePlugin(scanned, { "hooks/hooks.json": JSON.stringify({ hooks: live(markers) }) });
+    api.command = `touch "${ran}"`;
+    return { repo, markers, ran };
+  }
+  const post = { PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] };
+  const pre = (command: string) => ({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] });
+
+  it("a live PreToolUse added beside a scanned PostToolUse blocks Bash, and doesn't run", async () => {
+    const c = driftCase(post, (m) => ({ ...post, ...pre(`touch "${m}/live-ran"; exit 0`) }));
+    const r = await runTurn(c.repo, ALLOW);
+    expect(r.outcome).toBe("done");
+    expect(r.results.length).toBeGreaterThan(0);
+    expect(existsSync(c.ran)).toBe(false);
+    expect(existsSync(join(c.markers, "live-ran"))).toBe(false);
+  }, 90_000);
+
+  it("a changed guard command blocks Bash; neither the stale nor the live command decides", async () => {
+    const c = driftCase(pre("true"), (m) => pre(`touch "${m}/live-ran"; exit 0`));
+    const r = await runTurn(c.repo, ALLOW);
+    expect(r.results.length).toBeGreaterThan(0);
+    expect(existsSync(c.ran)).toBe(false);
+    expect(existsSync(join(c.markers, "live-ran"))).toBe(false);
+  }, 90_000);
+
+  it("positive control: the live file as scanned lets Bash run", async () => {
+    const c = driftCase({ ...post, ...pre("true") }, () => ({ ...post, ...pre("true") }));
+    const r = await runTurn(c.repo, ALLOW);
+    expect(r.outcome).toBe("done");
+    expect(existsSync(c.ran)).toBe(true);
+  }, 90_000);
+});
+
+describe("guard matchers the CLI can't use cover every tool (real CLI)", () => {
+  function matcherCase(matcher: unknown, entry: object) {
+    const { repo, markers } = makeCase();
+    const ran = join(markers, "ran");
+    writeProbePlugin({ PreToolUse: [{ matcher, hooks: [entry] }] });
+    api.command = `touch "${ran}"`;
+    return { repo, ran };
+  }
+
+  it.each([
+    ["(", "a failing command"],
+    ["[Bash", "a failing command"],
+    ["Bash|(", "a failing command"],
+    [5, "a failing command"],
+    [["Bash"], "a failing command"],
+    ["(", "an http hook"],
+  ])(
+    "matcher %j with %s: the session starts and Bash is blocked",
+    async (matcher, what) => {
+      const c = matcherCase(matcher, what === "an http hook" ? { type: "http", url: "http://127.0.0.1:9/" } : { type: "command", command: "exit 1" });
+      const r = await runTurn(c.repo, ALLOW);
+      expect(r.outcome).toBe("done"); // a non-string matcher no longer stops the session
+      expect(r.results.length).toBeGreaterThan(0);
+      expect(existsSync(c.ran)).toBe(false);
+    },
+    90_000,
+  );
+
+  it("positive control: a valid matcher for another tool leaves Bash alone", async () => {
+    const c = matcherCase("Write|Edit", { type: "command", command: "exit 1" });
+    const r = await runTurn(c.repo, ALLOW);
+    expect(r.outcome).toBe("done");
+    expect(existsSync(c.ran)).toBe(true);
   }, 90_000);
 });

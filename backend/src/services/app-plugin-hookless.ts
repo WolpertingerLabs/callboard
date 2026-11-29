@@ -82,6 +82,7 @@ import {
 import { basename, isAbsolute, join, normalize, sep } from "path";
 import { isMap, isScalar, parseDocument } from "yaml";
 import { DATA_DIR } from "../utils/paths.js";
+import { describeReadError } from "./app-plugin-hook-sources.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("claude");
@@ -132,7 +133,12 @@ export function stripFrontmatterHooks(text: string): FrontmatterHooks {
   const yamlText = rest.slice(0, close.index);
   const after = rest.slice(close.index + close[0].length);
   const doc = parseDocument(yamlText, { uniqueKeys: true });
-  if (doc.errors.length > 0) throw new Error(`frontmatter does not parse (${doc.errors[0].message})`);
+  if (doc.errors.length > 0) {
+    // The parser's message quotes the offending line: keep only its code and position.
+    const e = doc.errors[0];
+    const at = e.linePos?.[0];
+    throw new Error(`frontmatter does not parse (${e.code}${at ? ` at line ${at.line} column ${at.col}` : ""})`);
+  }
   if (doc.contents === null) return { text, stripped: false, guards: false };
   if (!isMap(doc.contents)) {
     if (isScalar(doc.contents)) return { text, stripped: false, guards: false };
@@ -284,7 +290,12 @@ function strippedManifest(state: PlanState, rel: string, manifest: Record<string
 
 /** A plugin manifest, parsed. Throws when it is not a JSON object: without reading it, its `hooks` can't be left out. */
 function readManifest(path: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+  } catch (error) {
+    throw new Error(`${basename(path)} can't be read (${describeReadError(error)})`, { cause: error });
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${path} is not a JSON object`);
   return parsed as Record<string, unknown>;
 }
@@ -485,7 +496,8 @@ export function hooklessPluginDir(pluginPath: string): string | null {
     pruneStale(finalDir);
     return target;
   } catch (error) {
-    log.warn(`Could not prepare plugin ${pluginPath} without its hooks; leaving it out of the session: ${error}`);
+    // Every error thrown above names a path and a reason, never file content.
+    log.warn(`Could not prepare plugin ${pluginPath} without its hooks; leaving it out of the session: ${(error as Error).message}`);
     return null;
   }
 }
