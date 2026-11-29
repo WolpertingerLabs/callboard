@@ -134,13 +134,38 @@ describe("formatProviderError — real-world shapes", () => {
 
   it("unwraps Claude Code's `API Error: NNN {json}` and keeps the lead", () => {
     const raw = 'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"},"request_id":"req_000"}';
-    expect(formatProviderError(raw)).toBe("API Error: 500 Internal server error");
+    // The request id is kept — it is what Anthropic support asks for.
+    expect(formatProviderError(raw)).toBe("API Error: 500 Internal server error (request_id: req_000)");
     const auth = "Failed to authenticate. API Error: 403 " + JSON.stringify({ error: { message: "Key limit exceeded (daily limit).", code: 403 } });
     expect(formatProviderError(auth)).toBe("Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).");
     // Already-plain Claude Code text is untouched.
     expect(formatProviderError("Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).")).toBe(
       "Failed to authenticate. API Error: 403 Key limit exceeded (daily limit).",
     );
+  });
+
+  it("keeps a request_id from a body pi truncated", () => {
+    expect(formatProviderError('500: {"message":"boom","request_id":"req_123","metadata":{"x":[1,')).toBe("500 boom (request_id: req_123)");
+  });
+
+  it("leaves a tag mentioned in prose alone (N1)", () => {
+    for (const text of ["Expected a <div> element in tool output, got text", "Parameter <title> is required for this tool", "Error: <br> is not allowed"]) {
+      expect(formatProviderError(text)).toBe(text);
+    }
+  });
+
+  it("drops markup that is the whole message, after an optional status line", () => {
+    expect(formatProviderError("<html><head><title>502</title></head><body>bad</body></html>")).toBe("(HTML error page omitted)");
+    expect(formatProviderError("503 Service Unavailable: <div><p>down</p><p>retry</p></div>, url: https://x.test/v1")).toBe(
+      "503 Service Unavailable: (HTML error page omitted), url: https://x.test/v1",
+    );
+  });
+
+  it("reads a status only where a status goes (N2)", () => {
+    const prose = 'Unknown field at index 200 {"message":"foo"}';
+    expect(formatProviderError(prose)).toBe(prose);
+    expect(formatProviderError('Error: 429 {"message":"slow down"}')).toBe("Error: 429 slow down");
+    expect(formatProviderError('unexpected status 400 {"error":{"message":"bad"}}')).toBe("unexpected status 400 bad");
   });
 
   it("stays fast on pathological input", () => {
@@ -162,6 +187,7 @@ describe("maskSecrets", () => {
     ["google key AIzaSyA0000000000000000000000000000000_0 refused", "google key AIza[redacted] refused"],
     ['{"key": "abc123", "token": "tok_000"}', '{"key": "[redacted]", "token": "[redacted]"}'],
     ['{"x-goog-api-key":"short"}', '{"x-goog-api-key":"[redacted]"}'],
+    ['token "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.c2lnbmF0dXJlLWZha2U" expired', 'token "eyJ[redacted]" expired'],
   ])("masks %s", (raw, masked) => {
     expect(maskSecrets(raw)).toBe(masked);
     expect(maskSecrets(masked)).toBe(masked);

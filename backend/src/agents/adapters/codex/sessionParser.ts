@@ -673,18 +673,14 @@ export function parseCodexRollout(filePath: string): ParsedMessage[] {
     // formatter, so a reload shows what the run showed. The CLI's
     // "Reconnecting... n/m" retry notices are live-only and never land here.
     if (line.type === "event_msg" && line.payload?.type === "task_complete") {
-      const error = line.payload.error as { message?: unknown; codex_error_info?: unknown } | null | undefined;
+      const error = line.payload.error as { message?: unknown } | null | undefined;
       const raw = error && typeof error === "object" && typeof error.message === "string" ? error.message : undefined;
       if (raw !== undefined) {
-        const ctx = currentModel ? { requestedModel: currentModel } : {};
-        // Newer CLIs classify the failure themselves and may then record
-        // OpenAI's plain message rather than the JSON body the detector
-        // reads its code from. Give the detector that code back.
-        const notFound =
-          codexModelNotFoundMessage(raw, ctx) ??
-          (error?.codex_error_info === "model_not_found"
-            ? codexModelNotFoundMessage(JSON.stringify({ error: { message: raw, code: "model_not_found" } }), ctx)
-            : null);
+        // From the message text alone — exactly what the live run had. The
+        // rollout's `codex_error_info` is deliberately not used: the live
+        // `error` event doesn't carry it, so guidance keyed on it would differ
+        // from the live bubble (see `CATALOG_REJECTION` in modelNotFound.ts).
+        const notFound = codexModelNotFoundMessage(raw, currentModel ? { requestedModel: currentModel } : {});
         messages.push({
           role: "system",
           type: "system",

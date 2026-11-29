@@ -33,6 +33,13 @@ export interface CodexModelNotFound {
   code?: string;
   /** `error.subreason`, when present. */
   subreason?: string;
+  /**
+   * The rejection was recognised from OpenAI's own wording rather than a
+   * `code`/`subreason` — see {@link CATALOG_REJECTION}. Always the catalog
+   * case: that sentence is the message OpenAI sends with
+   * `model_not_in_accessible_catalog`.
+   */
+  catalogFromWording?: boolean;
 }
 
 /** Context the adapter knows about the run that failed. */
@@ -48,6 +55,18 @@ export interface CodexModelNotFoundContext {
 const MODEL_NOT_FOUND_CODE = "model_not_found";
 const NOT_IN_CATALOG_SUBREASON = "model_not_in_accessible_catalog";
 
+/**
+ * OpenAI's sentence for a model outside the client's catalog. Newer CLIs can
+ * classify the failure themselves (`codex_error_info: "model_not_found"` in the
+ * rollout) and then report only this sentence, with no JSON body to read a
+ * code from — on the live `error` / `turn.failed` events as well as in the
+ * rollout. Recognising the sentence itself is what lets the live run and a
+ * reload build the same guidance from the same text: the classification is in
+ * the rollout but not on the live event, so keying on it would make the two
+ * disagree (two error bubbles for one failure).
+ */
+const CATALOG_REJECTION = /\bmodel is not supported when using Codex with a ChatGPT account\b/i;
+
 /** Marker the formatted message starts with — lets later layers recognise an already-formatted message. */
 export const CODEX_MODEL_NOT_FOUND_HEADLINE = "Codex model not available";
 
@@ -59,18 +78,21 @@ export const CODEX_MODEL_NOT_FOUND_HEADLINE = "Codex model not available";
  */
 export function detectCodexModelNotFound(text: string | undefined | null): CodexModelNotFound | null {
   if (!text || typeof text !== "string") return null;
-  if (!text.includes(MODEL_NOT_FOUND_CODE) && !text.includes(NOT_IN_CATALOG_SUBREASON)) return null;
+  const byWording = CATALOG_REJECTION.test(text);
+  if (!byWording && !text.includes(MODEL_NOT_FOUND_CODE) && !text.includes(NOT_IN_CATALOG_SUBREASON)) return null;
   // Already turned into our message once — don't wrap it a second time.
   if (text.startsWith(CODEX_MODEL_NOT_FOUND_HEADLINE)) return null;
 
   const errorObject = findErrorObject(text, 0);
-  const openaiMessage = (typeof errorObject?.message === "string" && errorObject.message) || text.trim();
+  const openaiMessage = (typeof errorObject?.message === "string" && errorObject.message) || innerMessage(text) || text.trim();
   const model = extractModel(openaiMessage) ?? extractModel(text);
+  const subreason = typeof errorObject?.subreason === "string" ? errorObject.subreason : undefined;
   return {
     ...(model && { model }),
     openaiMessage,
     ...(typeof errorObject?.code === "string" && { code: errorObject.code }),
-    ...(typeof errorObject?.subreason === "string" && { subreason: errorObject.subreason }),
+    ...(subreason && { subreason }),
+    ...(byWording && !subreason && { catalogFromWording: true }),
   };
 }
 
@@ -90,7 +112,7 @@ const CODEX_CONFIG = "$CODEX_HOME/config.toml";
  *   newer client would not help, so it isn't suggested.
  */
 export function formatCodexModelNotFound(found: CodexModelNotFound, ctx: CodexModelNotFoundContext): string {
-  const catalog = found.subreason === NOT_IN_CATALOG_SUBREASON;
+  const catalog = found.subreason === NOT_IN_CATALOG_SUBREASON || found.catalogFromWording === true;
   const problem = catalog ? `is not in the model catalog this Codex client (${describeClient(ctx)}) can access` : "was not found, or this account can't use it";
   const lines: string[] = [];
   if (ctx.requestedModel) {
@@ -158,6 +180,20 @@ function findErrorObject(value: unknown, depth: number): ErrorObject | null {
   for (const child of Object.values(obj)) {
     const hit = findErrorObject(child, depth + 1);
     if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * `error.message` / `message` of a JSON body with no code to find it by (older
+ * CLIs forwarded the catalog rejection without one), or `null`.
+ */
+function innerMessage(text: string): string | null {
+  for (const candidate of jsonCandidates(text)) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const obj = candidate as { message?: unknown; error?: { message?: unknown } };
+    const message = typeof obj.error?.message === "string" ? obj.error.message : obj.message;
+    if (typeof message === "string" && message.trim()) return message.trim();
   }
   return null;
 }

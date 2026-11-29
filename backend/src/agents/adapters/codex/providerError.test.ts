@@ -14,6 +14,7 @@ import { isReconnectNotice, translateCodexEvents } from "./messageAdapter.js";
 import { parseCodexRollout } from "./sessionParser.js";
 import { CODEX_MODEL_NOT_FOUND_HEADLINE } from "./modelNotFound.js";
 import type { AgentEvent } from "../../ports/events.js";
+import { isStreamErrorPersisted } from "shared/types/providerError.js";
 
 const THREAD_ID = "00000000-0000-7000-8000-000000000001";
 const CAUSE =
@@ -180,5 +181,67 @@ describe("Codex reload: task_complete.error", () => {
     const [row] = parseCodexRollout(p).filter((m) => m.subtype === "session_error");
     expect(row.content).toMatch(new RegExp(`^${CODEX_MODEL_NOT_FOUND_HEADLINE}: \`example-model-9\``));
     expect(row.content).toContain("OpenAI said: The 'example-model-9' model is not supported");
+  });
+});
+
+describe("Codex model-not-found: one error, live and on reload (S1)", () => {
+  // The CLI classifies the failure itself and reports only OpenAI's sentence —
+  // on the live events and in the rollout. Only the rollout carries
+  // `codex_error_info`, so both sides must work from the sentence.
+  const PLAIN = "The 'example-model-9' model is not supported when using Codex with a ChatGPT account.";
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "codex-s1-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  async function liveReason(ctx: Record<string, unknown>): Promise<string> {
+    const events = await collect(
+      [
+        { type: "error", message: PLAIN },
+        { type: "turn.failed", error: { message: PLAIN } },
+      ],
+      ctx,
+    );
+    const only = results(events);
+    expect(only).toHaveLength(1);
+    return only[0].reason!;
+  }
+
+  function reloadedRows() {
+    const p = join(dir, `rollout-2026-11-28T03-00-01-${THREAD_ID}.jsonl`);
+    const lines = [
+      { type: "turn_context", payload: { turn_id: "t1", model: "example-model-9" } },
+      {
+        type: "response_item",
+        timestamp: "2026-11-28T08:00:01.000Z",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+      },
+      {
+        type: "event_msg",
+        timestamp: "2026-11-28T08:00:02.000Z",
+        payload: { type: "task_complete", turn_id: "t1", last_agent_message: null, error: { message: PLAIN, codex_error_info: "model_not_found" } },
+      },
+    ];
+    writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf-8");
+    return parseCodexRollout(p);
+  }
+
+  it("gives the live run and the reload the same guidance from the plain sentence", async () => {
+    const live = await liveReason({ requestedModel: "example-model-9" });
+    const rows = reloadedRows();
+    const row = rows.find((m) => m.subtype === "session_error")!;
+    expect(live).toMatch(new RegExp(`^${CODEX_MODEL_NOT_FOUND_HEADLINE}: \`example-model-9\` is not in the model catalog`));
+    // Same context on both sides → identical text.
+    expect(row.content).toBe(live);
+    expect(isStreamErrorPersisted(rows, live)).toBe(true);
+  });
+
+  it("is still one error when the live run knew more context than the reload (CLI version, no model set)", async () => {
+    const live = await liveReason({ codexVersion: "1.2.3" });
+    const rows = reloadedRows();
+    expect(rows.find((m) => m.subtype === "session_error")!.content).not.toBe(live);
+    // The page sees the persisted row as this run's error and adds no second bubble.
+    expect(isStreamErrorPersisted(rows, live)).toBe(true);
   });
 });

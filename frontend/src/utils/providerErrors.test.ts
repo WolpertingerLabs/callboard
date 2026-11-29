@@ -64,10 +64,23 @@ describe("isSyntheticApiError", () => {
     expect(isSyntheticApiError(assistant(text, "<synthetic>"))).toBe(true);
   });
 
+  it.each([
+    "Please run /login · API Error: 401 Invalid authentication credentials",
+    "Gateway refused the request · 403 Forbidden",
+    "AWS authentication failed · check your profile",
+    "AWS SSO credentials expired or invalid",
+    "Google Cloud authentication failed",
+    "Google Cloud credentials expired or invalid",
+    "Microsoft Foundry authentication failed",
+  ])("recognises the CLI's other API-error lead %s", (text) => {
+    expect(isSyntheticApiError(assistant(text, "<synthetic>"))).toBe(true);
+  });
+
   it("leaves every other <synthetic> line alone", () => {
     expect(isSyntheticApiError(assistant("No response requested.", "<synthetic>"))).toBe(false);
     expect(isSyntheticApiError(assistant("Something the CLI wrote", "<synthetic>"))).toBe(false);
     expect(isSyntheticApiError(assistant("Here is why: API Error: 500 happens when…", "<synthetic>"))).toBe(false);
+    expect(isSyntheticApiError(assistant("Your AWS bill is due", "<synthetic>"))).toBe(false);
   });
 
   it("never fires for a model's own words", () => {
@@ -88,6 +101,19 @@ describe("linkifyErrorText", () => {
       { text: "(see " },
       { text: "http://example.test/a?b=1", href: "http://example.test/a?b=1" },
       { text: ")." },
+    ]);
+  });
+
+  it("keeps a closing bracket that belongs to the URL", () => {
+    expect(linkifyErrorText("see https://en.wikipedia.org/wiki/Foo_(bar).")).toEqual([
+      { text: "see " },
+      { text: "https://en.wikipedia.org/wiki/Foo_(bar)", href: "https://en.wikipedia.org/wiki/Foo_(bar)" },
+      { text: "." },
+    ]);
+    expect(linkifyErrorText("(docs: https://x.test/a_(b))")).toEqual([
+      { text: "(docs: " },
+      { text: "https://x.test/a_(b)", href: "https://x.test/a_(b)" },
+      { text: ")" },
     ]);
   });
 

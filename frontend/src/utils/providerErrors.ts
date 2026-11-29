@@ -1,87 +1,13 @@
 /**
- * Provider (API) errors in the transcript.
+ * Provider (API) errors in the transcript — the frontend's side.
  *
- * A turn that fails at the model provider reaches the chat two ways:
- *
- * - **live**, as the run's `message_error` frame, which `Chat.tsx` turns into a
- *   client-side `session_error` row after refetching the transcript;
- * - **persisted**, in the transcript itself: pi and Codex chats get a
- *   `session_error` row from their parser, and a Claude Code chat carries the
- *   CLI's own `<synthetic>` assistant line ("API Error: 403 …").
- *
- * {@link isStreamErrorPersisted} decides whether the live copy is needed, and
- * {@link isSyntheticApiError} lets the Claude Code line render like the other
- * two engines' error rows.
+ * {@link isStreamErrorPersisted} and {@link isSyntheticApiError} live in
+ * `shared/types/providerError.ts`, beside the formatter, so the backend's
+ * round-trip tests can check a live error against the parser's row with the
+ * same code the page uses. This module re-exports them and adds the link
+ * splitting the error block renders with.
  */
-import type { ParsedMessage } from "../api";
-import { formatProviderError } from "shared/types/providerError.js";
-
-/** The model name the Claude Code CLI writes lines under when it, not the API, wrote them. */
-const SYNTHETIC_MODEL = "<synthetic>";
-
-/**
- * The openings of the CLI's API-error lines, as written under `<synthetic>`.
- * Taken from real transcripts: `API Error: 500 …`, `Failed to authenticate.
- * API Error: 403 …`, `Failed to authenticate: OAuth session expired …`,
- * `Invalid API key · …`. Anything else the CLI writes under that name (the
- * "No response requested." ack, or a line this build has not seen) renders as
- * ordinary text, as before.
- */
-const SYNTHETIC_API_ERROR = /^(?:API Error\b|Failed to authenticate\b|Invalid API key\b)/;
-
-export function isSyntheticApiError(message: ParsedMessage): boolean {
-  return message.role === "assistant" && message.type === "text" && message.model === SYNTHETIC_MODEL && SYNTHETIC_API_ERROR.test(message.content.trimStart());
-}
-
-/** A transcript row that already shows a provider error. */
-function isPersistedErrorRow(message: ParsedMessage): boolean {
-  return (message.type === "system" && message.subtype === "session_error") || isSyntheticApiError(message);
-}
-
-function lastLine(text: string): string {
-  const lines = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  return lines[lines.length - 1] ?? "";
-}
-
-/**
- * Whether the refetched transcript already shows the run error `content`, so
- * the live `session_error` row should not be added on top.
- *
- * Only rows **after the last user text message** count: those belong to the
- * turn that just failed. An error persisted by an earlier turn sits before the
- * prompt that started this one, so it can never hide this run's error.
- *
- * Within the turn a row matches when its text is the live error's, or when the
- * two end on the same line. The second covers the one place the wordings
- * legitimately differ — Codex's model-not-found guidance, which the live run
- * builds with context (the CLI version) the transcript parser does not have,
- * but whose closing "OpenAI said: …" line is the same in both.
- */
-export function isStreamErrorPersisted(messages: readonly ParsedMessage[], content: string | undefined): boolean {
-  const live = (content ?? "").trim();
-  let turnStart = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role === "user" && m.type === "text") {
-      turnStart = i + 1;
-      break;
-    }
-  }
-  const liveLast = lastLine(live);
-  for (let i = turnStart; i < messages.length; i++) {
-    const m = messages[i];
-    if (!isPersistedErrorRow(m)) continue;
-    // Formatted, as it is displayed: a no-op for the parsers' rows (already
-    // formatted), and what a Claude Code `<synthetic>` line renders as.
-    const persisted = formatProviderError(m.content).trim();
-    if (persisted === live) return true;
-    if (liveLast && lastLine(persisted) === liveLast) return true;
-  }
-  return false;
-}
+export { isStreamErrorPersisted, isSyntheticApiError } from "shared/types/providerError.js";
 
 /** One run of an error message: plain text, or a link. */
 export interface ErrorTextPart {
@@ -93,7 +19,26 @@ export interface ErrorTextPart {
 /** `http(s)://…` up to whitespace or a character that can't end a bare URL in prose. */
 const URL_RUN = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 /** Punctuation a sentence puts after a URL, not part of it. */
-const TRAILING_PUNCTUATION = /[.,;:!?)\]}]+$/;
+const TRAILING_PUNCTUATION = new Set([".", ",", ";", ":", "!", "?", ")", "]", "}"]);
+const OPENER: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+
+const count = (text: string, ch: string) => text.split(ch).length - 1;
+
+/**
+ * `raw` minus the punctuation a sentence put after it. A closing bracket stays
+ * when it closes one opened inside the URL (`…/wiki/Foo_(bar)`), and goes when
+ * it closes the sentence's own (`(see https://…)`).
+ */
+function trimUrl(raw: string): string {
+  let end = raw.length;
+  while (end > 0 && TRAILING_PUNCTUATION.has(raw[end - 1])) {
+    const ch = raw[end - 1];
+    const opener = OPENER[ch];
+    if (opener && count(raw.slice(0, end), opener) >= count(raw.slice(0, end), ch)) break;
+    end--;
+  }
+  return raw.slice(0, end);
+}
 
 /**
  * Split error text into plain runs and links, so a provider's "manage it at
@@ -106,8 +51,7 @@ export function linkifyErrorText(text: string): ErrorTextPart[] {
   for (const match of text.matchAll(URL_RUN)) {
     const start = match.index ?? 0;
     const raw = match[0];
-    const trailing = TRAILING_PUNCTUATION.exec(raw)?.[0] ?? "";
-    const candidate = raw.slice(0, raw.length - trailing.length);
+    const candidate = trimUrl(raw);
     let href: string | undefined;
     try {
       const url = new URL(candidate);
