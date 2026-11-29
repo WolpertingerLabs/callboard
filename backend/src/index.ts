@@ -18,6 +18,7 @@ const __pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 // the global ~/.callboard config (e.g. different ports, passwords, log levels).
 import { ENV_FILE, ensureDataDir, ensureEnvFile, ensureInstanceName, isValidIgnoredPrefix } from "./utils/paths.js";
 import { loadCheckedEnvFile } from "./utils/env-loader.js";
+import { operatorChildEnv } from "./utils/operator-env.js";
 ensureDataDir();
 const __isFirstRun = ensureEnvFile();
 migrateDrawlatchDirs();
@@ -434,7 +435,9 @@ app.post(
         const child = spawn(process.execPath, [bin, "restart"], {
           detached: true,
           stdio: "ignore",
-          env: process.env,
+          // The operator's own values for the env-only keys, never a `.env`'s:
+          // the CLI passes this on to the next daemon. See utils/operator-env.ts.
+          env: operatorChildEnv(),
         });
         child.unref();
         log.info(`Spawned 'callboard restart' (PID ${child.pid})`);

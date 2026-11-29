@@ -52,13 +52,21 @@ describe("sameOriginError", () => {
     expect(check({ referer: "not a url" })).toMatch(/Referer/);
   });
 
-  it.each(["same-site", "cross-site", "bogus"])("refuses Sec-Fetch-Site: %s even with a matching Origin", (site) => {
-    expect(check({ origin: "http://callboard.lan:8000", "sec-fetch-site": site })).toMatch(/Sec-Fetch-Site/);
+  it.each([
+    ["same-site", "same-site"],
+    ["cross-site", "cross-site"],
+    ["<script>x</script>", "unrecognised"],
+  ])("refuses Sec-Fetch-Site: %s even with a matching Origin, naming it by a fixed label", (site, label) => {
+    const reason = check({ origin: "http://callboard.lan:8000", "sec-fetch-site": site });
+    expect(reason).toContain(`Sec-Fetch-Site: ${label})`);
+    if (label === "unrecognised") expect(reason).not.toContain(site);
   });
 
   it("normalises default ports on both sides", () => {
-    expect(sameOriginError(req({ host: "callboard.example:443", origin: "https://callboard.example" }), NONE)).toBeUndefined();
-    expect(sameOriginError(req({ host: "Callboard.Example", origin: "https://callboard.example" }), NONE)).toBeUndefined();
+    const viaTls = { "x-forwarded-proto": "https" };
+    expect(sameOriginError(req({ ...viaTls, host: "callboard.example:443", origin: "https://callboard.example" }, "127.0.0.1"), NONE)).toBeUndefined();
+    expect(sameOriginError(req({ ...viaTls, host: "Callboard.Example", origin: "https://callboard.example" }, "127.0.0.1"), NONE)).toBeUndefined();
+    expect(sameOriginError(req({ host: "callboard.lan:80", origin: "http://callboard.lan" }), NONE)).toBeUndefined();
   });
 
   it("refuses a Host header that is not a bare authority", () => {
@@ -67,8 +75,14 @@ describe("sameOriginError", () => {
   });
 
   describe("behind a reverse proxy", () => {
-    it("accepts an https page on a plain connection (a TLS terminator that sends no X-Forwarded-Proto)", () => {
-      expect(check({ origin: "https://callboard.lan:8000" })).toBeUndefined();
+    it("accepts an https page on a plain connection (a TLS terminator that sends no X-Forwarded-Proto) only when the browser says same-origin", () => {
+      expect(check({ origin: "https://callboard.lan:8000", "sec-fetch-site": "same-origin" })).toBeUndefined();
+      // No Fetch Metadata (an older browser), or `none`: the scheme must match what the daemon saw.
+      expect(check({ origin: "https://callboard.lan:8000" })).toMatch(/plain http/);
+      expect(check({ origin: "https://callboard.lan:8000", "sec-fetch-site": "none" })).toMatch(/plain http/);
+      // The port-less case the scheme check exists for: an http page on the TLS host's port 80.
+      expect(sameOriginError(req({ host: "callboard.example", origin: "https://callboard.example" }), NONE)).toMatch(/plain http/);
+      expect(sameOriginError(req({ host: "callboard.example", origin: "http://callboard.example" }), NONE)).toBeUndefined();
     });
 
     it("requires https once the request is known to have arrived over https", () => {
@@ -78,7 +92,12 @@ describe("sameOriginError", () => {
     });
 
     it("trusts X-Forwarded-Host (its last entry) from a loopback socket only", () => {
-      const proxied = { host: "127.0.0.1:8000", origin: "https://callboard.example", "x-forwarded-host": "spoofed.example, callboard.example" };
+      const proxied = {
+        host: "127.0.0.1:8000",
+        origin: "https://callboard.example",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "spoofed.example, callboard.example",
+      };
       expect(sameOriginError(req(proxied, "127.0.0.1"), NONE)).toBeUndefined();
       expect(sameOriginError(req(proxied, "::ffff:127.0.0.1"), NONE)).toBeUndefined();
       expect(sameOriginError(req(proxied, "192.168.1.20"), NONE)).toBeDefined();

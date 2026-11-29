@@ -59,25 +59,72 @@ describe("index.ts", () => {
 
 /**
  * The same-origin check on cookie-session writes lives inside `requireAuth`
- * (see utils/same-origin.ts), so it covers exactly the routes mounted after
- * it. Two things would quietly undo that:
+ * (see utils/same-origin.ts), so it covers exactly what is mounted under
+ * `/api` after it. These pin the wiring that keeps that true:
  *
- * - a state-changing route registered on the app ahead of `requireAuth`, other
- *   than login (no ambient credential) and logout (checks for itself);
- * - a body parser for the form encodings a cross-origin page can send without
+ * - ahead of `requireAuth`, nothing is mounted but the known middleware and
+ *   the two auth routes that may write (login carries no ambient credential;
+ *   logout checks for itself): no `app.use` of a router, no `app.route`;
+ * - no write route, router mount or `app.route` outside `/api`, which
+ *   `requireAuth` never sees;
+ * - the app is handed only to the two helpers that are known to add nothing
+ *   that writes, and they are checked too;
+ * - no body parser for the form encodings a cross-origin page can send without
  *   a preflight. The check refuses those requests regardless, but nothing
  *   needs to parse them, and an endpoint that did would give such a form a
  *   body to act on.
  */
 describe("same-origin writes", () => {
   const index = stripComments(readFileSync(join(SRC, "index.ts"), "utf8"));
+  const gate = index.indexOf('app.use("/api", requireAuth)');
+  /** Every `app.<method>(` call: its method and its argument text up to the first top-level comma or close. */
+  const calls = (source: string) =>
+    [...source.matchAll(/\bapp\s*\.\s*(use|route|get|post|put|patch|delete|all)\s*\(\s*([^,)]*)/g)].map((m) => ({ method: m[1], first: m[2].trim() }));
+  const pathOf = (first: string) => /^["'`]([^"'`]+)["'`]$/.exec(first)?.[1];
 
-  it("no state-changing route is registered before requireAuth except login and logout", () => {
-    const gate = index.indexOf('app.use("/api", requireAuth)');
+  it("finds the gate", () => {
     expect(gate).toBeGreaterThan(-1);
-    const before = index.slice(0, gate);
-    const routes = [...before.matchAll(/\bapp\s*\.\s*(post|put|patch|delete|all)\s*\(\s*["'`]([^"'`]+)/g)].map((m) => `${m[1]} ${m[2]}`);
-    expect(routes).toEqual(["post /api/auth/login", "post /api/auth/logout"]);
+  });
+
+  it("mounts nothing ahead of requireAuth but known middleware, login and logout", () => {
+    const before = calls(index.slice(0, gate)).map(({ method, first }) => `${method} ${first}`);
+    expect(before).toEqual([
+      "use cookieParser(",
+      'use jsonBody({ limit: "50mb" }',
+      'use "/api"',
+      'use "/api/auth/login"',
+      'use "/api/auth/logout"',
+      'use "/api/auth/check"',
+      'post "/api/auth/login"',
+      'post "/api/auth/logout"',
+      'get "/api/auth/check"',
+    ]);
+    // ...and those `use` mounts are the allowlist and the limiters, not routers.
+    expect(index.slice(0, gate)).toMatch(/app\.use\("\/api", requireAllowedIp\);/);
+    for (const p of ["login", "logout", "check"]) expect(index.slice(0, gate)).toContain(`app.use("/api/auth/${p}", publicLimiter);`);
+  });
+
+  it("registers no write route, router mount or app.route outside /api", () => {
+    const after = calls(index.slice(gate)).filter(({ method }) => method !== "get");
+    const offenders = after
+      .filter(({ method, first }) => method === "route" || !pathOf(first)?.startsWith("/api"))
+      .map(({ method, first }) => `${method} ${first}`);
+    expect(offenders).toEqual([]);
+  });
+
+  it("hands the app only to applyHttpHardening and serveSpa, which add nothing that writes", () => {
+    const helpers = [...index.matchAll(/\b(\w+)\s*\(\s*app\s*[,)]/g)].map((m) => m[1]);
+    expect(helpers.sort()).toEqual(["applyHttpHardening", "serveSpa"]);
+    for (const file of ["utils/spa.ts", "utils/security-headers.ts"]) {
+      const source = stripComments(readFileSync(join(SRC, file), "utf8"));
+      expect(source, file).not.toMatch(/\bapp\s*\.\s*(post|put|patch|delete|all|route)\s*\(/);
+      expect(
+        calls(source)
+          .filter(({ method }) => method === "use")
+          .map(({ first }) => first),
+        file,
+      ).toEqual(file === "utils/spa.ts" ? ["express.static(dir"] : ["securityHeaders"]);
+    }
   });
 
   it("nothing under backend/src parses urlencoded or text/plain bodies", () => {

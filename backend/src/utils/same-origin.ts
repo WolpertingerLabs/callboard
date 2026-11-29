@@ -23,12 +23,13 @@
  *    non-http(s) scheme, or neither header is refused.
  * 3. That origin is this server's own: its host and port equal `Host` (or, from
  *    a loopback socket only, the last `X-Forwarded-Host`), and its scheme is
- *    https when the request is known to have arrived over https
- *    (`arrivedOverHttps`). On a plain connection either scheme is accepted: a
- *    TLS terminator that does not announce itself is indistinguishable from a
- *    direct request, and rule 1 still separates them on any browser that sends
- *    Fetch Metadata. Or the origin is listed exactly in
- *    `CALLBOARD_TRUSTED_ORIGINS`.
+ *    the scheme the request arrived over: https when `arrivedOverHttps` (a
+ *    loopback terminator's `X-Forwarded-Proto`), otherwise http. One leniency:
+ *    an https origin on a plain connection, which is what a TLS terminator
+ *    that does not announce itself produces, is accepted when the browser sent
+ *    `Sec-Fetch-Site: same-origin`, which it computes with the scheme. Without
+ *    it (older browsers) the scheme must match. Or the origin is
+ *    listed exactly in `CALLBOARD_TRUSTED_ORIGINS`.
  *
  * Bearer (`cbk_`) requests are not checked, deliberately. A bearer key is not
  * an ambient credential: a browser never attaches an `Authorization` header on
@@ -154,7 +155,9 @@ function normaliseHost(protocol: string, host: string | undefined): string | und
 export function sameOriginError(req: Request, trusted: ReadonlySet<string> = TRUSTED_ORIGINS): string | undefined {
   const site = req.get("sec-fetch-site");
   if (site !== undefined && site !== "same-origin" && site !== "none") {
-    return `it was sent by a page on another origin (Sec-Fetch-Site: ${site})`;
+    // A fixed label, never the header's own bytes, in the log and the reply.
+    const label = site === "same-site" || site === "cross-site" ? site : "unrecognised";
+    return `the browser reported it as sent from another origin (Sec-Fetch-Site: ${label})`;
   }
 
   const { origin, error } = claimedOrigin(req);
@@ -165,8 +168,15 @@ export function sameOriginError(req: Request, trusted: ReadonlySet<string> = TRU
   if (isLoopback(req.socket?.remoteAddress)) hosts.push(normaliseHost(origin.protocol, lastEntry(req.get("x-forwarded-host"))));
   if (!hosts.includes(origin.host)) return `its origin ${origin.origin} is not this server's`;
 
-  if (origin.protocol === "http:" && arrivedOverHttps(req)) {
-    return `its origin ${origin.origin} is plain http, but this request arrived over https`;
+  if (arrivedOverHttps(req)) {
+    if (origin.protocol !== "https:") return `its origin ${origin.origin} is plain http, but this request arrived over https`;
+  } else if (origin.protocol === "https:" && site !== "same-origin") {
+    // A plain connection: an https page reaches it only through a TLS
+    // terminator that did not say so. Accepted only when the browser's own
+    // `Sec-Fetch-Site: same-origin` (exact on scheme) vouches for it; without
+    // that (an older browser, or `none`) the scheme has to match what this
+    // daemon saw.
+    return `its origin ${origin.origin} is https, but this request arrived over plain http (a TLS proxy in front should send X-Forwarded-Proto: https)`;
   }
   return undefined;
 }
