@@ -573,4 +573,26 @@ describe('/admin/ingestors', () => {
       lastEventAt: '2026-01-01T00:00:00.000Z',
     });
   });
+
+  it("scrubs the caller's write-only listener params from status error text", async () => {
+    ingestorStatuses = [
+      {
+        callerAlias: 'acme',
+        connection: 'secret-listener',
+        instanceId: 'inst1',
+        type: 'poll',
+        state: 'error',
+        bufferedEvents: 0,
+        totalEventsReceived: 0,
+        lastEventAt: null,
+        error: `upstream rejected token ${LISTENER_SECRET_VALUE} for board-public-123`,
+      },
+    ];
+    const resp = await fetch(`${baseUrl}/admin/ingestors`);
+    const raw = await resp.text();
+    expect(raw).not.toContain(LISTENER_SECRET_VALUE);
+    // Non-secret values stay readable.
+    expect(raw).toContain('board-public-123');
+    expect(raw).toContain('upstream rejected token');
+  });
 });

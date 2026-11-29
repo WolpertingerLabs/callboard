@@ -447,7 +447,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'get_listener_params',
-  'Read current listener parameter overrides for a connection. Returns current values and schema defaults. Use instance_id for multi-instance listeners.',
+  'Read current listener parameter overrides for a connection. Returns current values and schema defaults. Use instance_id for multi-instance listeners. Secret-typed fields are write-only: a stored value reads back as "[redacted]" (unset reads back as unset).',
   {
     connection: z.string().describe('Connection alias (e.g., "trello", "discord-bot")'),
     instance_id: z
@@ -483,7 +483,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'set_listener_params',
-  'Add or edit listener parameter overrides for a connection. Merges params into existing config. Set create_instance to true to create a new multi-instance listener.',
+  'Add or edit listener parameter overrides for a connection. Merges params into existing config: a key you omit, or send as "[redacted]", keeps its stored value; send null or "" to clear one. Secret-typed fields can be written but read back only as "[redacted]". Set create_instance to true to create a new multi-instance listener.',
   {
     connection: z.string().describe('Connection alias (e.g., "trello")'),
     instance_id: z
