@@ -1,10 +1,12 @@
 /**
- * Rotated refresh tokens are scoped to (credential, token endpoint, caller).
+ * Rotated refresh tokens are scoped to (credential, canonical token endpoint),
+ * and shared by every caller holding that credential.
  *
- * Two real loopback token servers record every refresh token they receive and
- * rotate on every grant. The TokenManager talks to them through the real
- * egress-guarded fetch (loopback opted in), so the request path is the
- * production one.
+ * Two real loopback token servers record every refresh token they receive,
+ * rotate on every grant, and detect reuse: a refresh token presented twice
+ * revokes its whole token family, as several providers do. The TokenManager
+ * talks to them through the real egress-guarded fetch (loopback opted in), so
+ * the request path is the production one.
  */
 
 import http from 'node:http';
@@ -26,6 +28,11 @@ const secrets: Record<string, string> = {
 };
 const resolveSecret = (name: string): string | undefined => secrets[name];
 
+const OTHER_REFRESH_TOKEN = 'other-callers-own-refresh-token';
+/** A caller with its own refresh token (same client). */
+const resolveOtherSecret = (name: string): string | undefined =>
+  name === 'C_REFRESH' ? OTHER_REFRESH_TOKEN : secrets[name];
+
 const LOOPBACK = egressPolicyFor(['127.0.0.1/32']);
 
 interface TokenServer {
@@ -36,6 +43,8 @@ interface TokenServer {
   received: string[];
   /** Every refresh token this server issued. */
   issued: string[];
+  /** How many token families were revoked for reuse. */
+  revocations: number;
   /** When set, the next response waits for this promise. */
   hold?: Promise<void>;
   close: () => Promise<void>;
@@ -43,7 +52,11 @@ interface TokenServer {
 
 async function startTokenServer(name: string): Promise<TokenServer> {
   let n = 0;
-  const state = { received: [] as string[], issued: [] as string[] } as TokenServer;
+  const state = { received: [] as string[], issued: [] as string[], revocations: 0 } as TokenServer;
+  /** Which family each refresh token belongs to (a configured one starts its own). */
+  const familyOf = new Map<string, string>();
+  const spent = new Set<string>();
+  const revoked = new Set<string>();
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
@@ -53,9 +66,21 @@ async function startTokenServer(name: string): Promise<TokenServer> {
         const sent = form.get('refresh_token') ?? '';
         state.received.push(sent);
         if (state.hold) await state.hold;
+        const family = familyOf.get(sent) ?? sent;
+        if (spent.has(sent) && !revoked.has(family)) {
+          revoked.add(family);
+          state.revocations++;
+        }
+        if (revoked.has(family)) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
+          return;
+        }
+        spent.add(sent);
         n++;
         const rotated = `${name}-rotated-${n}`;
         state.issued.push(rotated);
+        familyOf.set(rotated, family);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -90,7 +115,7 @@ function config(tokenUrl: string, overrides: Partial<OAuth2Config> = {}): OAuth2
   };
 }
 
-describe('rotated refresh tokens are scoped to endpoint and caller', () => {
+describe('rotated refresh tokens are scoped to endpoint and credential', () => {
   let a: TokenServer;
   let b: TokenServer;
   let clock: number;
@@ -107,8 +132,8 @@ describe('rotated refresh tokens are scoped to endpoint and caller', () => {
     await Promise.all([a.close(), b.close()]);
   });
 
-  const token = (key: TokenKey, cfg: OAuth2Config) =>
-    tm.getToken(key, cfg, resolveSecret, { egress: LOOPBACK }).then((t) => t.accessToken);
+  const token = (key: TokenKey, cfg: OAuth2Config, resolve = resolveSecret) =>
+    tm.getToken(key, cfg, resolve, { egress: LOOPBACK }).then((t) => t.accessToken);
 
   /** Expire every cached access token. */
   const expireAll = () => {
@@ -140,22 +165,52 @@ describe('rotated refresh tokens are scoped to endpoint and caller', () => {
     expect(b.received).toEqual([REFRESH_TOKEN]);
   });
 
-  it("never sends one caller's rotation on behalf of another caller", async () => {
+  it('shares one rotation between callers holding the same credential at one endpoint', async () => {
+    // Regression: with a provider that revokes a token family on reuse,
+    // per-caller rotations would make bob replay the spent configured token
+    // after alice's rotation, revoking the family for both of them.
+    const alice = { connection: 'svc', caller: 'alice' };
+    const bob = { connection: 'svc', caller: 'bob' };
+
+    expect(await token(alice, config(a.url))).toBe('A-access-1');
+    expect(await token(bob, config(a.url))).toBe('A-access-2');
+    expireAll();
+    expect(await token(bob, config(a.url))).toBe('A-access-3');
+    expect(await token(alice, config(a.url))).toBe('A-access-4');
+
+    expect(a.received).toEqual([REFRESH_TOKEN, 'A-rotated-1', 'A-rotated-2', 'A-rotated-3']);
+    expect(a.revocations).toBe(0);
+  });
+
+  it('serializes callers sharing a credential at one endpoint', async () => {
+    const results = await Promise.all(
+      ['alice', 'bob', 'carol'].map((caller) =>
+        token({ connection: 'svc', caller }, config(a.url)),
+      ),
+    );
+    expect(results.sort()).toEqual(['A-access-1', 'A-access-2', 'A-access-3']);
+    // Each request sent the rotation the previous one received.
+    expect(a.received).toEqual([REFRESH_TOKEN, 'A-rotated-1', 'A-rotated-2']);
+    expect(a.revocations).toBe(0);
+  });
+
+  it('keeps callers with different credentials apart', async () => {
     const alice = { connection: 'svc', caller: 'alice' };
     const bob = { connection: 'svc', caller: 'bob' };
 
     await token(alice, config(a.url));
-    await token(bob, config(a.url));
+    await token(bob, config(a.url), resolveOtherSecret);
     expireAll();
-    await token(bob, config(a.url));
+    await token(bob, config(a.url), resolveOtherSecret);
     await token(alice, config(a.url));
 
     expect(a.received).toEqual([
       REFRESH_TOKEN, // alice: configured
-      REFRESH_TOKEN, // bob: configured, not alice's A-rotated-1
-      'A-rotated-2', // bob: his own rotation
-      'A-rotated-1', // alice: her own rotation
+      OTHER_REFRESH_TOKEN, // bob: his own configured token, not alice's A-rotated-1
+      'A-rotated-2', // bob: the rotation of his own token
+      'A-rotated-1', // alice: the rotation of hers
     ]);
+    expect(a.revocations).toBe(0);
   });
 
   it('treats equivalent spellings of one token URL as one endpoint', async () => {
@@ -184,26 +239,24 @@ describe('rotated refresh tokens are scoped to endpoint and caller', () => {
   });
 
   it('two callers refreshing one credential at two endpoints at once stay apart', async () => {
-    const results = await Promise.all([
-      token({ connection: 'svc', caller: 'alice' }, config(a.url)),
-      token({ connection: 'svc', caller: 'bob' }, config(b.url)),
-      token({ connection: 'svc', caller: 'bob' }, config(a.url)),
-      token({ connection: 'svc', caller: 'alice' }, config(b.url)),
-    ]);
-    expect(results.every((r) => /^[AB]-access-\d$/.test(r))).toBe(true);
+    const round = () =>
+      Promise.all([
+        token({ connection: 'svc', caller: 'alice' }, config(a.url)),
+        token({ connection: 'svc', caller: 'bob' }, config(b.url)),
+        token({ connection: 'svc', caller: 'bob' }, config(a.url)),
+        token({ connection: 'svc', caller: 'alice' }, config(b.url)),
+      ]);
+    expect((await round()).every((r) => /^[AB]-access-\d$/.test(r))).toBe(true);
     expireAll();
-    await Promise.all([
-      token({ connection: 'svc', caller: 'alice' }, config(a.url)),
-      token({ connection: 'svc', caller: 'bob' }, config(b.url)),
-      token({ connection: 'svc', caller: 'bob' }, config(a.url)),
-      token({ connection: 'svc', caller: 'alice' }, config(b.url)),
-    ]);
-    // First round: everyone sent the configured token. Second round: each
-    // server saw exactly the tokens it issued, never the other's.
-    expect(a.received.slice(0, 2)).toEqual([REFRESH_TOKEN, REFRESH_TOKEN]);
-    expect(b.received.slice(0, 2)).toEqual([REFRESH_TOKEN, REFRESH_TOKEN]);
-    expect([...a.received.slice(2)].sort()).toEqual([...a.issued.slice(0, 2)].sort());
-    expect([...b.received.slice(2)].sort()).toEqual([...b.issued.slice(0, 2)].sort());
+    await round();
+    // Each server saw one serialized chain of its own rotations, starting from
+    // the configured token, and never a token the other server issued.
+    for (const s of [a, b]) {
+      expect(s.received).toEqual([REFRESH_TOKEN, ...s.issued.slice(0, 3)]);
+      expect(s.revocations).toBe(0);
+    }
+    for (const t of a.issued) expect(b.received).not.toContain(t);
+    for (const t of b.issued) expect(a.received).not.toContain(t);
   });
 
   // ── Positive controls: sharing that must keep working ────────────────────
@@ -239,7 +292,7 @@ describe('rotated refresh tokens are scoped to endpoint and caller', () => {
       expireAll();
       await token({ connection: 'svc', caller: 'alice' }, config(a.url));
       const logged = spies
-        .flatMap((s) => s.mock.calls.flat())
+        .flatMap((s): unknown[] => s.mock.calls.flat())
         .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
         .join('\n');
       for (const secret of [REFRESH_TOKEN, CLIENT_SECRET, ...a.issued, 'A-access-1']) {

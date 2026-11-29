@@ -14,10 +14,11 @@
  *     (connection, caller). Rotating a refresh token or changing scopes changes
  *     the key, so a stale token is never served.
  *   - **Rotation** is stored per (credential fingerprint, canonical token
- *     URL, caller): a rotated refresh token is only ever sent back to the
- *     endpoint that issued it, on behalf of the caller whose request received
- *     it, and never outlives the configured one it replaced. The same key
- *     serializes refresh_token requests (see `credentialQueue`).
+ *     URL): a rotated refresh token is only ever sent back to the endpoint
+ *     that issued it, and never outlives the configured one it replaced.
+ *     Callers holding the same credential share it, since the provider
+ *     treats them as one token family. The same key serializes refresh_token
+ *     requests (see `credentialQueue`).
  *   - **Scopes** are sent on every grant. The granted `scope` must be a subset
  *     of what was requested, and must be present when `verifyGrantedScopes`
  *     (default: on whenever scopes are set). Anything else is refused and not
@@ -268,10 +269,11 @@ interface TerminalEntry {
 interface PreparedRequest {
   cacheKey: string;
   /**
-   * Keys rotation state and the refresh queue: the credential, the canonical
-   * token URL, and the caller. Connection and scopes are deliberately left
-   * out, so one caller's connections that share a refresh token at one
-   * endpoint share its rotation.
+   * Keys rotation state and the refresh queue: the credential and the
+   * canonical token URL. Caller, connection and scopes are deliberately left
+   * out: everything that shares a refresh token at one endpoint shares its
+   * rotation, or a rotating provider would see the spent token reused and
+   * revoke the family.
    */
   rotationKey: string;
   /** refresh_token / client_credentials only. */
@@ -327,18 +329,18 @@ export class TokenManager {
   private readonly cache = new Map<string, CacheEntry>();
   /** In-flight refresh promises keyed identically — the single-flight latch. */
   private readonly inFlight = new Map<string, Promise<OAuth2Token>>();
-  /** Rotated refresh tokens keyed by rotationKey (credential, token URL, caller). */
+  /** Rotated refresh tokens keyed by rotationKey (credential, token URL). */
   private readonly rotated = new Map<string, RotatedEntry>();
   /**
    * Tail of the queue of refresh_token requests per rotationKey.
-   * Single-flight is per full identity, but several identities (two
-   * connections, two scope sets of one caller at one endpoint) can share one
-   * refresh token. With a provider that rotates, two concurrent requests would
+   * Single-flight is per full identity, but several identities (two callers,
+   * two connections, two scope sets at one endpoint) can share one refresh
+   * token. With a provider that rotates, two concurrent requests would
    * both send the same refresh token and the loser would get invalid_grant
    * (or, with reuse detection, revoke the whole token family). So
    * refresh_token requests for one rotationKey go one at a time, each reading
-   * the latest rotation. Different endpoints or callers never wait on each
-   * other, and never see each other's rotation.
+   * the latest rotation. Different endpoints never wait on each other, and
+   * never see each other's rotation.
    */
   private readonly credentialQueue = new Map<string, Promise<void>>();
   /** Recent terminal failures keyed by full identity. */
@@ -518,7 +520,7 @@ export class TokenManager {
     return {
       cacheKey: TokenManager.ownerPrefix(key) + sha256(identity),
       rotationKey: sha256(
-        JSON.stringify([oauth2.grant, credential, canonicalTokenUrl(oauth2.tokenUrl), key.caller]),
+        JSON.stringify([oauth2.grant, credential, canonicalTokenUrl(oauth2.tokenUrl)]),
       ),
       ...(clientId !== undefined && { clientId }),
       ...(clientSecret !== undefined && { clientSecret }),
@@ -694,8 +696,8 @@ export class TokenManager {
       throw err;
     }
 
-    // Rotation: keep a returned refresh token for this credential, endpoint
-    // and caller only.
+    // Rotation: keep a returned refresh token for this credential and
+    // endpoint only.
     if (oauth2.grant === 'refresh_token') {
       const returned = (parsed as Record<string, unknown>).refresh_token;
       if (typeof returned === 'string' && returned.length > 0) {
