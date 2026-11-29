@@ -463,7 +463,7 @@ function stopOrphanIfAlive(chat: Pick<Chat, "id" | "session_id">, rec: ProviderP
     if (gone) log.info(`Chat ${chatId}: the previous daemon's provider process is gone`);
     else
       log.warn(
-        `Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot (Dismiss it, or restart once it is gone)`,
+        `Chat ${chatId}: a process from the previous run is still running or could not be checked — the chat stays unresumable this boot (Dismiss it, or restart once it is gone)`,
       );
     return gone;
   })()

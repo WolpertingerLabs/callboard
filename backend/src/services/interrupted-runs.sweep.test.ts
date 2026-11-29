@@ -333,8 +333,8 @@ describe("provider processes the previous daemon left running", () => {
     expect(state.previousRunAliveMessage("stuck")).toMatch(/still being stopped/);
     await waitForOrphanKillsForTesting();
     expect(state.orphanedRuns.has("stuck")).toBe(true);
-    expect(state.previousRunAliveMessage("stuck")).toMatch(/survived even SIGKILL.*Dismiss it, or restart/);
-    expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/survived even SIGKILL/);
+    expect(state.previousRunAliveMessage("stuck")).toMatch(/still running or couldn.t be checked.*Dismiss it, or restart/);
+    expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/still running or couldn.t be checked/);
     await state.waitForOrphanKill("stuck"); // settled, for the job runner
   });
 

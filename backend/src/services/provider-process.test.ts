@@ -9,6 +9,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   RUN_MARKER_ENV,
@@ -343,6 +344,44 @@ describe.skipIf(!processTrackingAvailable())("provider-process (Linux /proc)", (
       } finally {
         reads.release();
       }
+    });
+  });
+
+  describe("child-stuck: a CLI that dies on SIGTERM without taking its child", () => {
+    // The CLI (plain node: SIGTERM ends it) leaves its tool child running,
+    // re-parented to init. The child stands in for a tool stuck in a page
+    // fault on NFS: its environ read never answers.
+    async function harness() {
+      const marker = newRunMarker();
+      const cli = startCli(marker, { tool: true });
+      const pids = await cliPids(cli);
+      extra.push(pids.tool!);
+      return { marker, cli, tool: pids.tool!, rec: findOwnChildWithMarker(marker)! };
+    }
+
+    it("doesn't report gone while that child couldn't be checked", async () => {
+      const { cli, tool, rec } = await harness();
+      const real = (path: string) => readFile(path, "utf8");
+      // Released at the end, so the stuck reads give their slots back for later tests.
+      const stuck: (() => void)[] = [];
+      setProcReaderForTesting({
+        timeoutMs: 100,
+        read: (path) => (path === `/proc/${tool}/environ` ? new Promise<string>((_, reject) => stuck.push(() => reject(new Error("released")))) : real(path)),
+      });
+      try {
+        expect(await terminateOrphan(rec, { graceMs: 300, pollMs: 25 })).toBe(false);
+        expect(await until(() => !alive(cli.pid!))).toBe(true); // the CLI died…
+        expect(alive(tool)).toBe(true); // …its unverified child was never signalled, and still counts
+      } finally {
+        stuck.splice(0).forEach((release) => release());
+      }
+    });
+
+    it("positive control: with the child readable, it is killed and the kill is gone", async () => {
+      const { cli, tool, rec } = await harness();
+      expect(await terminateOrphan(rec, { graceMs: 300, pollMs: 25 })).toBe(true);
+      expect(await until(() => !alive(cli.pid!))).toBe(true);
+      expect(await until(() => !alive(tool))).toBe(true);
     });
   });
 });

@@ -57,7 +57,8 @@ export const uncertainRuns = new Set<string>();
 
 /**
  * Chats whose previous-daemon process survived even SIGKILL (uninterruptible
- * sleep): unresumable for the rest of this boot. The flag can still be
+ * sleep), or couldn't be checked (a /proc read that never answered):
+ * unresumable for the rest of this boot. The flag can still be
  * dismissed, and the next boot checks afresh.
  */
 export const survivedOrphans = new Set<string>();
@@ -81,7 +82,7 @@ export function waitForOrphanKill(chatId: string): Promise<void> {
 /** The refusal for a chat whose previous run is still alive. */
 export function previousRunAliveMessage(chatId: string): string {
   return survivedOrphans.has(chatId)
-    ? `A process from the run Callboard was doing in chat ${chatId} before it restarted survived even SIGKILL, so the chat can't be resumed safely this boot. Dismiss it, or restart Callboard once that process is gone.`
+    ? `A process from the run Callboard was doing in chat ${chatId} before it restarted is still running or couldn't be checked, so the chat can't be resumed safely this boot. Dismiss it, or restart Callboard once that process is gone.`
     : `The run Callboard was doing in chat ${chatId} before it restarted is still being stopped. Try again in a few seconds.`;
 }
 
