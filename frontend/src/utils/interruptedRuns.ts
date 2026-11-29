@@ -40,11 +40,12 @@ export function autoSkipReasonText(reason: string): string {
 export const PREVIOUS_RUN_ALIVE_TEXT = "The previous run is still shutting down — try again in a few seconds.";
 
 /**
- * Said when the previous run's process won't go away: it survived stopping
- * (`previousRunSurvived`), or re-reading gave up waiting for it
+ * Said when the previous run's process won't go away: it survived stopping or
+ * couldn't be checked (`previousRunSurvived`), or re-reading gave up waiting for it
  * ({@link OLD_PROCESS_MAX_READS}). Retrying won't help this boot.
  */
-export const PREVIOUS_RUN_STUCK_TEXT = "The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone.";
+export const PREVIOUS_RUN_STUCK_TEXT =
+  "The previous run's process may still be running (it hasn't stopped, or couldn't be checked). Dismiss this chat, or restart Callboard once it's gone.";
 
 /** How often a client re-reads the list while an old process is being stopped… */
 export const OLD_PROCESS_READ_MS = 2_000;

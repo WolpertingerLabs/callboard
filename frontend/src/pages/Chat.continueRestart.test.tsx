@@ -291,7 +291,11 @@ it("says a previous_run_alive skip is transient, not an error, and keeps the but
 it("says the old process hasn't stopped, and to Dismiss or restart, when the daemon says it survived", async () => {
   vi.mocked(getInterruptedChats).mockResolvedValue(listing({ previousRunAlive: true, previousRunSurvived: true }) as never);
   await mount();
-  await waitFor(() => expect(note()).toBe("The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone."));
+  await waitFor(() =>
+    expect(note()).toBe(
+      "The previous run's process may still be running (it hasn't stopped, or couldn't be checked). Dismiss this chat, or restart Callboard once it's gone.",
+    ),
+  );
   expect(screen.getByTestId("continue-note").style.color).toBe("var(--error)");
 });
 

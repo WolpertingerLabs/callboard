@@ -216,7 +216,7 @@ describe("InterruptedRunsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
     await waitFor(() =>
       expect(screen.getByTestId("interrupted-runs-result").textContent).toContain(
-        "Skipped Solo: The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone.",
+        "Skipped Solo: The previous run's process may still be running (it hasn't stopped, or couldn't be checked). Dismiss this chat, or restart Callboard once it's gone.",
       ),
     );
   });
@@ -234,7 +234,7 @@ describe("InterruptedRunsModal", () => {
     renderModal();
     await waitFor(() =>
       expect(screen.getByTestId("previous-run-alive").textContent).toBe(
-        "The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone.",
+        "The previous run's process may still be running (it hasn't stopped, or couldn't be checked). Dismiss this chat, or restart Callboard once it's gone.",
       ),
     );
     const reads = h.getInterruptedChats.mock.calls.length;
