@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "child_process";
 import { randomBytes } from "crypto";
-import { existsSync, statSync, lstatSync, readFileSync } from "fs";
+import { existsSync, statSync, lstatSync, readFileSync, readdirSync, realpathSync } from "fs";
 import { readdir, rm, stat } from "fs/promises";
 import { join, dirname, basename, resolve, extname, relative } from "path";
 import { promisify } from "util";
@@ -1402,8 +1402,8 @@ async function ensureWorktreeAt(
     await gitCancellable(repoDir, args, { timeout: WORKTREE_CREATE_TIMEOUT_MS, signal });
   } catch (err) {
     // A checkout we killed leaves a half-populated directory registered as a
-    // *locked* worktree ("initializing"), which `git worktree prune` will not
-    // touch — and with `-b`, a branch nobody asked to keep. Both are this
+    // *locked* worktree ("initializing"), which git will not unregister
+    // while locked — and with `-b`, a branch nobody asked to keep. Both are this
     // call's: the directory did not exist and the branch was absent when it
     // started, so removing them takes nothing that was there before.
     //
@@ -1436,10 +1436,14 @@ export async function discardCreatedWorktree(repoDir: string, worktreePath: stri
     await gitAsync(repoDir, ["worktree", "remove", "--force", "--force", worktreePath], { timeout: WORKTREE_DISCARD_TIMEOUT_MS });
   } catch {
     // Not registered (git failed before writing its admin dir), or remove
-    // itself refused. Take the directory and the registration apart by hand.
+    // itself refused. Take the directory and the registration apart by hand —
+    // the registration for this one path only. Never `git worktree prune`: it
+    // would also unregister every other worktree of the repository whose
+    // directory happens to be absent right now (see unregisterMissingWorktree).
     await gitAsync(repoDir, ["worktree", "unlock", worktreePath], { timeout: 5000 }).catch(() => {});
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
-    await gitAsync(repoDir, ["worktree", "prune"], { timeout: 30000 }).catch(() => {});
+    const unregistered = unregisterMissingWorktree(repoDir, worktreePath);
+    if (!unregistered.ok) console.warn(`[git] Could not unregister discarded worktree ${worktreePath}: ${unregistered.error}`);
   }
   if (branch) {
     await gitAsync(repoDir, ["branch", "-D", branch], { timeout: 5000 }).catch(() => {});
@@ -1694,10 +1698,10 @@ export function listIgnoredEntries(directory: string): IgnoredEntries {
  *
  * The second is the one that matters, and it is why quarantining a worktree
  * with submodules is unsafe even though `mv` itself is indifferent to them:
- * `git worktree prune` deletes the admin dir, and with it those object
- * databases. Measured — a commit made inside a worktree's submodule lives
+ * unregistering the worktree after the move deletes its admin dir, and with
+ * it those object databases. Measured — a commit made inside a worktree's submodule lives
  * *only* in `<mainRepo>/.git/worktrees/<slug>/modules/<path>`; after the
- * quarantine + prune the submodule's working files survive in the trash but its
+ * quarantine + unregistration the submodule's working files survive in the trash but its
  * history is unreachable. (`git worktree remove` refuses on submodules outright
  * for the same family of reasons: "fatal: working trees containing submodules
  * cannot be moved or removed".)
@@ -1708,23 +1712,130 @@ export function worktreeContainsSubmodules(worktreePath: string, adminDir?: stri
   return false;
 }
 
-export type PruneWorktreesResult = { ok: true } | { ok: false; error: string };
+export type UnregisterWorktreeResult = { ok: true; removed: boolean } | { ok: false; error: string };
 
 /**
- * `git worktree prune` — unregister worktrees whose directories are gone.
+ * Unregister **one** worktree whose directory is gone — and nothing else.
  *
- * Run after a worktree has been moved into the trash: it drops the registration
- * and deletes the admin dir (taking our identity token with it). Metadata only
- * — prune never touches a directory that still exists, and the branch survives.
+ * Run after a worktree has been moved into the trash (or a failed checkout's
+ * directory taken apart). It drops that worktree's registration and its admin
+ * dir (`<common dir>/worktrees/<id>`, taking our identity token with it). The
+ * branch survives.
+ *
+ * Never `git worktree prune`: prune is repository-wide, and unregisters every
+ * worktree whose directory is absent at that moment — one on an unmounted
+ * volume, one renamed for a minute — deleting their admin dirs, which can hold
+ * per-worktree reflogs, `refs/worktree/*` and a submodule's only copy of its
+ * object database. git has no scoped prune, so this asks `git worktree remove`
+ * (unforced) for the one path: on a missing directory, git deletes nothing but
+ * that entry's admin dir.
+ *
+ * git finds the entry by path, so before asking, the admin entries are read
+ * and the removal refused unless:
+ *
+ *  - nothing is at `worktreePath` (git would otherwise delete a checkout's files);
+ *  - `<common dir>/worktrees` is a real directory, not a symlink;
+ *  - exactly one entry claims `worktreePath` (canonicalised as git compares it),
+ *    and it is a real directory — not a symlink, which git's recursive delete
+ *    would follow into the link's target — with a regular `gitdir` file;
+ *  - when `expectedAdminDir` is given (read from the worktree's `.git` file
+ *    before it moved), that entry is it.
+ *
+ * Afterwards the admin dir must really be gone, or the result is a failure.
+ * `removed: false` means no entry claimed the path: nothing was registered.
+ *
+ * Known limit: the checks run one spawn before git acts, so an entry swapped
+ * in inside that window (milliseconds) is not covered.
  */
-export function pruneWorktrees(mainRepoPath: string): PruneWorktreesResult {
-  if (!existsSync(mainRepoPath)) return { ok: false, error: `Main repo does not exist: ${mainRepoPath}` };
+export function unregisterMissingWorktree(mainRepoPath: string, worktreePath: string, opts: { expectedAdminDir?: string } = {}): UnregisterWorktreeResult {
+  const fail = (error: string): UnregisterWorktreeResult => ({ ok: false, error });
+  const target = resolve(worktreePath);
+  if (lstatOrNull(target)) return fail(`${target} still exists; refusing to ask git to remove a worktree that is still on disk`);
+
+  const commonRoot = resolveRepoCommonRoot(mainRepoPath);
+  if (!commonRoot) return fail(`Could not resolve the git common dir of ${mainRepoPath}`);
+  // resolveRepoCommonRoot strips a trailing `.git`; a bare repository's common dir is the root itself.
+  const commonDir = existsSync(join(commonRoot, ".git")) && lstatOrNull(join(commonRoot, ".git"))?.isDirectory() ? join(commonRoot, ".git") : commonRoot;
+  let worktreesDir: string;
   try {
-    git(mainRepoPath, ["worktree", "prune"], { timeout: 30000 });
-    return { ok: true };
+    worktreesDir = join(realpathSync(commonDir), "worktrees");
+  } catch (err: any) {
+    return fail(`Could not resolve ${commonDir}: ${err?.message ?? err}`);
+  }
+  const worktreesStat = lstatOrNull(worktreesDir);
+  if (!worktreesStat) return { ok: true, removed: false };
+  if (!worktreesStat.isDirectory()) return fail(`${worktreesDir} is not a plain directory`);
+
+  const wanted = canonicalPath(target);
+  const claims: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(worktreesDir);
+  } catch (err: any) {
+    return fail(`Could not list ${worktreesDir}: ${err?.message ?? err}`);
+  }
+  for (const name of names) {
+    const entry = join(worktreesDir, name);
+    // Read through a symlinked entry on purpose: git would, and one that
+    // claims this path must be seen in order to be refused.
+    let raw: string;
+    try {
+      raw = readFileSync(join(entry, "gitdir"), "utf8").trim();
+    } catch {
+      continue;
+    }
+    if (!raw) continue;
+    const gitdir = resolve(entry, raw);
+    const wtPath = basename(gitdir) === ".git" ? dirname(gitdir) : gitdir;
+    if (canonicalPath(wtPath) === wanted) claims.push(entry);
+  }
+
+  if (claims.length === 0) return { ok: true, removed: false };
+  if (claims.length > 1) return fail(`${claims.length} worktree admin entries claim ${target} (${claims.join(", ")}); refusing to pick one`);
+
+  const adminDir = claims[0];
+  const adminStat = lstatOrNull(adminDir);
+  if (!adminStat?.isDirectory()) return fail(`The admin entry ${adminDir} for ${target} is not a plain directory`);
+  if (!lstatOrNull(join(adminDir, "gitdir"))?.isFile()) return fail(`${join(adminDir, "gitdir")} is not a regular file`);
+  if (opts.expectedAdminDir !== undefined && canonicalPath(opts.expectedAdminDir) !== canonicalPath(adminDir)) {
+    return fail(`The admin entry claiming ${target} is ${adminDir}, not ${opts.expectedAdminDir} as its .git file said`);
+  }
+
+  try {
+    git(mainRepoPath, ["worktree", "remove", target], { timeout: 30000 });
   } catch (err: any) {
     const stderr = typeof err?.stderr === "string" ? err.stderr : (err?.stderr?.toString?.() ?? "");
-    return { ok: false, error: (stderr || err?.message || String(err)).trim() };
+    return fail((stderr || err?.message || String(err)).trim());
+  }
+  if (lstatOrNull(adminDir)) return fail(`git worktree remove exited 0 but ${adminDir} is still there`);
+  return { ok: true, removed: true };
+}
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `path` with its longest existing ancestor replaced by that ancestor's real
+ * path — git's own reading of a path whose tail may not exist
+ * (`strbuf_realpath(…, die_on_error = 0)`).
+ */
+function canonicalPath(path: string): string {
+  let head = resolve(path);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...tail.reverse());
+    } catch {
+      const parent = dirname(head);
+      if (parent === head) return resolve(path);
+      tail.push(basename(head));
+      head = parent;
+    }
   }
 }
 

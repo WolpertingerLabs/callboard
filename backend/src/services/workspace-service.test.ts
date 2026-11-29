@@ -22,7 +22,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative as relativePath } from "node:path";
 
@@ -34,12 +34,7 @@ const { checkWorktreeClean } = await import("../utils/git.js");
 const { WORKTREE_TOKEN_FILE, readWorktreeToken, worktreeTokenPath } = await import("../utils/worktree-token.js");
 const { TRASH_MANIFEST_FILE } = await import("../utils/worktree-trash.js");
 const { createWorkspace, getWorkspace, listWorkspaces, recordWorktreeWorkspace } = await import("./workspace-store.js");
-const {
-  archiveWorkspace,
-  describeWorkspaceDirectory,
-  evaluateWorktreeRemoval,
-  listWorkspacesWithRemovability,
-} = await import("./workspace-service.js");
+const { archiveWorkspace, describeWorkspaceDirectory, evaluateWorktreeRemoval, listWorkspacesWithRemovability } = await import("./workspace-service.js");
 const { chatFileService } = await import("./chat-file-service.js");
 const { sessionRegistry } = await import("./session-registry.js");
 
@@ -620,13 +615,48 @@ describe("worktrees with submodules", () => {
   });
 });
 
+// ── Archiving is scoped to the one worktree ─────────────────────────
+
+describe("archiving one worktree leaves every other registration alone", () => {
+  it("unregisters A while a missing-but-registered worktree B keeps its registration and admin metadata", async () => {
+    // B: registered, its directory temporarily absent (an unmounted volume, a
+    // rename in progress), with unique state in its admin dir. A repository-
+    // wide `git worktree prune` would unregister it and delete that state.
+    const bPath = worktreePathFor("scope/b");
+    git(["worktree", "add", "-q", "-b", "scope/b", bPath, "main"], repoDir);
+    const bAdmin = join(repoDir, ".git", "worktrees", "repo.scope-b");
+    mkdirSync(join(bAdmin, "modules", "sub"), { recursive: true });
+    writeFileSync(join(bAdmin, "modules", "sub", "unique-history"), "only copy\n");
+    const bAway = `${bPath}.unmounted`;
+    renameSync(bPath, bAway);
+
+    const { workspace, cwd } = ownedWorktree("scope/a");
+    const aAdmin = join(repoDir, ".git", "worktrees", "repo.scope-a");
+    expect(existsSync(aAdmin)).toBe(true);
+
+    const result = await archiveWorkspace(workspace.id);
+
+    // A: quarantined and fully unregistered.
+    expect(result!.worktree.disposition).toBe("quarantined");
+    expect(existsSync(cwd)).toBe(false);
+    expect(existsSync(aAdmin)).toBe(false);
+    expect(git(["worktree", "list", "--porcelain"], repoDir)).not.toContain(`worktree ${cwd}\n`);
+    // B: untouched.
+    expect(git(["worktree", "list", "--porcelain"], repoDir)).toContain(`worktree ${bPath}\n`);
+    expect(existsSync(join(bAdmin, "gitdir"))).toBe(true);
+    expect(readFileSync(join(bAdmin, "modules", "sub", "unique-history"), "utf8")).toBe("only copy\n");
+
+    renameSync(bAway, bPath);
+    git(["worktree", "remove", "--force", bPath], repoDir);
+  });
+});
+
 // ── Failed removal is never reported as a no-op ─────────────────────
 
 describe("a failed removal reports what it actually left behind", () => {
   it("reports `partial` when the directory moved but git still lists the worktree", async () => {
-    // The honest-reporting case. `git worktree prune` exits 0 even when it
-    // cannot delete a read-only admin dir, and the worktree then stays
-    // registered while its directory is in the trash. Trusting the exit code
+    // The honest-reporting case. A read-only admin dir cannot be deleted, so
+    // the worktree stays registered while its directory is in the trash. Trusting the exit code
     // would report a clean quarantine; re-inspecting reports the truth.
     const { workspace, cwd } = ownedWorktree("partial/prune-blocked");
     const adminDir = join(repoDir, ".git", "worktrees", "repo.partial-prune-blocked");
@@ -649,9 +679,9 @@ describe("a failed removal reports what it actually left behind", () => {
     expect(result!.worktree.disposition).toBe("partial");
     expect(result!.worktree.state).toMatchObject({ cwdExists: false, registeredWorktree: true });
     expect(blockerCodes(result!.worktree.blockers)).toEqual(["quarantine-failed"]);
-    expect(result!.worktree.blockers[0].detail).toContain("worktree prune");
+    expect(result!.worktree.blockers[0].detail).toContain("unregistering it failed");
 
-    git(["worktree", "prune"], repoDir);
+    git(["worktree", "remove", cwd], repoDir);
   });
 
   it("reports `kept`, not `partial`, when the move failed and nothing was touched", async () => {

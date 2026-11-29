@@ -86,8 +86,8 @@ export interface WorkspacePayload {
 // silent.
 //
 // "Removed" throughout this section means **quarantined**: moved to
-// ~/.callboard/trash/ and unregistered with `git worktree prune`, never
-// deleted. See utils/worktree-trash.ts for why, and for how to restore one.
+// ~/.callboard/trash/ and that one worktree unregistered (never a
+// repository-wide `git worktree prune`), never deleted. See utils/worktree-trash.ts for why, and for how to restore one.
 
 /**
  * Why a worktree was NOT removed. Ordered from "never was a candidate" to
@@ -115,9 +115,9 @@ export type WorkspaceRemovalBlocker =
   | "shared-cwd"
   /**
    * The worktree involves submodules. `mv` does not mind them, but the
-   * `git worktree prune` that follows deletes the worktree's admin dir — and a
+   * unregistration that follows deletes the worktree's admin dir — and a
    * submodule initialised in a worktree keeps its **object database** there, so
-   * pruning destroys submodule history that quarantine cannot give back.
+   * unregistering destroys submodule history that quarantine cannot give back.
    */
   | "has-submodules"
   /** Staged or unstaged modifications to tracked files. */

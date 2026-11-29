@@ -4,7 +4,7 @@
  * Callboard never deletes a worktree. It **moves** it:
  *
  *   mv <worktree> ~/.callboard/trash/<workspaceId>-<timestamp>/
- *   git worktree prune
+ *   git worktree remove <worktree>   # the now-missing path: unregisters that one entry only
  *
  * and restoration is `git worktree add <path> <branch>` plus copying back
  * whatever git does not track (see {@link TrashManifest.restore}, which is
