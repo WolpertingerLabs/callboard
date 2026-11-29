@@ -1,5 +1,5 @@
 import { buildChatQueryTools } from "./chat-query-tools.js";
-import { childProxyCaller, identityFromMetadata, isRestrictedSession, jobPrincipalFor, type SessionIdentity } from "./session-caller.js";
+import { childProxyCaller, identityFromMetadata, isRestrictedSession, jobPrincipalFor, resumeProxyCaller, type SessionIdentity } from "./session-caller.js";
 import type { ChatViewBinding } from "./chat-view.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
 import type { EffortLevel } from "shared";
@@ -1102,7 +1102,9 @@ export function buildCallboardToolsSpec(
             // operator chat would hand it the default caller. Agent targets
             // are the documented agent-to-agent path (talk_to_agent).
             const callerId = callerIdentity();
-            const targetId = identityFromMetadata(targetMeta);
+            // A legacy child (no stored pin) is judged by the pin its lineage
+            // gives it at resume, so an agent may continue its own old child.
+            const targetId = identityFromMetadata({ ...targetMeta, proxyCaller: resumeProxyCaller(args.chatId, targetMeta, { persist: false }) });
             if (isRestrictedSession(callerId) && !targetId.agentAlias && targetId.proxyCaller !== childProxyCaller(callerId)) {
               return jsonResult({
                 ok: false,

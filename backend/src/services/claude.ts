@@ -58,6 +58,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { resumeProxyCaller, stampNewChatIdentity } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
@@ -1276,7 +1277,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       opts.agentAlias = initialMetadata.agentAlias;
       log.debug(`Recovered agentAlias="${opts.agentAlias}" from chat metadata for chatId=${opts.chatId}`);
     }
-    if (opts.proxyCaller === undefined && typeof initialMetadata.proxyCaller === "string") opts.proxyCaller = initialMetadata.proxyCaller;
+    if (opts.proxyCaller === undefined && !opts.agentAlias) opts.proxyCaller = resumeProxyCaller(opts.chatId, initialMetadata);
     // Recover the explicit-completion requirement from chat metadata so
     // follow-up messages inherit it. An explicit boolean from the caller
     // overrides for this message only (metadata stays as-is).
@@ -1377,6 +1378,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         newChatRootId = lineage.rootChatId;
       }
     }
+    // Decide the identity now and stamp it on the record (session-caller.ts), so turn 1 runs as what every later turn will.
+    if (!opts.agentAlias) opts.proxyCaller = stampNewChatIdentity(initialMetadata);
     // File the new chat into a space. A tree never spans two, so a chat with
     // a tree to join takes that tree's space; only a true root consults the
     // caller's choice and then the folder rules. Absent means default, so the

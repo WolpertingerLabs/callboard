@@ -7,8 +7,53 @@ import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { createLogger } from "../utils/logger.js";
 import { isMtimeSettled } from "../utils/mtime-freshness.js";
 import { atomicWriteFileSync } from "../utils/atomic-write.js";
+// A cycle (session-caller reads records through chatFileService), used only at call time.
+import { CALLER_STAMP_KEY, creationIdentityFields, isCallerStamped } from "./session-caller.js";
 
 const log = createLogger("chat-file");
+
+/** Parsed metadata when it is a JSON object, else null. */
+function metadataObject(metadata: string | null | undefined): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(metadata || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A new record's metadata with its drawlatch identity stamped
+ * (session-caller.ts `creationIdentityFields`): every record written from now
+ * on says, when it is created, whether it is an agent chat, a pinned chat or
+ * an operator chat, so its identity never depends on its lineage later.
+ * Malformed metadata is written as given.
+ */
+function withCreationIdentity(metadata: string | undefined, id: string): string {
+  const meta = metadataObject(metadata);
+  if (!meta) return metadata || "{}";
+  const fields = creationIdentityFields(meta, id);
+  // Stamp first, so the record's own fields keep their order.
+  return Object.keys(fields).length > 0 ? JSON.stringify({ ...fields, ...meta }) : metadata || "{}";
+}
+
+/**
+ * When a write replaces a stamped record's whole metadata with a blob that
+ * lacks the stamp, carry the stamp (and the pin it vouches for) over, so a
+ * stamped chat can't silently turn legacy.
+ */
+function keepIdentityStamp(previous: string | null | undefined, next: string | undefined): string | undefined {
+  if (next === undefined) return next;
+  const prev = metadataObject(previous);
+  if (!prev || !isCallerStamped(prev)) return next;
+  const meta = metadataObject(next);
+  if (!meta || CALLER_STAMP_KEY in meta) return next;
+  return JSON.stringify({
+    [CALLER_STAMP_KEY]: true,
+    ...(!("proxyCaller" in meta) && typeof prev.proxyCaller === "string" && { proxyCaller: prev.proxyCaller }),
+    ...meta,
+  });
+}
 
 export type { Chat };
 
@@ -283,7 +328,7 @@ class ChatFileService {
       folder,
       session_id: sessionId,
       session_log_path: null,
-      metadata,
+      metadata: withCreationIdentity(metadata, id),
       ...(workspaceId && { workspaceId }),
       created_at: now,
       updated_at: now,
@@ -305,6 +350,7 @@ class ChatFileService {
     const updatedChat = {
       ...chat,
       ...updates,
+      ...("metadata" in updates && { metadata: keepIdentityStamp(chat.metadata, updates.metadata) }),
       updated_at: new Date().toISOString(),
     };
 
@@ -356,6 +402,7 @@ class ChatFileService {
       // directory. Backfill/relink is updateChat's job, not upsert's.
       const safeUpdates = { ...updates };
       delete safeUpdates.workspaceId;
+      if ("metadata" in safeUpdates) safeUpdates.metadata = keepIdentityStamp(existingChat.metadata, safeUpdates.metadata);
       const oldSessionId = existingChat.session_id;
       const updatedChat = {
         ...existingChat,
@@ -381,7 +428,7 @@ class ChatFileService {
         folder,
         session_id: sessionId,
         session_log_path: null,
-        metadata: updates.metadata || "{}",
+        metadata: withCreationIdentity(updates.metadata, id),
         // Optional workspace linkage. `folder` above is unaffected and stays
         // the truth for log paths — see plans/workspace-object.md.
         ...(updates.workspaceId && { workspaceId: updates.workspaceId }),
@@ -415,7 +462,7 @@ class ChatFileService {
       if (existing) return { chat: existing, created: false };
       throw new Error(`A chat record for session "${chat.session_id}" exists but could not be read; refusing to overwrite it`);
     }
-    const newChat: Chat = { ...chat, session_log_path: null };
+    const newChat: Chat = { ...chat, metadata: withCreationIdentity(chat.metadata, chat.id), session_log_path: null };
     this.saveChat(newChat);
     return { chat: newChat, created: true };
   }

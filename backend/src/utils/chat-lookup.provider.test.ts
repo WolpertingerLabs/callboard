@@ -5,6 +5,17 @@ import { join } from "node:path";
 import type { SessionProvider } from "../agents/ports/SessionProvider.js";
 import type { StreamEvent } from "shared/types/index.js";
 
+/** What the store holds for metadata `m` written to a new record: the identity stamp first (session-caller.ts), else `m` as given. */
+function stamped(m: string): string {
+  try {
+    const v = JSON.parse(m);
+    if (v && typeof v === "object" && !Array.isArray(v)) return JSON.stringify({ callerPinned: true, ...v });
+  } catch {
+    // malformed metadata is stored as given
+  }
+  return m;
+}
+
 const dir = mkdtempSync(join(tmpdir(), "discovered-provider-"));
 process.env.CALLBOARD_DATA_DIR = join(dir, "data");
 process.env.CODEX_HOME = join(dir, "codex");
@@ -119,11 +130,12 @@ describe("filesystem provider provenance", () => {
     const id = "legacy";
     setSessionProvidersForTesting([stub("pi", id)]);
     chatFileService.upsertChat(id, dir, id, { metadata: '{"title":"keep"}' });
-    expect(JSON.parse(findChat(id, false).metadata)).toEqual({ title: "keep", provider: "pi" });
+    expect(JSON.parse(findChat(id, false).metadata)).toEqual({ callerPinned: true, title: "keep", provider: "pi" });
     expect(JSON.parse((await request("/")).chats.find((c: any) => c.id === id).metadata).provider).toBe("pi");
-    expect(JSON.parse(chatFileService.getChat(id)!.metadata!)).toEqual({ title: "keep" });
+    expect(JSON.parse(chatFileService.getChat(id)!.metadata!)).toEqual({ callerPinned: true, title: "keep" });
     chatFileService.upsertChat(id, dir, id, { metadata: '{"provider":"claude-code"}' });
-    expect(findChat(id, false)).toMatchObject({ session_log_path: null, metadata: '{"provider":"claude-code"}' });
+    // Replacing a stamped record's metadata keeps its identity stamp (chat-file-service keepIdentityStamp).
+    expect(findChat(id, false)).toMatchObject({ session_log_path: null, metadata: stamped('{"provider":"claude-code"}') });
     const claude = stub("claude-code", "unrelated-claude");
     setSessionProvidersForTesting([claude, stub("pi", id)]);
     await request("/:id/messages", id);
@@ -138,7 +150,7 @@ describe("filesystem provider provenance", () => {
     expect(findChat("stale", false)).toBeNull();
     expect(findChat("missing", false)).toBeNull();
     chatFileService.upsertChat("stale", dir, "stale", { metadata: '{"title":"old"}' });
-    expect(findChat("stale", false)).toMatchObject({ session_log_path: null, metadata: '{"title":"old"}' });
+    expect(findChat("stale", false)).toMatchObject({ session_log_path: null, metadata: stamped('{"title":"old"}') });
   });
 
   it.each([
@@ -208,12 +220,12 @@ describe("review regressions: authoritative transcript consumers", () => {
     expect(JSON.stringify(await request("/:id/messages", "multi-review"))).toContain("historical Codex");
     expect(JSON.stringify(await readTool("multi-review"))).toContain("historical Codex");
     expect(readFinalAssistantText("multi-review")).toBe("historical Codex");
-    expect(chatFileService.getChat("multi-review")!.metadata).toBe(metadata);
+    expect(chatFileService.getChat("multi-review")!.metadata).toBe(stamped(metadata));
     // An absent current rollout is no evidence of a parent; a resume attempt is
     // the harness's to refuse ("no rollout found"), not the native guard's.
     const { assertNativeAgentControllable } = await import("../services/codex-native-agents.js");
     expect(() => assertNativeAgentControllable("multi-review")).not.toThrow();
-    expect(chatFileService.getChat("multi-review")!.metadata).toBe(metadata);
+    expect(chatFileService.getChat("multi-review")!.metadata).toBe(stamped(metadata));
   });
 
   it("rejects conflicting historical providers without defaulting, executing or mutating", async () => {
@@ -227,7 +239,7 @@ describe("review regressions: authoritative transcript consumers", () => {
     expect(JSON.stringify(await readTool("conflict-review"))).toContain("Conflicting provider");
     expect(readFinalAssistantText("conflict-review")).toBe("");
     await expect(sendMessage({ chatId: "conflict-review", prompt: "do not execute" })).rejects.toThrow(/Conflicting provider/);
-    expect(chatFileService.getChat("conflict-review")!.metadata).toBe(metadata);
+    expect(chatFileService.getChat("conflict-review")!.metadata).toBe(stamped(metadata));
   });
 });
 
@@ -296,7 +308,7 @@ describe("second-review regressions: safe optional consumers", () => {
     expect(result.code).toBe(409);
     expect(claude.forkSession).not.toHaveBeenCalled();
     expect(codex.seedSession).not.toHaveBeenCalled();
-    expect(chatFileService.getChat("fork-conflict")!.metadata).toBe(metadata);
+    expect(chatFileService.getChat("fork-conflict")!.metadata).toBe(stamped(metadata));
   });
 
   it.each([false, true])("uses 409 only for routing errors (routing: %s)", async (routing) => {

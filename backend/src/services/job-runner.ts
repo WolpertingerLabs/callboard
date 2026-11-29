@@ -47,6 +47,7 @@ import {
   findChildRun,
   listResumableRuns,
   validateJobDefinition,
+  principalViolations,
   JobValidationError,
   JobNotFoundError,
   JobConflictError,
@@ -351,6 +352,16 @@ export function spawnJobRun(
     executionKey?: string;
     /** A sub-job run inherits its parent run's principal (it overrides the child job's own). */
     principal?: JobPrincipal;
+    /**
+     * The restricted session (an agent, or a chat pinned to a caller) starting
+     * this top-level run. The run takes the spawner's principal, so an
+     * operator-written job it starts runs as the spawner, never as the
+     * operator: a no-agent step gets the spawner's caller (none, for an
+     * agent), and a step naming another agent refuses the spawn. A job written
+     * under a different principal is refused outright. Absent for operator
+     * spawns, which are unchanged.
+     */
+    spawner?: JobPrincipal;
   },
 ): JobRun {
   if (opts?.executionKey) {
@@ -388,11 +399,45 @@ export function spawnJobRun(
     if (value !== undefined) Object.defineProperty(resolved, def.key, { value, writable: true, enumerable: true, configurable: true });
   }
 
-  const frozen = opts?.principal ? { ...job, principal: opts.principal } : job;
+  if (opts?.spawner) {
+    if (job.principal && !samePrincipal(job.principal, opts.spawner)) {
+      throw new JobForbiddenError(`Job "${jobId}" was written under a different identity than this session, so it may not start it — ask the user to run it`);
+    }
+    const violations = principalViolations(job, opts.spawner);
+    if (violations.length > 0) throw new JobValidationError(violations);
+  }
+  const principal = opts?.principal ?? opts?.spawner;
+  const frozen = principal ? { ...job, principal } : job;
   const run = createRun(frozen, resolved, parent, opts?.rootChatId, opts?.executionKey);
   log.info(`Spawned run ${run.runId} of job "${jobId}" (version ${job.version})${parent ? ` as child of ${parent.parentRunId}` : ""}`);
   enterStep(run, job.steps[0].id, 0);
   return getRun(run.runId) ?? run;
+}
+
+/** A run-control request from a session whose identity does not own the run. */
+export class JobForbiddenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JobForbiddenError";
+  }
+}
+
+function samePrincipal(a: JobPrincipal | undefined, b: JobPrincipal | undefined): boolean {
+  return (a?.agentAlias ?? undefined) === (b?.agentAlias ?? undefined) && (a?.proxyCaller ?? undefined) === (b?.proxyCaller ?? undefined);
+}
+
+/**
+ * Refuse a restricted session (`principal` set) acting on a run that does not
+ * run under that same principal — restarting, retrying or answering one would
+ * start step sessions as the run's identity, not the caller's. An operator
+ * caller (`principal` undefined) may act on any run. A run's principal is
+ * frozen at spawn, so the check cannot go stale before the action.
+ */
+export function assertRunWithinPrincipal(run: JobRun, principal: JobPrincipal | undefined): void {
+  if (!principal || samePrincipal(run.definition.principal, principal)) return;
+  throw new JobForbiddenError(
+    `Run ${run.runId} runs under a different identity than this session, so it may not be resumed, retried or answered from here — ask the user to resume it in Callboard`,
+  );
 }
 
 export function respondToApproval(runId: string, decision: "approve" | "reject", comment?: string, via?: string): JobRun {

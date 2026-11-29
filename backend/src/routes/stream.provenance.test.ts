@@ -6,6 +6,17 @@ import { join } from "node:path";
 import type { Request, Response } from "express";
 import type { SessionProvider } from "../agents/ports/SessionProvider.js";
 
+/** What the store holds for metadata `m` written to a new record: the identity stamp first (session-caller.ts), else `m` as given. */
+function stamped(m: string): string {
+  try {
+    const v = JSON.parse(m);
+    if (v && typeof v === "object" && !Array.isArray(v)) return JSON.stringify({ callerPinned: true, ...v });
+  } catch {
+    // malformed metadata is stored as given
+  }
+  return m;
+}
+
 const dir = mkdtempSync(join(tmpdir(), "post-provenance-"));
 process.env.CALLBOARD_DATA_DIR = dir;
 const calls = vi.hoisted(() => ({ execute: vi.fn(), validate: vi.fn() }));
@@ -88,7 +99,7 @@ describe("actual POST /:id/message provenance preflight", () => {
       setSessionProvidersForTesting([provider("codex", id)]);
       chatFileService.upsertChat(id, dir, id, { metadata });
       calls.validate.mockImplementationOnce(async (input: { provider?: string }) => {
-        expect(chatFileService.getChat(id)!.metadata).toBe(metadata);
+        expect(chatFileService.getChat(id)!.metadata).toBe(stamped(metadata));
         expect(input.provider).toBe("codex");
       });
       const response = await post(id, { effort: "high", model: "gpt-5.5" });
@@ -100,19 +111,16 @@ describe("actual POST /:id/message provenance preflight", () => {
     },
   );
 
-  it.each([{ provider: "claude-code" }, { provider: "pi" }])(
-    "keeps explicit routing authoritative ($provider)",
-    async (metadata) => {
-      const id = "explicit-" + ++counter;
-      const wrongOwner = provider("codex", id);
-      setSessionProvidersForTesting([wrongOwner]);
-      chatFileService.upsertChat(id, dir, id, { metadata: JSON.stringify(metadata) });
-      expect((await post(id, { model: "vendor-model" })).streamed).toBe(true);
-      expect(calls.validate).toHaveBeenCalledWith({ cwd: dir, provider: metadata.provider, model: "vendor-model", effort: undefined });
-      expect(executionMetadata).toMatchObject(metadata);
-      expect(wrongOwner.resolveSession).not.toHaveBeenCalled();
-    },
-  );
+  it.each([{ provider: "claude-code" }, { provider: "pi" }])("keeps explicit routing authoritative ($provider)", async (metadata) => {
+    const id = "explicit-" + ++counter;
+    const wrongOwner = provider("codex", id);
+    setSessionProvidersForTesting([wrongOwner]);
+    chatFileService.upsertChat(id, dir, id, { metadata: JSON.stringify(metadata) });
+    expect((await post(id, { model: "vendor-model" })).streamed).toBe(true);
+    expect(calls.validate).toHaveBeenCalledWith({ cwd: dir, provider: metadata.provider, model: "vendor-model", effort: undefined });
+    expect(executionMetadata).toMatchObject(metadata);
+    expect(wrongOwner.resolveSession).not.toHaveBeenCalled();
+  });
 
   it("adopts a filesystem session only after validating its inferred routing", async () => {
     const id = "external-" + ++counter;
@@ -139,7 +147,7 @@ describe("actual POST /:id/message provenance preflight", () => {
     expect(calls.execute).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     expect(upsert).not.toHaveBeenCalled();
-    expect(chatFileService.getChat(id)!.metadata).toBe(metadata);
+    expect(chatFileService.getChat(id)!.metadata).toBe(stamped(metadata));
   });
 
   it("does not repair malformed metadata or write settings when validation fails", async () => {
@@ -161,7 +169,7 @@ describe("actual POST /:id/message provenance preflight", () => {
     chatFileService.upsertChat(id, dir, id, { metadata });
     const response = await post(id, { effort: "high" });
     expect(response.status).toBe(409);
-    expect(chatFileService.getChat(id)!.metadata).toBe(metadata);
+    expect(chatFileService.getChat(id)!.metadata).toBe(stamped(metadata));
     expect(calls.execute).not.toHaveBeenCalled();
   });
 });
@@ -185,7 +193,7 @@ describe("POST /:id/message persists its settings in one write", () => {
     chatFileService.upsertChat(id, dir, id, { metadata: '{"provider":"codex","model":"old","effort":"low","title":"t"}' });
     const writes = countWrites();
     expect((await post(id, { model: "  ", effort: "" })).status).toBe(200);
-    expect(chatFileService.getChat(id)!.metadata).toBe('{"provider":"codex","title":"t","lastBranch":"main"}');
+    expect(chatFileService.getChat(id)!.metadata).toBe(stamped('{"provider":"codex","title":"t","lastBranch":"main"}'));
     expect(writes()).toBe(1);
   });
 
@@ -195,7 +203,7 @@ describe("POST /:id/message persists its settings in one write", () => {
     chatFileService.upsertChat(id, dir, id, { metadata: '{"provider":"codex","lastBranch":"main","model":"m"}' });
     const writes = countWrites();
     expect((await post(id)).status).toBe(200);
-    expect(chatFileService.getChat(id)!.metadata).toBe('{"provider":"codex","lastBranch":"main","model":"m"}');
+    expect(chatFileService.getChat(id)!.metadata).toBe(stamped('{"provider":"codex","lastBranch":"main","model":"m"}'));
     expect(writes()).toBe(1);
   });
 
