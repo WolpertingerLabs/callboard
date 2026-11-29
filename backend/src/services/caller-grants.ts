@@ -191,7 +191,6 @@ function fileStamp(path: string): string {
   }
 }
 
-
 /** Every verified grant; empty when there is no store or it fails to verify. */
 function loadGrants(): { grants: CallerGrants; failure?: string } {
   const stamp = `${fileStamp(GRANTS_FILE)}|${fileStamp(KEY_FILE)}`;
