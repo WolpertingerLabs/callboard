@@ -631,8 +631,13 @@ FROM \${CALLBOARD_BASE} AS trusted
 FROM \${CALLBOARD_BUILDER} AS fetch
 USER root
 COPY recipe/downloads.tsv /callboard-recipe/downloads.tsv
+COPY recipe/downloads.sha256 /callboard-recipe/downloads.sha256
 COPY downloads/ /callboard-downloads/
 COPY callboard/unpack.sh /callboard-build/unpack.sh
+# Whatever bytes reached this build, they are checked against the approved
+# recipe's SHA-256s here, before anything reads them: the host's own check is
+# not the only one.
+RUN ["/bin/sh", "-eu", "/callboard-build/unpack.sh", "verify", "/callboard-recipe/downloads.sha256", "/callboard-downloads"]
 RUN ["/bin/sh", "-eu", "/callboard-build/unpack.sh", "prepare"]
 USER desktop
 RUN ["/bin/sh", "-eu", "/callboard-build/unpack.sh", "unpack"]
@@ -717,8 +722,10 @@ rm -rf /var/lib/apt/lists/* /callboard-recipe /callboard-build
 `;
 
 const UNPACK_SH = `#!/bin/sh
-# Callboard: unpack a profile's downloads, already checked against their
-# SHA-256 by the host. \`prepare\` runs as root and only creates the
+# Callboard: unpack a profile's downloads. \`verify <sums> <dir>\` checks
+# them against the recipe's SHA-256s (already checked by the host, checked
+# again here: the build must not depend on the host's check alone), and that
+# <dir> holds exactly the listed files. \`prepare\` runs as root and only creates the
 # desktop-owned destinations; \`unpack\` runs as the desktop user, so an archive
 # can write nowhere but those. Every row was validated by the compiler and is
 # checked again here.
@@ -736,6 +743,29 @@ row_ok() {
   case "$6" in 0 | 1) ;; *) return 1 ;; esac
 }
 tab="$(printf '\\t')"
+if [ "$1" = verify ]; then
+  sums="$2"
+  dir="$3"
+  if grep -nvxE '[0-9a-f]{64}  [0-9]+' "$sums" >&2; then
+    echo "unpack: the lines above are not checksum lines" >&2
+    exit 1
+  fi
+  listed="$(sed 's/^.*  //' "$sums" | LC_ALL=C sort)"
+  present="$(ls -A "$dir" | sed '/^\\.keep$/d' | LC_ALL=C sort)"
+  if [ "$listed" != "$present" ]; then
+    echo "unpack: the downloads in the build context are not exactly the recipe's" >&2
+    exit 1
+  fi
+  if [ -s "$sums" ]; then
+    cd "$dir"
+    if ! sha256sum --strict --quiet -c "$sums"; then
+      echo "unpack: a download does not match its approved SHA-256; nothing was built" >&2
+      exit 1
+    fi
+  fi
+  echo "unpack: verified $(grep -c . "$sums") download(s)"
+  exit 0
+fi
 if [ "$1" = prepare ]; then
   install -d -m 0755 -o 10001 -g 10001 /callboard-opt
   # The host's copies may be private (0600); the desktop user only needs to read them.
@@ -952,6 +982,7 @@ export function compileProfile(input: ProfileRecipe): CompiledProfile {
       Dockerfile: PROFILE_DOCKERFILE,
       "recipe/recipe.json": `${canonicalProfileRecipe(recipe)}\n`,
       "recipe/downloads.tsv": tsv ? `${tsv}\n` : "",
+      "recipe/downloads.sha256": downloads.map((d) => `${d.sha256}  ${d.index}\n`).join(""),
       "recipe/setup.sh": recipe.setup,
       "recipe/profile.env": profileEnvFile(recipe),
       "callboard/unpack.sh": UNPACK_SH,
