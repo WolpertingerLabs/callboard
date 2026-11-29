@@ -318,4 +318,31 @@ describe("provider processes the previous daemon left running", () => {
     await waitForOrphanKillsForTesting();
     expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBeUndefined();
   });
+
+  it("a process that survives SIGKILL keeps the chat refused, with a message that points to Dismiss or a restart", async () => {
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => true, terminateOrphan: async () => false });
+    chat("stuck", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    expect(state.previousRunAliveMessage("stuck")).toMatch(/still being stopped/);
+    await waitForOrphanKillsForTesting();
+    expect(state.orphanedRuns.has("stuck")).toBe(true);
+    expect(state.previousRunAliveMessage("stuck")).toMatch(/survived even SIGKILL.*Dismiss it, or restart/);
+    expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/survived even SIGKILL/);
+    await state.waitForOrphanKill("stuck"); // settled, for the job runner
+  });
+
+  it("says mayStillBeRunning while the CLI watcher holds the chat (Continue says running)", () => {
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, transcriptMtimeMs: () => undefined });
+    writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(BOOT - 7200_000), lastAliveAt: iso(BOOT - 60_000), cleanExitAt: iso(BOOT - 60_000) }));
+    chat("watched", {}, { runStartedAt: iso(BOOT - 1000) });
+    sweepInterruptedRuns();
+    expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBeUndefined();
+    sessionRegistry.register("watched", { type: "cli" });
+    try {
+      expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBe(true);
+      expect(continueInterrupted(["watched"]).skipped).toEqual([{ chatId: "watched", reason: "running" }]);
+    } finally {
+      sessionRegistry.unregister("watched");
+    }
+  });
 });

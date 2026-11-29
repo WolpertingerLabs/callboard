@@ -23,6 +23,7 @@ import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { findChatForStatus, withSessionProvider } from "../utils/chat-lookup.js";
 import { createLogger } from "../utils/logger.js";
 import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
+import { sessionRegistry } from "./session-registry.js";
 
 const log = createLogger("chat-turn");
 
@@ -48,7 +49,31 @@ export type ChatTurnResult = { ok: true; emitter: EventEmitter } | { ok: false; 
 /** The 400 body for a message with nothing to send (no text, no attachment that resolves). */
 export const NOTHING_TO_SEND = { error: "prompt is required" };
 
+/**
+ * The chat reads as starting from the moment a turn is asked for — before the
+ * validation awaits below (the reasoning-effort probe can take a while) — so
+ * nothing idle-triggered, nor an interrupted-run Continue batch, can start a
+ * second turn in that window. Released on every way out; `sendMessage` holds
+ * its own mark from its entry until the run registers.
+ */
 export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResult> {
+  const token = sessionRegistry.markStarting(req.chatId);
+  let threw = true;
+  let result: ChatTurnResult | undefined;
+  try {
+    result = await startChatTurnUnmarked(req);
+    threw = false;
+    return result;
+  } finally {
+    // A start that ended without a run (a refusal, a throw): whatever this
+    // mark deferred (a held message accepted as "running") is due again.
+    if (sessionRegistry.clearStarting(req.chatId, token) && (threw || !result?.ok) && !sessionRegistry.has(req.chatId)) {
+      sessionRegistry.notifyStartAbandoned(req.chatId);
+    }
+  }
+}
+
+async function startChatTurnUnmarked(req: ChatTurnRequest): Promise<ChatTurnResult> {
   const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, chatView } = req;
   try {
     assertNativeAgentControllable(chatId);
