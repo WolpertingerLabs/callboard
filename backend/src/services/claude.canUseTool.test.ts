@@ -381,3 +381,33 @@ describe("buildCanUseTool — the prompt slot holds one question", () => {
     }
   });
 });
+
+describe("buildCanUseTool — the PermissionRequest gate (M-08)", () => {
+  const build = (gate: Parameters<typeof buildCanUseTool>[6], policy = makePolicy(FULL_ALLOW), hookAskOverride?: { reason: string }) =>
+    buildCanUseTool(new EventEmitter(), policy, () => `test-${Math.random().toString(36).slice(2)}`, hookAskOverride, undefined, undefined, gate);
+
+  it("a gate deny wins over a policy allow, and is returned as is", async () => {
+    const deny = { behavior: "deny" as const, message: "hook says no", interrupt: false };
+    const seen: unknown[] = [];
+    const canUseTool = build(async (...args) => {
+      seen.push(args);
+      return deny;
+    });
+    expect(await canUseTool("Read", { path: "/x" }, { signal: new AbortController().signal, toolUseID: "toolu_9" })).toEqual(deny);
+    expect(seen).toMatchObject([["Read", { path: "/x" }, { toolUseID: "toolu_9" }]]);
+  });
+
+  it("no decision from the gate leaves the policy to decide (a hook can't widen a deny)", async () => {
+    const allow = build(async () => undefined);
+    expect(await allow("Read", { path: "/x" }, unsignaled())).toEqual({ behavior: "allow", updatedInput: { path: "/x" } });
+    const denied = build(async () => undefined, makePolicy(FULL_DENY));
+    expect(await denied("Read", {}, unsignaled())).toMatchObject({ behavior: "deny" });
+  });
+
+  it("a gate deny clears a pending PreToolUse ask, so it can't leak into the next call", async () => {
+    const override = { reason: "hook asked" };
+    const canUseTool = build(async () => ({ behavior: "deny", message: "no", interrupt: false }), makePolicy(FULL_ALLOW), override);
+    await canUseTool("Read", {}, unsignaled());
+    expect(override.reason).toBe("");
+  });
+});

@@ -42,9 +42,14 @@
  * - every key in the repo's `env` blocks is pinned to the value the CLI would
  *   otherwise see ({@link repoLockdownSettings}).
  *
- * Callboard's own app-plugin hooks are SDK callbacks (`buildHookOptions`), not
- * settings hooks, scoped to the chat's space, and keep running. `claude.repoHooks.sdk.test.ts` checks all
- * of this through `sendMessage` against the real CLI, with a positive control.
+ * Callboard's own app-plugin hooks are SDK callbacks (`buildHookOptions`, and
+ * `buildPermissionRequestGate` inside canUseTool), not settings hooks, scoped
+ * to the chat's space, and keep running. In a trusted folder the CLI would
+ * load a second copy from the plugin folder; it gets the plugin without its
+ * hooks instead (app-plugin-hookless.ts), so PreToolUse and PermissionRequest
+ * hooks run once, and fail closed (M-08). `claude.repoHooks.sdk.test.ts`
+ * checks all of this through `sendMessage` against the real CLI, with a
+ * positive control; `claude.pluginHooks.sdk.test.ts` checks the plugin hooks.
  *
  * ## Why not `managedSettings`, and what it costs
  *

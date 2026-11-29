@@ -71,7 +71,8 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
               "[Function]",
             ],
             "matcher": "Bash",
-            "timeout": 5,
+            "onFailure": "block",
+            "timeout": 10,
           },
         ],
       },
@@ -122,7 +123,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       "plugins": [
         {
           "name": "fake-plugin",
-          "path": "<data>/fake-plugin",
+          "path": "<data>/plugin-hookless/<key>/fake-plugin",
           "type": "local",
         },
       ],
@@ -161,7 +162,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -275,7 +276,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -367,7 +368,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -465,7 +466,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__job-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -567,7 +568,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__objective-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -662,7 +663,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -754,7 +755,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -821,7 +822,8 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
               "[Function]",
             ],
             "matcher": "Bash",
-            "timeout": 5,
+            "onFailure": "block",
+            "timeout": 10,
           },
         ],
       },
@@ -868,7 +870,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
       "plugins": [
         {
           "name": "fake-plugin",
-          "path": "<data>/fake-plugin",
+          "path": "<data>/plugin-hookless/<key>/fake-plugin",
           "type": "local",
         },
       ],
@@ -906,7 +908,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
             "mcp__mcp-proxy",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1030,7 +1032,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
             "mcp__callboard",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1794,7 +1796,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
             "mcp__callboard-tools",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
       },
@@ -1864,7 +1866,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1943,7 +1945,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -2019,7 +2021,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -2089,7 +2091,7 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__computer_use",
           ],
           "deny": [
-            "<396 protected-path deny rules>",
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",

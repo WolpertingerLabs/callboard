@@ -35,7 +35,8 @@ import type { DefaultPermissions, PermissionReviewSettings } from "shared/types/
 import type { StreamEvent, TaskListItem } from "shared/types/index.js";
 import { TASK_LIST_TOOLS, effectivePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
-import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, type PluginDescriptor } from "./claude-session-options.js";
+import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermissionRequestGate, type PluginDescriptor } from "./claude-session-options.js";
+import type { PermissionRequestGate } from "./claude-session-options.js";
 import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
@@ -559,8 +560,10 @@ export function buildCanUseTool(
    * (permission-turn-end.ts).
    */
   onInterruptingDeny?: (deny: InterruptingDeny) => void,
+  /** App-plugin PermissionRequest hooks (Claude Code chats only): asked first, and any deny is final. */
+  permissionRequestGate?: PermissionRequestGate,
 ) {
-  const decide = buildPermissionDecider(emitter, toolPermissionPolicy, getTrackingId, hookAskOverride, review);
+  const decide = buildPermissionDecider(emitter, toolPermissionPolicy, getTrackingId, hookAskOverride, review, permissionRequestGate);
   if (!onInterruptingDeny) return decide;
   return async (...args: Parameters<typeof decide>): Promise<PermissionResult> => {
     const result = await decide(...args);
@@ -581,6 +584,7 @@ function buildPermissionDecider(
   getTrackingId: () => string,
   hookAskOverride?: { reason: string },
   review?: PermissionReviewHooks,
+  permissionRequestGate?: PermissionRequestGate,
 ) {
   const askChain = buildAskChain(emitter, getTrackingId, review);
   return async (
@@ -590,6 +594,14 @@ function buildPermissionDecider(
     // this with just `{ signal }`, so its audit records carry no tool-use id.
     { signal, suggestions, toolUseID }: { signal: AbortSignal; suggestions?: readonly unknown[]; toolUseID?: string },
   ): Promise<PermissionResult> => {
+    // A plugin PermissionRequest hook's deny (or failure) is final; its allow is no decision.
+    // Awaited only when there is one, so without it the path to the prompt stays synchronous.
+    const gateDeny = permissionRequestGate && (await permissionRequestGate(toolName, input, { signal, suggestions, toolUseID }));
+    if (gateDeny) {
+      if (hookAskOverride) hookAskOverride.reason = "";
+      log.info(`[PERM-DIAG] PermissionRequest hook DENY: tool=${toolName}, reason=${gateDeny.message}`);
+      return gateDeny;
+    }
     // If a PreToolUse hook flagged "ask", skip auto-approval and prompt the user
     // regardless of default permissions.
     const hookOverrideReason = hookAskOverride?.reason || "";
@@ -2191,8 +2203,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         // when the backend was started from within a Claude Code session
         CLAUDECODE: undefined,
       },
-      // Protected control paths (protected-paths.ts) are refused before the
-      // policy, the reviewer, the parent or the user can decide.
+      // Protected control paths (protected-paths.ts) are refused before
+      // anything inside buildCanUseTool runs: the PermissionRequest gate
+      // (plugin hooks), the policy, the reviewer, the parent or the user. So
+      // no hook's "allow" can override the refusal.
       canUseTool: withProtectedPathGate(
         buildCanUseTool(
           emitter,
@@ -2203,6 +2217,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           (deny) => {
             lastInterruptingDeny = deny;
           },
+          providerKind === "claude-code" ? buildPermissionRequestGate({ scope: space?.agentScope, cwd: folder }) : undefined,
         ),
         { cwd: folder, onRefuse: () => (hookAskOverride.reason = "") },
       ),
