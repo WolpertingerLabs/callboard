@@ -68,7 +68,7 @@ import {
 } from './oauth/authenticate.js';
 import { OAuth2ScopeError } from './oauth/token-manager.js';
 import type { IngestorManager } from './ingestors/index.js';
-import { safeFetch } from './safe-fetch.js';
+import { endpointPolicy, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
 import { waitForEvents } from './wait-for-events.js';
 import {
@@ -769,7 +769,7 @@ export async function executeProxyRequest(
         // Non-oauth2 routes arm exactly the effective timeout; nothing else
         // has spent any of it.
         signal: AbortSignal.timeout(oauth2Route ? remainingMs() : effectiveTimeout),
-        isAllowed: (target) => isEndpointAllowed(target.href, routeAllowlist),
+        isAllowed: endpointPolicy(routeAllowlist),
         crossOriginHeaders: crossOriginSafeHeaders(outboundHeaders, allSecrets()),
         bodyCarriesSecrets,
         // A signed request is never replayed, even same-origin: the signature

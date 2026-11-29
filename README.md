@@ -378,8 +378,8 @@ Callboard reads `~/.callboard/.env`. If the package root also has a `.env`, its 
 | `PORT`                             | `8000`                                 | Server port                                                                              |
 | `LOG_LEVEL`                        | `info`                                 | `error`, `warn`, `info`, `debug`. Process environment only (see below)                   |
 | `SESSION_COOKIE_NAME`              | `callboard_session`                    | Change to avoid cookie collisions on localhost. Process environment only                 |
-| `AUTH_PASSWORD_HASH` / `_SALT`     | —                                      | Written by `callboard set-password`; don't edit by hand                                  |
-| `INSTANCE_NAME`                    | generated                              | Friendly instance name                                                                   |
+| `AUTH_PASSWORD_HASH` / `_SALT`     | —                                      | Written by `callboard set-password`; don't edit by hand. If a file assigns either more than once with different values, the daemon ignores both from that file and warns at start; `set-password` rewrites them as one line each |
+| `INSTANCE_NAME`                    | generated                              | Friendly instance name, set in Settings (logged-in session only). Up to 64 letters, numbers, punctuation, symbols and spaces; an invalid value is ignored at start with a warning |
 | `CALLBOARD_DATA_DIR`               | `~/.callboard`                         | All stored data. Process environment only                                                |
 | `CALLBOARD_WORKSPACES_DIR`         | `$CALLBOARD_DATA_DIR/agent-workspaces` | Where agent workspaces live. Process environment only                                    |
 | `CALLBOARD_MAX_BACKGROUND_HOLD_MS` | `900000` (15 min)                      | How long a finished turn waits on its backgrounded shell tasks. Process environment only |
@@ -388,7 +388,7 @@ Callboard reads `~/.callboard/.env`. If the package root also has a `.env`, its 
 | `CALLBOARD_DOCKER_BIN`             | `docker` on `PATH`                     | The Docker CLI Callboard runs for managed Sandbox desktops                               |
 | `CALLBOARD_UNPROTECTED_CONTROL_PATHS` | unset                               | `1` lets agent file tools read and write Callboard's control files (see **Protected control files**). For developers who inspect the data directory from chats. Logged as a warning at start. Process environment only |
 
-Variables marked **process environment only** must be set in the daemon's environment (for example `SESSION_COOKIE_NAME=x callboard start`); a value in `.env` is ignored. `CALLBOARD_DATA_DIR` decides which `.env` is read, so it can't be set inside one. The others are read while the server's modules load, before `.env` is applied. The data directory holds everything: chats, agents, jobs, workspaces, storage, artifacts, settings (`agent-settings.json`), API keys, themes, logs and the PID file.
+Variables marked **process environment only** must be set in the daemon's environment (for example `SESSION_COOKIE_NAME=x callboard start`); a value in `.env` is ignored. `CALLBOARD_DATA_DIR` decides which `.env` is read, so it can't be set inside one. The others are read while the server's modules load, before `.env` is applied. At start, Callboard warns (by name, never value) about any `.env` key that changes what it runs or where it connects, such as `CLAUDE_BINARY`, `NODE_OPTIONS` or a `*_BASE_URL`; Callboard never writes those itself. The data directory holds everything: chats, agents, jobs, workspaces, storage, artifacts, settings (`agent-settings.json`), API keys, themes, logs and the PID file.
 
 ## Remote access
 

@@ -122,10 +122,11 @@ export abstract class WebhookIngestor extends BaseIngestor {
           log.error(`${this.connectionAlias}: ${err.message}`);
           return;
         }
-        log.warn(`Webhook lifecycle error for ${this.connectionAlias}:`, err);
+        const error = scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets);
+        log.warn(`Webhook lifecycle error for ${this.connectionAlias}: ${error}`);
         this.registrationState = {
           registered: false,
-          error: err instanceof Error ? err.message : String(err),
+          error,
           lastAttempt: new Date().toISOString(),
         };
       }
@@ -158,7 +159,10 @@ export abstract class WebhookIngestor extends BaseIngestor {
         await this.lifecycleManager.unregister(this.registrationState.webhookId);
         log.info(`Webhook unregistered for ${this.connectionAlias}`);
       } catch (err) {
-        log.warn(`Webhook unregistration failed for ${this.connectionAlias}:`, err);
+        log.warn(
+          `Webhook unregistration failed for ${this.connectionAlias}: ` +
+            scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets),
+        );
       }
     }
 
