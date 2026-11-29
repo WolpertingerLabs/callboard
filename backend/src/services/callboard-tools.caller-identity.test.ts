@@ -132,6 +132,31 @@ describe("continue_chat identity ceiling", () => {
   });
 });
 
+describe("continue_chat on a legacy child (no stored pin) uses the caller derived from its lineage", () => {
+  writeChat("unbound-agent-chat", { agentAlias: "unbound" });
+  writeChat("legacy-child-of-unbound", { parentChatId: "unbound-agent-chat" });
+  writeChat("operator-root", {});
+  writeChat("legacy-child-of-operator", { parentChatId: "operator-root" });
+
+  it("an agent may continue its own legacy child", async () => {
+    const calls = stubSender();
+    const text = await tools("unbound")("continue_chat", { chatId: "legacy-child-of-unbound", prompt: "go" });
+    expect(text).not.toMatch(/caller_identity_ceiling/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("an agent may not continue an operator's legacy child, nor another agent its child", async () => {
+    for (const [agent, target] of [
+      ["unbound", "legacy-child-of-operator"],
+      ["bound", "legacy-child-of-unbound"],
+    ]) {
+      const calls = stubSender();
+      expect(await tools(agent)("continue_chat", { chatId: target, prompt: "go" })).toMatch(/caller_identity_ceiling/);
+      expect(calls).toHaveLength(0);
+    }
+  });
+});
+
 describe("job tools write under the session's principal", () => {
   const def = (name: string, agentAlias?: string) =>
     JSON.stringify({ name, steps: [{ id: "s", type: "agent", prompt: "p", ...(agentAlias && { agentAlias }) }] });

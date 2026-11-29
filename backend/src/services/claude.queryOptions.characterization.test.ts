@@ -563,6 +563,78 @@ describe("sendMessage queryOpts characterization", () => {
     });
   });
 
+  /**
+   * A child chat written before children were pinned (#634) carries only its
+   * parent pointer. On resume it takes its caller from its lineage, the same
+   * as a child started today, rather than falling back to the default caller.
+   */
+  describe("a legacy child's drawlatch identity is derived from its lineage at resume", () => {
+    beforeEach(() => {
+      proxyState.defaultCaller = "default-caller";
+      pluginState.enabled = true;
+    });
+
+    /** An operator-started chat whose record is then rewritten to name `parent` (or a legacy fork). */
+    async function legacyChild(parent: string, field: "parentChatId" | "forkedFrom" = "parentChatId"): Promise<string> {
+      const { chatFileService } = await import("./chat-file-service.js");
+      const { chatId } = await turn({});
+      const meta = JSON.parse(chatFileService.getChat(chatId)!.metadata || "{}");
+      delete meta.proxyCaller;
+      chatFileService.updateChatMetadata(chatId, { ...meta, [field]: parent });
+      return chatId;
+    }
+    const resume = (chatId: string) => turn({ chatId, prompt: "again" });
+    const storedPin = async (chatId: string) => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      return JSON.parse(chatFileService.getChat(chatId)!.metadata || "{}").proxyCaller;
+    };
+
+    it("a legacy child of an unbound agent gets no caller, and the pin is persisted", async () => {
+      const parent = await turn({ agentAlias: "bare-agent" });
+      const child = await legacyChild(parent.chatId);
+      const t = await resume(child);
+      expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
+      expect(JSON.stringify(t)).not.toContain("default-caller");
+      expect(await storedPin(child)).toBe("");
+    });
+
+    it("a legacy child of a bound agent, and its own legacy child, get the agent's caller", async () => {
+      const parent = await turn({ agentAlias: "keyed-agent" });
+      const child = await legacyChild(parent.chatId);
+      const grandchild = await legacyChild(child, "forkedFrom");
+      expectOnlyKeyAlias(await resume(grandchild), "agent-caller");
+      expectOnlyKeyAlias(await resume(child), "agent-caller");
+    });
+
+    it("a legacy child whose parent record is gone gets no caller", async () => {
+      expectOnlyKeyAlias(await resume(await legacyChild("missing-parent-chat")), NO_CALLER_ALIAS);
+    });
+
+    it("a cycle in the parent pointers terminates with no caller", async () => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      const a = await legacyChild("placeholder");
+      const b = await legacyChild(a);
+      chatFileService.updateChatMetadata(a, { parentChatId: b });
+      expectOnlyKeyAlias(await resume(a), NO_CALLER_ALIAS);
+    });
+
+    it("unchanged: an operator chat, an operator fork of one, and a stored pin", async () => {
+      const root = await turn({});
+      const fork = await legacyChild(root.chatId, "forkedFrom");
+      for (const chatId of [root.chatId, fork]) {
+        const serialized = JSON.stringify(await resume(chatId));
+        expect(serialized).toContain("alias=default-caller");
+        expect(serialized).toContain('"MCP_KEY_ALIAS":"plugin-default"');
+        expect(await storedPin(chatId)).toBeUndefined();
+      }
+      const agentParent = await turn({ agentAlias: "bare-agent" });
+      const pinned = await turn({ proxyCaller: "agent-caller" });
+      const { chatFileService } = await import("./chat-file-service.js");
+      chatFileService.updateChatMetadata(pinned.chatId, { parentChatId: agentParent.chatId });
+      expectOnlyKeyAlias(await resume(pinned.chatId), "agent-caller");
+    });
+  });
+
   it("claude-code: resume recovers agentAlias and passes resume", async () => {
     const first = await turn({ agentAlias: "keyed-agent", model: "sonnet" });
     expect(await turn({ chatId: first.chatId, prompt: "again" })).toMatchSnapshot();

@@ -57,6 +57,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { resumeProxyCaller } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
@@ -1275,7 +1276,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       opts.agentAlias = initialMetadata.agentAlias;
       log.debug(`Recovered agentAlias="${opts.agentAlias}" from chat metadata for chatId=${opts.chatId}`);
     }
-    if (opts.proxyCaller === undefined && typeof initialMetadata.proxyCaller === "string") opts.proxyCaller = initialMetadata.proxyCaller;
+    if (opts.proxyCaller === undefined && !opts.agentAlias) opts.proxyCaller = resumeProxyCaller(opts.chatId, initialMetadata);
     // Recover the explicit-completion requirement from chat metadata so
     // follow-up messages inherit it. An explicit boolean from the caller
     // overrides for this message only (metadata stays as-is).
