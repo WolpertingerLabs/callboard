@@ -73,6 +73,43 @@ export function mediaTypeForPath(p: string): MediaTypeInfo | undefined {
 }
 
 /**
+ * Raster image types the Markdown image proxy (`/api/files/serve?url=…&as=image`)
+ * will serve. SVG is deliberately absent: it is only inert inside `<img>`, and
+ * opened directly it is a document that can reference external resources.
+ * Everything else here is pixels.
+ */
+export const RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/apng",
+  "image/bmp",
+  "image/vnd.microsoft.icon",
+]);
+
+/** Common non-canonical spellings upstreams send, mapped to the names above. */
+const RASTER_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  "image/jpg": "image/jpeg",
+  "image/pjpeg": "image/jpeg",
+  "image/x-png": "image/png",
+  "image/x-icon": "image/vnd.microsoft.icon",
+  "image/x-ms-bmp": "image/bmp",
+});
+
+/**
+ * The raster MIME an upstream `Content-Type` names, or undefined for anything
+ * else (SVG, HTML, a missing header). Parameters are ignored.
+ */
+export function rasterImageMime(contentType: string | undefined): string | undefined {
+  if (!contentType) return undefined;
+  const bare = contentType.split(";")[0].trim().toLowerCase();
+  const mime = Object.hasOwn(RASTER_ALIASES, bare) ? RASTER_ALIASES[bare] : bare;
+  return RASTER_IMAGE_MIMES.has(mime) ? mime : undefined;
+}
+
+/**
  * Display-only MIME labels for render_file's generic `file` card. These never
  * decide a served type: `/api/files/serve?download=1` always answers
  * `application/octet-stream`, and the inline route serves only

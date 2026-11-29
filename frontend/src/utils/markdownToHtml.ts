@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
+import { classifyImageSrc } from "./markdownImages";
 
 /**
  * Renders markdown to a plain HTML fragment for the clipboard.
@@ -39,6 +40,15 @@ function serialize(node: HastNodes): string {
       const className = node.properties.className;
       if (Array.isArray(className) && className.includes("sr-only")) return "";
       if (node.tagName === "a" && node.properties.dataFootnoteBackref !== undefined) return "";
+      // A remote image would load wherever this is pasted (a mail client, a
+      // doc), with no "Load image" gate there: paste it as a link instead. An
+      // image that never loads on screen pastes as its alt text.
+      if (node.tagName === "img") {
+        const alt = typeof node.properties.alt === "string" ? node.properties.alt : "";
+        const image = classifyImageSrc(typeof node.properties.src === "string" ? node.properties.src : undefined);
+        if (image.kind === "remote") return `<a href="${escape(image.url)}">${escape(alt || image.url)}</a>`;
+        if (image.kind === "blocked") return escape(alt);
+      }
       const open = `<${node.tagName}${attributes(node.properties)}>`;
       return VOID.has(node.tagName) ? open : `${open}${node.children.map(serialize).join("")}</${node.tagName}>`;
     }

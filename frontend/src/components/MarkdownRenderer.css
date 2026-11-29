@@ -151,3 +151,88 @@
     color: var(--text-muted);
   }
 }
+
+/* Markdown images (MarkdownImage.tsx).
+ *
+ * A remote image renders as this inline placeholder until the user clicks
+ * "Load image". It is inline-flex, not a block, because Markdown images sit
+ * inside paragraphs (and sometimes links), where a <div> is not allowed.
+ */
+.md-image {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+.md-image-gate {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 2px 0;
+  padding: 6px 8px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-style: normal;
+  vertical-align: middle;
+}
+
+.md-image-gate-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.md-image-gate-text {
+  display: inline-flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.md-image-gate-alt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-image-gate-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.md-image-gate-btn {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.md-image-gate-btn:hover {
+  background: var(--bg-secondary);
+}
+
+.md-image-gate-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* An image that is never loaded (unsupported scheme or path): its alt text. */
+.md-image-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-style: italic;
+  vertical-align: middle;
+}
