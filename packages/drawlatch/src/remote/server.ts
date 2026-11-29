@@ -67,6 +67,13 @@ import { callerChildPath } from '../shared/caller-paths.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
 import {
+  bearerToken,
+  createRefusalLogger,
+  issueLocalStreamTokenOnListen,
+  localHeaderProblem,
+  tokensMatch,
+} from './local-token.js';
+import {
   loginHandler,
   logoutHandler,
   checkAuthHandler,
@@ -219,8 +226,8 @@ export function isDirectLoopbackClient(req: express.Request): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-/** Loopback guard — used by /events/stream. Refuses proxied requests even from
- *  a loopback socket (see {@link isDirectLoopbackClient}).
+/** Loopback guard: the first step of {@link requireLocalStreamClient}. Refuses
+ *  proxied requests even from a loopback socket (see {@link isDirectLoopbackClient}).
  *  Hoisted to module scope so tests can reuse it. */
 export function requireLoopback(
   req: express.Request,
@@ -232,6 +239,50 @@ export function requireLoopback(
   } else {
     res.status(403).json({ error: 'Forbidden: local access only' });
   }
+}
+
+/**
+ * Guard for `GET /events/stream`: a direct loopback client (as
+ * {@link requireLoopback}), a loopback Host with the port the connection
+ * reached, no foreign Origin or cross-site `Sec-Fetch-Site`, and the local
+ * bearer token the daemon wrote at start (see local-token.ts). A DNS-rebinding
+ * page passes the loopback check but not the Host check, and can't read the
+ * token file. With no token loaded, the stream is unavailable (503).
+ */
+export function requireLocalStreamClient(
+  getToken: () => string | null,
+  logRefusal: (reason: string) => void = createRefusalLogger(),
+) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
+    if (!isDirectLoopbackClient(req)) {
+      res.status(403).json({ error: 'Forbidden: local access only' });
+      return;
+    }
+    const problem = localHeaderProblem(
+      {
+        host: req.headers.host,
+        origin: req.headers.origin,
+        'sec-fetch-site': req.get('sec-fetch-site'),
+      },
+      req.socket.localPort,
+    );
+    if (problem) {
+      logRefusal(problem);
+      res.status(403).json({ error: 'Forbidden: local access only' });
+      return;
+    }
+    const expected = getToken();
+    if (!expected) {
+      res.status(503).json({ error: 'Event stream unavailable: no local token (see daemon log)' });
+      return;
+    }
+    const presented = bearerToken(req.headers.authorization);
+    if (!presented || !tokensMatch(expected, presented)) {
+      res.status(401).json({ error: 'Unauthorized: missing or invalid local token' });
+      return;
+    }
+    next();
+  };
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -414,6 +465,12 @@ export interface CreateAppOptions {
   ingestorManager?: IngestorManager;
   /** Disable per-IP rate limiting (for tests that make many requests from localhost) */
   disableRateLimiting?: boolean;
+  /**
+   * Bearer token for `GET /events/stream`, or a getter for it: main() issues
+   * it once the server is listening (see local-token.ts). Omitted or null:
+   * the stream answers 503.
+   */
+  localStreamToken?: string | null | (() => string | null);
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -787,9 +844,13 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  // ── Event stream (loopback-only, for `drawlatch watch`) ─────────────
+  // ── Event stream (local clients with the token, for `drawlatch watch`) ──
 
-  app.get('/events/stream', requireLoopback, (req, res) => {
+  const tokenOption = options.localStreamToken;
+  const getStreamToken =
+    typeof tokenOption === 'function' ? tokenOption : () => tokenOption ?? null;
+  const requireStreamClient = requireLocalStreamClient(getStreamToken);
+  app.get('/events/stream', requireStreamClient, (req, res) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -1178,7 +1239,12 @@ export function main(): void {
   const host = process.env.DRAWLATCH_HOST ?? config.host;
   // Self-managed tunnel: config flag OR env override (item C).
   const useTunnel = config.tunnel === true || process.env.DRAWLATCH_TUNNEL === '1';
-  const app = createApp();
+  // Token for the local event stream, issued once the server is listening
+  // (below) so a start that fails to bind can't replace a running daemon's
+  // token. Rotated at every start; written 0600 to the config dir for
+  // `drawlatch watch`. Never fatal: without it, the stream answers 503.
+  let getStreamToken: () => string | null = () => null;
+  const app = createApp({ localStreamToken: () => getStreamToken() });
   const ingestorManager = app.locals.ingestorManager as IngestorManager;
 
   // Holds the tunnel stop function if a tunnel is active (set inside the
@@ -1256,6 +1322,7 @@ export function main(): void {
         });
       })(),
   );
+  getStreamToken = issueLocalStreamTokenOnListen(server);
 
   // Graceful shutdown: release held waits, stop tunnel, then ingestors, then
   // close the server.
