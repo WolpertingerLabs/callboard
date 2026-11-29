@@ -39,9 +39,13 @@
  * `nohup`: a dev daemon an agent started, and that daemon's own runs), and it
  * can't be scrubbed from `/proc/<pid>/environ`. Those are left alone, exactly
  * as a graceful shutdown leaves them. Within the tree the marker is an extra
- * requirement, a Callboard daemon (and its ancestors) is never signalled, and
- * identity is re-checked before every signal: SIGTERM, then SIGKILL after a
- * bounded wait.
+ * requirement, and identity is re-checked before every signal: SIGTERM, then
+ * SIGKILL after a bounded wait, re-walking the tree from the survivors before
+ * each phase. Nothing in the tree is spared: an in-tree process (a daemon a
+ * tool started without detaching it) dies with the tree, as it would at a
+ * graceful shutdown. A tool that drops the environment (`env -i`, `sudo`,
+ * `systemd-run`) starts descendants without the marker; those are reached
+ * only by the CLI's own teardown on SIGTERM — again as at a graceful shutdown.
  *
  * ## Where this cannot see
  *
@@ -53,8 +57,8 @@
  * has been written since this boot, and a warning on the Review list.
  */
 import { readFileSync, readdirSync, existsSync } from "fs";
+import { readFile as readFileAsync, readdir as readdirAsync } from "fs/promises";
 import { randomUUID } from "crypto";
-import { join } from "path";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("provider-process");
@@ -205,84 +209,83 @@ export function isRecordedProcessAlive(rec: ProviderProcessRecord): boolean {
   return environHasMarker(rec.pid, rec.marker);
 }
 
+// ── The kill path: asynchronous throughout ──────────────────────────
+//
+// `terminateOrphan` is started from the boot sweep, before `listen`. Nothing
+// in it reads synchronously: every /proc read goes through the thread pool
+// and is bounded by a timeout, so no process state (a target stuck holding
+// its memory lock, say) can stall the daemon's boot. It reads only /proc,
+// never a path another process's environment names.
+
+/** How long one /proc read may take before it counts as unreadable. */
+const PROC_READ_TIMEOUT_MS = 2_000;
+
+async function readProc(path: string): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), PROC_READ_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([readFileAsync(path, "utf8").catch(() => null), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+interface ProcInfo {
+  ppid: number;
+  state: string;
+  startTime: string;
+}
+
+async function procInfo(pid: number): Promise<ProcInfo | null> {
+  const stat = await readProc(`/proc/${pid}/stat`);
+  if (!stat) return null;
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  const f = stat
+    .slice(close + 2)
+    .trim()
+    .split(/\s+/);
+  const ppid = Number(f[1]);
+  if (f.length <= 19 || !Number.isInteger(ppid)) return null;
+  return { state: f[0], ppid, startTime: f[19] };
+}
+
+async function hasMarker(pid: number, marker: string): Promise<boolean> {
+  const env = await readProc(`/proc/${pid}/environ`);
+  return !!env && env.split("\0").includes(`${RUN_MARKER_ENV}=${marker}`);
+}
+
+async function allPidsAsync(): Promise<number[]> {
+  try {
+    return (await readdirAsync("/proc")).filter((n) => /^\d+$/.test(n)).map(Number);
+  } catch {
+    return [];
+  }
+}
+
+/** {@link isRecordedProcessAlive}, without a synchronous read. */
+export async function isRecordedProcessAliveAsync(rec: ProviderProcessRecord): Promise<boolean> {
+  if (!processTrackingAvailable()) return false;
+  if (!Number.isInteger(rec.pid) || rec.pid <= 1 || rec.pid === process.pid) return false;
+  const bootId = currentBootId();
+  if (rec.bootId && bootId && rec.bootId !== bootId) return false;
+  const info = await procInfo(rec.pid);
+  if (!info || info.state === "Z" || info.startTime !== rec.startTime) return false;
+  return hasMarker(rec.pid, rec.marker);
+}
+
 /** This process and its ancestors: never signalled, whatever their environment says. */
-function selfAndAncestors(): Set<number> {
+async function selfAndAncestorsAsync(): Promise<Set<number>> {
   const out = new Set<number>([process.pid]);
   let pid: number | null = process.ppid;
   for (let i = 0; pid && pid > 1 && i < 64 && !out.has(pid); i++) {
     out.add(pid);
-    pid = parentPid(pid);
+    pid = (await procInfo(pid))?.ppid ?? null;
   }
   return out;
-}
-
-/** pid → parent pid for every process, read once. */
-function parentMap(): Map<number, number> {
-  const out = new Map<number, number>();
-  for (const pid of allPids()) {
-    const ppid = parentPid(pid);
-    if (ppid !== null) out.set(pid, ppid);
-  }
-  return out;
-}
-
-/** `root` and every process below it, walking parent pids down from it. */
-function descendantsOf(root: number, parents: Map<number, number> = parentMap()): number[] {
-  const children = new Map<number, number[]>();
-  for (const [pid, ppid] of parents) {
-    const list = children.get(ppid);
-    if (list) list.push(pid);
-    else children.set(ppid, [pid]);
-  }
-  const out: number[] = [];
-  const seen = new Set<number>();
-  const queue = [root];
-  while (queue.length) {
-    const pid = queue.shift()!;
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    out.push(pid);
-    queue.push(...(children.get(pid) ?? []));
-  }
-  return out;
-}
-
-/** The environment `pid` started with, or null when unreadable. */
-function environOf(pid: number): Map<string, string> | null {
-  try {
-    const env = new Map<string, string>();
-    for (const entry of readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")) {
-      const eq = entry.indexOf("=");
-      if (eq > 0) env.set(entry.slice(0, eq), entry.slice(eq + 1));
-    }
-    return env;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Whether `pid` is itself a Callboard daemon: its data directory (from its own
- * environment) names it in `daemon-heartbeat.json` or `callboard.pid`. A
- * daemon a chat started is never signalled, whatever tree it sits in.
- */
-export function isCallboardDaemon(pid: number): boolean {
-  const env = environOf(pid);
-  if (!env) return false;
-  const dataDir = env.get("CALLBOARD_DATA_DIR") || (env.get("HOME") ? join(env.get("HOME")!, ".callboard") : null);
-  if (!dataDir) return false;
-  try {
-    const beat = JSON.parse(readFileSync(join(dataDir, "daemon-heartbeat.json"), "utf8")) as { pid?: unknown };
-    if (beat.pid === pid) return true;
-  } catch {
-    // No heartbeat there.
-  }
-  try {
-    if (Number(readFileSync(join(dataDir, "callboard.pid"), "utf8").trim()) === pid) return true;
-  } catch {
-    // No pid file there.
-  }
-  return false;
 }
 
 interface TreeMember {
@@ -291,48 +294,78 @@ interface TreeMember {
 }
 
 /**
- * The recorded CLI's process tree, as it is now: the CLI and everything below
- * it, each fingerprinted, keeping only processes that carry the run's marker,
- * and dropping this process and its ancestors, any Callboard daemon, and every
- * ancestor of one (a `tsx watch` wrapper around a dev daemon).
+ * The live processes at and below `roots`, walking parent pids down from them
+ * — fingerprinted, keeping only those that carry the run's marker, and never
+ * this process or its ancestors.
  *
  * Selection is by the tree, never by the marker: a process that left the tree
  * before the crash (`setsid`, `nohup`, a double fork — re-parented to init)
  * still carries the marker, and is left alone exactly as a graceful shutdown
  * leaves it. That includes a daemon a chat started, and that daemon's runs.
  */
-function treeSnapshot(rec: ProviderProcessRecord): TreeMember[] {
-  if (isCallboardDaemon(rec.pid)) return [];
-  const parents = parentMap();
-  const skip = selfAndAncestors();
-  const tree = descendantsOf(rec.pid, parents);
-  for (const pid of tree) {
-    if (!isCallboardDaemon(pid)) continue;
-    // Spare the daemon, and the chain between it and the CLI.
-    for (let p: number | undefined = pid; p !== undefined && p !== rec.pid; p = parents.get(p)) skip.add(p);
+async function treeBelow(roots: number[], marker: string): Promise<TreeMember[]> {
+  const pids = await allPidsAsync();
+  const infos = new Map<number, ProcInfo>();
+  await Promise.all(
+    pids.map(async (pid) => {
+      const info = await procInfo(pid);
+      if (info) infos.set(pid, info);
+    }),
+  );
+  const children = new Map<number, number[]>();
+  for (const [pid, info] of infos) {
+    const list = children.get(info.ppid);
+    if (list) list.push(pid);
+    else children.set(info.ppid, [pid]);
+  }
+  const skip = await selfAndAncestorsAsync();
+  const seen = new Set<number>();
+  const queue = roots.filter((r) => infos.has(r));
+  const tree: number[] = [];
+  while (queue.length) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    tree.push(pid);
+    queue.push(...(children.get(pid) ?? []));
   }
   const out: TreeMember[] = [];
-  for (const pid of tree) {
-    if (skip.has(pid) || isZombie(pid) || !environHasMarker(pid, rec.marker)) continue;
-    const startTime = processStartTime(pid);
-    if (startTime) out.push({ pid, startTime });
-  }
+  await Promise.all(
+    tree.map(async (pid) => {
+      const info = infos.get(pid)!;
+      if (skip.has(pid) || info.state === "Z" || !(await hasMarker(pid, marker))) return;
+      out.push({ pid, startTime: info.startTime });
+    }),
+  );
   return out;
 }
 
-/** Members of `snapshot` still alive and still the same process (start time and marker). */
-function stillAlive(snapshot: TreeMember[], marker: string): TreeMember[] {
-  return snapshot.filter((m) => !isZombie(m.pid) && processStartTime(m.pid) === m.startTime && environHasMarker(m.pid, marker));
+/** Members still alive and still the same process (start time and marker). */
+async function stillAlive(members: TreeMember[], marker: string): Promise<TreeMember[]> {
+  const alive = await Promise.all(
+    members.map(async (m) => {
+      const info = await procInfo(m.pid);
+      return !!info && info.state !== "Z" && info.startTime === m.startTime && (await hasMarker(m.pid, marker));
+    }),
+  );
+  return members.filter((_, i) => alive[i]);
 }
 
-function signal(pid: number, startTime: string, marker: string, sig: NodeJS.Signals): void {
-  // Identity again, immediately before the signal.
-  if (processStartTime(pid) !== startTime || !environHasMarker(pid, marker)) return;
-  try {
-    process.kill(pid, sig);
-  } catch {
-    // Already gone, or not ours to signal.
-  }
+/**
+ * The targets for the next phase: whatever is still alive of the targets so
+ * far, plus anything those survivors have forked since (a test runner starting
+ * workers during the grace period). Still bounded by the tree.
+ */
+async function rewalk(targets: TreeMember[], marker: string): Promise<TreeMember[]> {
+  const alive = await stillAlive(targets, marker);
+  if (!alive.length) return [];
+  const byPid = new Map(alive.map((m) => [m.pid, m]));
+  for (const m of await treeBelow(
+    alive.map((a) => a.pid),
+    marker,
+  ))
+    if (!byPid.has(m.pid)) byPid.set(m.pid, m);
+  return [...byPid.values()];
 }
 
 export interface TerminateOptions {
@@ -340,37 +373,58 @@ export interface TerminateOptions {
   graceMs?: number;
   /** Poll interval while waiting. */
   pollMs?: number;
+  /** Tests only: how a signal is sent (default `process.kill`). */
+  sendSignal?: (pid: number, sig: NodeJS.Signals) => void;
 }
 
 /**
  * Stop a recorded orphan and the processes in its tree: SIGTERM the CLI (which
  * takes its own tool tree down, as at a graceful shutdown), then SIGTERM and
- * finally SIGKILL whatever is left of the tree as it was snapshotted before
- * the first signal. Resolves true once none of those is alive, false if
- * something survived SIGKILL (uninterruptible sleep). Never signals a process
- * outside that tree, or one whose start time or marker no longer match.
+ * finally SIGKILL whatever is left of the tree — re-walked before each phase
+ * from the survivors, so it stays bounded by the tree. Resolves true only
+ * once every process it targeted is gone, false if any survived (SIGKILL
+ * can't reach uninterruptible sleep), so the chat stays unresumable rather
+ * than resume beside it. Never signals a process outside the tree, or one
+ * whose start time or marker no longer match.
  */
 export async function terminateOrphan(rec: ProviderProcessRecord, opts: TerminateOptions = {}): Promise<boolean> {
   const graceMs = opts.graceMs ?? 15_000;
   const pollMs = opts.pollMs ?? 250;
+  const send = opts.sendSignal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  if (!isRecordedProcessAlive(rec)) return true;
+  const signal = async (m: TreeMember, sig: NodeJS.Signals) => {
+    // Identity again, immediately before the signal.
+    if (!(await stillAlive([m], rec.marker)).length) return;
+    try {
+      send(m.pid, sig);
+    } catch {
+      // Already gone, or not ours to signal.
+    }
+  };
+  const waitUntilGone = async (members: TreeMember[], ms: number) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end && (await stillAlive(members, rec.marker)).length) await sleep(pollMs);
+  };
+  if (!(await isRecordedProcessAliveAsync(rec))) return true;
 
   // The tree before anything is signalled: once the CLI dies its children are
   // re-parented, and could no longer be told from processes that left on purpose.
-  const snapshot = treeSnapshot(rec);
-  const cli = snapshot.find((m) => m.pid === rec.pid);
-  if (cli) signal(cli.pid, cli.startTime, rec.marker, "SIGTERM");
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && cli && stillAlive([cli], rec.marker).length) await sleep(pollMs);
+  let targets = await treeBelow([rec.pid], rec.marker);
+  const cli = targets.find((m) => m.pid === rec.pid);
+  if (cli) {
+    await signal(cli, "SIGTERM");
+    await waitUntilGone([cli], graceMs);
+  }
 
-  for (const m of stillAlive(snapshot, rec.marker)) signal(m.pid, m.startTime, rec.marker, m.pid === rec.pid ? "SIGKILL" : "SIGTERM");
-  const second = Date.now() + Math.min(graceMs, 5_000);
-  while (Date.now() < second && stillAlive(snapshot, rec.marker).length) await sleep(pollMs);
-  for (const m of stillAlive(snapshot, rec.marker)) signal(m.pid, m.startTime, rec.marker, "SIGKILL");
-  const last = Date.now() + 2_000;
-  while (Date.now() < last && stillAlive(snapshot, rec.marker).length) await sleep(pollMs);
-  const left = stillAlive(snapshot, rec.marker);
+  targets = await rewalk(targets, rec.marker);
+  for (const m of targets) await signal(m, m.pid === rec.pid ? "SIGKILL" : "SIGTERM");
+  await waitUntilGone(targets, Math.min(graceMs, 5_000));
+
+  targets = await rewalk(targets, rec.marker);
+  for (const m of targets) await signal(m, "SIGKILL");
+  await waitUntilGone(targets, 2_000);
+
+  const left = await stillAlive(targets, rec.marker);
   if (left.length) log.warn(`Processes from a previous run survived SIGKILL: ${left.map((p) => p.pid).join(", ")}`);
   return left.length === 0;
 }

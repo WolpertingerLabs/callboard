@@ -6,7 +6,8 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,7 +15,6 @@ import {
   currentBootId,
   environHasMarker,
   findOwnChildWithMarker,
-  isCallboardDaemon,
   isRecordedProcessAlive,
   newRunMarker,
   processStartTime,
@@ -55,11 +55,20 @@ interface CliPids {
  * re-parented out of the tree, as `setsid nohup … &` from a tool leaves it;
  * and a fake Callboard daemon in its tree (its heartbeat names its pid).
  */
-function startCli(marker: string, opts: { tool?: boolean; detached?: boolean; daemonDir?: string }): ChildProcess {
+function startCli(
+  marker: string,
+  opts: { tool?: boolean; detached?: boolean; daemonDir?: string; ignoreTerm?: boolean; forkOnTermFile?: string; toolIgnoresTerm?: boolean },
+): ChildProcess {
+  const toolScript = opts.toolIgnoresTerm ? "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)" : "setInterval(() => {}, 1000)";
   const script = `
     const cp = require("child_process");
     const out = {};
-    if (${!!opts.tool}) out.tool = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }).pid;
+    if (${!!opts.ignoreTerm}) process.on("SIGTERM", () => {
+      // Forks during the grace period, and records what it started.
+      const file = ${JSON.stringify(opts.forkOnTermFile ?? "")};
+      if (file) require("fs").writeFileSync(file, String(cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }).pid));
+    });
+    if (${!!opts.tool}) out.tool = cp.spawn(process.execPath, ["-e", ${JSON.stringify(toolScript)}], { stdio: "ignore" }).pid;
     if (${!!opts.detached}) out.detached = Number(cp.spawnSync("sh", ["-c", "setsid sleep 300 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" }).stdout.trim());
     if (${JSON.stringify(opts.daemonDir ?? "")}) {
       const dir = ${JSON.stringify(opts.daemonDir ?? "")};
@@ -186,20 +195,59 @@ describe.skipIf(!processTrackingAvailable())("provider-process (Linux /proc)", (
     expect(alive(pids.detached!)).toBe(true);
   });
 
-  it("never signals a Callboard daemon in the tree, nor the chain above it", async () => {
+  it("kills the whole tree of a CLI that ignores SIGTERM — an in-tree daemon and the work that started it included", async () => {
     const marker = newRunMarker();
     const daemonDir = mkdtempSync(join(tmpdir(), "callboard-fake-daemon-"));
-    const cli = startCli(marker, { tool: true, daemonDir });
+    const cli = startCli(marker, { ignoreTerm: true, tool: true, toolIgnoresTerm: true, daemonDir });
     const pids = await cliPids(cli);
     expect(await until(() => existsSync(join(daemonDir, "daemon-heartbeat.json")))).toBe(true);
-    expect(isCallboardDaemon(pids.daemon!)).toBe(true);
-    expect(isCallboardDaemon(pids.tool!)).toBe(false);
     const rec = findOwnChildWithMarker(marker)!;
-    await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 });
-    expect(await until(() => !alive(pids.tool!))).toBe(true);
-    expect(alive(pids.daemon!)).toBe(true);
-    extra.push(pids.daemon!);
+    expect(await terminateOrphan(rec, { graceMs: 300, pollMs: 25 })).toBe(true);
+    for (const pid of [cli.pid!, pids.tool!, pids.daemon!]) expect(await until(() => !alive(pid)), `pid ${pid}`).toBe(true);
     rmSync(daemonDir, { recursive: true, force: true });
+  });
+
+  it("never reads a path a tree member's environment names: a FIFO there can't block it", async () => {
+    const marker = newRunMarker();
+    const daemonDir = mkdtempSync(join(tmpdir(), "callboard-fifo-daemon-"));
+    execFileSync("mkfifo", [join(daemonDir, "daemon-heartbeat.json")]);
+    execFileSync("mkfifo", [join(daemonDir, "callboard.pid")]);
+    // A tree member (the fake "daemon") whose CALLBOARD_DATA_DIR names those FIFOs.
+    const cli = startCli(marker, { tool: true, daemonDir });
+    const pids = await cliPids(cli);
+    const rec = findOwnChildWithMarker(marker)!;
+    const started = Date.now();
+    const pending = terminateOrphan(rec, { graceMs: 500, pollMs: 25 });
+    // Returned at once: nothing ran synchronously into a blocking read.
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(await pending).toBe(true);
+    for (const pid of [pids.tool!, pids.daemon!]) expect(await until(() => !alive(pid)), `pid ${pid}`).toBe(true);
+    rmSync(daemonDir, { recursive: true, force: true });
+  });
+
+  it("re-walks the tree before each phase: a child forked during the grace period dies too", async () => {
+    const marker = newRunMarker();
+    const forkFile = join(mkdtempSync(join(tmpdir(), "callboard-fork-")), "pid");
+    const cli = startCli(marker, { ignoreTerm: true, forkOnTermFile: forkFile });
+    await cliPids(cli);
+    const rec = findOwnChildWithMarker(marker)!;
+    expect(await terminateOrphan(rec, { graceMs: 400, pollMs: 25 })).toBe(true);
+    const forked = Number(readFileSync(forkFile, "utf8"));
+    extra.push(forked);
+    expect(await until(() => !alive(forked))).toBe(true);
+  });
+
+  it("reports gone only when every targeted process really is gone (fail closed)", async () => {
+    const marker = newRunMarker();
+    const cli = startCli(marker, { tool: true });
+    const pids = await cliPids(cli);
+    const rec = findOwnChildWithMarker(marker)!;
+    const sent: [number, string][] = [];
+    // Signals that never land: everything stays alive.
+    expect(await terminateOrphan(rec, { graceMs: 100, pollMs: 25, sendSignal: (pid, sig) => sent.push([pid, sig]) })).toBe(false);
+    expect(alive(cli.pid!) && alive(pids.tool!)).toBe(true);
+    expect(sent.map(([pid]) => pid)).toEqual(expect.arrayContaining([cli.pid!, pids.tool!]));
+    expect(sent.filter(([, sig]) => sig === "SIGKILL").map(([pid]) => pid)).toEqual(expect.arrayContaining([cli.pid!, pids.tool!]));
   });
 
   it("SIGKILLs one that ignores SIGTERM, after the grace period", async () => {
