@@ -3,7 +3,7 @@ import { existsSync, realpathSync, statSync } from "fs";
 import path from "path";
 import { setSandboxedContentHeaders } from "../utils/served-content.js";
 import { BlockedDestinationError, fetchPublicUrl, type PublicFetchOptions } from "../utils/public-url-fetch.js";
-import { mediaTypeForPath } from "../utils/media-types.js";
+import { mediaTypeForPath, rasterImageMime } from "../utils/media-types.js";
 import { formatByteRange, parseRangeHeader, upstreamRangeFor, validateUpstreamContentRange } from "../utils/http-range.js";
 import { createLogger } from "../utils/logger.js";
 import { DATA_DIR } from "../utils/paths.js";
@@ -19,6 +19,13 @@ const log = createLogger("files");
  * costs only the bytes the browser asks for.
  */
 export const MAX_PROXY_BYTES = 100 * 1024 * 1024; // 100MB
+
+/**
+ * The tighter cap for `as=image` (Markdown images the user chose to load): the
+ * same per-response mechanism as {@link MAX_PROXY_BYTES}, at the smaller of
+ * the two. No inline picture in a message needs more.
+ */
+export const MAX_PROXY_IMAGE_BYTES = 20 * 1024 * 1024; // 20MB
 
 /** How long a proxied response may make no socket progress before it is dropped. */
 export const PROXY_IDLE_TIMEOUT_MS = 60_000;
@@ -48,6 +55,8 @@ const SERVED_CACHE_CONTROL = "private, no-cache";
 export type FilesRouterOptions = Pick<PublicFetchOptions, "isAllowedAddress" | "lookup"> & {
   /** Overrides {@link MAX_PROXY_BYTES}, for tests. */
   maxProxyBytes?: number;
+  /** Overrides {@link MAX_PROXY_IMAGE_BYTES}, for tests. */
+  maxProxyImageBytes?: number;
   /** Overrides {@link PROXY_IDLE_TIMEOUT_MS}, for tests. */
   proxyIdleTimeoutMs?: number;
   /** Overrides {@link PROXY_HEADERS_TIMEOUT_MS}, for tests. */
@@ -93,6 +102,13 @@ export function createFilesRouter(proxyOptions: FilesRouterOptions = {}) {
     const filePath = req.query.path as string | undefined;
     const urlParam = req.query.url as string | undefined;
     const download = req.query.download === "1";
+    const as = req.query.as;
+    if (as !== undefined && as !== "image") {
+      return res.status(400).json({ error: "as must be image" });
+    }
+    if (as === "image" && urlParam === undefined) {
+      return res.status(400).json({ error: "as=image is only supported for url" });
+    }
 
     // Phase 1 never proxies arbitrary downloads: a URL must be typed media.
     if (download && urlParam !== undefined) {
@@ -100,7 +116,7 @@ export function createFilesRouter(proxyOptions: FilesRouterOptions = {}) {
     }
 
     if (urlParam) {
-      return serveUrl(urlParam, req, res, proxyOptions).finally(() => proxyOptions.onProxySettled?.());
+      return serveUrl(urlParam, req, res, proxyOptions, as === "image").finally(() => proxyOptions.onProxySettled?.());
     }
 
     if (!filePath || typeof filePath !== "string") {
@@ -254,14 +270,29 @@ function serveLocalFile(
  * script-capable document). Destinations are restricted to public addresses
  * on every hop; see {@link fetchPublicUrl}.
  */
-async function serveUrl(url: string, req: Request, res: Response, proxyOptions: FilesRouterOptions) {
+/**
+ * Proxy an http(s) URL.
+ *
+ * `asImage` is the Markdown image mode (`as=image`), used only after the user
+ * clicks "Load image" on a gated image (MarkdownImage in the frontend). It
+ * differs from the media mode in three ways:
+ *  - Raster images only ({@link RASTER_IMAGE_MIMES}); SVG is refused.
+ *  - The type may come from the upstream `Content-Type` when the extension
+ *    does not decide it, because image URLs in Markdown often have none
+ *    (attachment hosts, badges). It is still served under our own canonical
+ *    MIME, never upstream's string.
+ *  - {@link MAX_PROXY_IMAGE_BYTES} caps the body, and no Range is forwarded.
+ */
+async function serveUrl(url: string, req: Request, res: Response, proxyOptions: FilesRouterOptions, asImage = false) {
   const {
-    maxProxyBytes = MAX_PROXY_BYTES,
+    maxProxyImageBytes = MAX_PROXY_IMAGE_BYTES,
+    maxProxyBytes: mediaMaxBytes = MAX_PROXY_BYTES,
     proxyIdleTimeoutMs = PROXY_IDLE_TIMEOUT_MS,
     proxyHeadersTimeoutMs = PROXY_HEADERS_TIMEOUT_MS,
     onProxySettled: _onSettled,
     ...fetchOptions
   } = proxyOptions;
+  const maxProxyBytes = asImage ? Math.min(mediaMaxBytes, maxProxyImageBytes) : mediaMaxBytes;
 
   // Validate URL format and protocol
   let parsed: URL;
@@ -275,15 +306,27 @@ async function serveUrl(url: string, req: Request, res: Response, proxyOptions: 
     return res.status(400).json({ error: "URL must use http or https" });
   }
 
-  // The extension decides the served type
-  const mimeType = mediaTypeForPath(parsed.pathname)?.mime;
-  if (!mimeType) {
-    return res.status(415).json({ error: "Unsupported file type" });
+  // The extension decides the served type. As an image: a raster extension
+  // decides it, any other image extension (SVG) is refused, and anything else
+  // leaves it to the upstream Content-Type, checked once headers arrive.
+  const byExtension = mediaTypeForPath(parsed.pathname);
+  let mimeType: string | undefined;
+  if (asImage) {
+    mimeType = rasterImageMime(byExtension?.mime);
+    if (!mimeType && byExtension?.category === "image") {
+      return res.status(415).json({ error: "Unsupported image type" });
+    }
+  } else {
+    mimeType = byExtension?.mime;
+    if (!mimeType) {
+      return res.status(415).json({ error: "Unsupported file type" });
+    }
   }
 
   // Forward one range, re-serialised from integers; never the client's string.
   // Multi-range, invalid, or a suffix longer than the cap → no Range upstream.
-  const clientRange = req.headers.range === undefined ? undefined : parseRangeHeader(req.headers.range);
+  // Images never forward one.
+  const clientRange = asImage || req.headers.range === undefined ? undefined : parseRangeHeader(req.headers.range);
   const requested = clientRange?.kind === "single" ? upstreamRangeFor(clientRange.range, maxProxyBytes) : undefined;
 
   // Bounds connect + headers across every hop (fetchPublicUrl resolves only
@@ -299,7 +342,7 @@ async function serveUrl(url: string, req: Request, res: Response, proxyOptions: 
       ...fetchOptions,
       headers: {
         "User-Agent": "Callboard/1.0 (media proxy)",
-        Accept: mimeType + ", */*",
+        Accept: mimeType ? mimeType + ", */*" : "image/avif, image/webp, image/apng, image/png, image/jpeg, image/gif, image/*;q=0.8",
         ...(requested && { Range: formatByteRange(requested) }),
       },
       signal: headersAbort.signal,
@@ -312,7 +355,9 @@ async function serveUrl(url: string, req: Request, res: Response, proxyOptions: 
 
     // Our type and sandbox headers go on every relayed response, error or not.
     const setServedHeaders = () => {
-      res.setHeader("Content-Type", mimeType);
+      // Only reached with a type: an image whose type was left to upstream
+      // has been settled (or refused) by the time any headers are set.
+      res.setHeader("Content-Type", mimeType ?? "application/octet-stream");
       res.setHeader("Content-Disposition", "inline");
       res.setHeader("Cache-Control", SERVED_CACHE_CONTROL);
       setSandboxedContentHeaders(res);
@@ -348,6 +393,16 @@ async function serveUrl(url: string, req: Request, res: Response, proxyOptions: 
       upstream.destroy();
       log.warn(`media proxy: upstream ${parsed.host} returned ${status}`);
       return res.status(502).json({ error: "Failed to fetch URL" });
+    }
+
+    // An image typed by upstream: raster or nothing.
+    if (!mimeType) {
+      mimeType = rasterImageMime(upstream.headers["content-type"]);
+      if (!mimeType) {
+        upstream.destroy();
+        log.warn(`media proxy: ${parsed.host} did not return a raster image`);
+        return res.status(415).json({ error: "Unsupported image type" });
+      }
     }
 
     // Check size if known
