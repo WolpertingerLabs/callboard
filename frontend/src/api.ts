@@ -2889,8 +2889,12 @@ async function postJobRunAction(runId: string, action: string, body?: unknown): 
   return requestField(`/jobs/runs/${seg(runId)}/${action}`, "run", { method: "POST", json: body, error: `Failed to ${action} job run` });
 }
 
-export function respondJobApproval(runId: string, decision: "approve" | "reject", comment?: string): Promise<JobRun> {
-  return postJobRunAction(runId, "approval", { decision, ...(comment && { comment }) });
+/**
+ * Decide an approval gate. `approvalToken` is the one on the run this browser
+ * session fetched — it binds the decision to the gate instance shown.
+ */
+export function respondJobApproval(runId: string, decision: "approve" | "reject", approvalToken: string | undefined, comment?: string): Promise<JobRun> {
+  return postJobRunAction(runId, "approval", { decision, ...(approvalToken && { approvalToken }), ...(comment && { comment }) });
 }
 
 export function cancelJobRun(runId: string): Promise<JobRun> {

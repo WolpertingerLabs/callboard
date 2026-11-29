@@ -129,8 +129,7 @@ export const UNATTENDED_REQUIREMENT_NOTE =
 
 /**
  * The refusal {@link guardUnattendedTools} returns, or `null` when the caller
- * is allow-all. Exported for a tool where only some calls start unattended
- * work — `respond_job_approval` guards `approve` and leaves `reject` open.
+ * is allow-all.
  */
 export function unattendedRefusal(toolName: string, getPermissions: (() => DefaultPermissions | null) | undefined): ToolCallResult | null {
   const looser = axesAboveCeiling(unattendedPermissions(), getPermissions?.() ?? null);

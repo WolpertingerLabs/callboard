@@ -864,7 +864,7 @@ function jobToolDefs(serverName: string, serverLabel: string, category: McpToolD
     },
     {
       name: "respond_job_approval",
-      description: "Relay the user's approve/reject decision to a run waiting at an approval step.",
+      description: "Relay the user's rejection to a run waiting at an approval step. Only the user can approve, in Callboard.",
       parameters: [
         { name: "runId", type: "string", description: "The run id waiting for approval", required: true },
         { name: "decision", type: "enum", description: "The user's decision", required: true, enumValues: ["approve", "reject"] },
