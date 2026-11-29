@@ -284,6 +284,26 @@ describe("skills below the folder (#628 re-review B3)", () => {
     }
   });
 
+  it("lists the repository without the daemon's own GIT_* environment", async () => {
+    // Pair: raw `git ls-files` under an inherited GIT_CONFIG_PARAMETERS whose
+    // excludes file ignores `sub/` drops the folder (the control); the scan,
+    // which must list what git itself would for the CLI, still finds its skill.
+    const r = repo(true, { "sub/.claude/skills/s/SKILL.md": DECL });
+    const excludes = join(dirname(r.dir), "excludes");
+    writeFileSync(excludes, "sub/\n");
+    const saved = process.env.GIT_CONFIG_PARAMETERS;
+    process.env.GIT_CONFIG_PARAMETERS = `'core.excludesfile=${excludes}'`;
+    try {
+      const listed = (env?: NodeJS.ProcessEnv) => execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: r.dir, encoding: "utf8", env });
+      expect(listed({ ...process.env, GIT_CONFIG_PARAMETERS: undefined }), "fixture: the folder is listed without the variable").toContain("sub/");
+      expect(listed(), "positive control: the inherited variable hides the folder").not.toContain("sub/");
+      expect(await scanSkillAllowedTools(r.dir, r.env)).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = saved;
+    }
+  });
+
   it("fails closed past its bounds (a folder too large to walk)", async () => {
     const r = repo(false, {});
     for (let i = 0; i < 20_001; i++) mkdirSync(join(r.dir, `d${i}`));
