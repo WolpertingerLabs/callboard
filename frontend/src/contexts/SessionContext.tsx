@@ -31,6 +31,13 @@ interface SessionContextValue {
    * while the two are in step. See `utils/buildIdentity.ts` for the rules.
    */
   staleBuildId: string | null;
+  /**
+   * How many chats a Callboard restart cut off that still wait for the user's
+   * Continue or Dismiss (`interruptedCount` on the poll). `null` until the
+   * daemon has sent one, and always against a daemon that predates it, which
+   * means "no information", not 0.
+   */
+  interruptedCount: number | null;
 }
 
 /** Exported for tests, which supply a value directly rather than standing up the poll. */
@@ -42,6 +49,7 @@ export const SessionContext = createContext<SessionContextValue>({
   metadataVersion: 0,
   summonedChatIds: new Set(),
   staleBuildId: null,
+  interruptedCount: null,
 });
 
 /**
@@ -74,6 +82,14 @@ export function useMetadataVersion(): number {
  */
 export function useStaleBuildId(): string | null {
   return useSessionContext().staleBuildId;
+}
+
+/**
+ * Hook for how many chats a restart cut off and still wait on the user, or
+ * null when the daemon has not said (an older daemon never does).
+ */
+export function useInterruptedCount(): number | null {
+  return useSessionContext().interruptedCount;
 }
 
 const POLL_INTERVAL_MS = 1_000;
@@ -114,6 +130,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // What `summonedChatIds` holds, readable from the poll without a state updater.
   const summonedRef = useRef<Set<string>>(summonedChatIds);
   const [staleBuildId, setStaleBuildId] = useState<string | null>(null);
+  const [interruptedCount, setInterruptedCount] = useState<number | null>(null);
 
   // Track server versions and connection state in refs to avoid triggering re-renders on every poll
   const lastVersionRef = useRef<number | undefined>(undefined);
@@ -161,6 +178,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           // Same version, same payload: replaced together so the two never disagree.
           setAwaitingChatIds(new Set(Array.isArray(data.awaitingInput) ? data.awaitingInput : []));
           setAwaitingBelowChatIds(new Set(Array.isArray(data.awaitingBelow) ? data.awaitingBelow : []));
+          // Sent with `sessions`, under the same version. Absent (an older
+          // daemon) reads as null — no banner — rather than as 0.
+          const nextInterrupted = typeof data.interruptedCount === "number" ? data.interruptedCount : null;
+          setInterruptedCount((prev) => (prev === nextInterrupted ? prev : nextInterrupted));
         }
         lastVersionRef.current = data.version;
 
@@ -247,7 +268,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   return (
     <SessionContext.Provider
-      value={{ activeSessions: sessions, awaitingChatIds, awaitingBelowChatIds, connected, metadataVersion, summonedChatIds, staleBuildId }}
+      value={{ activeSessions: sessions, awaitingChatIds, awaitingBelowChatIds, connected, metadataVersion, summonedChatIds, staleBuildId, interruptedCount }}
     >
       {children}
     </SessionContext.Provider>

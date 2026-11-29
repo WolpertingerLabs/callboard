@@ -8,6 +8,7 @@ import type {
   SandboxDesktopStatus,
   SandboxProfileBuildReview,
 } from "shared/types/index.js";
+import type { ContinueInterruptedResponse, DismissInterruptedResponse, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
 import { DEFAULT_VOICE_MODEL, type TranscribeResponse, type VoiceModelsResponse } from "shared/types/voice.js";
 import {
   DEFAULT_READ_ALOUD_MODEL,
@@ -1063,6 +1064,27 @@ export async function bulkArchiveChats(ids: string[], archived: boolean): Promis
     json: { ids, archived },
     error: archived ? "Failed to archive chats" : "Failed to unarchive chats",
   });
+}
+
+// ── Chats a Callboard restart cut off ────────────────────────────────
+
+/** `GET /chats/interrupted`: the Review list, grouped by lineage root. */
+export async function getInterruptedChats(): Promise<InterruptedRunsResponse> {
+  return request("/chats/interrupted", { error: "Failed to load the chats a restart cut off" });
+}
+
+/**
+ * Continue cut-off chats. The daemon validates now (202) and starts the
+ * accepted ones in the background, leaves first; a start it refuses comes
+ * back later as the item's `continueError`.
+ */
+export async function continueInterruptedChats(chatIds: string[]): Promise<ContinueInterruptedResponse> {
+  return request("/chats/interrupted/continue", { method: "POST", json: { chatIds }, error: "Failed to continue chats" });
+}
+
+/** Clear the cut-off flag without resuming; callbacks waiting on these chats are delivered as cut off. */
+export async function dismissInterruptedChats(chatIds: string[]): Promise<DismissInterruptedResponse> {
+  return request("/chats/interrupted/dismiss", { method: "POST", json: { chatIds }, error: "Failed to dismiss chats" });
 }
 
 /** `GET /chats/:id`: the record, plus the install's app-wide plugins for the composer's command list. */
