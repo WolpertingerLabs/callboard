@@ -140,6 +140,8 @@ interface Deps {
   terminateOrphan: (rec: ProviderProcessRecord) => Promise<boolean>;
   /** Most the startup auto-continue waits for those kills. */
   orphanWaitMs: number;
+  /** Most it then waits for a flagged chat's live registry entry (a `cli` session on the old transcript) to lapse. */
+  idleWaitMs: number;
   /** mtime of the chat's current transcript, or undefined when unknown. */
   transcriptMtimeMs: (chatId: string) => number | undefined;
 }
@@ -161,6 +163,7 @@ const defaultDeps: Deps = {
   isProcessAlive: isRecordedProcessAlive,
   terminateOrphan: (rec) => terminateOrphan(rec),
   orphanWaitMs: 30_000,
+  idleWaitMs: 45_000,
   transcriptMtimeMs: (chatId) => {
     try {
       const path = findChat(chatId, false)?.session_log_path;
@@ -313,8 +316,11 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
         // Its CLI may have outlived the previous daemon. Stopped whether or not
         // the chat is flagged: a job step is about to be resumed by the job
         // runner, and an archived chat's orphan is still spending.
-        if (chat.runProcess) stopOrphanIfAlive(chat.id, chat.runProcess);
-        else if (!prevExitedCleanly) uncertainRuns.add(chat.id);
+        if (chat.runProcess) {
+          // Checkable: alive (and being stopped) or gone, never "uncertain".
+          recordedRuns.add(chat.id);
+          stopOrphanIfAlive(chat.id, chat.runProcess);
+        } else if (!prevExitedCleanly) uncertainRuns.add(chat.id);
       }
       const excluded = exclusionReason(chat, read);
       if (excluded) {
@@ -378,6 +384,14 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
   if (flagged.size) sessionRegistry.bumpVersion();
   return { flagged: newlyFlagged, cleared };
 }
+
+/**
+ * Left-running chats whose provider process was recorded, so whether it
+ * outlived the daemon was checked (and, if it had, it was stopped). The
+ * transcript-mtime fallback does not apply to them: a CLI's last words on
+ * SIGTERM land after this boot, and say nothing about it still running.
+ */
+const recordedRuns = new Set<string>();
 
 /** Kills started by the sweep, by chat — `runStartupRecovery` waits (bounded) for them. */
 const orphanKills = new Map<string, Promise<void>>();
@@ -768,8 +782,20 @@ export async function runStartupRecovery(): Promise<void> {
   // process that won't die keeps its chat out, below).
   const kills = [...orphanKills.values()];
   await Promise.all([deps.sleep(deps.autoContinueDelayMs), Promise.race([Promise.allSettled(kills), deps.sleep(deps.orphanWaitMs)])]);
+  // A transcript the previous process's CLI was still writing (even its last
+  // words on SIGTERM) makes the CLI watcher register the chat as a running
+  // `cli` session until that goes quiet. Give such entries time to lapse
+  // (bounded) rather than skip the chat as `running`; one still live after
+  // that is left for the user.
+  const busy = () => [...flagged].some((id) => !orphanedRuns.has(id) && sessionRegistry.has(id));
+  for (let waited = 0; busy() && waited < deps.idleWaitMs; waited += 1000) await deps.sleep(1000);
   const eligible = autoContinueCandidates(maxAgeHours);
-  if (eligible.length) continueInterrupted(eligible, "auto");
+  if (!eligible.length) return;
+  const { skipped } = continueInterrupted(eligible, "auto");
+  for (const s of skipped) {
+    log.info(`Auto-continue skipped ${s.chatId}: ${s.reason}`);
+    autoSkipReasons.set(s.chatId, s.reason === "previous_run_alive" ? "previous_run_alive" : "may_still_be_running");
+  }
 }
 
 /**
@@ -779,7 +805,7 @@ export async function runStartupRecovery(): Promise<void> {
  */
 function mayStillBeRunning(chatId: string): boolean {
   if (uncertainRuns.has(chatId)) return true;
-  if (!bootInterrupted.has(chatId)) return false;
+  if (!bootInterrupted.has(chatId) || recordedRuns.has(chatId)) return false;
   const mtime = deps.transcriptMtimeMs(chatId);
   return mtime !== undefined && mtime >= deps.bootAt && !sessionRegistry.has(chatId);
 }
@@ -794,6 +820,7 @@ function autoContinueCandidates(maxAgeHours: number): string[] {
     if (now - Date.parse(chat.interruptedByRestartAt) > maxAgeHours * 3_600_000) autoSkipReasons.set(id, "too_old");
     else if ((chat.restartAutoContinues ?? 0) >= MAX_AUTO_CONTINUES_PER_RUN) autoSkipReasons.set(id, "already_auto_continued");
     else if (orphanedRuns.has(id)) autoSkipReasons.set(id, "previous_run_alive");
+    else if (isLive(chat)) autoSkipReasons.set(id, "may_still_be_running");
     else if (mayStillBeRunning(id)) autoSkipReasons.set(id, "may_still_be_running");
     else out.push(id);
   }
@@ -812,6 +839,7 @@ export function resetInterruptedRunsForTesting(): void {
   lastToolMemo.clear();
   orphanKills.clear();
   startupDeliveries.clear();
+  recordedRuns.clear();
   forgetRunsForTesting();
   deps = { ...defaultDeps };
 }

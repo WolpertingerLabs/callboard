@@ -231,4 +231,52 @@ describe("runStartupRecovery", () => {
     expect(started).toEqual([]);
     expect(state.autoSkipReasons.get("unknown")).toBe("may_still_be_running");
   });
+
+  it("waits for a live entry on the old transcript (the CLI watcher's) to lapse, then continues", async () => {
+    settings({ autoContinueInterruptedChats: true });
+    chat("watched", HOUR);
+    ir.sweepInterruptedRuns();
+    // The CLI watcher saw the old process's last transcript writes.
+    sessionRegistry.register("watched", { type: "cli" });
+    let slept = 0;
+    ir.setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      now: () => BOOT,
+      handleChatIdle: idle,
+      transcriptMtimeMs: () => undefined,
+      sleep: async (ms) => {
+        slept += ms;
+        // …and it times out a few seconds later.
+        if (slept >= 3000 && sessionRegistry.has("watched")) sessionRegistry.unregister("watched");
+      },
+      startChatTurn: async ({ chatId }) => {
+        started.push(chatId);
+        const emitter = new EventEmitter();
+        sessionRegistry.register(chatId, { type: "web", emitter });
+        return { ok: true, emitter };
+      },
+    });
+    await ir.runStartupRecovery();
+    await ir.waitForResumeQueuesForTesting();
+    expect(started).toEqual(["watched"]);
+  });
+
+  it("leaves a chat whose live entry never lapses for the user", async () => {
+    settings({ autoContinueInterruptedChats: true });
+    chat("stays", HOUR);
+    ir.sweepInterruptedRuns();
+    sessionRegistry.register("stays", { type: "cli" });
+    ir.setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      now: () => BOOT,
+      handleChatIdle: idle,
+      transcriptMtimeMs: () => undefined,
+      sleep: async () => {},
+      idleWaitMs: 5000,
+    });
+    await ir.runStartupRecovery();
+    expect(started).toEqual([]);
+    expect(state.autoSkipReasons.get("stays")).toBe("may_still_be_running");
+    sessionRegistry.unregister("stays");
+  });
 });

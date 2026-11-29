@@ -301,4 +301,21 @@ describe("provider processes the previous daemon left running", () => {
     sweepInterruptedRuns();
     expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBe(true);
   });
+
+  it("does not warn for a recorded process that was stopped, even though its last words reached the transcript after boot", async () => {
+    let alive = true;
+    setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      transcriptMtimeMs: () => BOOT + 2000,
+      isProcessAlive: () => alive,
+      terminateOrphan: async () => {
+        alive = false;
+        return true;
+      },
+    });
+    chat("stopped", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    await waitForOrphanKillsForTesting();
+    expect(listInterrupted().groups[0].chats[0].mayStillBeRunning).toBeUndefined();
+  });
 });
