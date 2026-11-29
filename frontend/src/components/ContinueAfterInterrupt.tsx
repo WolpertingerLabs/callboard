@@ -1,4 +1,4 @@
-import { Play } from "lucide-react";
+import { Loader2, Play } from "lucide-react";
 import type { RestartBriefingSummary } from "../utils/continueAfterInterrupt";
 
 /**
@@ -6,14 +6,31 @@ import type { RestartBriefingSummary } from "../utils/continueAfterInterrupt";
  * Callboard restart cut off (`afterRestart`). Sits where
  * the "thinking" row would be, left-aligned and quiet: it is an offer, not a
  * prompt the user has to dismiss.
+ *
+ * `busy` is the restart Continue waiting on the daemon (asked, or accepted
+ * and not yet running): disabled, saying so. `note` is what its last attempt
+ * came to — a skip reason, or an error — said beside the button, which stays
+ * so the user can try again.
  */
-export function ContinueButton({ onContinue, afterRestart = false }: { onContinue: () => void; afterRestart?: boolean }) {
+export function ContinueButton({
+  onContinue,
+  afterRestart = false,
+  busy = false,
+  note,
+}: {
+  onContinue: () => void;
+  afterRestart?: boolean;
+  busy?: boolean;
+  note?: { text: string; error: boolean };
+}) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 0", flexWrap: "wrap" }}>
       <button
         type="button"
         data-testid="continue-after-interrupt"
         onClick={onContinue}
+        disabled={busy}
+        aria-busy={busy || undefined}
         title="Resume the interrupted work where it left off"
         style={{
           display: "inline-flex",
@@ -27,14 +44,24 @@ export function ContinueButton({ onContinue, afterRestart = false }: { onContinu
           borderRadius: 4,
           fontSize: 12,
           border: "none",
-          cursor: "pointer",
+          cursor: busy ? "default" : "pointer",
+          opacity: busy ? 0.6 : 1,
         }}
       >
-        <Play size={12} aria-hidden />
-        Continue
+        {busy ? <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} aria-hidden /> : <Play size={12} aria-hidden />}
+        {busy ? "Continuing…" : "Continue"}
       </button>
       <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
         {afterRestart ? "Callboard stopped while this was running. Pick up where it was cut off" : "Pick up where it was interrupted"}
+      </span>
+      {/* Always mounted, so a screen reader hears the note arrive. */}
+      <span
+        role="status"
+        aria-live="polite"
+        data-testid="continue-note"
+        style={{ fontSize: 12, color: note?.error ? "var(--error)" : "var(--text-muted)", flexBasis: "100%" }}
+      >
+        {note?.text}
       </span>
     </div>
   );

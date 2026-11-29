@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 /**
  * The single-chat Continue for a chat a Callboard restart cut off
- * (`interruptedByRestartAt`): offered without a Stop on record, it sends the
- * daemon's `continuePrompt` for the chat — the restart briefing when its
- * relatives were cut off too — and the briefing shows as the compact
- * "Continued after Callboard restarted" divider, in flight and persisted.
+ * (`interruptedByRestartAt`): offered without a Stop on record, it asks the
+ * daemon to continue the chat (`POST /chats/interrupted/continue`), which
+ * picks the prompt and applies every refusal, and the page never sends a
+ * prompt of its own. The run the daemon starts is attached to through the
+ * session poll, as any run started elsewhere. A persisted restart briefing
+ * renders as the compact "Continued after Callboard restarted" divider.
  *
  * Harness after Chat.continueRace.test.tsx.
  */
@@ -13,9 +15,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import Chat from "./Chat";
-import { getChat, getInterruptedChats, getMessages, getPending } from "../api";
+import { continueInterruptedChats, getChat, getInterruptedChats, getMessages, getPending } from "../api";
 import type { ParsedMessage } from "../api";
-import { CONTINUE_PROMPT } from "../utils/continueAfterInterrupt";
 import { buildRestartContinuePrompt } from "shared/types/continuePrompt.js";
 
 type Session = { type: "web"; startedAt: number };
@@ -63,6 +64,7 @@ vi.mock("../api", async (importOriginal) => ({
   getMessages: vi.fn(async () => TRANSCRIPT),
   getPending: vi.fn(async () => null),
   getInterruptedChats: vi.fn(async () => ({ groups: [], total: 0 })),
+  continueInterruptedChats: vi.fn(async (ids: string[]) => ({ accepted: ids, skipped: [] })),
   getActivity: vi.fn(async () => ({ activities: [], conditionWatch: null, awaitingChildren: 0 })),
   markAsRead: vi.fn(async () => ({})),
   getSlashCommandsAndPlugins: vi.fn(async () => ({ slashCommands: [], plugins: [] })),
@@ -138,6 +140,8 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.mocked(getChat).mockImplementation(STOPPED_CHAT as never);
   vi.mocked(getPending).mockResolvedValue(null as never);
+  vi.mocked(continueInterruptedChats).mockImplementation((async (ids: string[]) => ({ accepted: ids, skipped: [] })) as never);
+  vi.mocked(getInterruptedChats).mockImplementation((async () => ({ groups: [], total: 0 })) as never);
   vi.unstubAllGlobals();
 });
 
@@ -155,7 +159,7 @@ async function mount() {
 
 const BRIEFING = buildRestartContinuePrompt({ resumed: [{ chatId: "k1", title: "Kid" }], pending: [], dismissed: [] });
 
-function listing(continuePrompt: string) {
+function listing(over: Record<string, unknown> = {}) {
   return {
     total: 1,
     groups: [
@@ -170,12 +174,23 @@ function listing(continuePrompt: string) {
             depth: 0,
             folder: "/tmp/project",
             hasInterruptedDescendants: true,
-            continuePrompt,
+            continuePrompt: BRIEFING,
+            ...over,
           },
         ],
       },
     ],
   };
+}
+
+const button = () => screen.getByTestId("continue-after-interrupt") as HTMLButtonElement;
+const note = () => screen.getByTestId("continue-note").textContent;
+const NOT_FLAGGED = async (id: string) => ({ id, title: "Done", folder: "/tmp/project", is_git_repo: false, metadata: "{}" });
+
+async function clickContinue() {
+  await act(async () => {
+    fireEvent.click(await screen.findByTestId("continue-after-interrupt"));
+  });
 }
 
 it("offers Continue for a chat a restart cut off, with no Stop on record", async () => {
@@ -184,36 +199,74 @@ it("offers Continue for a chat a restart cut off, with no Stop on record", async
   expect(screen.getByText(/Callboard stopped while this was running/)).toBeTruthy();
 });
 
-it("sends the daemon's continuePrompt for the chat, and shows it as the restart divider", async () => {
-  vi.mocked(getInterruptedChats).mockResolvedValue(listing(BRIEFING) as never);
+it("asks the daemon to continue it, sends no prompt of its own, and attaches to the run the daemon starts", async () => {
+  let accept!: (v: unknown) => void;
+  vi.mocked(continueInterruptedChats).mockImplementationOnce(() => new Promise((r) => (accept = r)) as never);
   await mount();
-  await act(async () => {
-    fireEvent.click(await screen.findByTestId("continue-after-interrupt"));
-  });
-  await waitFor(() => expect(posts).toEqual([BRIEFING]));
-  expect(screen.getByTestId("continued-divider").textContent).toContain("Continued after Callboard restarted");
+  await clickContinue();
+  expect(continueInterruptedChats).toHaveBeenCalledWith(["c1"]);
+  // In flight: disabled and saying so, so a second click can't ask twice.
+  expect(button().disabled).toBe(true);
+  expect(button().textContent).toContain("Continuing…");
+  fireEvent.click(button());
+  expect(continueInterruptedChats).toHaveBeenCalledTimes(1);
+
+  await act(async () => accept({ accepted: ["c1"], skipped: [] }));
+  expect(button().textContent).toContain("Continuing…");
+
+  // The daemon's run registers; the session poll says so, and the page connects to it.
+  act(() => registry.set("c1", { type: "web", startedAt: 2 }));
+  await waitFor(() => expect(stream).not.toBeNull());
   expect(screen.queryByTestId("continue-after-interrupt")).toBeNull();
+  expect(posts).toEqual([]);
 });
 
-it("falls back to the plain prompt when the lookup fails", async () => {
-  vi.mocked(getInterruptedChats).mockRejectedValue(new Error("offline"));
+it("re-reads a stale record when the daemon says the chat is no longer cut off, so the button goes", async () => {
+  vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "not_interrupted" }] } as never);
   await mount();
-  await act(async () => {
-    fireEvent.click(await screen.findByTestId("continue-after-interrupt"));
-  });
-  await waitFor(() => expect(posts).toEqual([CONTINUE_PROMPT]));
+  const reads = vi.mocked(getChat).mock.calls.length;
+  vi.mocked(getChat).mockImplementation(NOT_FLAGGED as never);
+  await clickContinue();
+  await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(reads));
+  await waitFor(() => expect(screen.queryByTestId("continue-after-interrupt")).toBeNull());
+  expect(posts).toEqual([]);
 });
 
-it("falls back to the plain prompt when the chat is no longer listed", async () => {
+it("says why it was skipped, and leaves the button for another try", async () => {
+  vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "running" }] } as never);
   await mount();
-  await act(async () => {
-    fireEvent.click(await screen.findByTestId("continue-after-interrupt"));
-  });
-  await waitFor(() => expect(posts).toEqual([CONTINUE_PROMPT]));
+  await clickContinue();
+  await waitFor(() => expect(note()).toBe("Not continued: already running"));
+  expect(button().disabled).toBe(false);
+});
+
+it("waits on a Continue someone else already started", async () => {
+  vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "already_continuing" }] } as never);
+  await mount();
+  await clickContinue();
+  expect(button().disabled).toBe(true);
+  expect(button().textContent).toContain("Continuing…");
+});
+
+it("shows a failed request and sends nothing in its place", async () => {
+  vi.mocked(continueInterruptedChats).mockRejectedValueOnce(new Error("Daemon unreachable"));
+  await mount();
+  await clickContinue();
+  await waitFor(() => expect(note()).toBe("Daemon unreachable"));
+  expect(button().disabled).toBe(false);
+  expect(posts).toEqual([]);
+});
+
+it("shows a start the daemon refused after accepting it", async () => {
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing({ continueError: "The branch changed since this chat last ran" }) as never);
+  await mount();
+  await clickContinue();
+  await waitFor(() => expect(note()).toBe("Couldn’t continue: The branch changed since this chat last ran"), { timeout: 4000 });
+  expect(button().disabled).toBe(false);
 });
 
 it("no Continue once the flag is gone", async () => {
-  vi.mocked(getChat).mockImplementation((async (id: string) => ({ id, title: "Done", folder: "/tmp/project", is_git_repo: false, metadata: "{}" })) as never);
+  vi.mocked(getChat).mockImplementation(NOT_FLAGGED as never);
   await mount();
   await act(async () => {});
   expect(screen.queryByTestId("continue-after-interrupt")).toBeNull();
