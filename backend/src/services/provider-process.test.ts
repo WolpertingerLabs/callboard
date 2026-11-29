@@ -6,11 +6,15 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   RUN_MARKER_ENV,
   currentBootId,
   environHasMarker,
   findOwnChildWithMarker,
+  isCallboardDaemon,
   isRecordedProcessAlive,
   newRunMarker,
   processStartTime,
@@ -38,6 +42,43 @@ function start(opts: { marker?: string; withToolChild?: boolean; ignoreTerm?: bo
   return child;
 }
 
+/** Pids a stand-in CLI reports for what it started. */
+interface CliPids {
+  tool?: number;
+  detached?: number;
+  daemon?: number;
+}
+
+/**
+ * A stand-in CLI with a marker, optionally starting: a tool child (in its
+ * tree); a `setsid` process through a shell that exits at once, so it is
+ * re-parented out of the tree, as `setsid nohup … &` from a tool leaves it;
+ * and a fake Callboard daemon in its tree (its heartbeat names its pid).
+ */
+function startCli(marker: string, opts: { tool?: boolean; detached?: boolean; daemonDir?: string }): ChildProcess {
+  const script = `
+    const cp = require("child_process");
+    const out = {};
+    if (${!!opts.tool}) out.tool = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }).pid;
+    if (${!!opts.detached}) out.detached = Number(cp.spawnSync("sh", ["-c", "setsid sleep 300 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" }).stdout.trim());
+    if (${JSON.stringify(opts.daemonDir ?? "")}) {
+      const dir = ${JSON.stringify(opts.daemonDir ?? "")};
+      out.daemon = cp.spawn(process.execPath, ["-e", "require('fs').writeFileSync(process.env.CALLBOARD_DATA_DIR + '/daemon-heartbeat.json', JSON.stringify({ pid: process.pid })); setInterval(() => {}, 1000)"],
+        { stdio: "ignore", env: { ...process.env, CALLBOARD_DATA_DIR: dir } }).pid;
+    }
+    setInterval(() => {}, 1000);
+    process.stdout.write(JSON.stringify(out) + "\\n");
+  `;
+  const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, [RUN_MARKER_ENV]: marker }, stdio: ["ignore", "pipe", "ignore"] });
+  children.push(child);
+  return child;
+}
+
+const cliPids = (child: ChildProcess) => new Promise<CliPids>((resolve) => child.stdout!.once("data", (d) => resolve(JSON.parse(String(d)))));
+
+/** Pids started outside `children` (re-parented, or spared on purpose), killed after each test. */
+const extra: number[] = [];
+
 const ready = (child: ChildProcess) => new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
 const alive = (pid: number) => {
   try {
@@ -54,6 +95,13 @@ const until = async (cond: () => boolean, ms = 5000) => {
 };
 
 afterEach(() => {
+  for (const pid of extra.splice(0)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* gone */
+    }
+  }
   for (const c of children.splice(0)) {
     try {
       c.kill("SIGKILL");
@@ -100,20 +148,58 @@ describe.skipIf(!processTrackingAvailable())("provider-process (Linux /proc)", (
     expect(isRecordedProcessAlive({ ...rec, pid: process.pid, startTime: processStartTime(process.pid)! })).toBe(false);
   });
 
-  it("kills a live orphan and the tool processes carrying its marker", async () => {
+  it("kills a live orphan and the tool processes in its tree (positive control)", async () => {
     const marker = newRunMarker();
-    const cli = start({ marker, withToolChild: true });
-    await ready(cli);
+    const cli = startCli(marker, { tool: true });
+    const pids = await cliPids(cli);
     const rec = findOwnChildWithMarker(marker)!;
     expect(await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 })).toBe(true);
     expect(await until(() => !alive(cli.pid!))).toBe(true);
-    // Nothing carrying the marker is left (the "tool" inherited the environment).
-    const { readdirSync } = await import("node:fs");
-    const left = readdirSync("/proc")
-      .filter((n) => /^\d+$/.test(n))
-      .map(Number)
-      .filter((pid) => pid !== process.pid && environHasMarker(pid, marker));
-    expect(left).toEqual([]);
+    expect(await until(() => !alive(pids.tool!))).toBe(true);
+  });
+
+  it("leaves a marker-carrying process outside the CLI's tree alone", async () => {
+    const marker = newRunMarker();
+    const cli = startCli(marker, { tool: true });
+    const pids = await cliPids(cli);
+    // Same marker, but not a descendant (another tree entirely).
+    const outsider = start({ marker });
+    await ready(outsider);
+    const rec = findOwnChildWithMarker(marker)!;
+    expect(rec.pid).toBe(cli.pid);
+    expect(await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 })).toBe(true);
+    expect(await until(() => !alive(pids.tool!))).toBe(true);
+    expect(alive(outsider.pid!)).toBe(true);
+    expect(environHasMarker(outsider.pid!, marker)).toBe(true);
+  });
+
+  it("leaves a process that detached from the tree before the crash (setsid, re-parented) alone", async () => {
+    const marker = newRunMarker();
+    const cli = startCli(marker, { tool: true, detached: true });
+    const pids = await cliPids(cli);
+    extra.push(pids.detached!);
+    expect(await until(() => alive(pids.detached!))).toBe(true);
+    expect(environHasMarker(pids.detached!, marker)).toBe(true);
+    const rec = findOwnChildWithMarker(marker)!;
+    expect(await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 })).toBe(true);
+    expect(await until(() => !alive(pids.tool!))).toBe(true);
+    expect(alive(pids.detached!)).toBe(true);
+  });
+
+  it("never signals a Callboard daemon in the tree, nor the chain above it", async () => {
+    const marker = newRunMarker();
+    const daemonDir = mkdtempSync(join(tmpdir(), "callboard-fake-daemon-"));
+    const cli = startCli(marker, { tool: true, daemonDir });
+    const pids = await cliPids(cli);
+    expect(await until(() => existsSync(join(daemonDir, "daemon-heartbeat.json")))).toBe(true);
+    expect(isCallboardDaemon(pids.daemon!)).toBe(true);
+    expect(isCallboardDaemon(pids.tool!)).toBe(false);
+    const rec = findOwnChildWithMarker(marker)!;
+    await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 });
+    expect(await until(() => !alive(pids.tool!))).toBe(true);
+    expect(alive(pids.daemon!)).toBe(true);
+    extra.push(pids.daemon!);
+    rmSync(daemonDir, { recursive: true, force: true });
   });
 
   it("SIGKILLs one that ignores SIGTERM, after the grace period", async () => {
