@@ -141,6 +141,22 @@ function hook(dir: string, name: string, marker: string): void {
   chmodSync(join(hooks, name), 0o755);
 }
 const setLocal = (dir: string, key: string, value: string) => raw(dir, ["config", key, value]);
+/** Point `main` at a commit carrying a (bogus) signature, so anything that verifies runs the signature program. */
+function signedCommit(dir: string, armor = "PGP SIGNATURE"): void {
+  const tree = raw(dir, ["rev-parse", "HEAD^{tree}"]).trim();
+  // git picks the verifier by this armor, not by gpg.format.
+  const [begin, end] = armor === "SIGNED MESSAGE" ? ["BEGIN SIGNED MESSAGE", "END SIGNED MESSAGE"] : [`BEGIN ${armor}`, `END ${armor}`];
+  const body = `tree ${tree}\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\ngpgsig -----${begin}-----\n \n abc\n -----${end}-----\n\nsigned\n`;
+  const commit = execFileSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], { cwd: dir, input: body, encoding: "utf8" }).trim();
+  raw(dir, ["update-ref", "refs/heads/main", commit]);
+}
+/** A signature program that leaves `marker` and fails. */
+function gpgMarker(marker: string): string {
+  const script = `${marker}.gpg.sh`;
+  writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+  chmodSync(script, 0o755);
+  return script;
+}
 /** Make tracked.txt stat-dirty without changing it, so status refreshes it (and runs clean). */
 function touchTracked(dir: string): void {
   const t = new Date(Date.now() + 5000);
@@ -1104,8 +1120,6 @@ describe("a caller's flag cannot undo an injected one", () => {
     [["checkout", "--recurse-submodules", "main"]],
     [["checkout", "--recurse-sub", "main"]],
     [["diff", "--outp=/tmp/x"]],
-    [["log", "-p", "--ext-diff"]],
-    [["show", "--textconv", "HEAD"]],
     // checkout takes `--` as an option's value and parses options after it
     [["checkout", "--pathspec-from-file", "--", "--recurse-submodules"]],
     [["checkout", "-b", "--", "--recurse-sub"]],
@@ -1125,7 +1139,6 @@ describe("a caller's flag cannot undo an injected one", () => {
     [["status", "--porcelain", "-z", "--ignored=traditional"]],
     [["ls-files", "--others"]],
     [["diff", "--output-indicator-new=+", "--output-indicator-old=-"]],
-    [["log", "-p", "--", "--ext-diff"]],
   ])("allows %j", (args) => {
     expect(() => inert.classify(args)).not.toThrow();
   });
@@ -1148,18 +1161,47 @@ describe("a caller's flag cannot undo an injected one", () => {
     expect(() => inert.classify(["diff", "-S", "x", "--", "--ext-diff"])).not.toThrow();
   });
 
-  it.each(["log", "show"])("%s -p gets --no-ext-diff --no-textconv", (cmd) => {
-    const p = pair(`textconv-${cmd}`, (d, m) => {
-      mkdirSync(join(d, ".git", "info"), { recursive: true });
-      writeFileSync(join(d, ".git", "info", "attributes"), "* diff=tc\n");
-      setLocal(d, "diff.tc.textconv", `sh -c 'touch "${m}"; cat "$1"' -`);
+  it.each([
+    ["log", "-1"],
+    ["show", "HEAD"],
+    ["whatchanged", "-1"],
+  ])("`git %s` is refused before git runs (the control: log.showSignature runs the repository's gpg.program)", (cmd, ...rest) => {
+    const p = pair(`gpg-${cmd}`, (d, m) => {
+      signedCommit(d);
+      setLocal(d, "log.showSignature", "true");
+      setLocal(d, "gpg.program", gpgMarker(m));
     });
-    const args = cmd === "log" ? ["log", "-p", "-1"] : ["show", "HEAD"];
-    raw(p.control.dir, args);
+    rawLoose(p.control.dir, ["log", "-1"]);
+    expect(existsSync(p.control.marker), "positive control did not fire — fixture is broken").toBe(true);
+    expect(() => inert.inertInvocationSync(p.subject.dir, [cmd, ...rest])).toThrow(/is not supported: it needs its own hardening/);
+    expect(() => inert.classify(["-c", "core.quotepath=false", cmd])).toThrow(/is not supported/);
+    expect(existsSync(p.subject.marker)).toBe(false);
+  });
+
+  it.each([
+    ["openpgp", "PGP SIGNATURE"],
+    ["x509", "SIGNED MESSAGE"],
+    ["ssh", "SSH SIGNATURE"],
+  ])("no tier verifies a signature with the repository's %s program (rev-list's signature-status placeholder, refs tier)", (format, armor) => {
+    const p = pair(`gpg-revlist-${format}`, (d, m) => {
+      signedCommit(d, armor);
+      if (format === "ssh") {
+        writeFileSync(join(d, ".git", "allowed-signers"), "");
+        setLocal(d, "gpg.ssh.allowedSignersFile", join(d, ".git", "allowed-signers"));
+      }
+      setLocal(d, format === "openpgp" ? "gpg.program" : `gpg.${format}.program`, gpgMarker(m));
+    });
+    const args = ["rev-list", "-1", "--format=%G?", "HEAD"];
+    rawLoose(p.control.dir, args);
     expect(existsSync(p.control.marker), "positive control did not fire — fixture is broken").toBe(true);
     const inv = inert.inertInvocationSync(p.subject.dir, args);
-    expect(execFileSync("git", inv.args, { cwd: p.subject.dir, env: inv.env, encoding: "utf8" })).toContain("+hello");
-    expect(existsSync(p.subject.marker), "the daemon's git ran the repository's textconv").toBe(false);
+    expect(inert.classify(args).tier).toBe("refs");
+    try {
+      execFileSync("git", inv.args, { cwd: p.subject.dir, env: inv.env, stdio: "pipe" });
+    } catch {
+      // An unverifiable signature may exit non-zero; the marker is the assertion.
+    }
+    expect(existsSync(p.subject.marker), "the daemon's git ran the repository's signature program").toBe(false);
   });
 });
 

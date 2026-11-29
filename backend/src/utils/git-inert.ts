@@ -12,7 +12,8 @@
  * What this module does, by subcommand tier ({@link classify}):
  *
  *  - **every call** gets {@link GIT_FIXED_ARGS}: no hooks, no fsmonitor, no
- *    submodule recursion or inline submodule diff, no auto-gc/maintenance —
+ *    submodule recursion or inline submodule diff, no auto-gc/maintenance, no
+ *    signature verification (`gpg.*program`, `log.showSignature`) —
  *    and {@link inertEnv}: the daemon's own `GIT_*` environment is not
  *    inherited (only `GIT_CONFIG_GLOBAL`/`SYSTEM`/`NOSYSTEM`, which choose the
  *    operator's config). Otherwise `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
@@ -98,6 +99,21 @@ export const GIT_FIXED_ARGS: readonly string[] = Object.freeze([
   "diff.submodule=short",
   "-c",
   "status.submoduleSummary=false",
+  // Verifying a signature runs `gpg.program` / `gpg.<format>.program`, which a
+  // repository can set (`rev-list --format=%G?` does it, from the refs tier,
+  // which lists no config). The daemon never signs or verifies, so every
+  // format's program is pointed at something that is not a program rather
+  // than restored. git reads these keys only with a lower-case subsection.
+  "-c",
+  "log.showSignature=false",
+  "-c",
+  `gpg.program=${NO_HOOKS}`,
+  "-c",
+  `gpg.openpgp.program=${NO_HOOKS}`,
+  "-c",
+  `gpg.x509.program=${NO_HOOKS}`,
+  "-c",
+  `gpg.ssh.program=${NO_HOOKS}`,
 ]);
 
 /** Kept from the daemon's environment: they choose the operator's (trusted) config files. */
@@ -148,6 +164,14 @@ export function gitEnvBool(v: string | undefined): boolean {
 
 export type GitTier = "refs" | "worktree" | "checkout";
 
+/**
+ * Subcommands refused outright: none is called today, and each can run a
+ * program this module does not switch off for it (signature verification
+ * under `log.showSignature`, a commit's textconv/external diff, …). Each
+ * needs its own hardening, and tests, before the daemon uses it.
+ */
+const REFUSED_COMMANDS = new Set(["log", "show", "whatchanged"]);
+
 const REFS_COMMANDS = new Set(["rev-parse", "branch", "symbolic-ref", "for-each-ref", "show-ref", "rev-list", "remote", "config"]);
 const REFS_WORKTREE_SUBCOMMANDS = new Set(["list", "prune", "unlock"]);
 
@@ -156,10 +180,6 @@ const INJECTED_FLAGS: Record<string, readonly string[]> = {
   status: ["--ignore-submodules=dirty"],
   diff: ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"],
   checkout: ["--no-recurse-submodules"],
-  // Not called today; here so that a future `log -p` / `show` diffs inertly too.
-  // Any other subcommand that can run a program needs its own entry before use.
-  log: ["--no-ext-diff", "--no-textconv"],
-  show: ["--no-ext-diff", "--no-textconv"],
 };
 
 /**
@@ -178,7 +198,7 @@ const EXACT_NOT_OVERRIDING = new Set(["text"]);
  * Subcommands whose option parser can take `--` as an option's *value*
  * (`checkout --pathspec-from-file -- --recurse-submodules`, also `-b`, `-B`,
  * `--orphan`, `--conflict`) and go on parsing options after it: the whole
- * argument list is checked. `diff`/`log`/`show` split at `--` before parsing
+ * argument list is checked. `diff` splits at `--` before parsing
  * (measured: `diff -S --` is "requires a value"), and every `status` option
  * that takes a value takes it only after `=`.
  */
@@ -270,6 +290,11 @@ export function classify(args: readonly string[]): Classified {
     else break;
   }
   const command = args[i];
+  if (command !== undefined && REFUSED_COMMANDS.has(command)) {
+    throw new Error(
+      `git-inert: \`git ${command}\` is not supported: it needs its own hardening (signature verification, textconv, external diff) before the daemon runs it`,
+    );
+  }
   if (command !== undefined && INJECTED_FLAGS[command]) refuseOverridingFlags(args, i);
   const at = (tier: GitTier): Classified => ({ tier, index: command === undefined ? -1 : i, command, chdirs, configs });
   if (command === undefined) return at("worktree");

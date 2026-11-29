@@ -22,12 +22,13 @@ const GIT_MAX_BUFFER = 1024 * 1024;
  *
  * Every call runs inert (`git-inert.ts`): no repository hook, filter or
  * fsmonitor gets to run, the daemon's own `GIT_*` environment is not passed
- * on, and the work tree is the checkout's own. External diff and textconv are
- * turned off by flags injected per subcommand (`INJECTED_FLAGS`: today `diff`,
- * `log` and `show`); that covers today's call sites only. A subcommand not
- * listed there that can run a program (`format-patch`, `blame`, `grep`, …)
- * needs its own injected flags before it is used here. May throw
- * `UnsafeRepoConfigError` instead of running git.
+ * on, signature verification is off, and the work tree is the checkout's own.
+ * External diff and textconv are turned off by flags injected per subcommand
+ * (`INJECTED_FLAGS`, today only `diff`), which covers today's call sites only.
+ * `log`, `show` and `whatchanged` are refused outright (`REFUSED_COMMANDS`).
+ * Any other subcommand that can run a program (`format-patch`, `blame`,
+ * `grep`, …) needs its own hardening and tests in `git-inert.ts` before it is
+ * used here. May throw `UnsafeRepoConfigError` instead of running git.
  */
 function git(directory: string, args: string[], opts: { timeout?: number; input?: string; maxBuffer?: number } = {}): string {
   const inert = inertInvocationSync(directory, args);
