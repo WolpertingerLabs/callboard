@@ -45,7 +45,7 @@
  * That is why `start_chat_session`'s branch arguments stay behind the
  * codeExecution gate.
  *
- * Imported only by `git.ts` (and `GIT_FIXED_ARGS`/`inertEnv` by the permission-rules scan).
+ * Imported only by `git.ts` (and `GIT_FIXED_ARGS`/`inertEnv` by the permission-rules scan, `inertEnv` by `github-prs.ts`).
  */
 import { execFile, execFileSync } from "child_process";
 import {
@@ -63,7 +63,7 @@ import {
   statSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { findGitRoot } from "./git-root.js";
 
 /** Thrown instead of running git when it could not be made inert. The message is for people. */
@@ -102,7 +102,10 @@ export const GIT_FIXED_ARGS: readonly string[] = Object.freeze([
 
 /** Kept from the daemon's environment: they choose the operator's (trusted) config files. */
 const GIT_ENV_PASS_THROUGH = new Set(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]);
+/** Pass-throughs that name a file: kept only when absolute (git would resolve a relative one in the repository, which is not the operator's). */
+const GIT_ENV_PATHS = new Set(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]);
 const GIT_ENV = /^GIT_/i;
+const CASE_INSENSITIVE_ENV = process.platform === "win32";
 
 /**
  * A snapshot of the daemon's environment for a git child: every `GIT_*`
@@ -111,14 +114,36 @@ const GIT_ENV = /^GIT_/i;
  * `GIT_EXEC_PATH`, `GIT_ATTR_SOURCE`, `GIT_INDEX_FILE`, …) to list. Matched
  * case-insensitively, as Windows treats environment names. The daemon runs
  * no network git, so nothing in the `GIT_SSH*`/`GIT_ASKPASS` family is needed.
+ * `GIT_CONFIG_GLOBAL`/`SYSTEM` pass only as absolute paths; a pass-through is
+ * stored under its upper-case name on Windows, and on other platforms passes
+ * only when spelled upper-case (the only spelling git reads there).
  */
 export function inertEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (GIT_ENV.test(k) && !GIT_ENV_PASS_THROUGH.has(k.toUpperCase())) continue;
-    env[k] = v;
+    if (!GIT_ENV.test(k)) {
+      env[k] = v;
+      continue;
+    }
+    const name = k.toUpperCase();
+    if (!GIT_ENV_PASS_THROUGH.has(name) || (name !== k && !CASE_INSENSITIVE_ENV)) continue;
+    if (GIT_ENV_PATHS.has(name) && !(v && isAbsolute(v))) continue;
+    env[name] = v;
   }
   return env;
+}
+
+/**
+ * git's reading of a boolean environment variable (`git_env_bool`): unset →
+ * false; `true`/`yes`/`on` or a non-zero integer → true; `false`/`no`/`off`,
+ * empty or zero → false. A value git rejects makes git exit before it runs
+ * anything, so it is read as false here (keeping the system config in the key).
+ */
+export function gitEnvBool(v: string | undefined): boolean {
+  if (v === undefined) return false;
+  if (/^(?:true|yes|on)$/i.test(v)) return true;
+  const n = /^[+-]?(\d+)[kmg]?$/i.exec(v);
+  return n !== null && Number(n[1]) !== 0;
 }
 
 export type GitTier = "refs" | "worktree" | "checkout";
@@ -131,6 +156,10 @@ const INJECTED_FLAGS: Record<string, readonly string[]> = {
   status: ["--ignore-submodules=dirty"],
   diff: ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"],
   checkout: ["--no-recurse-submodules"],
+  // Not called today; here so that a future `log -p` / `show` diffs inertly too.
+  // Any other subcommand that can run a program needs its own entry before use.
+  log: ["--no-ext-diff", "--no-textconv"],
+  show: ["--no-ext-diff", "--no-textconv"],
 };
 
 /**
@@ -138,20 +167,32 @@ const INJECTED_FLAGS: Record<string, readonly string[]> = {
  * subcommand, would undo an injected flag (git takes the later one) — or, for
  * `--output`, write a file. Refused with any value, and in any abbreviation
  * git's option parser would accept (`status`/`checkout` take unambiguous
- * prefixes, e.g. `--recurse-sub`).
+ * prefixes, e.g. `--recurse-sub`). Longer names they prefix
+ * (`--output-indicator-new`) are different options and pass.
  */
 const OVERRIDING_OPTIONS = ["ext-diff", "textconv", "recurse-submodules", "submodule", "ignore-submodules", "output"] as const;
 /** Real options that happen to be a prefix of an {@link OVERRIDING_OPTIONS} name (an exact match beats an abbreviation). */
 const EXACT_NOT_OVERRIDING = new Set(["text"]);
 
+/**
+ * Subcommands whose option parser can take `--` as an option's *value*
+ * (`checkout --pathspec-from-file -- --recurse-submodules`, also `-b`, `-B`,
+ * `--orphan`, `--conflict`) and go on parsing options after it: the whole
+ * argument list is checked. `diff`/`log`/`show` split at `--` before parsing
+ * (measured: `diff -S --` is "requires a value"), and every `status` option
+ * that takes a value takes it only after `=`.
+ */
+const DASHDASH_MAY_BE_A_VALUE = new Set(["checkout"]);
+
 function refuseOverridingFlags(args: readonly string[], index: number): void {
-  for (let j = index + 1; j < args.length && args[j] !== "--"; j++) {
+  const wholeList = DASHDASH_MAY_BE_A_VALUE.has(args[index]);
+  for (let j = index + 1; j < args.length && (wholeList || args[j] !== "--"); j++) {
     const a = args[j];
     if (!a.startsWith("--") || a === "--") continue;
     const eq = a.indexOf("=");
     const name = (eq < 0 ? a.slice(2) : a.slice(2, eq)).toLowerCase();
     if (EXACT_NOT_OVERRIDING.has(name)) continue;
-    if (OVERRIDING_OPTIONS.some((o) => name.startsWith(o) || o.startsWith(name))) {
+    if (OVERRIDING_OPTIONS.some((o) => o.startsWith(name))) {
       throw new Error(`git-inert: ${JSON.stringify(a)} is not allowed after \`git ${args[index]}\``);
     }
   }
@@ -493,8 +534,7 @@ function trustedConfigFiles(env: NodeJS.ProcessEnv): string[] {
     const home = env.HOME || homedir();
     files.push(join(home, ".gitconfig"), join(env.XDG_CONFIG_HOME || join(home, ".config"), "git", "config"));
   }
-  const noSystem = env.GIT_CONFIG_NOSYSTEM;
-  if (!noSystem || noSystem === "0" || noSystem === "false") files.push(env.GIT_CONFIG_SYSTEM || "/etc/gitconfig");
+  if (!gitEnvBool(env.GIT_CONFIG_NOSYSTEM)) files.push(env.GIT_CONFIG_SYSTEM || "/etc/gitconfig");
   return files;
 }
 

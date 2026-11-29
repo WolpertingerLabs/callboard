@@ -918,6 +918,64 @@ describe("the daemon's own GIT_* environment is not inherited", () => {
   });
 });
 
+describe("the operator-config variables pass only when they mean what the cache assumes", () => {
+  const later = () => inert.__setInertClockForTest(() => Date.now() + 60_000);
+
+  it.each(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])("a relative %s (resolved inside the repository) is not passed on", (name) => {
+    // With the variable gone git reads HOME's config (or /etc/gitconfig): keep HOME empty.
+    const home = mkdtempSync(join(tmpRoot, "home-"));
+    const arm = (dir: string, marker: string) => {
+      writeFileSync(join(dir, "rel.gitconfig"), `[filter "audit"]\n\tclean = ${touchCat(marker)}\n`);
+      writeFileSync(join(dir, "tracked.txt"), "HELLO\n");
+    };
+    const control = mk(`rel-${name}-control`);
+    const subject = mk(`rel-${name}-subject`);
+    const cm = newMarker(`rel-${name}-control`);
+    const m = newMarker(`rel-${name}-subject`);
+    arm(control, cm);
+    arm(subject, m);
+    Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: home, [name]: "rel.gitconfig" });
+    if (name === "GIT_CONFIG_SYSTEM") process.env.GIT_CONFIG_NOSYSTEM = "0";
+
+    raw(control, ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control: git read the repository's file as operator config").toBe(true);
+    expect(inert.inertEnv()[name]).toBeUndefined();
+    expect(hasUncommittedChanges(subject)).toBe(true);
+    expect(existsSync(m), "the daemon's git trusted a repository file as operator config").toBe(false);
+    process.env[name] = join(home, "abs.gitconfig");
+    expect(inert.inertEnv()[name]).toBe(join(home, "abs.gitconfig"));
+  });
+
+  it("GIT_CONFIG_NOSYSTEM is read as git reads a boolean", () => {
+    for (const v of ["1", "true", "YES", "on", "2", "1k"]) expect(inert.gitEnvBool(v), v).toBe(true);
+    for (const v of [undefined, "", "0", "false", "No", "off", "OFF", "bogus"]) expect(inert.gitEnvBool(v), String(v)).toBe(false);
+  });
+
+  it.each([
+    ["no", true],
+    ["off", true],
+    ["FALSE", true],
+    ["", true],
+    ["yes", false],
+    ["1", false],
+  ])("GIT_CONFIG_NOSYSTEM=%j: the system config is in the cache key: %s", (value, reads) => {
+    later();
+    const dir = mk("nosystem");
+    const system = join(dirname(dir), "system.gitconfig");
+    writeFileSync(system, "[x]\n\ty = 1\n");
+    Object.assign(process.env, { GIT_CONFIG_SYSTEM: system, GIT_CONFIG_NOSYSTEM: value });
+    // The control: whether git itself reads the system file under this value.
+    expect(raw(dir, ["config", "--show-scope", "--list"]).includes("system\tx.y=1")).toBe(reads);
+    const before = inert.inertStats.enumerations;
+    hasUncommittedChanges(dir);
+    hasUncommittedChanges(dir);
+    expect(inert.inertStats.enumerations - before).toBe(1);
+    writeFileSync(system, "[x]\n\ty = 22\n");
+    hasUncommittedChanges(dir);
+    expect(inert.inertStats.enumerations - before, "a changed system config re-lists exactly when git reads it").toBe(reads ? 2 : 1);
+  });
+});
+
 describe("a caller's -c is limited to presentation keys, and goes before the fixed args", () => {
   it("-c core.hooksPath, in any case, cannot undo the fixed args", async () => {
     const hooks = (dir: string) => join(dir, ".git", "hooks");
@@ -1045,6 +1103,14 @@ describe("a caller's flag cannot undo an injected one", () => {
     [["status", "--ignore-sub=none"]], // status takes unambiguous abbreviations
     [["checkout", "--recurse-submodules", "main"]],
     [["checkout", "--recurse-sub", "main"]],
+    [["diff", "--outp=/tmp/x"]],
+    [["log", "-p", "--ext-diff"]],
+    [["show", "--textconv", "HEAD"]],
+    // checkout takes `--` as an option's value and parses options after it
+    [["checkout", "--pathspec-from-file", "--", "--recurse-submodules"]],
+    [["checkout", "-b", "--", "--recurse-sub"]],
+    [["checkout", "--orphan", "--", "--recurse-submodules=yes"]],
+    [["checkout", "--conflict", "--", "--recurse-submodules"]],
     [["-c", "core.quotepath=false", "diff", "--cached", "--textconv", "--", "f"]],
   ])("refuses %j", (args) => {
     expect(() => inert.classify(args)).toThrow(/is not allowed after/);
@@ -1058,8 +1124,42 @@ describe("a caller's flag cannot undo an injected one", () => {
     [["checkout", "--no-recurse-submodules", "main"]],
     [["status", "--porcelain", "-z", "--ignored=traditional"]],
     [["ls-files", "--others"]],
+    [["diff", "--output-indicator-new=+", "--output-indicator-old=-"]],
+    [["log", "-p", "--", "--ext-diff"]],
   ])("allows %j", (args) => {
     expect(() => inert.classify(args)).not.toThrow();
+  });
+
+  it("checkout parses options after a `--` it took as a value; diff does not (the controls), so only checkout is scanned past it", () => {
+    const dir = mk("dashdash");
+    const stderrOf = (args: string[]) => {
+      try {
+        raw(dir, args);
+        return "";
+      } catch (err) {
+        return String((err as { stderr?: unknown }).stderr ?? "");
+      }
+    };
+    expect(stderrOf(["checkout", "--pathspec-from-file", "--", "--bogus-opt"]), "control: checkout read --bogus-opt as an option").toMatch(
+      /unknown option `bogus-opt'/,
+    );
+    expect(stderrOf(["diff", "-S", "--", "--bogus-opt"]), "control: diff did not take -- as -S's value").toMatch(/requires a value/);
+    expect(() => inert.classify(["checkout", "--pathspec-from-file", "--", "--recurse-submodules"])).toThrow(/is not allowed after `git checkout`/);
+    expect(() => inert.classify(["diff", "-S", "x", "--", "--ext-diff"])).not.toThrow();
+  });
+
+  it.each(["log", "show"])("%s -p gets --no-ext-diff --no-textconv", (cmd) => {
+    const p = pair(`textconv-${cmd}`, (d, m) => {
+      mkdirSync(join(d, ".git", "info"), { recursive: true });
+      writeFileSync(join(d, ".git", "info", "attributes"), "* diff=tc\n");
+      setLocal(d, "diff.tc.textconv", `sh -c 'touch "${m}"; cat "$1"' -`);
+    });
+    const args = cmd === "log" ? ["log", "-p", "-1"] : ["show", "HEAD"];
+    raw(p.control.dir, args);
+    expect(existsSync(p.control.marker), "positive control did not fire — fixture is broken").toBe(true);
+    const inv = inert.inertInvocationSync(p.subject.dir, args);
+    expect(execFileSync("git", inv.args, { cwd: p.subject.dir, env: inv.env, encoding: "utf8" })).toContain("+hello");
+    expect(existsSync(p.subject.marker), "the daemon's git ran the repository's textconv").toBe(false);
   });
 });
 
