@@ -33,7 +33,8 @@ function withCreationIdentity(metadata: string | undefined, id: string): string 
   const meta = metadataObject(metadata);
   if (!meta) return metadata || "{}";
   const fields = creationIdentityFields(meta, id);
-  return Object.keys(fields).length > 0 ? JSON.stringify({ ...meta, ...fields }) : metadata || "{}";
+  // Stamp first, so the record's own fields keep their order.
+  return Object.keys(fields).length > 0 ? JSON.stringify({ ...fields, ...meta }) : metadata || "{}";
 }
 
 /**
@@ -48,9 +49,9 @@ function keepIdentityStamp(previous: string | null | undefined, next: string | u
   const meta = metadataObject(next);
   if (!meta || CALLER_STAMP_KEY in meta) return next;
   return JSON.stringify({
-    ...meta,
     [CALLER_STAMP_KEY]: true,
     ...(!("proxyCaller" in meta) && typeof prev.proxyCaller === "string" && { proxyCaller: prev.proxyCaller }),
+    ...meta,
   });
 }
 
