@@ -1,4 +1,5 @@
-import type { CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
+import type { CodexSandboxWorkspaceWrite, CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
+import { CODEX_PROFILE_NAME } from "../../../services/codex-sandbox-probe.js";
 import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from "shared/types/callboard-ui-tools.js";
 /**
  * Options translation: Claude-SDK-shaped {@link AgentQueryRequest.options} →
@@ -176,6 +177,67 @@ export interface CodexOptionsExtras {
    * user set in config.toml for this run.
    */
   developerInstructions?: string;
+  /**
+   * Callboard's protected control paths (services/protected-paths.ts), for a
+   * permission profile ({@link codexProfileOverrides}) that replaces the
+   * `read-only` and `workspace-write` tiers: the same tier, with every path
+   * here set to `none` (no read, no write: shell, `view_image`, `apply_patch`
+   * alike). `workspaceWrite` is the user's effective `[sandbox_workspace_write]`
+   * (null: none set; undefined: unreadable), carried into the profile because
+   * Codex ignores those legacy keys under one. Absent ⇒ the legacy tiers
+   * (`--sandbox`), as before: the operator opt-out, or tests.
+   */
+  protectedPaths?: { paths: string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null };
+  /**
+   * This Codex binary can't run a permission profile on this host
+   * (services/codex-sandbox-probe.ts): the legacy tiers are used, with
+   * `view_image` off so the image viewer can't read protected files. Shell
+   * commands and `apply_patch` in that fallback can still reach them.
+   */
+  sandboxProfileUnavailable?: boolean;
+}
+
+/**
+ * The `-c` overrides that run a confined Codex tier as Callboard's permission
+ * profile ({@link CODEX_PROFILE_NAME}) instead of `--sandbox <tier>`.
+ *
+ * Measured on codex-cli 0.172.0 (bwrap in a container): `extends` `:read-only`
+ * / `:workspace` behave as the legacy tiers (reads, writes to the cwd and the
+ * temp dirs, network off); a `none` entry blocks reads and writes for shell
+ * commands (also through a symlink made inside the sandbox), `view_image` and
+ * `apply_patch`, including inside a writable cwd or writable root; a missing
+ * path is fine; `-c default_permissions` wins over a `sandbox_mode` in the
+ * user's config.toml; and an explicit `--sandbox` silently ignores the
+ * profile, which is why the SDK's `sandboxMode` is dropped. Under a profile
+ * Codex ignores the legacy `[sandbox_workspace_write]` keys, so
+ * `network_access`, `writable_roots`, `exclude_slash_tmp` and
+ * `exclude_tmpdir_env_var` become `network.enabled`, `"<root>"="write"`,
+ * `":slash_tmp"="read"` and `":tmpdir"="read"` (each measured equal to its
+ * legacy form). Network is set explicitly: off unless the tier is
+ * `workspace-write`, Web access is Allow and the user's config turned it on,
+ * exactly when the legacy tier had it.
+ */
+export function codexProfileOverrides(
+  tier: "read-only" | "workspace-write",
+  opts: { webAllowed: boolean; paths: readonly string[]; workspaceWrite?: CodexSandboxWorkspaceWrite | null },
+): string[] {
+  const ww = tier === "workspace-write" ? opts.workspaceWrite : undefined;
+  const fs = new Map<string, string>();
+  if (ww) {
+    for (const root of ww.writableRoots ?? []) fs.set(root, "write");
+    if (ww.excludeSlashTmp) fs.set(":slash_tmp", "read");
+    if (ww.excludeTmpdirEnvVar) fs.set(":tmpdir", "read");
+  }
+  // Last, so a protected path that is also a writable root stays `none`.
+  for (const p of opts.paths) fs.set(p, "none");
+  const network = tier === "workspace-write" && opts.webAllowed && ww?.networkAccess === true;
+  const table = [...fs].map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(",");
+  return [
+    `default_permissions=${JSON.stringify(CODEX_PROFILE_NAME)}`,
+    `permissions.${CODEX_PROFILE_NAME}.extends=${JSON.stringify(tier === "read-only" ? ":read-only" : ":workspace")}`,
+    `permissions.${CODEX_PROFILE_NAME}.network={enabled=${network}}`,
+    `permissions.${CODEX_PROFILE_NAME}.filesystem={${table}}`,
+  ];
 }
 
 /**
@@ -813,9 +875,40 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   // ── thread options (cwd, model, sandbox/approval) ────────────────
   // `skipGitRepoCheck` is always on so Codex runs in non-repo dirs like the
   // other providers (spike §2.1: it's a ThreadOption, not a CodexOption).
-  const { sandboxMode, approvalPolicy, networkAccessEnabled, webSearchMode } = extras.lockdown
+  const resolved = extras.lockdown
     ? { sandboxMode: "read-only" as const, approvalPolicy: "never" as const, networkAccessEnabled: false as const, webSearchMode: "disabled" as const }
     : policy;
+  const { approvalPolicy, webSearchMode } = resolved;
+  let sandboxMode: SandboxMode | undefined = resolved.sandboxMode;
+  let networkAccessEnabled = resolved.networkAccessEnabled;
+  // ── protected control paths (protected-paths.ts) ─────────────────
+  // The confined tiers run as Callboard's permission profile, which denies
+  // the protected paths outright; `--sandbox` must go, or Codex ignores the
+  // profile. danger-full-access has no sandbox, so nothing can be denied there.
+  let profile = "legacy";
+  if (sandboxMode !== "danger-full-access") {
+    if (extras.protectedPaths) {
+      if (extras.protectedPaths.workspaceWrite === undefined && sandboxMode === "workspace-write")
+        log.warn(
+          "translateCodexOptions — the Codex config's [sandbox_workspace_write] is unknown (unreadable config); the profile uses Codex's defaults for it",
+        );
+      codexOpts.configOverrides = [
+        ...(codexOpts.configOverrides ?? []),
+        ...codexProfileOverrides(sandboxMode, {
+          webAllowed: networkAccessEnabled === undefined,
+          paths: extras.protectedPaths.paths,
+          workspaceWrite: extras.protectedPaths.workspaceWrite,
+        }),
+      ];
+      profile = `${CODEX_PROFILE_NAME}(${sandboxMode}, ${extras.protectedPaths.paths.length} protected)`;
+      sandboxMode = undefined;
+      networkAccessEnabled = undefined;
+    } else if (extras.sandboxProfileUnavailable) {
+      // Legacy fallback: at least the image viewer can't read them.
+      codexOpts.config = { ...codexOpts.config, "features.view_image": false };
+      profile = "legacy(fallback, view_image off)";
+    }
+  }
   // `none` isn't a Codex effort tier (it only governs summary visibility above);
   // every other EffortLevel maps 1:1 onto Codex's ModelReasoningEffort.
   const modelReasoningEffort = reasoningEffort && reasoningEffort !== "none" ? (reasoningEffort as ModelReasoningEffort) : undefined;
@@ -834,7 +927,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     `translateCodexOptions — authMode=${authMode}, resume=${resumeId ?? "none"}, ` +
       `cwd=${cwd ?? "(default)"}, model=${model ?? "(default)"}, ` +
       `binary=${pathOverride ?? "(bundled)"}, ` +
-      `sandbox=${sandboxMode}, approval=${approvalPolicy}, network=${networkAccessEnabled ?? "(config)"}, webSearch=${webSearchMode ?? "(config)"}, ` +
+      `sandbox=${sandboxMode ?? "(profile)"}, profile=${profile}, approval=${approvalPolicy}, network=${networkAccessEnabled ?? "(config)"}, webSearch=${webSearchMode ?? "(config)"}, ` +
       `reasoningEffort=${reasoningEffort ?? "(default)"}, ` +
       `instructions=${instructionsFilePath ? `${instructions?.length}chars` : "(none)"}, ` +
       `mcpServers=${mcpServersConfig ? Object.keys(mcpServersConfig).join(",") : "(none)"}, ` +

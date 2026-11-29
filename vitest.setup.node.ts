@@ -30,3 +30,10 @@ if (!process.env.CALLBOARD_DATA_DIR?.trim()) {
   mkdirSync(scratch, { recursive: true });
   process.env.CALLBOARD_DATA_DIR = scratch;
 }
+
+// Codex permission profiles need bwrap, which some machines (and CI runners)
+// can't start. Pin the probe's answer so the suite behaves the same
+// everywhere: "unsupported" keeps Codex chats on the legacy tiers, as before
+// the profile existed (services/codex-sandbox-probe.ts). A test that wants the
+// real probe deletes this variable.
+process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE ??= "unsupported";

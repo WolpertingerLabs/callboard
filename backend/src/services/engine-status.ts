@@ -48,6 +48,8 @@ import { resetBinaryPathCache, resolveBinaryPath, type BinaryPathCheck } from ".
 import { installGuidanceFor } from "./engine-install-recipes.js";
 import { getLatestVersions, isNewerVersion } from "./npm-registry.js";
 import { getSdkInfoAsync, refreshSdkInfoCache } from "./sdk-info.js";
+import { probeCodexSandboxProfile, resetCodexSandboxProbe } from "./codex-sandbox-probe.js";
+import { CONTROL_PATHS_UNPROTECTED } from "./protected-paths.js";
 
 const log = createLogger("engine-status");
 
@@ -198,6 +200,7 @@ export function resetEngineProbeCaches(): void {
   resetClaudeBinaryCache();
   resetBinaryPathCache();
   resetEngineStatusCache();
+  resetCodexSandboxProbe();
   refreshSdkInfoCache().catch((err) => log.warn(`SDK info refresh failed: ${err instanceof Error ? err.message : String(err)}`));
 }
 
@@ -799,6 +802,9 @@ async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]>
   // Latest row stays a like-for-like comparison either way.
   const codexEffectiveVersion = codexActive ? codexActive.version : readPackageVersion(CODEX_SDK_PACKAGE);
   const drift = codexVersionDrift(codexEffectiveVersion, codexActive ? "override" : "bundled", codexActive?.path);
+  // The binary a chat runs (an active override, else the bundled one) — the
+  // same answer buildCodexExtras acts on. Cached per binary.
+  const sandboxProfile = CONTROL_PATHS_UNPROTECTED ? undefined : await probeCodexSandboxProfile(codexActive?.path);
   engines.push({
     id: "codex",
     label: "Codex",
@@ -815,6 +821,7 @@ async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]>
     ...(codexUserCli ? { userCliPath: codexUserCli } : {}),
     ...versionFields(codexEffectiveVersion, CODEX_SDK_PACKAGE),
     ...(drift ? { drift } : {}),
+    ...(sandboxProfile ? { sandboxProfile } : {}),
     credentials: codexCredentials(),
   });
 

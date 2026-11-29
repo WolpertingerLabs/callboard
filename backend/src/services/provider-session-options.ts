@@ -21,6 +21,8 @@ import { describeCodexProbeFailure, resolveCodexExecutionRoute, type CodexExecut
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
+import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
+import { CONTROL_PATHS_UNPROTECTED, protectedPathForms } from "./protected-paths.js";
 
 const log = createLogger("claude");
 
@@ -149,7 +151,9 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // a warning already logged by the resolver: a typo in a settings field must
   // not break every Codex chat, and the status card is where it is reported.
   const codexBinary = getCodexExecutablePath(agentSettings);
+  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute);
   const codex: CodexOptionsExtras = {
+    ...protectedFields,
     authMode,
     ...(codexBinary && { pathOverride: codexBinary }),
     ...(useOpenRouter && { useOpenRouter: true }),
@@ -177,6 +181,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       `model=${requestedModel ?? "(default)"}, effort=${chatEffort ?? "(default)"}, ` +
       `binary=${codexBinary ?? "(bundled)"}, ` +
       `cap=${agentSettings.codexSandboxMode ?? "(none)"}, ` +
+      `protectedPaths=${protectedFields.protectedPaths ? "profile" : protectedFields.sandboxProfileUnavailable ? "fallback(legacy, view_image off)" : "off"}, ` +
       `codexHome=${agentSettings.codexHome?.trim() || "~/.codex"}` +
       `${useOpenRouter ? `, orBaseUrl=${agentSettings.codexOpenRouterBaseUrl?.trim() || "(default)"}` : ""}` +
       `${useOpenRouter && agentSettings.codexOpenRouterApiKey ? `, orKeyTail=…${agentSettings.codexOpenRouterApiKey.trim().slice(-4)}` : ""}` +
@@ -184,6 +189,23 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       `${!useOpenRouter && authMode === "api-key" && agentSettings.codexApiKey ? `, apiKeyTail=…${agentSettings.codexApiKey.trim().slice(-4)}` : ""}`,
   );
   return codex;
+}
+
+/**
+ * How a confined Codex chat keeps out of Callboard's protected control paths
+ * (protected-paths.ts): a permission profile with `none` entries when this
+ * binary can run one here (codex-sandbox-probe.ts), else the legacy tiers with
+ * `view_image` off. Nothing under the operator opt-out. Lockdown runs come
+ * through here too.
+ */
+export async function codexProtectedPathFields(
+  codexBinary: string | undefined,
+  route: CodexExecutionRoute,
+): Promise<Pick<CodexOptionsExtras, "protectedPaths" | "sandboxProfileUnavailable">> {
+  if (CONTROL_PATHS_UNPROTECTED) return {};
+  const probe = await probeCodexSandboxProfile(codexBinary);
+  if (!probe.supported) return { sandboxProfileUnavailable: true };
+  return { protectedPaths: { paths: protectedPathForms(), workspaceWrite: route.sandboxWorkspaceWrite } };
 }
 
 /**

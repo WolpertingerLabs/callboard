@@ -213,6 +213,20 @@ function expandHome(p: string, home: string): string {
   return p;
 }
 
+/**
+ * Every entry's path in its lexical and real form, deduplicated: what an
+ * engine's own sandbox is told to deny (Codex's permission profile), since it
+ * matches paths without Callboard's resolution.
+ */
+export function protectedPathForms(opts: ProtectedEntryOptions = {}): string[] {
+  const out = new Set<string>();
+  for (const e of protectedEntries(opts)) {
+    out.add(e.path);
+    out.add(realOfPrefix(e.path));
+  }
+  return [...out];
+}
+
 const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";
 const key = (p: string) => (CASE_INSENSITIVE ? p.toLowerCase() : p);
 

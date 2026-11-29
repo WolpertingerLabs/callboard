@@ -1049,7 +1049,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
-    "info: Codex chat config — trackingId=track-1, authMode=openrouter, model=openai/gpt-5, effort=(default), binary=(bundled), cap=(none), codexHome=~/.codex, orBaseUrl=https://or.example/api, orKeyTail=…9876",
+    "info: Codex chat config — trackingId=track-1, authMode=openrouter, model=openai/gpt-5, effort=(default), binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex, orBaseUrl=https://or.example/api, orKeyTail=…9876",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -1092,6 +1092,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
           "webAccess": "ask",
         },
         "reasoningRoute": "openrouter",
+        "sandboxProfileUnavailable": true,
         "uiAliasPresence": undefined,
         "useOpenRouter": true,
       },
@@ -1137,7 +1138,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
-    "info: Codex chat config — trackingId=track-1, authMode=api-key, model=gpt-5.5, effort=high, binary=(bundled), cap=workspace-write, codexHome=~/.codex, apiKeyTail=…1234",
+    "info: Codex chat config — trackingId=track-1, authMode=api-key, model=gpt-5.5, effort=high, binary=(bundled), cap=workspace-write, protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex, apiKeyTail=…1234",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -1188,6 +1189,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
         "reasoningEffort": "high",
         "reasoningRoute": "native",
         "sandboxMode": "workspace-write",
+        "sandboxProfileUnavailable": true,
         "uiAliasPresence": {
           "callboard-ui": true,
           "callboard_ui": true,
@@ -1234,7 +1236,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
-    "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=(default), binary=(bundled), cap=(none), codexHome=~/.codex",
+    "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=(default), binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -1275,6 +1277,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
           "webAccess": "allow",
         },
         "reasoningRoute": "native",
+        "sandboxProfileUnavailable": true,
         "uiAliasPresence": {
           "callboard-ui": true,
           "callboard_ui": false,
@@ -1319,7 +1322,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
-    "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), codexHome=~/.codex",
+    "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -1361,6 +1364,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         },
         "reasoningEffort": "low",
         "reasoningRoute": "unknown",
+        "sandboxProfileUnavailable": true,
         "uiAliasPresence": undefined,
       },
       "cwd": "<work>",
@@ -1402,7 +1406,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
-    "info: Codex chat config — trackingId=<chat>, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), codexHome=~/.codex",
+    "info: Codex chat config — trackingId=<chat>, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=<chat>",
   ],
   "request": {
@@ -1444,6 +1448,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         },
         "reasoningEffort": "low",
         "reasoningRoute": "unknown",
+        "sandboxProfileUnavailable": true,
         "uiAliasPresence": undefined,
       },
       "cwd": "<work>",

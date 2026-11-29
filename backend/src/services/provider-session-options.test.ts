@@ -316,3 +316,31 @@ describe("buildCodexExtras — the user's own Codex-config MCP servers", () => {
     expect(extras.configMcpServerNames).toBeNull();
   });
 });
+
+describe("buildCodexExtras — protected control paths (Codex permission profile)", () => {
+  const route: CodexExecutionRoute = { ...subRoute, subscriptionViaOpenRouter: false, endpoint: undefined, sandboxWorkspaceWrite: { networkAccess: true } };
+  const withProbe = async <T>(answer: "supported" | "unsupported", fn: () => Promise<T>) => {
+    const saved = process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE;
+    process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE = answer;
+    try {
+      return await fn();
+    } finally {
+      process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE = saved;
+    }
+  };
+
+  it("probe passes: every protected path, in lexical and real form, plus the user's [sandbox_workspace_write]", async () => {
+    const extras = await withProbe("supported", () => buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route)));
+    expect(extras.sandboxProfileUnavailable).toBeUndefined();
+    expect(extras.protectedPaths?.workspaceWrite).toEqual({ networkAccess: true });
+    expect(extras.protectedPaths?.paths).toEqual(
+      expect.arrayContaining([`${process.env.CALLBOARD_DATA_DIR}/operator`, `${process.env.CALLBOARD_DATA_DIR}/chats`]),
+    );
+  });
+
+  it("probe fails: the legacy fallback, flagged", async () => {
+    const extras = await withProbe("unsupported", () => buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route)));
+    expect(extras.protectedPaths).toBeUndefined();
+    expect(extras.sandboxProfileUnavailable).toBe(true);
+  });
+});

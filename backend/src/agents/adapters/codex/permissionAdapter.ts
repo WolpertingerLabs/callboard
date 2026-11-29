@@ -72,6 +72,11 @@ export function hasAnyAsk(perms: DefaultPermissions): boolean {
  *  - write, exec **and** web allowed → `danger-full-access` (no sandbox, so network too)
  *  - write allowed                   → `workspace-write` (writes confined to the cwd)
  *  - otherwise                       → `read-only`
+ *
+ * The two confined tiers run as Callboard's permission profile (the same tier,
+ * plus `none` for the protected control paths; `codexProfileOverrides` in
+ * optionsAdapter.ts) where this Codex can run one. `danger-full-access` has
+ * no sandbox, so nothing can be denied there.
  */
 export function resolveSandboxMode(perms: DefaultPermissions): SandboxMode {
   const writeAllowed = perms.fileWrite === "allow";

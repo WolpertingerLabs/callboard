@@ -3,14 +3,7 @@ import { Link } from "react-router-dom";
 import { AlertTriangle, CheckCircle2, Cpu, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import CopyButton from "../../components/CopyButton";
 import { readEngineInstallStream, startEngineInstall } from "../../api";
-import type {
-  EngineBinaryOverride,
-  EngineInstallEvent,
-  EngineInstallGuidance,
-  EngineInstallRecipe,
-  EngineOneClickOffer,
-  EngineStatus,
-} from "../../api";
+import type { EngineBinaryOverride, EngineInstallEvent, EngineInstallGuidance, EngineInstallRecipe, EngineOneClickOffer, EngineStatus } from "../../api";
 import { errorMessage } from "../../utils/errorMessage";
 
 /**
@@ -199,8 +192,8 @@ function runtimeSummary(engine: EngineStatus): React.ReactNode {
             </>
           ) : (
             <>
-              Bundled with Callboard — <code style={mono}>{runtime.package}</code>. Nothing to install: a global install of it cannot reach Callboard&rsquo;s own{" "}
-              <code style={mono}>node_modules</code>. Point the binary override below at your own copy to run that instead.
+              Bundled with Callboard — <code style={mono}>{runtime.package}</code>. Nothing to install: a global install of it cannot reach Callboard&rsquo;s
+              own <code style={mono}>node_modules</code>. Point the binary override below at your own copy to run that instead.
             </>
           )}
           {runtime.override ? <OverrideLine override={runtime.override} /> : null}
@@ -212,8 +205,7 @@ function runtimeSummary(engine: EngineStatus): React.ReactNode {
           <>
             Native <code style={mono}>{runtime.command}</code> at <code style={mono}>{runtime.resolvedPath}</code>, preferred over the bundled{" "}
             <code style={mono}>{runtime.fallbackPackage}</code>
-            {runtime.fallbackVersion ? ` ${runtime.fallbackVersion}` : ""}.
-            {runtime.override ? <OverrideLine override={runtime.override} /> : null}
+            {runtime.fallbackVersion ? ` ${runtime.fallbackVersion}` : ""}.{runtime.override ? <OverrideLine override={runtime.override} /> : null}
             {/* Which lookup won. There is only one lookup now — chats, this
                 card, the About page's version and the login prompt all resolve
                 through it — so this says where it landed rather than warning
@@ -244,7 +236,8 @@ function runtimeSummary(engine: EngineStatus): React.ReactNode {
         <>
           {engine.installed ? (
             <>
-              No native <code style={mono}>{runtime.command}</code> on PATH — running the binary bundled with <code style={mono}>{runtime.fallbackPackage}</code>
+              No native <code style={mono}>{runtime.command}</code> on PATH — running the binary bundled with{" "}
+              <code style={mono}>{runtime.fallbackPackage}</code>
               {runtime.fallbackVersion ? ` ${runtime.fallbackVersion}` : ""}.
             </>
           ) : (
@@ -462,6 +455,29 @@ function DriftRow({ engine }: { engine: EngineStatus }) {
   );
 }
 
+/**
+ * Codex's sandbox can't run Callboard's permission profile here, so confined
+ * chats use the legacy tiers: amber, with what that leaves open. Nothing when
+ * it runs (the normal case) or wasn't checked.
+ */
+function SandboxProfileRow({ engine }: { engine: EngineStatus }) {
+  const profile = engine.sandboxProfile;
+  if (!profile || profile.supported) return null;
+  return (
+    <StatusRow label="Sandbox">
+      <div style={{ display: "flex", gap: 5, alignItems: "flex-start", justifyContent: "flex-end" }}>
+        <AlertTriangle size={11} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 3 }} />
+        <span>
+          <span style={{ color: "var(--warning)" }}>Legacy tiers: protected files not enforced</span>
+          <div style={{ color: "var(--text-muted)", marginTop: 2 }}>
+            {profile.detail}. Confined Codex chats run with the image viewer off, but their shell commands and patches can reach Callboard&apos;s control files.
+          </div>
+        </span>
+      </div>
+    </StatusRow>
+  );
+}
+
 // ── Install guidance ────────────────────────────────────────────────
 
 /**
@@ -475,7 +491,15 @@ function DriftRow({ engine }: { engine: EngineStatus }) {
  */
 function withInlineCode(text: string): React.ReactNode {
   const parts = text.split("`");
-  return parts.map((part, i) => (i % 2 === 1 ? <code key={i} style={mono}>{part}</code> : <span key={i}>{part}</span>));
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <code key={i} style={mono}>
+        {part}
+      </code>
+    ) : (
+      <span key={i}>{part}</span>
+    ),
+  );
 }
 
 const noteStyle: React.CSSProperties = { color: "var(--text-muted)", fontSize: 11, lineHeight: 1.55, marginTop: 6 };
@@ -844,83 +868,80 @@ function useInstallRunner(
     });
   }, [engineId, follow]);
 
-  const start = useCallback(
-    (offer: EngineOneClickOffer) => {
-      if (runningRef.current) return;
-      runningRef.current = true;
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
+  const start = useCallback((offer: EngineOneClickOffer) => {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-      setRun({ engineId: offer.engineId, command: offer.command, phase: "starting", lines: [] });
-      startedRef.current = false;
+    setRun({ engineId: offer.engineId, command: offer.command, phase: "starting", lines: [] });
+    startedRef.current = false;
 
-      void (async () => {
-        try {
-          const started = await startEngineInstall(offer.engineId);
-          startedRef.current = true;
-          writeStoredInstall({ installId: started.installId, engineId: started.engineId, command: started.command });
-          setRun((prev) => (prev ? { ...prev, phase: "running", command: started.command } : prev));
+    void (async () => {
+      try {
+        const started = await startEngineInstall(offer.engineId);
+        startedRef.current = true;
+        writeStoredInstall({ installId: started.installId, engineId: started.engineId, command: started.command });
+        setRun((prev) => (prev ? { ...prev, phase: "running", command: started.command } : prev));
 
-          await readEngineInstallStream(
-            started.installId,
-            (event: EngineInstallEvent) => {
-              setRun((prev) => (prev ? reduceInstallEvent(prev, event) : prev));
-              // Push the re-probed statuses up so every tab's dot, every version
-              // row and this card's own guidance move together. The server did
-              // the probing; this is the only place its answer enters the page.
-              if (event.type === "install_verified") onEnginesUpdatedRef.current?.(event.engines);
-              // Terminal — nothing left to reconnect to.
-              if (event.type === "install_verified" || (event.type === "install_exit" && !event.ok)) clearStoredInstall();
-            },
-            controller.signal,
-          );
+        await readEngineInstallStream(
+          started.installId,
+          (event: EngineInstallEvent) => {
+            setRun((prev) => (prev ? reduceInstallEvent(prev, event) : prev));
+            // Push the re-probed statuses up so every tab's dot, every version
+            // row and this card's own guidance move together. The server did
+            // the probing; this is the only place its answer enters the page.
+            if (event.type === "install_verified") onEnginesUpdatedRef.current?.(event.engines);
+            // Terminal — nothing left to reconnect to.
+            if (event.type === "install_verified" || (event.type === "install_exit" && !event.ok)) clearStoredInstall();
+          },
+          controller.signal,
+        );
 
-          // The server closes the stream on its terminal event, so arriving here
-          // without a verdict means the connection dropped first. Say that,
-          // rather than leaving a spinner that will never stop.
-          setRun((prev) =>
-            prev && prev.phase !== "done"
-              ? {
-                  ...prev,
-                  phase: "done",
-                  verdict: {
-                    tone: "warn",
-                    text: "The connection to the install stream ended before Callboard reported a result. The install may still have finished — press Recheck above to see where this engine stands.",
-                  },
-                }
-              : prev,
-          );
-        } catch (err) {
-          if (controller.signal.aborted) return;
-          // Deliberately does NOT clear the stored pointer once the install has
-          // started. A page reload tears the fetch down *without* running React
-          // cleanup, so `signal.aborted` is false and this branch runs — and the
-          // first cut cleared here, which meant reloading mid-install deleted
-          // the pointer a reload exists to use. Measured: storage was null
-          // immediately after the reload. The pointer is only dropped by a
-          // terminal event, by a 404 on reattach, or by a POST that never
-          // produced an install at all (below).
-          if (!startedRef.current) clearStoredInstall();
-          setRun((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  phase: "done",
-                  // The message is the server's `refusal` where there was one:
-                  // `assertOk` surfaces the `error` field, and the endpoint puts
-                  // the same sentence in both.
-                  verdict: { tone: "error", text: errorMessage(err, "The install could not be started.") },
-                }
-              : prev,
-          );
-        } finally {
-          runningRef.current = false;
-        }
-      })();
-    },
-    [],
-  );
+        // The server closes the stream on its terminal event, so arriving here
+        // without a verdict means the connection dropped first. Say that,
+        // rather than leaving a spinner that will never stop.
+        setRun((prev) =>
+          prev && prev.phase !== "done"
+            ? {
+                ...prev,
+                phase: "done",
+                verdict: {
+                  tone: "warn",
+                  text: "The connection to the install stream ended before Callboard reported a result. The install may still have finished — press Recheck above to see where this engine stands.",
+                },
+              }
+            : prev,
+        );
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        // Deliberately does NOT clear the stored pointer once the install has
+        // started. A page reload tears the fetch down *without* running React
+        // cleanup, so `signal.aborted` is false and this branch runs — and the
+        // first cut cleared here, which meant reloading mid-install deleted
+        // the pointer a reload exists to use. Measured: storage was null
+        // immediately after the reload. The pointer is only dropped by a
+        // terminal event, by a 404 on reattach, or by a POST that never
+        // produced an install at all (below).
+        if (!startedRef.current) clearStoredInstall();
+        setRun((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: "done",
+                // The message is the server's `refusal` where there was one:
+                // `assertOk` surfaces the `error` field, and the endpoint puts
+                // the same sentence in both.
+                verdict: { tone: "error", text: errorMessage(err, "The install could not be started.") },
+              }
+            : prev,
+        );
+      } finally {
+        runningRef.current = false;
+      }
+    })();
+  }, []);
 
   const busy = run !== null && run.phase !== "done";
   return {
@@ -1235,6 +1256,7 @@ export default function EngineStatusCard({
           passing, which is the state on nearly every machine. See
           {@link DriftRow} for why this is not cosmetic. */}
       {engine.drift ? <DriftRow engine={engine} /> : null}
+      <SandboxProfileRow engine={engine} />
 
       {engine.install ? <InstallGuidance install={engine.install} runner={runner} /> : <BundledUpdateNote engine={engine} />}
       {/* Outside the guidance on purpose: a successful install removes the
