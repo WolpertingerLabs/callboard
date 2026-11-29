@@ -2201,12 +2201,15 @@ export function withOutboxSync(
       return {
         ...session,
         async close() {
+          // The final copy first, while this session still holds the host's lease: released first, another
+          // chat could open the endpoint and save files this copy would list and deliver to this chat.
+          // Bounded by drainTimeoutMs; the session is closed whatever it ends with.
           try {
-            await session.close();
-          } finally {
             await sync.drain(delivery, AbortSignal.timeout(drainTimeoutMs)).catch(() => {
               /* Recorded in the session's manifest; the files stay in the endpoint's outbox. */
             });
+          } finally {
+            await session.close();
           }
         },
       };

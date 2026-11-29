@@ -518,6 +518,27 @@ describe("endpoint mode", () => {
     expect(report.refused.filter((r) => r.name.startsWith("r2-"))).toHaveLength(150);
   });
 
+  it("the latest listing's refusals all fit even when it overlaps names refused earlier", async () => {
+    const { deliveries } = await setup({ limits: { fileBytes: 1 } });
+    const outbox = fakeOutbox();
+    const ctx = context(outbox.source);
+    const pass = async () =>
+      (deliveries as unknown as { runPass(l: unknown, s: AbortSignal): Promise<unknown> }).runPass(
+        await (deliveries as unknown as { attach(c: DeliveryContext, s: string): Promise<unknown> }).attach(ctx, "live"),
+        AbortSignal.timeout(5_000),
+      );
+    for (let i = 0; i < 199; i++) outbox.set(`a${i}.bin`, "too big");
+    await pass();
+    // Keep the first 99 (refused earliest, so oldest), and add 100 new: 199 refused names are listed now,
+    // and the final copy is the first pass to see them (the case no later pass repairs).
+    for (let i = 99; i < 199; i++) outbox.files.delete(`a${i}.bin`);
+    for (let i = 0; i < 100; i++) outbox.set(`b${i}.bin`, "too big");
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report.refused.length).toBeLessThanOrEqual(200);
+    const reported = new Set(report.refused.map((r) => r.name));
+    expect([...outbox.files.keys()].filter((name) => !reported.has(name))).toEqual([]);
+  });
+
   it("withOutboxSync syncs a session and copies once more on close, and never removes, pauses or keeps anything", async () => {
     const { deliveries } = await setup();
     const outbox = fakeOutbox();
@@ -552,6 +573,39 @@ describe("endpoint mode", () => {
     // A driver with no outbox is returned as it is.
     const plain = { kind: "native-desktop", probe: endpoint.probe, open: endpoint.open } as Driver;
     expect(withOutboxSync(plain, deliveries, () => undefined)).toBe(plain);
+  });
+
+  it("withOutboxSync runs the final copy before it releases the endpoint's session (its lease)", async () => {
+    const { deliveries } = await setup();
+    const outbox = fakeOutbox();
+    let closed = false;
+    const listedWhileClosed: boolean[] = [];
+    const endpoint = {
+      kind: "native-desktop",
+      endpoint: "x",
+      identity: async () => ({ instanceId: "i" }),
+      probe: async () => ({ available: true, kind: "native-desktop", capabilities: [] }),
+      open: async () => ({
+        observe: async () => ({}),
+        act: async () => {},
+        releaseInput: async () => {},
+        close: async () => {
+          closed = true;
+        },
+      }),
+      listOutbox: async (signal?: AbortSignal) => {
+        listedWhileClosed.push(closed);
+        return outbox.source.listOutbox(signal);
+      },
+      downloadOutboxFile: outbox.source.downloadOutboxFile,
+    } as unknown as Driver;
+    const wrapped = withOutboxSync(endpoint, deliveries, () => ({ folder: "/w" }));
+    const session = await wrapped.open({ sessionId: randomUUID(), ownerId: "chat-l", signal: new AbortController().signal } as never);
+    outbox.set("mine.txt", "x");
+    await session.close();
+    expect(closed).toBe(true);
+    expect(listedWhileClosed.length).toBeGreaterThan(1);
+    expect(listedWhileClosed.every((c) => !c)).toBe(true);
   });
 
   it("a failed final copy on an endpoint is recorded, and still nothing is removed", async () => {

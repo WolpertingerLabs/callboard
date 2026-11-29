@@ -268,8 +268,8 @@ interface Live {
   baseline?: Set<string>;
   /** Endpoint mode: the baseline was taken by a later pass, not at the start, and held something back. */
   lateBaseline: boolean;
-  /** Endpoint mode: why the baseline is still missing, as last logged. */
-  baselineProblem?: string;
+  /** Endpoint mode: what kind of failure is keeping the baseline missing, as last logged. */
+  baselineProblem?: "unlisted" | "at-cap";
   timer?: ReturnType<typeof setTimeout>;
   interval: number;
   running?: Promise<PassResult>;
@@ -317,8 +317,12 @@ export class SandboxDeliveries {
 
   /**
    * Begin syncing a live session. Endpoint mode first records every name the
-   * shared outbox already holds, so files of earlier sessions or other chats
-   * are never delivered to this one. Resolves once that baseline is taken
+   * shared outbox already lists, and never delivers any of them to this
+   * session. That keeps out the files earlier sessions and other chats left
+   * there, but only by name: a file someone else's process saves under a name
+   * first listed after the baseline (a lingering earlier session finishing
+   * a hidden temp file and renaming it, say) cannot be told apart from this
+   * session's own, and is delivered. Resolves once that baseline is taken
    * (bounded by `signal`); polling then runs in the background.
    *
    * Fails closed: if the listing fails or may be cut short (the host lists
@@ -335,7 +339,7 @@ export class SandboxDeliveries {
       } catch (error) {
         live.unsupported = isUnsupported(error);
         if (live.unsupported) log.debug(`Session ${context.sessionId}: the driver host has no outbox; not syncing`);
-        else this.baselineMissing(live, `the outbox could not be listed (${message(error)})`);
+        else this.baselineMissing(live, "unlisted", `the outbox could not be listed (${message(error)})`);
       }
     }
     if (!live.unsupported) this.schedule(live, this.pollMin());
@@ -344,7 +348,7 @@ export class SandboxDeliveries {
   /** Record a complete listing as the baseline. False (none recorded) if the listing may be cut short. */
   private takeBaseline(live: Live, entries: OutboxListing[], late: boolean): boolean {
     if (entries.length >= MAX_OUTBOX_ENTRIES) {
-      this.baselineMissing(live, `the outbox lists ${entries.length} files, the most a driver host lists at once, so there may be more`);
+      this.baselineMissing(live, "at-cap", `the outbox lists ${entries.length} files, the most a driver host lists at once, so there may be more`);
       return false;
     }
     // Every listed name, valid or not, finished or not: none of them is this session's.
@@ -357,11 +361,11 @@ export class SandboxDeliveries {
     return true;
   }
 
-  /** No baseline yet: say why (once per reason), and deliver nothing. */
-  private baselineMissing(live: Live, why: string) {
-    if (live.baselineProblem !== why)
+  /** No baseline yet: say why (once per kind of failure, however its message varies), and deliver nothing. */
+  private baselineMissing(live: Live, kind: NonNullable<Live["baselineProblem"]>, why: string) {
+    if (live.baselineProblem !== kind)
       log.warn(`Session ${live.context.sessionId}: not syncing the shared outbox until it can be listed in full: ${why}; retrying`);
-    live.baselineProblem = why;
+    live.baselineProblem = kind;
   }
 
   private pollMin() {
@@ -448,7 +452,8 @@ export class SandboxDeliveries {
     try {
       entries = await live.context.source.listOutbox(signal);
     } catch (error) {
-      if (!live.baseline && !isUnsupported(error) && !signal.aborted) this.baselineMissing(live, `the outbox could not be listed (${message(error)})`);
+      if (!live.baseline && !isUnsupported(error) && !signal.aborted)
+        this.baselineMissing(live, "unlisted", `the outbox could not be listed (${message(error)})`);
       throw error;
     }
     // Fail closed: no complete baseline, nothing delivered (the caller retries).
@@ -459,11 +464,18 @@ export class SandboxDeliveries {
     let changed = false;
     const refuse = (entry: OutboxListing, reason: SandboxDeliveryRefusal["reason"]) => {
       // Stable: the same file stays refused for the reason it was first refused for.
-      const previous = manifest.refused.find((r) => r.name === entry.name);
-      if (previous && previous.size === entry.size) return;
+      const at = manifest.refused.findIndex((r) => r.name === entry.name);
+      const previous = at === -1 ? undefined : manifest.refused[at];
+      if (previous && previous.size === entry.size) {
+        // Seen again: move it to the newest end, so the cap below only ever drops names this listing no longer has.
+        // (Order alone is not worth a write: the next change, or the final copy, records it.)
+        if (at !== manifest.refused.length - 1) manifest.refused.push(...manifest.refused.splice(at, 1));
+        return;
+      }
       manifest.refused = manifest.refused.filter((r) => r.name !== entry.name);
       manifest.refused.push({ name: entry.name, size: entry.size, reason });
-      // Bounded: the oldest go first (DS-04 / M-22).
+      // Bounded: the oldest go first (DS-04 / M-22). This listing's refusals all sit at the newest end, and
+      // one listing has at most MAX_OUTBOX_ENTRIES names, so they always fit.
       if (manifest.refused.length > MAX_REFUSALS) manifest.refused.splice(0, manifest.refused.length - MAX_REFUSALS);
       changed = true;
       log.info(`Session ${manifest.sessionId}: not delivering ${JSON.stringify(entry.name)} (${entry.size} bytes): ${reason}`);
