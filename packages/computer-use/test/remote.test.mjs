@@ -457,6 +457,34 @@ test("outbox lists and serves plain files only", linuxOnly, async (t) => {
   }
 });
 
+test("an outbox that exists but cannot be opened is an error, never an empty listing; one that does not exist lists nothing", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-open-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const outbox = join(root, "outbox");
+  const { host, url } = await startHost({ host: { outboxDir: outbox, outboxSettleMs: 0 } });
+  t.after(() => host.close());
+  const remote = createRemoteDriver({ url, token: TOKEN });
+  // Not there at all: nothing to list.
+  assert.deepEqual(await remote.listOutbox(), []);
+  // A file where the directory should be.
+  await fs.writeFile(outbox, "not a directory");
+  await assert.rejects(remote.listOutbox(), { code: "driver_error" });
+  await fs.rm(outbox);
+  // A directory this process cannot read (root reads anything, so only checked as a non-root user).
+  await fs.mkdir(outbox);
+  await fs.writeFile(join(outbox, "old.txt"), "earlier");
+  if (process.getuid?.() !== 0) {
+    await fs.chmod(outbox, 0o000);
+    t.after(() => fs.chmod(outbox, 0o700).catch(() => {}));
+    await assert.rejects(remote.listOutbox(), { code: "driver_error" });
+    await fs.chmod(outbox, 0o700);
+  }
+  assert.deepEqual(
+    (await remote.listOutbox()).map((e) => e.name),
+    ["old.txt"],
+  );
+});
+
 test("outbox requests fail cleanly when no outbox is configured", async (t) => {
   const { host, url } = await startHost();
   t.after(() => host.close());
@@ -831,8 +859,9 @@ test("an outbox swapped for a symlink never serves what it points to, even mid-r
   await fs.rename(outbox, `${outbox}.real`);
   await fs.symlink(secret, outbox);
   const remote = createRemoteDriver({ url, token: TOKEN });
-  assert.deepEqual(await remote.listOutbox(), []);
-  await assert.rejects(remote.downloadOutboxFile("token"), { code: "not_found" });
+  // An error, never an empty listing: a client may take a listing as the outbox's complete contents.
+  await assert.rejects(remote.listOutbox(), { code: "driver_error" });
+  await assert.rejects(remote.downloadOutboxFile("token"), { code: "driver_error" });
   await fs.unlink(outbox);
   await fs.rename(`${outbox}.real`, outbox);
 

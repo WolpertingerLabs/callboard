@@ -177,14 +177,22 @@ interface OutboxDir {
   real: string;
   stat: Stats;
 }
+/**
+ * Undefined only when there is no outbox at all (nothing in it to list).
+ * Anything else that stops it being opened and verified — a symlink, not a
+ * directory, no permission, moved mid-check — is an error, never an empty
+ * listing: a client may take a successful listing as the outbox's complete
+ * contents (callboard's endpoint baseline does).
+ */
 async function openOutboxDir(configured: string): Promise<OutboxDir | undefined> {
   // The parent is not the desktop user's to rename; the outbox itself is.
   const expected = join(await realpath(dirname(configured)).catch(() => dirname(configured)), basename(configured));
   let handle: FileHandle;
   try {
     handle = await open(configured, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new HttpError("driver_error");
   }
   try {
     const via = `/proc/self/fd/${handle.fd}`;
@@ -193,7 +201,7 @@ async function openOutboxDir(configured: string): Promise<OutboxDir | undefined>
     return { handle, via, real, stat };
   } catch {
     await handle.close();
-    return undefined;
+    throw new HttpError("driver_error");
   }
 }
 /**

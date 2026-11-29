@@ -96,7 +96,7 @@ export function sandboxDesktopText(variant: SandboxDesktopVariant = {}): Sandbox
     network: OPEN_NETWORK,
     use: "Use it for desktop apps and downloads that should stay off this machine.",
     persistence: "Whatever is left there, later sessions and other chats can see.",
-    outbox: `${OUTBOX} Only files new or changed during your session are copied, and they stay in the shared outbox afterwards.`,
+    outbox: `${OUTBOX} Only files saved under a name that was not already in the outbox when your session began (or, if it could not be read then, when it first could be) are copied; changing or replacing an existing file does not count, so save under a new name. They stay in the shared outbox afterwards.`,
   };
 }
 /** The shared-container (endpoint) description: the fallback wherever the mode is unknown. */
