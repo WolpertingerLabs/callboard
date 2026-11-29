@@ -4,7 +4,7 @@
  * and accept a workspace file.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolDefinition } from "../agents/ports/tools.js";
@@ -67,6 +67,45 @@ describe("Callboard tools: protected path arguments", () => {
     expect(await run(tools, "save_artifact", { id: "a", name: "a", content_type: "svg", source_path: SEAL })).toMatch(REFUSED);
     expect(await run(tools, "save_storage_item", { key: "k", name: "a.svg", source_path: OK, create_key: true })).not.toMatch(REFUSED);
     expect(await run(tools, "save_artifact", { id: "a", name: "a", content_type: "svg", source_path: OK })).toMatch(/"created":true/);
+  });
+
+  it("#645 B1: a backslash-named symlink and missing-then-`..` are refused by storage, artifact and canvas tools; same shapes to an unprotected file work", async () => {
+    const dir = join(ROOT, "b1");
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "fine.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
+    symlinkSync(join(DATA, "operator"), join(dir, "a\\b"));
+    symlinkSync(join(DATA, "operator"), join(dir, "op"));
+    symlinkSync(join(dir, "sub"), join(dir, "c\\d"));
+    const tools = buildStorageArtifactTools();
+    for (const p of [join(dir, "a\\b", "seal.key"), `${dir}/missing/../op/seal.key`]) {
+      expect(await run(tools, "save_storage_item", { key: "b1", name: "x", source_path: p, create_key: true }), p).toMatch(REFUSED);
+      expect(await run(tools, "save_artifact", { id: "b1", name: "b1", content_type: "svg", source_path: p }), p).toMatch(REFUSED);
+      expect(text(await cbTool("create_canvas").handler({ name: "x", file_path: p, content_type: "image" })), p).toMatch(REFUSED);
+      expect(text(await cbTool("update_canvas").handler({ canvas_id: "c", file_path: p })), p).toMatch(REFUSED);
+    }
+    for (const p of [join(dir, "c\\d", "fine.svg"), `${dir}/sub/../sub/fine.svg`]) {
+      expect(await run(tools, "save_storage_item", { key: "b1", name: "f.svg", source_path: p, create_key: true }), p).not.toMatch(REFUSED);
+      expect(text(await cbTool("create_canvas").handler({ name: "x", file_path: p, content_type: "svg" })), p).toMatch(/render_canvas/);
+    }
+  });
+
+  it("a hard-linked file is refused by every copying tool (a path check can't see through one); a single-link file isn't", async () => {
+    const linked = join(WORK, "linked.svg");
+    linkSync(SEAL, linked);
+    const tools = buildStorageArtifactTools();
+    const HARD = /hard links/;
+    expect(await run(tools, "save_storage_item", { key: "hl", name: "x", source_path: linked, create_key: true })).toMatch(HARD);
+    expect(await run(tools, "save_artifact", { id: "hl", name: "hl", content_type: "svg", source_path: linked })).toMatch(HARD);
+    expect(text(await cbTool("render_file").handler({ file_path: linked }))).toMatch(HARD);
+    expect(text(await cbTool("create_canvas").handler({ name: "x", file_path: linked, content_type: "svg" }))).toMatch(HARD);
+    expect(
+      await run(buildProxyToolsSpec("default").tools, "secure_request", {
+        method: "POST",
+        url: "https://example.invalid",
+        files: [{ field: "f", path: linked, filename: "a", contentType: "x" }],
+      }),
+    ).toMatch(HARD);
+    expect(text(await cbTool("render_file").handler({ file_path: OK }))).not.toMatch(HARD);
   });
 
   it("secure_request files[].path, before anything is forwarded", async () => {

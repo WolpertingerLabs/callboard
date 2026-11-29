@@ -5,6 +5,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   OPEN_DATA_DIR_ENTRIES,
+  PACKAGE_ROOT_ENV,
   PROTECTED_DATA_DIR_ENTRIES,
   checkProtectedPathUnconditionally,
   checkProtectedSearchRoot,
@@ -48,10 +49,18 @@ describe("protectedEntries", () => {
     expect(entries.map((e) => e.path)).toContain(join(home, ".drawlatch"));
   });
 
-  it("production doesn't protect the dev data dir", () => {
+  it("production protects the dev data dir too, and each only once", () => {
     const entries = protectedEntries({ ...base, dataDir: join(home, ".callboard") });
-    expect(entries.some((e) => e.path.startsWith(dataDir))).toBe(false);
+    expect(entries.map((e) => e.path)).toContain(join(dataDir, "operator"));
     expect(entries.filter((e) => e.path === join(home, ".callboard", "operator"))).toHaveLength(1);
+    expect(entries.filter((e) => e.path === join(dataDir, "operator"))).toHaveLength(1);
+  });
+
+  it("the package root's .env is protected", () => {
+    const pkgEnv = join(root, "pkg", ".env");
+    expect(protectedEntries({ ...base, packageRootEnv: pkgEnv })).toContainEqual({ path: pkgEnv, kind: "file", class: "secrets" });
+    expect(check(pkgEnv, { packageRootEnv: pkgEnv })).toMatchObject({ class: "secrets" });
+    expect(PACKAGE_ROOT_ENV).toMatch(/[\\/]\.env$/);
   });
 
   it("adds the configured MCP config dirs and MCP_CONFIG_DIR", () => {
@@ -126,6 +135,29 @@ describe("checkProtectedPath", () => {
     expect(check(`${join(dir, "deep")}/../chats/x.json`)).not.toBeNull();
     // A write target that doesn't exist yet, under a symlinked parent.
     expect(check(join(dir, "op", "new-dir", "new.json"))).not.toBeNull();
+  });
+
+  // #645 review B1. Both forms reach a protected file through an in-folder
+  // symlink; each test has an unprotected positive control through the same shape.
+  it.runIf(process.platform !== "win32")("B1(a): a symlink whose name contains a backslash (an ordinary character on POSIX)", () => {
+    const dir = join(root, "b1a");
+    mkdirSync(dir);
+    symlinkSync(join(dataDir, "operator"), join(dir, "a\\b"));
+    symlinkSync(join(repo), join(dir, "c\\d"));
+    expect(check(join(dir, "a\\b", "seal.key"))).toMatchObject({ class: "seal", relation: "inside" });
+    expect(check("a\\b/seal.key", { cwd: dir })).not.toBeNull();
+    // Positive control: the same shape to an unprotected target.
+    expect(check(join(dir, "c\\d", "ok.txt"))).toBeNull();
+  });
+
+  it("B1(b): a missing component, then `..` back into a symlink", () => {
+    const dir = join(root, "b1b");
+    mkdirSync(dir);
+    symlinkSync(join(dataDir, "operator"), join(dir, "op"));
+    symlinkSync(repo, join(dir, "ok"));
+    expect(check(`${dir}/missing/../op/seal.key`)).toMatchObject({ class: "seal", relation: "inside" });
+    expect(check("missing/deeper/../../op/seal.key", { cwd: dir })).not.toBeNull();
+    expect(check(`${dir}/missing/../ok/ok.txt`)).toBeNull();
   });
 
   it("a symlinked data dir", () => {
@@ -209,19 +241,48 @@ describe("inventory completeness", () => {
   // `dataDir` in these files is an agent's own directory (under agents/), not the data dir.
   const AGENT_DIR_FILES = new Set(["services/agent-file-service.ts", "routes/agent-export-import.ts"]);
 
-  it('every join(DATA_DIR, "<name>") and *_DIRNAME constant is protected or open', () => {
-    const known = new Set([...PROTECTED_DATA_DIR_ENTRIES.map((e) => e.name), ...OPEN_DATA_DIR_ENTRIES]);
-    const found = new Map<string, string>();
-    const re = /join\(\s*(?:DATA_DIR|dataDir|options\.dataDir|this\.options\.dataDir)\s*,\s*["'`]([^"'`$/]+)/g;
+  /** Every name Callboard puts directly under the data dir, as far as a scan can see. */
+  function scan(texts: { rel: string; text: string }[]): { found: Map<string, string>; unresolved: string[] } {
+    const ROOT = String.raw`(?:DATA_DIR|dataDir|options\.dataDir|this\.options\.dataDir)`;
+    // join/resolve (bare or `path.`) with a string literal, an identifier, or a template.
+    const call = new RegExp(String.raw`(?:path\.)?(?:join|resolve)\(\s*${ROOT}\s*,\s*(?:["'\`]([^"'\`$/]+)|([A-Za-z_$][\w$]*)\s*[,)])`, "g");
+    const template = new RegExp(String.raw`\$\{${ROOT}\}/([^/\`$}]+)`, "g");
     const dirname = /_DIRNAME\s*=\s*["']([^"']+)["']/g;
-    for (const f of files) {
-      const rel = relative(srcRoot, f);
-      const text = readFileSync(f, "utf-8");
-      if (!AGENT_DIR_FILES.has(rel)) for (const m of text.matchAll(re)) found.set(m[1], rel);
+    // `const NAME = "literal"` anywhere: how an identifier argument resolves.
+    const constants = new Map<string, string>();
+    for (const { text } of texts) for (const m of text.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*["']([^"'/]+)["']/g)) constants.set(m[1], m[2]);
+    const found = new Map<string, string>();
+    const unresolved: string[] = [];
+    for (const { rel, text } of texts) {
+      if (!AGENT_DIR_FILES.has(rel)) {
+        for (const m of text.matchAll(call)) {
+          if (m[1]) found.set(m[1], rel);
+          else if (constants.has(m[2])) found.set(constants.get(m[2])!, rel);
+          else unresolved.push(`${m[2]} (${rel})`);
+        }
+        for (const m of text.matchAll(template)) found.set(m[1], rel);
+      }
       for (const m of text.matchAll(dirname)) found.set(m[1], rel);
     }
+    return { found, unresolved };
+  }
+  const texts = files.map((f) => ({ rel: relative(srcRoot, f), text: readFileSync(f, "utf-8") }));
+  const known = new Set([...PROTECTED_DATA_DIR_ENTRIES.map((e) => e.name), ...OPEN_DATA_DIR_ENTRIES]);
+
+  it("every name joined onto the data dir (literal, constant, template, resolve) is protected or open", () => {
+    const { found, unresolved } = scan(texts);
     expect(found.size).toBeGreaterThan(30); // the scan is still finding them
-    const unclassified = [...found].filter(([name]) => !known.has(name)).map(([name, f]) => `${name} (${f})`);
-    expect(unclassified).toEqual([]);
+    expect([...found].filter(([name]) => !known.has(name)).map(([name, f]) => `${name} (${f})`)).toEqual([]);
+    // A join onto the data dir with an identifier the scan can't resolve to a
+    // literal must be classified by hand: name it here with what it holds.
+    expect(unresolved).toEqual([]);
+  });
+
+  it("the scan sees each non-literal form (mutation check)", () => {
+    const probe = (text: string) => scan([{ rel: "x.ts", text }]);
+    expect([...probe('const N = "zz-const";\njoin(DATA_DIR, N)').found.keys()]).toEqual(["zz-const"]);
+    expect([...probe('path.resolve(DATA_DIR, "zz-resolve")').found.keys()]).toEqual(["zz-resolve"]);
+    expect([...probe("const p = `${DATA_DIR}/zz-template/x`;").found.keys()]).toEqual(["zz-template"]);
+    expect(probe("join(DATA_DIR, someVariable)").unresolved).toEqual(["someVariable (x.ts)"]);
   });
 });

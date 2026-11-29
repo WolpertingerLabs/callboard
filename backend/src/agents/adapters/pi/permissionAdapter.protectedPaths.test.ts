@@ -4,7 +4,7 @@
  * decide exactly as before (the parity half).
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
@@ -86,6 +86,28 @@ describe("pi protected control paths", () => {
     expect(piProtectedPathHit("ls", { path: join(dataDir, "custom-skills") }, repo)).toBeNull();
     expect(piProtectedPathHit("write", { path: skill, content: "" }, repo)).not.toBeNull();
     expect(piProtectedPathHit("edit", { path: skill, edits: [] }, repo)).not.toBeNull();
+  });
+
+  it("#645 B1: a backslash-named symlink and missing-then-`..` are blocked for read/write/edit on Allow; same shapes to an unprotected file pass", async () => {
+    const dir = join(root, "b1");
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "fine.txt"), "ok");
+    symlinkSync(join(dataDir, "operator"), join(dir, "a\\b"));
+    symlinkSync(join(dataDir, "operator"), join(dir, "op"));
+    symlinkSync(join(dir, "sub"), join(dir, "c\\d"));
+    const base = { signal: new AbortController().signal, getPermissions: () => ALLOW, cwd: dir };
+    for (const p of [join(dir, "a\\b", "seal.key"), "a\\b/seal.key", `${dir}/missing/../op/seal.key`, "missing/x/../../op/seal.key"]) {
+      for (const [tool, extra] of [
+        ["read", {}],
+        ["write", { content: "x" }],
+        ["edit", { edits: [] }],
+      ] as const) {
+        expect(await decidePiToolCall(base, call(tool, { path: p, ...extra })), `${tool} ${p}`).toMatchObject({ block: true });
+      }
+    }
+    for (const p of [join(dir, "c\\d", "fine.txt"), `${dir}/missing/../sub/fine.txt`]) {
+      expect(await decidePiToolCall(base, call("read", { path: p })), p).toBeUndefined();
+    }
   });
 
   it("piProtectedPathHit ignores non-file tools", () => {

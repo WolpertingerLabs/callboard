@@ -39,6 +39,7 @@ import {
   checkProtectedSearchRoot,
   checkProtectedWorkingDir,
   globStaticPrefix,
+  isWithin,
   protectedEntries,
   protectedPathMessage,
   type ProtectedEntry,
@@ -82,6 +83,18 @@ export function protectedPathDenyRules(entries: readonly ProtectedEntry[] = prot
  * entry (every engine), and adds the deny rules (Claude Code). Not
  * authoritative: deny is one of the two keys a normal contribution may set.
  */
+/** Sessions whose missing deny rules were already logged (one line per session, not per spawn). */
+const loggedMissingRules = new WeakSet<object>();
+
+/**
+ * The tools the CLI approves by itself for in-folder reads. When a protected
+ * entry inside the chat's folder has no deny rule, these get flag-tier `ask`
+ * rules instead, so every such call reaches `canUseTool`, whose gate refuses
+ * a protected path on every level (Ask included, never as a prompt). Other
+ * calls are then decided by the policy as usual (on an Ask axis, a prompt).
+ */
+export const IN_FOLDER_READ_TOOLS = ["Read", "Glob", "Grep"] as const;
+
 export const protectedPathsContributor: SpawnSettingsContributor = {
   name: "protected-paths",
   contribute(ctx) {
@@ -90,16 +103,24 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
     if (hit) return { refusal: `Refusing to start a session in ${ctx.cwd}: ${protectedPathMessage(hit)}` };
     if (ctx.providerKind !== "claude-code") return undefined;
     const { rules, skipped } = protectedPathDenyRules();
+    // An unspellable entry the CLI's in-folder approval could reach: inside the
+    // folder, read lexically or through the folder's real path.
+    let cwdReal = ctx.cwd;
+    try {
+      cwdReal = realpathSync.native(ctx.cwd);
+    } catch {
+      /* the lexical folder only */
+    }
+    const inFolder = skipped.filter((p) => isWithin(ctx.cwd, p) || isWithin(cwdReal, p));
+    if (skipped.length > 0 && !loggedMissingRules.has(ctx)) {
+      loggedMissingRules.add(ctx);
+      log.warn(
+        `No CLI-tier deny rule for protected path(s) a rule can't spell: ${skipped.join(", ")}. The canUseTool gate refuses them on every level` +
+          (inFolder.length > 0 ? `; ${IN_FOLDER_READ_TOOLS.join("/")} in ${ctx.cwd} are sent to it with ask rules, since the folder contains them.` : "."),
+      );
+    }
     return {
-      settings: { permissions: { deny: rules } },
-      ...(skipped.length > 0 && {
-        notes: [
-          {
-            level: "warn" as const,
-            text: `No deny rule for protected path(s) a rule can't spell (the canUseTool gate still covers them): ${skipped.join(", ")}`,
-          },
-        ],
-      }),
+      settings: { permissions: { deny: rules, ...(inFolder.length > 0 && { ask: [...IN_FOLDER_READ_TOOLS] }) } },
     };
   },
 };
@@ -121,10 +142,15 @@ export function protectedToolCallHit(toolName: string, input: Record<string, unk
   // Reads are allowed on readable entries (custom skills). An unknown tool is
   // a read only when its name says nothing of writing.
   const access = READ_TOOLS.has(toolName) || (!/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(toolName) && !WRITE_LIKE_TOOL.test(toolName)) ? "read" : "write";
-  for (const p of pathArguments(input)) {
+  const args = pathArguments(input);
+  for (const p of args.paths) {
     const hit = checkProtectedPath(p, { cwd, access });
     if (hit) return hit;
   }
+  // The walk stopped at its bounds, so part of the input was never searched
+  // for paths: refuse rather than admit what it might hold. Built-ins have
+  // fixed, small schemas; this is for plugin and MCP tools.
+  if (args.truncated) return { path: "", entry: "", class: "invalid", relation: "unscannable" };
   if (SEARCH_TOOLS.has(toolName)) {
     const base = typeof input.path === "string" && input.path ? input.path : cwd;
     let root = base;
