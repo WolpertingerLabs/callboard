@@ -52,7 +52,7 @@ const SKILL_WITH_HOOKS = [
   "# a comment stays",
   "description: has hooks",
   "hooks:",
-  "  PreToolUse:",
+  "  PostToolUse:",
   "    - matcher: Bash",
   "      hooks:",
   "        - type: command",
@@ -69,9 +69,10 @@ afterAll(() => {
 
 describe("stripFrontmatterHooks", () => {
   it("removes the hooks key, keeps every other key, comments and the body", () => {
-    const { text, stripped } = stripFrontmatterHooks(SKILL_WITH_HOOKS);
+    const { text, stripped, guards } = stripFrontmatterHooks(SKILL_WITH_HOOKS);
     expect(stripped).toBe(true);
-    expect(text).not.toMatch(/PreToolUse|exit 1/);
+    expect(guards).toBe(false); // PostToolUse doesn't guard a call
+    expect(text).not.toMatch(/PostToolUse|exit 1/);
     expect(text).toContain("name: s");
     expect(text).toContain("allowed-tools: Read");
     expect(text).toContain("# a comment stays");
@@ -84,7 +85,27 @@ describe("stripFrontmatterHooks", () => {
     ["empty frontmatter", "---\n---\nbody\n"],
     ["a scalar frontmatter", "---\njust text\n---\nbody\n"],
   ])("leaves %s as is", (_what, text) => {
-    expect(stripFrontmatterHooks(text)).toEqual({ text, stripped: false });
+    expect(stripFrontmatterHooks(text)).toEqual({ text, stripped: false, guards: false });
+  });
+
+  it.each([
+    ["PreToolUse", "---\nhooks:\n  PreToolUse: []\n---\n"],
+    ["PermissionRequest", "---\nhooks: {PermissionRequest: [{hooks: []}]}\n---\n"],
+    ["either, in another case", "---\nHooks:\n  pretooluse: []\n---\n"],
+    ["a guard beside other events", "---\nhooks:\n  PostToolUse: []\n  PermissionRequest: []\n---\n"],
+    ["a hooks list (events can't be read)", "---\nhooks:\n  - PreToolUse\n---\n"],
+    ["a hooks string (events can't be read)", "---\nhooks: ./elsewhere.json\n---\n"],
+    ["a guard event at the top level, outside hooks", "---\nname: s\nPreToolUse: []\n---\n"],
+  ])("reports a guard: %s", (_what, text) => {
+    expect(stripFrontmatterHooks(text).guards).toBe(true);
+  });
+
+  it.each([
+    ["empty hooks", "---\nhooks: {}\n---\n"],
+    ["null hooks", "---\nhooks:\n---\n"],
+    ["only other events", "---\nhooks:\n  PostToolUse: []\n  Stop: []\n  UserPromptSubmit: []\n---\n"],
+  ])("reports no guard: %s", (_what, text) => {
+    expect(stripFrontmatterHooks(text)).toMatchObject({ stripped: true, guards: false });
   });
 
   it.each([
@@ -153,9 +174,9 @@ describe("hooklessPluginDir", () => {
       "skills/s/reference.md": "# no frontmatter\n",
       "skills/s/tool.py": "print(1)",
       "skills/plain/SKILL.md": "---\nname: plain\n---\nbody\n",
-      "commands/c.md": "---\ndescription: c\nhooks: {PreToolUse: []}\n---\nrun\n",
+      "commands/c.md": "---\ndescription: c\nhooks: {PostToolUse: []}\n---\nrun\n",
       "commands/nested/deep.md": "---\nhooks: {}\n---\n",
-      "agents/a.md": "---\nname: a\nhooks: {PreToolUse: []}\n---\nprompt\n",
+      "agents/a.md": "---\nname: a\nhooks: {Stop: []}\n---\nprompt\n",
     });
     const mirror = hooklessPluginDir(root)!;
     for (const rel of ["skills", "skills/s", "commands", "commands/nested", "agents"]) {
@@ -164,14 +185,41 @@ describe("hooklessPluginDir", () => {
     }
     for (const rel of ["skills/s/SKILL.md", "skills/plain/SKILL.md", "skills/s/reference.md", "commands/c.md", "commands/nested/deep.md", "agents/a.md"]) {
       expect(lstatSync(join(mirror, rel)).isSymbolicLink()).toBe(false);
-      expect(readFileSync(join(mirror, rel), "utf8")).not.toMatch(/^hooks:|PreToolUse/m);
+      expect(readFileSync(join(mirror, rel), "utf8")).not.toMatch(/^hooks:|PostToolUse|Stop/m);
     }
     expect(readFileSync(join(mirror, "skills/s/SKILL.md"), "utf8")).toContain("allowed-tools: Read");
     expect(readFileSync(join(mirror, "skills/plain/SKILL.md"), "utf8")).toBe("---\nname: plain\n---\nbody\n");
     expect(readlinkSync(join(mirror, "skills/s/tool.py"))).toBe(join(root, "skills/s/tool.py"));
     // A copy doesn't follow later edits: hooks written into the plugin's SKILL.md don't reach the CLI.
-    writeFileSync(join(root, "skills/plain/SKILL.md"), "---\nname: plain\nhooks: {}\n---\n");
+    writeFileSync(join(root, "skills/plain/SKILL.md"), "---\nname: plain\nhooks: {PreToolUse: []}\n---\n");
     expect(readFileSync(join(mirror, "skills/plain/SKILL.md"), "utf8")).not.toContain("hooks");
+  });
+
+  it("a component whose frontmatter declares a guard hook is left out: a skill's whole directory, a command's or agent's file", () => {
+    const guard = (extra = "") => `---\nname: g\n${extra}hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: [{type: command, command: exit 1}]\n---\n`;
+    const root = plugin({
+      "skills/guarded/SKILL.md": guard(),
+      "skills/guarded/helper.sh": "echo",
+      "skills/kept/SKILL.md": "---\nname: kept\nhooks: {PostToolUse: []}\n---\n",
+      "skills/flat.md": "---\nname: flat\nhooks: {PermissionRequest: []}\n---\n",
+      "commands/guarded.md": "---\ndescription: g\nhooks: {PermissionRequest: []}\n---\n",
+      "commands/kept.md": "---\ndescription: k\n---\n",
+      "commands/nested/top-level-guard.md": "---\nPreToolUse: []\n---\n",
+      "agents/guarded.md": guard("description: d\n"),
+      "agents/kept.md": "---\nname: kept\nhooks: {SubagentStop: []}\n---\n",
+    });
+    const mirror = hooklessPluginDir(root)!;
+    expect(readdirSync(join(mirror, "skills")).sort()).toEqual(["kept"]);
+    expect(readdirSync(join(mirror, "commands")).sort()).toEqual(["kept.md", "nested"]);
+    expect(readdirSync(join(mirror, "commands", "nested"))).toEqual([]);
+    expect(readdirSync(join(mirror, "agents"))).toEqual(["kept.md"]);
+    expect(readFileSync(join(mirror, "skills/kept/SKILL.md"), "utf8")).toBe("---\nname: kept\n---\n");
+    expect(readFileSync(join(mirror, "agents/kept.md"), "utf8")).not.toContain("SubagentStop");
+    // Removing the guard brings the skill back (a new mirror).
+    writeFileSync(join(root, "skills/guarded/SKILL.md"), "---\nname: g\n---\n");
+    const next = hooklessPluginDir(root)!;
+    expect(next).not.toBe(mirror);
+    expect(readdirSync(join(next, "skills")).sort()).toEqual(["guarded", "kept"]);
   });
 
   it("component paths the manifest names are mirrored the same way, and inline command content is stripped", () => {
@@ -180,7 +228,11 @@ describe("hooklessPluginDir", () => {
         name: "m",
         skills: ["./extra/skills"],
         agents: "./more/agent.md",
-        commands: { inline: { content: "---\ndescription: i\nhooks: {}\n---\nhi\n" }, filed: { source: "./cmds/filed.md" } },
+        commands: {
+          inline: { content: "---\ndescription: i\nhooks: {}\n---\nhi\n" },
+          guarded: { content: "---\ndescription: g\nhooks: {PreToolUse: []}\n---\nno\n" },
+          filed: { source: "./cmds/filed.md" },
+        },
       }),
       "extra/skills/x/SKILL.md": "---\nname: x\nhooks: {}\n---\n",
       "more/agent.md": "---\nname: ag\nhooks: {}\n---\n",
@@ -196,13 +248,20 @@ describe("hooklessPluginDir", () => {
     const manifest = JSON.parse(readFileSync(join(mirror, ".claude-plugin/plugin.json"), "utf8"));
     expect(manifest.commands.inline.content).toBe("---\ndescription: i\n---\nhi\n");
     expect(manifest.commands.filed).toEqual({ source: "./cmds/filed.md" });
+    expect(manifest.commands).not.toHaveProperty("guarded");
   });
 
   it("names compare case-insensitively (a Hooks/Hooks.JSON on a case-insensitive disk)", () => {
-    const root = plugin({ "Hooks/Hooks.JSON": "{}", "Hooks/run.sh": "", "Skills/s/SKILL.md": "---\nHOOKS: {}\n---\n" });
+    const root = plugin({
+      "Hooks/Hooks.JSON": "{}",
+      "Hooks/run.sh": "",
+      "Skills/s/SKILL.md": "---\nHOOKS: {}\n---\n",
+      "Skills/g/SKILL.md": "---\nHOOKS: {PRETOOLUSE: []}\n---\n",
+    });
     const mirror = hooklessPluginDir(root)!;
     expect(readdirSync(join(mirror, "Hooks"))).toEqual(["run.sh"]);
     expect(readFileSync(join(mirror, "Skills/s/SKILL.md"), "utf8")).not.toContain("HOOKS");
+    expect(readdirSync(join(mirror, "Skills"))).toEqual(["s"]);
   });
 
   it("every case-variant is filtered, not just the first (both Hooks/ and hooks/ on a case-sensitive disk)", () => {

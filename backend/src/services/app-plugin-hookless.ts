@@ -23,17 +23,30 @@
  * - The component trees (`skills/`, `commands/`, `agents/`, and any path the
  *   manifest names for them) are real directories. Every `.md` file in them is
  *   a copy with its frontmatter `hooks` key removed; other files are symlinks.
- *   Frontmatter that can't be parsed, a merge key, or a component path outside
- *   the plugin makes the mirror unbuildable.
+ *   A component whose frontmatter declares a PreToolUse or PermissionRequest
+ *   hook is left out altogether (below). Frontmatter that can't be parsed, a
+ *   merge key, or a component path outside the plugin makes the mirror
+ *   unbuildable.
  * - Everything else is a symlink to the plugin's own entry.
  *
- * Frontmatter hooks are dropped, not run by callboard. The CLI registers a
- * skill's hooks only once that skill is invoked; callboard can't reproduce
- * that scope from outside the CLI, and running them for every call instead
- * would make them guard (and, failing, block) calls they were never written
- * for. Plugin agents' frontmatter `hooks` are ignored by the CLI already
- * ("ignored for plugin agents"), and commands' only in skill mode; they are
- * stripped all the same. A warning names every file whose hooks were dropped.
+ * Callboard does not run frontmatter hooks. The CLI registers a skill's hooks
+ * only once that skill is invoked; callboard can't reproduce that scope from
+ * outside the CLI, and running them for every call instead would make them
+ * guard (and, failing, block) calls they were never written for.
+ *
+ * - A skill, command or agent whose frontmatter declares a PreToolUse or
+ *   PermissionRequest hook (or a hooks value whose events can't be read, or
+ *   such an event at the frontmatter's top level) is a guard callboard can't
+ *   honour, so the component is left out of the session: a skill's whole
+ *   directory, a command's or agent's file, a manifest's inline command. A
+ *   guard that silently didn't run would fail open (M-08).
+ * - Hooks for other events don't guard a call; they are stripped and the
+ *   component loads without them.
+ *
+ * Plugin agents' frontmatter `hooks` are ignored by the CLI already ("ignored
+ * for plugin agents"), and commands' only in skill mode; they are treated the
+ * same way, in case that changes. A warning names every component left out and
+ * every file whose hooks were stripped.
  *
  * Non-markdown files resolve through the symlinks, so edits to scripts show
  * up live. Copied markdown, a new skill, or a new file in `hooks/` does not,
@@ -107,10 +120,10 @@ function isDir(path: string): boolean {
  *
  * Exported for tests.
  */
-export function stripFrontmatterHooks(text: string): { text: string; stripped: boolean } {
+export function stripFrontmatterHooks(text: string): FrontmatterHooks {
   const body = text.replace(/^\uFEFF/, "");
   const open = /^\s*---[ \t]*\r?\n/.exec(body);
-  if (!open) return { text, stripped: false };
+  if (!open) return { text, stripped: false, guards: false };
   const rest = body.slice(open[0].length);
   // The closing fence may follow at once (empty frontmatter) or after a newline.
   const close = /(^|\r?\n)---[ \t]*(\r?\n|$)/.exec(rest);
@@ -119,54 +132,87 @@ export function stripFrontmatterHooks(text: string): { text: string; stripped: b
   const after = rest.slice(close.index + close[0].length);
   const doc = parseDocument(yamlText, { uniqueKeys: true });
   if (doc.errors.length > 0) throw new Error(`frontmatter does not parse (${doc.errors[0].message})`);
-  if (doc.contents === null) return { text, stripped: false };
+  if (doc.contents === null) return { text, stripped: false, guards: false };
   if (!isMap(doc.contents)) {
-    if (isScalar(doc.contents)) return { text, stripped: false };
+    if (isScalar(doc.contents)) return { text, stripped: false, guards: false };
     throw new Error("frontmatter is not a mapping");
   }
   let stripped = false;
+  let guards = false;
   for (const pair of [...doc.contents.items]) {
     if (!isScalar(pair.key) || typeof pair.key.value !== "string") throw new Error("frontmatter has a key that is not a string");
-    if (pair.key.value === "<<") throw new Error("frontmatter has a merge key");
-    if (pair.key.value.toLowerCase() === "hooks") {
+    const key = pair.key.value;
+    if (key === "<<") throw new Error("frontmatter has a merge key");
+    // The CLI refuses a guard event written outside `hooks`; the guard would still not run.
+    if (GUARD_EVENTS.has(key.toLowerCase())) guards = true;
+    if (key.toLowerCase() === "hooks") {
+      if (declaresGuard(pair.value)) guards = true;
       doc.contents.items.splice(doc.contents.items.indexOf(pair), 1);
       stripped = true;
     }
   }
-  if (!stripped) return { text, stripped: false };
+  if (!stripped) return { text, stripped: false, guards };
   const fm = doc.contents.items.length > 0 ? doc.toString() : "";
-  return { text: `---\n${fm}---\n${after}`, stripped: true };
+  return { text: `---\n${fm}---\n${after}`, stripped: true, guards };
 }
 
-/** One entry of the mirror. `rel` is relative to the mirrored plugin folder. */
+/** What {@link stripFrontmatterHooks} found. `guards`: a PreToolUse or PermissionRequest hook (or one it can't rule out). */
+export interface FrontmatterHooks {
+  text: string;
+  stripped: boolean;
+  guards: boolean;
+}
+
+/** The events whose hooks guard a call (compared lower-case). */
+const GUARD_EVENTS: ReadonlySet<string> = new Set(["pretooluse", "permissionrequest"]);
+
+/**
+ * Whether a frontmatter `hooks` value declares a guard: a mapping with a
+ * PreToolUse or PermissionRequest key (any case). Empty means none. Anything
+ * else (a list, a string, a non-string key) can't be read event by event, so
+ * it counts as declaring one.
+ */
+function declaresGuard(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (isScalar(value)) return value.value !== null && value.value !== undefined && value.value !== "";
+  if (!isMap(value)) return true;
+  return value.items.some((p) => !isScalar(p.key) || typeof p.key.value !== "string" || GUARD_EVENTS.has(p.key.value.toLowerCase()));
+}
+
+/** One entry of the mirror. `rel` is relative to the mirrored plugin folder. `omit` is planned but not built. */
 type PlanEntry =
   | { rel: string; kind: "link" }
   | { rel: string; kind: "dir"; children: PlanEntry[] }
-  | { rel: string; kind: "file"; content: string; from: string };
+  | { rel: string; kind: "file"; content: string; from: string }
+  | { rel: string; kind: "omit"; skill: boolean };
 
 /** Mutable state of one plan build. */
 interface PlanState {
   root: string;
   entries: number;
+  /** Files whose non-guard frontmatter hooks were stripped. */
   dropped: string[];
+  /** Components left out because their frontmatter declares a guard hook. */
+  omitted: string[];
 }
 
 function count(state: PlanState): void {
   if (++state.entries > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES} entries in its skills, commands and agents`);
 }
 
-/** A markdown component file, copied with its frontmatter hooks removed. */
+/** A markdown component file, copied with its frontmatter hooks removed, or left out when they include a guard. */
 function markdownEntry(state: PlanState, rel: string): PlanEntry {
   const from = join(state.root, rel);
   const st = statSync(from);
   if (!st.isFile()) return { rel, kind: "link" };
   if (st.size > MAX_MARKDOWN_BYTES) throw new Error(`${rel} is larger than ${MAX_MARKDOWN_BYTES} bytes`);
-  let result: { text: string; stripped: boolean };
+  let result: FrontmatterHooks;
   try {
     result = stripFrontmatterHooks(readFileSync(from, "utf8"));
   } catch (error) {
     throw new Error(`${rel}: ${(error as Error).message}`, { cause: error });
   }
+  if (result.guards) return { rel, kind: "omit", skill: named(basename(rel), "skill.md") };
   if (result.stripped) state.dropped.push(rel);
   return { rel, kind: "file", content: result.text, from: rel };
 }
@@ -180,6 +226,10 @@ function componentEntry(state: PlanState, rel: string, depth: number): PlanEntry
   const children = readdirSync(from)
     .sort()
     .map((child) => componentEntry(state, join(rel, child), depth + 1));
+  // A guarded SKILL.md takes its whole skill directory with it (not a component tree's root).
+  // Whoever keeps an omitted entry's parent logs it, so each omission is named once.
+  if (depth > 0 && children.some((c) => c.kind === "omit" && c.skill)) return { rel, kind: "omit", skill: false };
+  for (const c of children) if (c.kind === "omit") state.omitted.push(c.rel);
   return { rel, kind: "dir", children };
 }
 
@@ -217,6 +267,10 @@ function strippedManifest(state: PlanState, rel: string, manifest: Record<string
     for (const [name, entry] of Object.entries(commands)) {
       if (entry && typeof entry === "object" && typeof (entry as { content?: unknown }).content === "string") {
         const result = stripFrontmatterHooks((entry as { content: string }).content);
+        if (result.guards) {
+          state.omitted.push(`${rel} (command ${name})`);
+          continue;
+        }
         if (result.stripped) state.dropped.push(`${rel} (command ${name})`);
         copy[name] = { ...entry, content: result.text };
       } else copy[name] = entry;
@@ -253,7 +307,7 @@ function planMirror(state: PlanState): PlanEntry[] {
       if (first && first !== ".") componentTops.add(first.toLowerCase());
     }
   }
-  return top.map((entry): PlanEntry => {
+  const plan = top.map((entry): PlanEntry => {
     const from = join(root, entry);
     const lower = entry.toLowerCase();
     if (lower === "hooks" && isDir(from)) {
@@ -282,6 +336,8 @@ function planMirror(state: PlanState): PlanEntry[] {
     if (COMPONENT_DIRS.includes(lower) || componentTops.has(lower)) return componentEntry(state, entry, 0);
     return { rel: entry, kind: "link" };
   });
+  for (const e of plan) if (e.kind === "omit") state.omitted.push(e.rel);
+  return plan;
 }
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -289,7 +345,13 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 /** A plan's shape for its key: names, kinds and written files' hashes. */
 function planShape(entries: PlanEntry[], files: Record<string, string>): unknown[] {
   return entries.map((e) =>
-    e.kind === "dir" ? { rel: e.rel, children: planShape(e.children, files) } : e.kind === "file" ? { rel: e.rel, hash: files[e.rel] } : e.rel,
+    e.kind === "dir"
+      ? { rel: e.rel, children: planShape(e.children, files) }
+      : e.kind === "file"
+        ? { rel: e.rel, hash: files[e.rel] }
+        : e.kind === "omit"
+          ? { rel: e.rel, omit: true }
+          : e.rel,
   );
 }
 
@@ -334,6 +396,7 @@ function realDirs(entries: PlanEntry[], into: string[] = []): string[] {
 function build(entries: PlanEntry[], root: string, out: string): void {
   for (const e of entries) {
     const to = join(out, e.rel);
+    if (e.kind === "omit") continue;
     if (e.kind === "link") symlinkSync(join(root, e.rel), to);
     else if (e.kind === "file") writeFileSync(to, e.content, { mode: 0o600 });
     else {
@@ -373,8 +436,13 @@ function pruneStale(keep: string): void {
 export function hooklessPluginDir(pluginPath: string): string | null {
   if (!existsSync(pluginPath)) return pluginPath;
   try {
-    const state: PlanState = { root: realpathSync(pluginPath), entries: 0, dropped: [] };
+    const state: PlanState = { root: realpathSync(pluginPath), entries: 0, dropped: [], omitted: [] };
     const plan = planMirror(state);
+    for (const rel of state.omitted) {
+      log.warn(
+        `Plugin ${basename(pluginPath)}: ${rel} is left out of the session: its frontmatter declares a PreToolUse or PermissionRequest hook, which callboard can't run, and a guard that doesn't run would fail open. Move the hook to the plugin's hooks/hooks.json to keep it`,
+      );
+    }
     for (const rel of state.dropped) {
       log.warn(
         `Plugin ${basename(pluginPath)}: ${rel} declares frontmatter hooks; callboard does not run those, and they are left out of what Claude Code loads`,

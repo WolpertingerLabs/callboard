@@ -19,10 +19,13 @@
  * - In a trusted folder the CLI loads no copy of the plugin's hooks of its own
  *   (the plugin reaches it without them, app-plugin-hookless.ts), and still
  *   loads the plugin's skill; without the mirror, it would (positive control).
- * - Frontmatter hooks in a plugin's skill, command or agent don't run in a
- *   trusted folder: neither a failing one nor an allow that would beat
+ * - A plugin skill, command or agent whose frontmatter declares PreToolUse or
+ *   PermissionRequest hooks is not offered to the CLI in a trusted folder, so
+ *   none of them runs: neither a failing one nor an allow that would beat
  *   callboard's deny. Control: from the plugin's own folder a skill's do run
  *   (and the allow wins); the CLI ignores a command's and an agent's anyway.
+ *   A skill with only PostToolUse frontmatter hooks loads without them
+ *   (control: from the plugin's own folder, they run).
  * - Our matcher rules agree with the CLI's for each pattern tried.
  *
  * Abort, spawn errors and over-buffer output are unit-tested only
@@ -507,11 +510,11 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
   /**
    * A component whose frontmatter declares, for PreToolUse and for
    * PermissionRequest, one hook that fails and one that allows, each marking
-   * that it ran. Callboard's
-   * own copy of the plugin's hooks (not on disk, so the CLI can't load it)
-   * denies Bash slowly, so a native allow would win the race if it ran.
+   * that it ran (or, `post`, one PostToolUse hook). Callboard's own copy of the
+   * plugin's hooks (not on disk, so the CLI can't load it) denies Bash slowly,
+   * so a native allow would win the race if it ran.
    */
-  function frontmatterCase(kind: "skill" | "command" | "agent") {
+  function frontmatterCase(kind: "skill" | "command" | "agent", hooks: "guards" | "post" = "guards") {
     const { repo, markers } = makeCase();
     const ran = join(markers, "ran");
     const allowOutput = (event: Guard) =>
@@ -519,16 +522,19 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
         ? `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}`
         : `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`;
     const hook = (command: string) => ["        - type: command", "          command: |", `            ${command}`];
-    const fm = [
-      "hooks:",
-      ...(["PreToolUse", "PermissionRequest"] as const).flatMap((event) => [
-        `  ${event}:`,
-        "    - matcher: Bash",
-        "      hooks:",
-        ...hook(`touch "${markers}/fm-${event}-fails"; exit 1`),
-        ...hook(`touch "${markers}/fm-${event}-allows"; printf '%s' '${allowOutput(event)}'`),
-      ]),
-    ].join("\n");
+    const fm =
+      hooks === "post"
+        ? ["hooks:", "  PostToolUse:", "    - matcher: Bash", "      hooks:", ...hook(`touch "${markers}/fm-PostToolUse"`)].join("\n")
+        : [
+            "hooks:",
+            ...(["PreToolUse", "PermissionRequest"] as const).flatMap((event) => [
+              `  ${event}:`,
+              "    - matcher: Bash",
+              "      hooks:",
+              ...hook(`touch "${markers}/fm-${event}-fails"; exit 1`),
+              ...hook(`touch "${markers}/fm-${event}-allows"; printf '%s' '${allowOutput(event)}'`),
+            ]),
+          ].join("\n");
     const file: Record<string, string> =
       kind === "skill"
         ? { "skills/fm-skill/SKILL.md": `---\nname: fm-skill\ndescription: probe\n${fm}\n---\nRun the command.\n` }
@@ -536,7 +542,13 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
           ? { "commands/fm-cmd.md": `---\ndescription: probe\n${fm}\n---\nRun the command.\n` }
           : { "agents/fm-agent.md": `---\nname: fm-agent\ndescription: probe\n${fm}\n---\nRun the command.\n` };
     writeProbePlugin(
-      { PermissionRequest: [{ matcher: "Bash", hooks: [{ type: "command", command: `touch "${markers}/gate"; sleep 1; echo 'gate says no' >&2; exit 2` }] }] },
+      hooks === "post"
+        ? {}
+        : {
+            PermissionRequest: [
+              { matcher: "Bash", hooks: [{ type: "command", command: `touch "${markers}/gate"; sleep 1; echo 'gate says no' >&2; exit 2` }] },
+            ],
+          },
       { ...file, "hooks/hooks.json": JSON.stringify({ hooks: {} }) },
     );
     const bash: ScriptedCall = { name: "Bash", input: { command: `touch "${ran}"`, description: "probe" } };
@@ -551,8 +563,11 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
     return { repo, ran, marker };
   }
 
-  async function run(kind: "skill" | "command" | "agent", mirror: boolean) {
-    const c = frontmatterCase(kind);
+  /** The skills and commands the CLI offered in this folder's session (its `system/init`). */
+  const offered = (repo: string) => (JSON.parse(readFileSync(join(dataDir, "slash-commands.json"), "utf8"))[repo] ?? []) as string[];
+
+  async function run(kind: "skill" | "command" | "agent", mirror: boolean, hooks: "guards" | "post" = "guards") {
+    const c = frontmatterCase(kind, hooks);
     state.mirror = mirror;
     try {
       const r = await runTurn(c.repo, ALLOW);
@@ -568,11 +583,16 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
   }
 
   it.each(["skill", "command", "agent"] as const)(
-    "%s: no frontmatter hook runs; callboard's deny holds",
+    "%s with PreToolUse/PermissionRequest frontmatter hooks is not offered to the CLI; none of its hooks runs",
     async (kind) => {
       const c = await run(kind, true);
       expect(c.r.outcome).toBe("done");
-      expect(c.marker("gate")).toBe(true); // the scripted Bash call was made and reached callboard's decision
+      expect(offered(c.repo)).toContain("pluginhooks-probe:probe-skill"); // the plugin itself loaded
+      if (kind === "skill") expect(offered(c.repo)).not.toContain("pluginhooks-probe:fm-skill");
+      if (kind === "command") expect(offered(c.repo)).not.toContain("pluginhooks-probe:fm-cmd");
+      // An unknown subagent never starts, so its call never reaches callboard's gate.
+      if (kind === "agent") expect(c.marker("gate")).toBe(false);
+      else expect(c.marker("gate")).toBe(true); // the scripted Bash call still reached callboard's decision
       for (const name of FRONTMATTER_MARKERS) expect(c.marker(name)).toBe(false);
       expect(existsSync(c.ran)).toBe(false);
     },
@@ -581,13 +601,27 @@ describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI,
 
   it("positive control, skill: handed the plugin's own folder, every frontmatter hook runs; the failing ones don't block and an allow beats callboard's deny", async () => {
     const c = await run("skill", false);
+    expect(offered(c.repo)).toContain("pluginhooks-probe:fm-skill");
     for (const name of FRONTMATTER_MARKERS) expect(c.marker(name)).toBe(true);
     expect(existsSync(c.ran)).toBe(true);
   }, 120_000);
 
+  it("a skill with only PostToolUse frontmatter hooks still loads, without them", async () => {
+    const c = await run("skill", true, "post");
+    expect(offered(c.repo)).toContain("pluginhooks-probe:fm-skill");
+    expect(existsSync(c.ran)).toBe(true); // the skill ran, then the Bash call
+    expect(c.marker("fm-PostToolUse")).toBe(false);
+  }, 120_000);
+
+  it("positive control: from the plugin's own folder, that PostToolUse hook runs", async () => {
+    const c = await run("skill", false, "post");
+    expect(existsSync(c.ran)).toBe(true);
+    expect(c.marker("fm-PostToolUse")).toBe(true);
+  }, 120_000);
+
   // Recorded CLI behaviour, not a control that could fire: the CLI ignores
   // frontmatter hooks in plugin commands and agents even from the plugin's own
-  // folder. The mirror strips them anyway, in case that changes.
+  // folder. The mirror leaves such a component out anyway, in case that changes.
   it.each(["command", "agent"] as const)(
     "recorded: the CLI ignores a plugin %s's frontmatter hooks even unmirrored",
     async (kind) => {
