@@ -68,7 +68,8 @@ import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
 import {
   bearerToken,
-  issueLocalStreamToken,
+  createRefusalLogger,
+  issueLocalStreamTokenOnListen,
   localHeaderProblem,
   tokensMatch,
 } from './local-token.js';
@@ -248,7 +249,10 @@ export function requireLoopback(
  * page passes the loopback check but not the Host check, and can't read the
  * token file. With no token loaded, the stream is unavailable (503).
  */
-export function requireLocalStreamClient(getToken: () => string | null) {
+export function requireLocalStreamClient(
+  getToken: () => string | null,
+  logRefusal: (reason: string) => void = createRefusalLogger(),
+) {
   return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
     if (!isDirectLoopbackClient(req)) {
       res.status(403).json({ error: 'Forbidden: local access only' });
@@ -263,7 +267,7 @@ export function requireLocalStreamClient(getToken: () => string | null) {
       req.socket.localPort,
     );
     if (problem) {
-      console.warn(`[remote] Refused /events/stream request (${problem} check)`);
+      logRefusal(problem);
       res.status(403).json({ error: 'Forbidden: local access only' });
       return;
     }
@@ -462,10 +466,11 @@ export interface CreateAppOptions {
   /** Disable per-IP rate limiting (for tests that make many requests from localhost) */
   disableRateLimiting?: boolean;
   /**
-   * Bearer token for `GET /events/stream`, issued by main() at daemon start
-   * (see local-token.ts). Omitted or null: the stream answers 503.
+   * Bearer token for `GET /events/stream`, or a getter for it: main() issues
+   * it once the server is listening (see local-token.ts). Omitted or null:
+   * the stream answers 503.
    */
-  localStreamToken?: string | null;
+  localStreamToken?: string | null | (() => string | null);
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -841,8 +846,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // ── Event stream (local clients with the token, for `drawlatch watch`) ──
 
-  const localStreamToken = options.localStreamToken ?? null;
-  const requireStreamClient = requireLocalStreamClient(() => localStreamToken);
+  const tokenOption = options.localStreamToken;
+  const getStreamToken =
+    typeof tokenOption === 'function' ? tokenOption : () => tokenOption ?? null;
+  const requireStreamClient = requireLocalStreamClient(getStreamToken);
   app.get('/events/stream', requireStreamClient, (req, res) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -1232,17 +1239,12 @@ export function main(): void {
   const host = process.env.DRAWLATCH_HOST ?? config.host;
   // Self-managed tunnel: config flag OR env override (item C).
   const useTunnel = config.tunnel === true || process.env.DRAWLATCH_TUNNEL === '1';
-  // Token for the local event stream. Rotated at every start; written 0600 to
-  // the config dir for `drawlatch watch`. Never fatal: without it, the stream
-  // answers 503 and everything else keeps working.
-  const issued = issueLocalStreamToken();
-  if (!issued.ok) {
-    console.error(
-      `[remote] Event stream disabled: ${issued.reason}. ` +
-        'Fix the config dir (chmod go-w, owned by this user) and restart.',
-    );
-  }
-  const app = createApp({ localStreamToken: issued.ok ? issued.token : null });
+  // Token for the local event stream, issued once the server is listening
+  // (below) so a start that fails to bind can't replace a running daemon's
+  // token. Rotated at every start; written 0600 to the config dir for
+  // `drawlatch watch`. Never fatal: without it, the stream answers 503.
+  let getStreamToken: () => string | null = () => null;
+  const app = createApp({ localStreamToken: () => getStreamToken() });
   const ingestorManager = app.locals.ingestorManager as IngestorManager;
 
   // Holds the tunnel stop function if a tunnel is active (set inside the
@@ -1320,6 +1322,7 @@ export function main(): void {
         });
       })(),
   );
+  getStreamToken = issueLocalStreamTokenOnListen(server);
 
   // Graceful shutdown: release held waits, stop tunnel, then ingestors, then
   // close the server.

@@ -14,12 +14,18 @@
  *      daemon writes at each start to `<config dir>/events-stream.token`
  *      (mode 0600). Local clients (`drawlatch watch`) read it from there.
  *
+ * The token is issued only once the daemon is listening, so a second start
+ * that fails to bind (port in use) leaves the running daemon's token alone.
+ *
  * The daemon refuses to issue a token (and the stream answers 503) when the
  * config dir is group- or world-writable or owned by another user, since
- * someone else could then replace the file.
+ * someone else could then replace the file. It also removes a token file left
+ * by an earlier start, so a stale token can't be used. Parent directories of
+ * the config dir are not checked.
  */
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import type { Server } from 'node:http';
 import path from 'node:path';
 
 import { getConfigDir } from '../shared/config.js';
@@ -100,6 +106,73 @@ export function issueLocalStreamToken(dir: string = getConfigDir()): IssueResult
     };
   }
   return { ok: true, token };
+}
+
+/**
+ * Remove the token file by exact name. `unlink` never follows a symlink, so a
+ * link planted at the path is removed rather than its target. Errors (no file,
+ * a directory in its place) are ignored.
+ */
+export function removeLocalStreamToken(dir: string = getConfigDir()): void {
+  try {
+    fs.unlinkSync(getLocalStreamTokenPath(dir));
+  } catch {
+    /* nothing to remove */
+  }
+}
+
+/**
+ * Issue the token once `server` is listening, and return a getter for it
+ * (null until then, and null if it couldn't be issued). If the server never
+ * starts listening (EADDRINUSE, EACCES), the token file is never touched.
+ * When the config dir is unsafe, a token file from an earlier start is
+ * removed and the reason is logged.
+ */
+export function issueLocalStreamTokenOnListen(
+  server: Server,
+  dir: string = getConfigDir(),
+  log: (message: string) => void = (m) => console.error(m),
+): () => string | null {
+  let token: string | null = null;
+  server.once('listening', () => {
+    const issued = issueLocalStreamToken(dir);
+    if (issued.ok) {
+      token = issued.token;
+      return;
+    }
+    if (configDirProblem(dir) !== null) removeLocalStreamToken(dir);
+    log(
+      `[remote] Event stream disabled: ${issued.reason}. ` +
+        'Fix the config dir (chmod go-w, owned by this user) and restart.',
+    );
+  });
+  return () => token;
+}
+
+/**
+ * Log helper for refused stream requests: at most one line per reason per
+ * window, with a count of the lines it held back.
+ */
+export function createRefusalLogger(
+  log: (message: string) => void = (m) => console.warn(m),
+  windowMs = 60_000,
+  now: () => number = Date.now,
+): (reason: string) => void {
+  const state = new Map<string, { last: number; suppressed: number }>();
+  return (reason) => {
+    const t = now();
+    const entry = state.get(reason);
+    if (entry && t - entry.last < windowMs) {
+      entry.suppressed++;
+      return;
+    }
+    const held = entry?.suppressed ?? 0;
+    state.set(reason, { last: t, suppressed: 0 });
+    log(
+      `[remote] Refused /events/stream request (${reason} check)` +
+        (held > 0 ? `; ${held} more refused for this reason in the last minute` : ''),
+    );
+  };
 }
 
 /** Read the token a running daemon wrote, or null if there is none. */
