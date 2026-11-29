@@ -17,7 +17,6 @@ const failingSends = vi.hoisted(() => new Set<string>());
 
 vi.mock("./chat-archived.js", () => ({ isChatArchived: (id: string) => archived.has(id) }));
 vi.mock("./agent-executor.js", () => ({ executeAgent: vi.fn() }));
-vi.mock("../utils/chat-lookup.js", () => ({ findChat: (id: string) => (existing.chats.has(id) ? { id } : undefined) }));
 vi.mock("./session-callbacks.js", () => ({
   markChildComplete: () => [],
   getReadyForParent: (id: string) => ready.get(id) ?? [],
@@ -34,6 +33,9 @@ vi.mock("./session-callbacks.js", () => ({
 }));
 
 const { sessionRegistry } = await import("./session-registry.js");
+// Delivery needs a stored record (session-completion-handler.ts); these are the chats that have one.
+const { chatFileService } = await import("./chat-file-service.js");
+vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) => (existing.chats.has(id) ? ({ id } as never) : null));
 const { initSessionCompletionHandler, setIdleDeliveryHook } = await import("./session-completion-handler.js");
 const { enqueueChatNotice, peekChatNotices, clearChatNoticesForTest, claimRideAlongNotices, prependToPrompt, RIDE_ALONG_HEADER, MAX_NOTICE_DELIVERY_ATTEMPTS } =
   await import("./chat-notices.js");

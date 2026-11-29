@@ -125,6 +125,11 @@ export function fakeDocker(
       const format = args[args.indexOf("--format") + 1];
       if (format === "{{.State.Running}}") return `${container.running}\n`;
       if (format === "{{.State.Status}}") return `${container.paused ? "paused" : container.running ? "running" : "exited"}\n`;
+      if (format === "{{json .Id}}\t{{json .Name}}\t{{json .State.Status}}\t{{json .Config.Labels}}") {
+        if (!args.includes("--type") || args[args.indexOf("--type") + 1] !== "container") throw new Error("ownership inspect without --type container");
+        const status = container.paused ? "paused" : container.running ? "running" : "exited";
+        return `${[container.id, `/${container.name}`, status, container.labels].map((v) => JSON.stringify(v)).join("\t")}\n`;
+      }
       if (format === "{{json .NetworkSettings.Networks}}") return `${JSON.stringify({ [container.network!]: { IPAddress: "172.30.0.5" } })}\n`;
       throw new Error(`unexpected inspect format ${format}`);
     }

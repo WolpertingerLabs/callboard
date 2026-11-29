@@ -31,6 +31,7 @@ vi.mock("./claude.js", () => ({ getActiveSession: () => undefined }));
 
 const { buildCallboardToolsSpec, setCallboardMessageSender } = await import("./callboard-tools.js");
 const { chatFileService } = await import("./chat-file-service.js");
+const { listPendingForParent } = await import("./session-callbacks.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
 const { setCodexModelsCacheForTesting, resetCodexModelsCacheForTesting } = await import("./codex-models.js");
 import type { ToolDefinition } from "../agents/ports/tools.js";
@@ -276,6 +277,26 @@ describe("start_chat_session independent spawns", () => {
 
     expect("parentChatId" in sender.calls[0]).toBe(false);
     expect(result.onComplete).toMatchObject({ registered: true });
+  });
+
+  it("records the caller's permissions as the onComplete callback's ceiling", async () => {
+    writeCallerChat({ title: "spawner" });
+    stubSender();
+    const capped: DefaultPermissions = {
+      fileRead: "allow",
+      fileWrite: "ask",
+      codeExecution: "deny",
+      webAccess: "deny",
+      browserControl: "deny",
+      computerControl: "deny",
+      sandboxControl: "deny",
+    };
+
+    await startChat(CALLER_CHAT_ID, () => capped).handler({ prompt: "go", folder: "/tmp/project", onComplete: true });
+
+    // The newest registration: earlier tests in this file register too.
+    const cb = listPendingForParent(CALLER_CHAT_ID).at(-1)!;
+    expect(cb.ceiling).toEqual({ permissions: capped });
   });
 
   it("reports independent with no spawnedBy, and no breadcrumb, when the caller has no stored record", async () => {

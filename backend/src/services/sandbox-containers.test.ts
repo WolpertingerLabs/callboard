@@ -793,6 +793,8 @@ describe("review round 2", () => {
       ["a network that is not ours", { network: "some-other-net" }],
       ["internal on the internet network", { internal: true }],
       ["a non-boolean internal", { internal: "yes" }],
+      ["another chat than its container's label", { chatId: "chat-elsewhere" }],
+      ["another container name than its session's", { name: "victim-production" }],
     ])("does not drain an orphan whose metadata names %s", async (_name, patch) => {
       const { remote, box, next } = await orphaned();
       await writeFile(join(box.dir, "session.json"), JSON.stringify({ ...(await readMeta(box.dir)), ...patch }));

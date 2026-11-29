@@ -42,6 +42,11 @@ const { listConnectionTemplates, callerRequiredSecrets, removedConnectionMessage
   join(PKG_ROOT, "dist/shared/connections.js")
 );
 
+// Local event-stream token (written by the daemon at start)
+const { readLocalStreamToken, getLocalStreamTokenPath } = await import(
+  join(PKG_ROOT, "dist/remote/local-token.js")
+);
+
 // Import env utils
 const { isSecretSetForCaller, loadEnvFile: loadEnvFileVars } = await import(
   join(PKG_ROOT, "dist/shared/env-utils.js")
@@ -597,6 +602,17 @@ async function cmdWatch() {
   console.log("Watching for events" + (sourceFilter ? ` from "${sourceFilter}"` : "") + "...");
   console.log("Press Ctrl+C to stop.\n");
 
+  // The daemon writes a fresh token to the config dir at every start. No file
+  // means a daemon older than this CLI (or one that couldn't write it): fail
+  // closed rather than connect without a token.
+  const token = readLocalStreamToken();
+  if (!token) {
+    console.error(`No event-stream token at ${getLocalStreamTokenPath()}.`);
+    console.error("The running daemon is older than this CLI, or could not write the token");
+    console.error("(check its log). Restart it:  drawlatch restart");
+    process.exit(1);
+  }
+
   const controller = new AbortController();
   process.on("SIGINT", () => {
     controller.abort();
@@ -606,11 +622,17 @@ async function cmdWatch() {
   try {
     const res = await fetch(
       `http://${connectHost(host)}:${port}/events/stream`,
-      { signal: controller.signal },
+      { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } },
     );
 
     if (!res.ok) {
       console.error(`Failed to connect to event stream: HTTP ${res.status}`);
+      if (res.status === 401) {
+        console.error("The token was refused: the daemon may have restarted, or it uses a");
+        console.error("different config dir (MCP_CONFIG_DIR). Run the command again.");
+      } else if (res.status === 503) {
+        console.error("The daemon has no event-stream token; see its log (drawlatch logs).");
+      }
       process.exit(1);
     }
 

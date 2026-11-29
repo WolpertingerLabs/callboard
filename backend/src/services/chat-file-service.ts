@@ -172,6 +172,37 @@ function loadRecord(file: string, stats: BigIntStats): { chat: Chat | null; read
 
 class ChatFileService {
   /**
+   * Every record (unordered), and whether the listing is complete: `complete`
+   * is false when the directory could not be listed or any record in it could
+   * not be read or parsed. For a caller that must not act on a partial view —
+   * deciding a session log is no other chat's before removing it. `except`
+   * names a record file (`<session_id>.json`) to leave out of both answers.
+   */
+  getAllChatsChecked(except?: string): { chats: Chat[]; complete: boolean } {
+    let files: string[];
+    try {
+      files = readdirSync(chatsDir).filter((file) => file.endsWith(".json") && file !== except);
+    } catch (error) {
+      log.error(`Error listing chat records: ${error}`);
+      return { chats: [], complete: false };
+    }
+    const chats: Chat[] = [];
+    let complete = true;
+    for (const file of files) {
+      let stats;
+      try {
+        stats = statSync(join(chatsDir, file), { bigint: true });
+      } catch {
+        continue; // deleted since the readdir: nothing left to claim anything
+      }
+      const { chat } = loadRecord(file, stats);
+      if (chat) chats.push({ ...chat });
+      else complete = false;
+    }
+    return { chats, complete };
+  }
+
+  /**
    * Every record, newest first, optionally paginated.
    *
    * Revalidates against the directory on each call — one `readdir` plus one

@@ -31,7 +31,7 @@
 import type { EventEmitter } from "events";
 import { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } from "./held-message-service.js";
 import { sessionRegistry } from "./session-registry.js";
-import { setIdleDeliveryHook } from "./session-completion-handler.js";
+import { setIdleDeliveryHook, storedChatRecord } from "./session-completion-handler.js";
 import { startChatTurn, type ChatTurnRequest, type ChatTurnResult } from "./chat-turn.js";
 import { getActiveSession, stopSession } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
@@ -138,6 +138,16 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
   if (getActiveSession(chatId) || sessionRegistry.isStarting(chatId)) return false;
   const item = heldMessageService.claimNext(chatId);
   if (!item) return false;
+
+  // Only into a chat with a stored, readable record — the same rule as
+  // completion delivery (session-completion-handler.ts): a turn started on
+  // anything else would recreate the record from a leftover session log,
+  // with no stored permissions or identity. Given back as failed, never sent.
+  if (!storedChatRecord(chatId)) {
+    heldMessageService.markFailed(chatId, item.id, "The chat no longer has a readable record.");
+    log.warn(`Held message ${item.id} on ${chatId} not sent: the chat has no readable record`);
+    return false;
+  }
 
   // From here until the turn registers (or fails), the chat reads as busy to
   // every other idle-triggered sender.
