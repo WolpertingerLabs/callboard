@@ -142,6 +142,7 @@ afterEach(() => {
   vi.mocked(getPending).mockResolvedValue(null as never);
   vi.mocked(continueInterruptedChats).mockImplementation((async (ids: string[]) => ({ accepted: ids, skipped: [] })) as never);
   vi.mocked(getInterruptedChats).mockImplementation((async () => ({ groups: [], total: 0 })) as never);
+  vi.mocked(getMessages).mockImplementation((async () => TRANSCRIPT) as never);
   vi.unstubAllGlobals();
 });
 
@@ -263,6 +264,54 @@ it("shows a start the daemon refused after accepting it", async () => {
   await clickContinue();
   await waitFor(() => expect(note()).toBe("Couldn’t continue: The branch changed since this chat last ran"), { timeout: 4000 });
   expect(button().disabled).toBe(false);
+});
+
+it("warns beside Continue when the cut-off run may still be going", async () => {
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing({ mayStillBeRunning: true }) as never);
+  await mount();
+  await waitFor(() =>
+    expect(screen.getByTestId("continue-warning").textContent).toBe("May still be running from before the restart — check before continuing."),
+  );
+  // A warning, not a lock: the user decides.
+  expect(button().disabled).toBe(false);
+});
+
+it("says a previous_run_alive skip is transient, not an error, and keeps the button", async () => {
+  vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "previous_run_alive" }] } as never);
+  await mount();
+  await clickContinue();
+  await waitFor(() => expect(note()).toBe("The previous run is still shutting down — try again in a few seconds."));
+  expect(screen.getByTestId("continue-note").style.color).toBe("var(--text-muted)");
+  expect(button().disabled).toBe(false);
+  expect(posts).toEqual([]);
+});
+
+it("says so before the click while the old process is being stopped, and clears when it's gone", async () => {
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing({ previousRunAlive: true }) as never);
+  await mount();
+  await waitFor(() => expect(note()).toBe("The previous run is still shutting down — try again in a few seconds."));
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing() as never);
+  await waitFor(() => expect(note()).toBe(""), { timeout: 4000 });
+});
+
+it("takes the restart path when the record carries both a Stop and the restart flag", async () => {
+  vi.mocked(getChat).mockImplementation((async (id: string) => ({ ...(await STOPPED_CHAT(id)), stoppedByUserAt: "2026-11-25T09:58:00.000Z" })) as never);
+  await mount();
+  await clickContinue();
+  expect(continueInterruptedChats).toHaveBeenCalledWith(["c1"]);
+  expect(posts).toEqual([]);
+});
+
+it("re-reads the transcript too when an accepted Continue's run came and went unseen", async () => {
+  await mount();
+  const reads = vi.mocked(getMessages).mock.calls.length;
+  // The run started and finished between two polls: the flag is gone, the transcript has moved on.
+  vi.mocked(getChat).mockImplementation(NOT_FLAGGED as never);
+  vi.mocked(getMessages).mockResolvedValue([...TRANSCRIPT, { role: "assistant", type: "text", content: "picked it back up and finished" }] as never);
+  await clickContinue();
+  await waitFor(() => expect(vi.mocked(getMessages).mock.calls.length).toBeGreaterThan(reads), { timeout: 4000 });
+  await screen.findByText("picked it back up and finished");
+  expect(screen.queryByTestId("continue-after-interrupt")).toBeNull();
 });
 
 it("no Continue once the flag is gone", async () => {

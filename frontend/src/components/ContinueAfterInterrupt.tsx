@@ -1,4 +1,4 @@
-import { Loader2, Play } from "lucide-react";
+import { AlertTriangle, Loader2, Play } from "lucide-react";
 import type { RestartBriefingSummary } from "../utils/continueAfterInterrupt";
 
 /**
@@ -8,7 +8,8 @@ import type { RestartBriefingSummary } from "../utils/continueAfterInterrupt";
  * prompt the user has to dismiss.
  *
  * `busy` is the restart Continue waiting on the daemon (asked, or accepted
- * and not yet running): disabled, saying so. `note` is what its last attempt
+ * and not yet running): disabled, saying so. `warning` says the cut-off run may still be going, before the user
+ * clicks. `note` is what its last attempt
  * came to — a skip reason, or an error — said beside the button, which stays
  * so the user can try again.
  */
@@ -17,14 +18,26 @@ export function ContinueButton({
   afterRestart = false,
   busy = false,
   note,
+  warning,
 }: {
   onContinue: () => void;
   afterRestart?: boolean;
   busy?: boolean;
   note?: { text: string; error: boolean };
+  /** Said before the button, with a warning icon: the cut-off run may still be going (`mayStillBeRunning`). */
+  warning?: string;
 }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 0", flexWrap: "wrap" }}>
+      {warning && (
+        <div
+          data-testid="continue-warning"
+          style={{ display: "flex", alignItems: "flex-start", gap: 6, flexBasis: "100%", fontSize: 12, color: "var(--text)", lineHeight: 1.4 }}
+        >
+          <AlertTriangle size={13} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 1 }} aria-hidden />
+          <span>{warning}</span>
+        </div>
+      )}
       <button
         type="button"
         data-testid="continue-after-interrupt"

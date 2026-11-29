@@ -171,6 +171,41 @@ describe("InterruptedRunsModal", () => {
     expect(screen.getByText("Not resumed automatically: cut off too long ago")).toBeTruthy();
   });
 
+  it("warns on a row whose run may still be going, and says when its old process is being stopped", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", mayStillBeRunning: true, autoContinueSkippedReason: "may_still_be_running" });
+    h.list.groups[0].chats[1] = item("k", { title: "Kid", depth: 1, previousRunAlive: true, autoContinueSkippedReason: "previous_run_alive" });
+    renderModal();
+    const solo = await screen.findByRole("region", { name: "Solo" });
+    expect(within(solo).getByTestId("may-still-be-running").textContent).toBe("May still be running from before the restart — check before continuing.");
+    expect(within(screen.getByRole("region", { name: "Parent" })).getByTestId("previous-run-alive").textContent).toBe(
+      "The previous run is still shutting down — try again in a few seconds.",
+    );
+    // The auto-continue line would only repeat them.
+    expect(screen.queryByText(/Not resumed automatically/)).toBeNull();
+    // Warnings, not locks: both stay selectable.
+    expect((screen.getByRole("checkbox", { name: "Select Solo" }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("lists a previous_run_alive skip as transient", async () => {
+    h.continueInterruptedChats.mockResolvedValue({ accepted: ["p", "k"], skipped: [{ chatId: "s", reason: "previous_run_alive" }] });
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId("interrupted-runs-result").textContent).toContain(
+        "Skipped Solo: the previous run is still shutting down — try again in a few seconds",
+      ),
+    );
+  });
+
+  it("re-reads the list while an old process is being stopped, since that clears without the count moving", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", previousRunAlive: true });
+    renderModal();
+    await screen.findByTestId("previous-run-alive");
+    h.list = { ...h.list, groups: [h.list.groups[0], { rootChatId: "s", rootTitle: "Solo", chats: [item("s", { title: "Solo" })] }] };
+    await waitFor(() => expect(screen.queryByTestId("previous-run-alive")).toBeNull(), { timeout: 4000 });
+  });
+
   it("says when nothing is left", async () => {
     h.list = { groups: [], total: 0 };
     renderModal();

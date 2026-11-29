@@ -100,6 +100,7 @@ import { isRetiredProviderId } from "../utils/retiredProviders";
 import { useStopController } from "../hooks/useStopController";
 import { ContinueButton, ContinuedDivider } from "../components/ContinueAfterInterrupt";
 import { useRestartContinue } from "../hooks/useRestartContinue";
+import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT } from "../utils/interruptedRuns";
 import {
   CONTINUE_PROMPT,
   INTERRUPTED_MESSAGE,
@@ -4165,7 +4166,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     visibleInFlightMessages.length === 0 &&
     heldMessages.length === 0 &&
     (endsWithUserStop(messages, chat?.stoppedByUserAt) || endsWithRestartCutoff(chat));
-  const continueAfterRestart = continueOffered && endsWithRestartCutoff(chat) && !endsWithUserStop(messages, chat?.stoppedByUserAt);
+  // The restart path whenever the record carries the restart flag, even with a
+  // Stop on record too: the daemon's Continue is the one that knows about the
+  // old process and picks the right prompt.
+  const continueAfterRestart = continueOffered && endsWithRestartCutoff(chat);
   // After a restart the daemon starts the run, through the same endpoint as
   // the Review list (see useRestartContinue): it picks the prompt — the
   // restart briefing for a chat whose relatives were cut off too — and applies
@@ -4179,8 +4183,20 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         if (currentIdRef.current === forId) setChat(data);
       })
       .catch(() => {});
-  }, [id]);
-  const restartContinue = useRestartContinue({ chatId: id, sessionActive: !!globalSessionActive, refreshChat: refreshChatRecord });
+    // The transcript too: a run that started and finished while this page
+    // wasn't attached left messages the page has never fetched.
+    getMessages(forId)
+      .then((msgs) => {
+        if (currentIdRef.current === forId && Array.isArray(msgs)) setMessages(msgs);
+      })
+      .catch(() => {});
+  }, [id, setMessages]);
+  const restartContinue = useRestartContinue({
+    chatId: id,
+    flagged: chatIsForRoute && endsWithRestartCutoff(chat),
+    sessionActive: !!globalSessionActive,
+    refreshChat: refreshChatRecord,
+  });
   // Not the composer's contents (see handleSend): an open draft stays put.
   // The button unmounts as the send starts, which would drop focus to
   // <body>; the composer is where the user's next move is.
@@ -5294,7 +5310,16 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       onContinue={handleContinue}
                       afterRestart={continueAfterRestart}
                       busy={continueAfterRestart && restartContinue.busy}
-                      note={continueAfterRestart && restartContinue.state.phase === "note" ? restartContinue.state : undefined}
+                      note={
+                        !continueAfterRestart
+                          ? undefined
+                          : restartContinue.state.phase === "note"
+                            ? restartContinue.state
+                            : restartContinue.previousRunAlive
+                              ? { text: PREVIOUS_RUN_ALIVE_TEXT, error: false }
+                              : undefined
+                      }
+                      warning={continueAfterRestart && restartContinue.mayStillBeRunning ? MAY_STILL_BE_RUNNING_TEXT : undefined}
                     />
                   )}
                   {/* After the turn they wait on: what goes next. */}

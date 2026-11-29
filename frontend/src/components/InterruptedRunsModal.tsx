@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
-import { Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import type { InterruptedChatItem, InterruptedRunGroup } from "shared/types/interruptedRuns.js";
 import { continueInterruptedChats, dismissInterruptedChats, getInterruptedChats } from "../api";
 import { useSessionContext } from "../contexts/SessionContext";
 import { formatRelativeTime } from "../utils/dateFormat";
 import { errorMessage } from "../utils/errorMessage";
 import ModalOverlay from "./ModalOverlay";
-import { autoSkipReasonText, skipReasonText } from "../utils/interruptedRuns";
+import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT, autoSkipReasonText, skipReasonText } from "../utils/interruptedRuns";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 
 /** How often the list is re-read while a Continue batch is still starting chats. */
@@ -93,7 +93,8 @@ export default function InterruptedRunsModal({
     void load();
   }, [load, count]);
 
-  const anyContinuing = !!groups?.some((g) => g.chats.some((c) => c.continuing));
+  // Also while a previous run is shutting down: that clears in seconds without moving the count.
+  const anyContinuing = !!groups?.some((g) => g.chats.some((c) => c.continuing || c.previousRunAlive));
   useEffect(() => {
     if (!anyContinuing) return;
     const timer = setInterval(() => void load(), CONTINUING_REFRESH_MS);
@@ -341,9 +342,26 @@ function ChatRow({
         {item.hasInterruptedDescendants && (
           <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>Will be told which of its chats were resumed</div>
         )}
-        {item.autoContinueSkippedReason && (
-          <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>{autoSkipReasonText(item.autoContinueSkippedReason)}</div>
+        {item.mayStillBeRunning && (
+          <div
+            data-testid="may-still-be-running"
+            style={{ display: "flex", alignItems: "flex-start", gap: 4, fontSize: 12, color: "var(--text)", lineHeight: 1.4 }}
+          >
+            <AlertTriangle size={12} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+            <span>{MAY_STILL_BE_RUNNING_TEXT}</span>
+          </div>
         )}
+        {item.previousRunAlive && (
+          <div data-testid="previous-run-alive" style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>
+            {PREVIOUS_RUN_ALIVE_TEXT}
+          </div>
+        )}
+        {/* Not when the line above already says the same thing. */}
+        {item.autoContinueSkippedReason &&
+          !(item.autoContinueSkippedReason === "may_still_be_running" && item.mayStillBeRunning) &&
+          !(item.autoContinueSkippedReason === "previous_run_alive" && item.previousRunAlive) && (
+            <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>{autoSkipReasonText(item.autoContinueSkippedReason)}</div>
+          )}
         {item.continueError && (
           <div role="alert" style={{ fontSize: 12, color: "var(--error)", lineHeight: 1.4, overflowWrap: "anywhere" }}>
             Couldn&rsquo;t continue: {item.continueError}
