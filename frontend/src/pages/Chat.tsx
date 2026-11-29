@@ -5201,7 +5201,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       const afterRestart = isRestartContinueMessage(item.message);
                       return (
                         <div key={item.originalIndex} data-message-index={item.originalIndex}>
-                          <ContinuedDivider afterRestart={afterRestart} briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined} />
+                          <ContinuedDivider
+                            afterRestart={afterRestart}
+                            briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined}
+                          />
                         </div>
                       );
                     }

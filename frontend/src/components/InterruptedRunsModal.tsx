@@ -212,10 +212,20 @@ export default function InterruptedRunsModal({ onClose }: { onClose: () => void 
           </button>
           {!empty && (
             <>
-              <button type="button" onClick={() => void act("dismiss")} disabled={busy || chosen.length === 0} style={secondaryButton(busy || chosen.length === 0)}>
+              <button
+                type="button"
+                onClick={() => void act("dismiss")}
+                disabled={busy || chosen.length === 0}
+                style={secondaryButton(busy || chosen.length === 0)}
+              >
                 Dismiss selected
               </button>
-              <button type="button" onClick={() => void act("continue")} disabled={busy || chosen.length === 0} style={primaryButton(busy || chosen.length === 0)}>
+              <button
+                type="button"
+                onClick={() => void act("continue")}
+                disabled={busy || chosen.length === 0}
+                style={primaryButton(busy || chosen.length === 0)}
+              >
                 Continue selected{chosen.length > 0 ? ` (${chosen.length})` : ""}
               </button>
             </>
@@ -349,7 +359,8 @@ function ResultNote({ result }: { result: ActionResult }) {
           {result.verb === "dismiss" && !!result.settledCallbacks && (
             <span style={{ color: "var(--text-muted)" }}>
               {" "}
-              {result.settledCallbacks === 1 ? "1 chat waiting on them was" : `${result.settledCallbacks} chats waiting on them were`} told they won&rsquo;t finish.
+              {result.settledCallbacks === 1 ? "1 chat waiting on them was" : `${result.settledCallbacks} chats waiting on them were`} told they won&rsquo;t
+              finish.
             </span>
           )}
         </div>

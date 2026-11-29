@@ -43,8 +43,11 @@ export function coveredByDismissal(dismissed: DismissedInterruptedRuns | null, c
 export default function InterruptedRunsBanner() {
   const count = useInterruptedCount();
   const [dismissed, setDismissed] = useState<DismissedInterruptedRuns | null>(() => getDismissedInterruptedRuns());
-  // `undefined` until the list for this count has been read; null when it could not be.
-  const [newestAt, setNewestAt] = useState<string | null | undefined>(undefined);
+  // The newest cut-off time, and the count it was read for. `newestAt` below is
+  // `undefined` until the list for the current count has been read, and null
+  // when it could not be.
+  const [newest, setNewest] = useState<{ forCount: number; at: string | null } | null>(null);
+  const newestAt = newest && newest.forCount === count ? newest.at : undefined;
   const [reviewing, setReviewing] = useState(false);
 
   useEffect(() => {
@@ -58,13 +61,12 @@ export default function InterruptedRunsBanner() {
   useEffect(() => {
     if (!count) return;
     let cancelled = false;
-    setNewestAt(undefined);
     getInterruptedChats()
       .then((list) => {
-        if (!cancelled) setNewestAt(newestInterruptedAt(list.groups.flatMap((g) => g.chats.map((c) => c.interruptedAt))));
+        if (!cancelled) setNewest({ forCount: count, at: newestInterruptedAt(list.groups.flatMap((g) => g.chats.map((c) => c.interruptedAt))) });
       })
       .catch(() => {
-        if (!cancelled) setNewestAt(null);
+        if (!cancelled) setNewest({ forCount: count, at: null });
       });
     return () => {
       cancelled = true;
@@ -94,7 +96,13 @@ export default function InterruptedRunsBanner() {
             Review
           </button>
         </span>
-        <button type="button" onClick={dismiss} aria-label="Hide cut-off chats notice" title="Hide until another restart cuts chats off" style={closeButtonStyle}>
+        <button
+          type="button"
+          onClick={dismiss}
+          aria-label="Hide cut-off chats notice"
+          title="Hide until another restart cuts chats off"
+          style={closeButtonStyle}
+        >
           <X size={12} />
         </button>
       </div>
