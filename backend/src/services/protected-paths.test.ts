@@ -14,7 +14,9 @@ import {
   protectedArgumentRefusal,
   protectedEntries,
   protectedFolderRefusal,
+  protectedPathForms,
   protectedPathMessage,
+  sandboxDenyForm,
   type CheckOptions,
 } from "./protected-paths.js";
 
@@ -186,6 +188,30 @@ describe("checkProtectedSearchRoot", () => {
     expect(search(dataDir, false)).toBeNull();
     expect(search(repo, true)).toBeNull();
     expect(search(join(dataDir, "agent-workspaces"), true)).toBeNull();
+  });
+});
+
+describe("sandbox deny forms (Codex can't deny an entry whose parent is missing)", () => {
+  it("an existing path, and a missing leaf under an existing dir, are themselves", () => {
+    expect(sandboxDenyForm(join(dataDir, "operator"))).toBe(join(dataDir, "operator"));
+    expect(sandboxDenyForm(join(dataDir, "trash"))).toBe(join(dataDir, "trash"));
+  });
+
+  it("a missing entry under a missing dir collapses to the highest missing ancestor", () => {
+    expect(sandboxDenyForm(join(home, ".nope-dev", "operator"))).toBe(join(home, ".nope-dev"));
+    expect(sandboxDenyForm(join(home, ".nope-dev", "a", "b", "c"))).toBe(join(home, ".nope-dev"));
+  });
+
+  it("protectedPathForms: ~/.callboard-dev's entries become ~/.callboard-dev when it doesn't exist; readable ones under it are denied", () => {
+    const h = join(root, "forms-home");
+    const d = join(h, ".callboard");
+    mkdirSync(join(d, "operator"), { recursive: true });
+    const f = protectedPathForms({ dataDir: d, home: h, settings: null, env: {}, packageRootEnv: join(root, "pkg", ".env") });
+    expect(f.none).toContain(join(h, ".callboard-dev"));
+    expect(f.none.some((p) => p.startsWith(join(h, ".callboard-dev") + "/"))).toBe(false);
+    expect(f.readable).toContain(join(d, "custom-skills")); // a missing leaf under an existing data dir stays readable
+    expect(f.readable.some((p) => p.startsWith(join(h, ".callboard-dev")))).toBe(false);
+    expect(f.none).toContain(join(d, "operator"));
   });
 });
 

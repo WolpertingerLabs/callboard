@@ -213,25 +213,51 @@ export const PACKAGE_ROOT_ENV = resolve(dirname(fileURLToPath(import.meta.url)),
  * production's the dev one's), the package root's `.env`, the configured MCP
  * config dirs, `MCP_CONFIG_DIR` and `~/.drawlatch`.
  */
-export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
+/** This daemon's data dir, then `~/.callboard` and `~/.callboard-dev` when they aren't it. */
+function dataDirsFor(opts: ProtectedEntryOptions): string[] {
   const home = opts.home ?? homedir();
   const dataDirs = [resolve(opts.dataDir ?? DATA_DIR)];
   for (const other of [".callboard", ".callboard-dev"]) {
     const d = resolve(join(home, other));
     if (!dataDirs.includes(d)) dataDirs.push(d);
   }
+  return dataDirs;
+}
+
+/** The drawlatch directories outside the data dirs: configured MCP config dirs, `MCP_CONFIG_DIR`, `~/.drawlatch`. */
+function extraDirsFor(opts: ProtectedEntryOptions): string[] {
+  const home = opts.home ?? homedir();
+  const settings = opts.settings === undefined ? liveSettings() : opts.settings;
+  const env = opts.env ?? process.env;
+  const out: string[] = [];
+  for (const p of [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")]) {
+    if (typeof p !== "string" || !p || p.includes("\0")) continue;
+    const abs = resolve(expandHome(p, home));
+    if (!out.includes(abs)) out.push(abs);
+  }
+  return out;
+}
+
+/**
+ * The directories every protected entry hangs from: the data dirs
+ * (`DATA_DIR`, `~/.callboard`, `~/.callboard-dev`) and the drawlatch dirs
+ * outside them. Moving one of these (or one of its ancestors) moves its
+ * entries out from under every path-based check, so engine sandboxes pin them
+ * in place and the daemon checks their identity before each confined spawn
+ * (protected-root-identity.ts).
+ */
+export function protectedRoots(opts: ProtectedEntryOptions = {}): string[] {
+  return [...new Set([...dataDirsFor(opts), ...extraDirsFor(opts)])];
+}
+
+export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
+  const dataDirs = dataDirsFor(opts);
   const out: ProtectedEntry[] = [];
   for (const d of dataDirs)
     for (const e of PROTECTED_DATA_DIR_ENTRIES)
       out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
   out.push({ path: opts.packageRootEnv ?? PACKAGE_ROOT_ENV, kind: "file", class: "secrets" });
-  const settings = opts.settings === undefined ? liveSettings() : opts.settings;
-  const env = opts.env ?? process.env;
-  const extraDirs = [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")];
-  for (const p of extraDirs) {
-    if (typeof p !== "string" || !p || p.includes("\0")) continue;
-    out.push({ path: resolve(expandHome(p, home)), kind: "dir", class: "drawlatch" });
-  }
+  for (const p of extraDirsFor(opts)) out.push({ path: p, kind: "dir", class: "drawlatch" });
   return out;
 }
 
@@ -239,6 +265,75 @@ function expandHome(p: string, home: string): string {
   if (p === "~") return home;
   if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return join(home, p.slice(2));
   return p;
+}
+
+/** Whether anything (a file, a directory, a dangling symlink) is at `p`. */
+function present(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The form of a missing path a sandbox can deny: the path itself when its
+ * parent exists (a missing leaf), else its highest missing ancestor, the one
+ * directly below an existing directory. Codex can't place a `none` entry whose
+ * parent doesn't exist when that location is writable (the session fails to
+ * start), but denying the missing ancestor both starts and keeps the agent
+ * from creating it, and so anything under it (measured on codex-cli 0.172.0).
+ */
+export function sandboxDenyForm(p: string): string {
+  if (present(p)) return p;
+  let cur = p;
+  for (;;) {
+    const parent = dirname(cur);
+    if (parent === cur || present(parent)) return cur;
+    cur = parent;
+  }
+}
+
+/**
+ * Every entry's path in its lexical and real form, deduplicated: what an
+ * engine's own sandbox is told to deny (Codex's permission profile), since it
+ * matches paths without Callboard's resolution. Missing entries are given in
+ * {@link sandboxDenyForm}; a readable entry that had to be collapsed to a
+ * missing ancestor is denied outright, since nothing below it exists to read.
+ */
+export function protectedPathForms(opts: ProtectedEntryOptions = {}): { none: string[]; readable: string[] } {
+  const none = new Set<string>();
+  const readable = new Set<string>();
+  for (const e of protectedEntries(opts)) {
+    for (const form of new Set([e.path, realOfPrefix(e.path)])) {
+      const deny = sandboxDenyForm(form);
+      (e.readable && deny === form ? readable : none).add(deny);
+    }
+  }
+  return { none: [...none], readable: [...readable].filter((p) => !none.has(p)) };
+}
+
+/**
+ * Why a directory can't be handed to an engine's sandbox as a writable root,
+ * or null when it can. Refused when it is a protected entry, lies inside one,
+ * or (through a symlink) reaches one that its own path doesn't spell: read
+ * lexically and as its realpath, against each entry's lexical and real form.
+ * A root that merely contains an entry by name (the data dir, `$HOME`) is
+ * fine: the entry's own, more specific `none` wins inside it.
+ */
+export function writableRootConflict(root: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (typeof root !== "string" || !root || root.includes("\0")) return { path: String(root), entry: "", class: "invalid", relation: "invalid" };
+  const lexical = resolve(expandHome(root, opts.home ?? homedir()));
+  const real = realOfPrefix(lexical);
+  for (const { entry, forms } of entryForms(protectedEntries(opts))) {
+    for (const f of forms) {
+      if (isWithin(f, lexical) || isWithin(f, real)) return { path: root, entry: entry.path, class: entry.class, relation: "inside" };
+      // The real root contains the entry, but its lexical path doesn't: a symlinked root.
+      if (isWithin(real, f) && !isWithin(lexical, entry.path)) return { path: root, entry: entry.path, class: entry.class, relation: "ancestor" };
+    }
+  }
+  return null;
 }
 
 const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";

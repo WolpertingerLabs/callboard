@@ -13,14 +13,24 @@ import { CALLBOARD_SERVER_KEYS, type GateContext } from "../agents/permissions/c
 import { CALLBOARD_UI_SERVER } from "shared/types/callboard-ui-tools.js";
 import { normalizePermissions, type AgentSettings, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
-import { codexPolicyNote, codexUnconfinedToolsBlocker } from "../agents/adapters/codex/permissionAdapter.js";
+import { codexPolicyNote, codexUnconfinedToolsBlocker, resolveCodexPolicy } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
-import { describeCodexProbeFailure, resolveCodexExecutionRoute, type CodexExecutionRoute, type CodexProbeFailure } from "./codex-execution-route.js";
+import {
+  describeCodexProbeFailure,
+  resolveCodexExecutionRoute,
+  type CodexExecutionRoute,
+  type CodexProbeFailure,
+  type CodexSandboxWorkspaceWrite,
+} from "./codex-execution-route.js";
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
+import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
+import { CONTROL_PATHS_UNPROTECTED, protectedPathForms, protectedRoots, writableRootConflict, type ProtectedEntryOptions } from "./protected-paths.js";
+import { verifyProtectedRoots } from "./protected-root-identity.js";
+import { existsSync, realpathSync } from "node:fs";
 
 const log = createLogger("claude");
 
@@ -149,7 +159,11 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // a warning already logged by the resolver: a typo in a settings field must
   // not break every Codex chat, and the status card is where it is reported.
   const codexBinary = getCodexExecutablePath(agentSettings);
+  // Full access has no sandbox, so no path protection to lose to a moved root.
+  const fullAccess = resolveCodexPolicy(permissions, agentSettings.codexSandboxMode).sandboxMode === "danger-full-access";
+  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute, { fullAccess });
   const codex: CodexOptionsExtras = {
+    ...protectedFields,
     authMode,
     ...(codexBinary && { pathOverride: codexBinary }),
     ...(useOpenRouter && { useOpenRouter: true }),
@@ -177,6 +191,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       `model=${requestedModel ?? "(default)"}, effort=${chatEffort ?? "(default)"}, ` +
       `binary=${codexBinary ?? "(bundled)"}, ` +
       `cap=${agentSettings.codexSandboxMode ?? "(none)"}, ` +
+      `protectedPaths=${protectedFields.protectedPaths ? "profile" : protectedFields.sandboxProfileUnavailable ? "fallback(legacy, view_image off)" : "off"}, ` +
       `codexHome=${agentSettings.codexHome?.trim() || "~/.codex"}` +
       `${useOpenRouter ? `, orBaseUrl=${agentSettings.codexOpenRouterBaseUrl?.trim() || "(default)"}` : ""}` +
       `${useOpenRouter && agentSettings.codexOpenRouterApiKey ? `, orKeyTail=…${agentSettings.codexOpenRouterApiKey.trim().slice(-4)}` : ""}` +
@@ -184,6 +199,85 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       `${!useOpenRouter && authMode === "api-key" && agentSettings.codexApiKey ? `, apiKeyTail=…${agentSettings.codexApiKey.trim().slice(-4)}` : ""}`,
   );
   return codex;
+}
+
+/**
+ * How a confined Codex chat keeps out of Callboard's protected control paths
+ * (protected-paths.ts): a permission profile with `none` entries when this
+ * binary can run one here (codex-sandbox-probe.ts), else the legacy tiers with
+ * `view_image` off. Nothing under the operator opt-out. Lockdown runs come
+ * through here too.
+ */
+export async function codexProtectedPathFields(
+  codexBinary: string | undefined,
+  route: CodexExecutionRoute,
+  opts: { fullAccess?: boolean } = {},
+): Promise<Pick<CodexOptionsExtras, "protectedPaths" | "sandboxProfileUnavailable">> {
+  if (CONTROL_PATHS_UNPROTECTED) return {};
+  // Before every confined Codex turn (lockdown runs too, which are read-only):
+  // a protected root that moved would leave the moved copy outside every
+  // entry. Refuse, never collapse. A full-access turn has no sandbox and so no
+  // path protection a moved root could defeat: it isn't blocked.
+  if (!opts.fullAccess) {
+    const roots = verifyProtectedRoots();
+    if (!roots.ok) throw new Error(`Refusing to start this Codex turn: ${roots.reason}`);
+  }
+  const probe = await probeCodexSandboxProfile(codexBinary);
+  if (!probe.supported) return { sandboxProfileUnavailable: true };
+  const forms = protectedPathForms();
+  return {
+    protectedPaths: {
+      paths: forms.none,
+      readablePaths: forms.readable,
+      roots: existingRootForms(),
+      workspaceWrite: dropProtectedWritableRoots(route.sandboxWorkspaceWrite),
+    },
+  };
+}
+
+/** Each existing protected root, in its lexical and real form: what the profile pins in place. */
+function existingRootForms(): string[] {
+  const out = new Set<string>();
+  for (const r of protectedRoots()) {
+    if (!existsSync(r)) continue;
+    out.add(r);
+    try {
+      out.add(realpathSync.native(r));
+    } catch {
+      /* lexical only */
+    }
+  }
+  return [...out];
+}
+
+/** Writable roots already reported, so each is logged once per daemon. */
+const reportedWritableRoots = new Set<string>();
+
+/**
+ * The user's `[sandbox_workspace_write]` with every writable root that would
+ * reopen a protected entry removed (protected-paths.ts `writableRootConflict`):
+ * one inside or equal to an entry, or reaching one through a symlink. Each is
+ * logged once.
+ */
+export function dropProtectedWritableRoots(
+  ww: CodexSandboxWorkspaceWrite | null | undefined,
+  entryOptions?: ProtectedEntryOptions,
+): CodexSandboxWorkspaceWrite | null | undefined {
+  if (!ww?.writableRoots?.length) return ww;
+  const kept = ww.writableRoots.filter((root) => {
+    const hit = writableRootConflict(root, entryOptions);
+    if (!hit) return true;
+    if (!reportedWritableRoots.has(root)) {
+      reportedWritableRoots.add(root);
+      log.warn(
+        `Codex writable_roots entry ${root} left out of Callboard's permission profile: it ${hit.relation === "ancestor" ? "reaches" : "is inside"} the protected ${hit.entry || "path"}.`,
+      );
+    }
+    return false;
+  });
+  const { writableRoots: _drop, ...rest } = ww;
+  void _drop;
+  return kept.length > 0 ? { ...rest, writableRoots: kept } : rest;
 }
 
 /**

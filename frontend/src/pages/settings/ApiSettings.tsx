@@ -46,6 +46,7 @@ import {
   type CodexCredentialMode,
 } from "./credentialMode";
 import EngineStatusCard, { EngineStatusDot } from "./EngineStatusCard";
+import ProtectedFoldersPanel from "./ProtectedFoldersPanel";
 import ChatRetentionSection from "./ChatRetentionSection";
 import TrustedFoldersList from "./TrustedFoldersList";
 import type { EngineRecheckOutcome } from "./EngineStatusCard";
@@ -1509,6 +1510,9 @@ export default function ApiSettings() {
           );
         })}
       </div>
+
+      {/* Engine-wide: shown only when a protected folder has moved. */}
+      <ProtectedFoldersPanel />
 
       {activeProvider === "claude-code" && (
         <>

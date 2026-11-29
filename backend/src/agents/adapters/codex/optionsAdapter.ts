@@ -1,4 +1,6 @@
-import type { CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
+import type { CodexSandboxWorkspaceWrite, CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
+import { CODEX_PROFILE_NAME, recordUnprotectedCodexChat } from "../../../services/codex-sandbox-probe.js";
+import { pinsFor, planSwapSafeWritables } from "./writableLocations.js";
 import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from "shared/types/callboard-ui-tools.js";
 /**
  * Options translation: Claude-SDK-shaped {@link AgentQueryRequest.options} →
@@ -32,9 +34,9 @@ import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from 
  * @see plans/codex-adapter-job.md (Step 5 options-perms)
  * @see plans/codex-spike-findings.md (§2 option→flag mapping, §2.3 env)
  */
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { CodexOptions, ModelReasoningEffort, SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
 import { codexAllowsUnconfinedTools, codexUnconfinedToolsBlocker, resolveCodexPolicy, type CodexPolicy } from "./permissionAdapter.js";
@@ -176,6 +178,105 @@ export interface CodexOptionsExtras {
    * user set in config.toml for this run.
    */
   developerInstructions?: string;
+  /**
+   * Callboard's protected control paths (services/protected-paths.ts), for a
+   * permission profile ({@link codexProfileOverrides}) that replaces the
+   * `read-only` and `workspace-write` tiers: the same tier, with every path
+   * here set to `none` (no read, no write: shell, `view_image`, `apply_patch`
+   * alike). `workspaceWrite` is the user's effective `[sandbox_workspace_write]`
+   * (null: none set; undefined: unreadable), carried into the profile because
+   * Codex ignores those legacy keys under one. Absent ⇒ the legacy tiers
+   * (`--sandbox`), as before: the operator opt-out, or tests.
+   */
+  protectedPaths?: {
+    paths: string[];
+    readablePaths?: string[];
+    /**
+     * The existing protected roots (data dirs, drawlatch dirs; lexical and
+     * real forms). One inside a writable location is pinned in place with its
+     * own entry, as are its ancestors there, so it can't be renamed away
+     * from its entries ({@link pinsFor}).
+     */
+    roots?: string[];
+    workspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  };
+  /**
+   * This Codex binary can't run a permission profile on this host
+   * (services/codex-sandbox-probe.ts): the legacy tiers are used, with
+   * `view_image` off so the image viewer can't read protected files. Shell
+   * commands and `apply_patch` in that fallback can still reach them.
+   */
+  sandboxProfileUnavailable?: boolean;
+}
+
+/** $TMPDIR values already reported as unusable, so each is logged once. */
+const reportedTmpdirs = new Set<string>();
+
+/** An absolute path to an existing directory. */
+function usableTmpdir(p: string): boolean {
+  if (!isAbsolute(p)) return false;
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `-c` overrides that run a confined Codex tier as Callboard's permission
+ * profile ({@link CODEX_PROFILE_NAME}) instead of `--sandbox <tier>`.
+ *
+ * Measured on codex-cli 0.172.0 (bwrap in a container): `extends` `:read-only`
+ * / `:workspace` behave as the legacy tiers (reads, writes to the cwd and the
+ * temp dirs, network off); a `none` entry blocks reads and writes for shell
+ * commands (also through a symlink made inside the sandbox), `view_image` and
+ * `apply_patch`, including inside a writable cwd or writable root; a missing
+ * path is fine; `-c default_permissions` wins over a `sandbox_mode` in the
+ * user's config.toml; and an explicit `--sandbox` silently ignores the
+ * profile, which is why the SDK's `sandboxMode` is dropped. Under a profile
+ * Codex ignores the legacy `[sandbox_workspace_write]` keys, so
+ * `network_access`, `writable_roots`, `exclude_slash_tmp` and
+ * `exclude_tmpdir_env_var` become `network.enabled`, `"<root>"="write"`,
+ * `":slash_tmp"="read"` and `":tmpdir"="read"` (each measured equal to its
+ * legacy form). Network is set explicitly: off unless the tier is
+ * `workspace-write`, Web access is Allow and the user's config turned it on,
+ * exactly when the legacy tier had it.
+ */
+export function codexProfileOverrides(
+  tier: "read-only" | "workspace-write",
+  opts: {
+    webAllowed: boolean;
+    paths: readonly string[];
+    readablePaths?: readonly string[];
+    /** Directories inside a writable location given their own `write` entry, so they are mount points that can't be renamed. */
+    pinnedPaths?: readonly string[];
+    workspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  },
+): string[] {
+  const ww = tier === "workspace-write" ? opts.workspaceWrite : undefined;
+  const fs = new Map<string, string>();
+  if (ww) {
+    for (const root of ww.writableRoots ?? []) fs.set(root, "write");
+    if (ww.excludeSlashTmp) fs.set(":slash_tmp", "read");
+    if (ww.excludeTmpdirEnvVar) fs.set(":tmpdir", "read");
+  }
+  // Pins: their access is unchanged (they sit inside a writable location), but
+  // each is now its own mount point, so a rename fails "busy" (measured).
+  if (tier === "workspace-write") for (const p of opts.pinnedPaths ?? []) if (!fs.has(p)) fs.set(p, "write");
+  // Readable protected entries (custom skills): reads, no writes — measured
+  // inside a writable cwd and through a symlink. After the writable roots so
+  // they win; `none` last, so a protected path that is also a writable root
+  // stays `none`.
+  for (const p of opts.readablePaths ?? []) fs.set(p, "read");
+  for (const p of opts.paths) fs.set(p, "none");
+  const network = tier === "workspace-write" && opts.webAllowed && ww?.networkAccess === true;
+  const table = [...fs].map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(",");
+  return [
+    `default_permissions=${JSON.stringify(CODEX_PROFILE_NAME)}`,
+    `permissions.${CODEX_PROFILE_NAME}.extends=${JSON.stringify(tier === "read-only" ? ":read-only" : ":workspace")}`,
+    `permissions.${CODEX_PROFILE_NAME}.network={enabled=${network}}`,
+    `permissions.${CODEX_PROFILE_NAME}.filesystem={${table}}`,
+  ];
 }
 
 /**
@@ -813,9 +914,79 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   // ── thread options (cwd, model, sandbox/approval) ────────────────
   // `skipGitRepoCheck` is always on so Codex runs in non-repo dirs like the
   // other providers (spike §2.1: it's a ThreadOption, not a CodexOption).
-  const { sandboxMode, approvalPolicy, networkAccessEnabled, webSearchMode } = extras.lockdown
+  const resolved = extras.lockdown
     ? { sandboxMode: "read-only" as const, approvalPolicy: "never" as const, networkAccessEnabled: false as const, webSearchMode: "disabled" as const }
     : policy;
+  const { approvalPolicy, webSearchMode } = resolved;
+  let sandboxMode: SandboxMode | undefined = resolved.sandboxMode;
+  let networkAccessEnabled = resolved.networkAccessEnabled;
+  // ── protected control paths (protected-paths.ts) ─────────────────
+  // The confined tiers run as Callboard's permission profile, which denies
+  // the protected paths outright; `--sandbox` must go, or Codex ignores the
+  // profile. danger-full-access has no sandbox, so nothing can be denied there.
+  let profile = "legacy";
+  if (sandboxMode !== "danger-full-access") {
+    let workspaceWrite = extras.protectedPaths?.workspaceWrite;
+    // Workspace-write only: a writable location whose parent is also writable
+    // could be swapped for a link into a protected path mid-session
+    // (writableLocations.ts). Make the plan swap-safe, or give up on the profile.
+    let unprotectable: string | undefined;
+    let pinnedPaths: string[] = [];
+    // A $TMPDIR that is relative or doesn't exist makes Codex's sandbox helper
+    // panic under a profile (measured): leave it out of Codex's environment,
+    // and out of the plan.
+    let tmpdir = (env ? env.TMPDIR : process.env.TMPDIR) || undefined;
+    if (extras.protectedPaths && tmpdir && !usableTmpdir(tmpdir)) {
+      if (!reportedTmpdirs.has(tmpdir)) {
+        reportedTmpdirs.add(tmpdir);
+        log.warn(`translateCodexOptions — $TMPDIR (${tmpdir}) is relative or doesn't exist; it is left out of Codex's environment for profile runs`);
+      }
+      if (env) delete env.TMPDIR;
+      tmpdir = undefined;
+    }
+    if (extras.protectedPaths && sandboxMode === "workspace-write") {
+      const plan = planSwapSafeWritables({
+        cwd: cwd ?? process.cwd(),
+        tmpdir,
+        workspaceWrite,
+      });
+      for (const c of plan.changes) log.info(`translateCodexOptions — protected control paths: ${c}`);
+      unprotectable = plan.unprotectable;
+      workspaceWrite = plan.workspaceWrite;
+      pinnedPaths = pinsFor(extras.protectedPaths.roots ?? [], cwd ?? process.cwd(), tmpdir, plan.workspaceWrite);
+      if (pinnedPaths.length > 0) log.info(`translateCodexOptions — protected control paths: pinned in place ${pinnedPaths.join(", ")}`);
+    }
+    if (extras.protectedPaths && !unprotectable) {
+      if (extras.protectedPaths.workspaceWrite === undefined && sandboxMode === "workspace-write")
+        log.warn(
+          "translateCodexOptions — the Codex config's [sandbox_workspace_write] is unknown (unreadable config); the profile uses Codex's defaults for it",
+        );
+      codexOpts.configOverrides = [
+        ...(codexOpts.configOverrides ?? []),
+        ...codexProfileOverrides(sandboxMode, {
+          webAllowed: networkAccessEnabled === undefined,
+          paths: extras.protectedPaths.paths,
+          ...(extras.protectedPaths.readablePaths && { readablePaths: extras.protectedPaths.readablePaths }),
+          pinnedPaths,
+          workspaceWrite,
+        }),
+      ];
+      profile = `${CODEX_PROFILE_NAME}(${sandboxMode}, ${extras.protectedPaths.paths.length} protected)`;
+      sandboxMode = undefined;
+      networkAccessEnabled = undefined;
+    } else if (unprotectable) {
+      // Never claim protection we can't give: the legacy tier, image viewer off, said plainly.
+      codexOpts.config = { ...codexOpts.config, "features.view_image": false };
+      const reason = `control paths not protected for this chat because ${unprotectable}`;
+      log.warn(`translateCodexOptions — ${reason}; running on the legacy sandbox tier with view_image off`);
+      recordUnprotectedCodexChat(reason);
+      profile = "legacy(unprotectable, view_image off)";
+    } else if (extras.sandboxProfileUnavailable) {
+      // Legacy fallback: at least the image viewer can't read them.
+      codexOpts.config = { ...codexOpts.config, "features.view_image": false };
+      profile = "legacy(fallback, view_image off)";
+    }
+  }
   // `none` isn't a Codex effort tier (it only governs summary visibility above);
   // every other EffortLevel maps 1:1 onto Codex's ModelReasoningEffort.
   const modelReasoningEffort = reasoningEffort && reasoningEffort !== "none" ? (reasoningEffort as ModelReasoningEffort) : undefined;
@@ -834,7 +1005,7 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     `translateCodexOptions — authMode=${authMode}, resume=${resumeId ?? "none"}, ` +
       `cwd=${cwd ?? "(default)"}, model=${model ?? "(default)"}, ` +
       `binary=${pathOverride ?? "(bundled)"}, ` +
-      `sandbox=${sandboxMode}, approval=${approvalPolicy}, network=${networkAccessEnabled ?? "(config)"}, webSearch=${webSearchMode ?? "(config)"}, ` +
+      `sandbox=${sandboxMode ?? "(profile)"}, profile=${profile}, approval=${approvalPolicy}, network=${networkAccessEnabled ?? "(config)"}, webSearch=${webSearchMode ?? "(config)"}, ` +
       `reasoningEffort=${reasoningEffort ?? "(default)"}, ` +
       `instructions=${instructionsFilePath ? `${instructions?.length}chars` : "(none)"}, ` +
       `mcpServers=${mcpServersConfig ? Object.keys(mcpServersConfig).join(",") : "(none)"}, ` +

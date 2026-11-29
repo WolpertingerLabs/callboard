@@ -53,6 +53,15 @@ export interface CodexExecutionRoute {
    */
   developerInstructions?: string | null;
   /**
+   * The effective `[sandbox_workspace_write]` settings (network, extra
+   * writable roots, `/tmp` and `$TMPDIR` exclusions): `null` when the config
+   * was read and sets none, undefined when unreadable. A Callboard permission
+   * profile replaces the legacy tier, and Codex ignores these legacy keys
+   * under a profile (measured on 0.172.0), so they are carried into the
+   * profile instead (codex/optionsAdapter.ts).
+   */
+  sandboxWorkspaceWrite?: CodexSandboxWorkspaceWrite | null;
+  /**
    * Why the probe could not read the effective config, when it couldn't — for
    * an actionable refusal ({@link describeCodexProbeFailure}). The message is
    * always {@link sanitizeProbeMessage}'s output: fixed text plus, for config
@@ -61,6 +70,30 @@ export interface CodexExecutionRoute {
    * name), and those may be secrets.
    */
   probeFailure?: CodexProbeFailure;
+}
+
+/** The user's effective `[sandbox_workspace_write]`, as far as Callboard carries it. */
+export interface CodexSandboxWorkspaceWrite {
+  networkAccess?: boolean;
+  writableRoots?: string[];
+  excludeSlashTmp?: boolean;
+  excludeTmpdirEnvVar?: boolean;
+}
+
+/** `[sandbox_workspace_write]` from config/read's effective config; `null` when absent or not a table. */
+export function codexSandboxWorkspaceWrite(config: unknown): CodexSandboxWorkspaceWrite | null {
+  const table = (config as { sandbox_workspace_write?: unknown } | null)?.sandbox_workspace_write;
+  if (!table || typeof table !== "object" || Array.isArray(table)) return null;
+  const t = table as Record<string, unknown>;
+  const bool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+  const roots = Array.isArray(t.writable_roots) ? t.writable_roots.filter((r): r is string => typeof r === "string" && r.length > 0) : undefined;
+  const out: CodexSandboxWorkspaceWrite = {
+    ...(bool(t.network_access) !== undefined && { networkAccess: bool(t.network_access) }),
+    ...(roots && roots.length > 0 && { writableRoots: roots }),
+    ...(bool(t.exclude_slash_tmp) !== undefined && { excludeSlashTmp: bool(t.exclude_slash_tmp) }),
+    ...(bool(t.exclude_tmpdir_env_var) !== undefined && { excludeTmpdirEnvVar: bool(t.exclude_tmpdir_env_var) }),
+  };
+  return out;
 }
 
 /** What went wrong reading the Codex config. */
@@ -262,6 +295,7 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
               if (mcpServerNames) resolvedRoute.mcpServerNames = mcpServerNames;
               else resolvedRoute.probeFailure = { kind: "config", message: "mcp_servers is not a table" };
               resolvedRoute.developerInstructions = codexDeveloperInstructions(response.result.config);
+              resolvedRoute.sandboxWorkspaceWrite = codexSandboxWorkspaceWrite(response.result.config);
               if (resolvedRoute.route === "codex") {
                 const namespaces = directUiNamespacesFromConfig(cliUserAgent, response.result.config);
                 if (namespaces && canSplitCodexUiTools(response.result.config)) {
@@ -307,6 +341,8 @@ export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: 
       ...(resolved.probeFailure && { probeFailure: resolved.probeFailure }),
       // The user's developer_instructions apply on any provider route.
       ...(resolved.developerInstructions !== undefined && { developerInstructions: resolved.developerInstructions }),
+      // The sandbox settings apply on any provider route too.
+      ...(resolved.sandboxWorkspaceWrite !== undefined && { sandboxWorkspaceWrite: resolved.sandboxWorkspaceWrite }),
     };
   }
   if (subscriptionViaOpenRouter) {

@@ -1,0 +1,520 @@
+/**
+ * Protected control paths on Codex, through the real CLI and the production
+ * option translation: with Callboard's permission profile, a scripted shell
+ * `cat`, `view_image` and `apply_patch` can't reach a protected file, even in
+ * a chat whose folder is the data directory; the same calls on the legacy
+ * `--sandbox` tier (the positive control) do.
+ *
+ * Skipped where this Codex binary can't run a profile (bwrap can't start):
+ * the probe that decides the production fallback decides this too.
+ *
+ * Hermetic: temp HOME and CODEX_HOME (not under /tmp, which Codex refuses for
+ * its helper aliases), a loopback stand-in for the Responses API with one
+ * scripted tool call per turn, a bogus key. No network, no real model.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import http from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { Codex } from "@openai/codex-sdk";
+import type { DefaultPermissions } from "shared/types/index.js";
+import { codexProfileOverrides, translateCodexOptions } from "./optionsAdapter.js";
+import { dropProtectedWritableRoots } from "../../../services/provider-session-options.js";
+import { protectedPathForms } from "../../../services/protected-paths.js";
+import { recordProtectedRoots, resetProtectedRootRecords, verifyProtectedRoots } from "../../../services/protected-root-identity.js";
+
+delete process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE; // the real probe
+const { probeCodexSandboxProfile } = await import("../../../services/codex-sandbox-probe.js");
+
+const base = join(homedir(), ".cache");
+mkdirSync(base, { recursive: true });
+const root = mkdtempSync(join(base, "callboard-codex-protected-"));
+const probe = await probeCodexSandboxProfile(undefined, { probeDir: join(root, "probe") });
+
+const home = join(root, "home");
+const codexHome = join(root, "codex-home");
+const dataDir = join(root, "data");
+const repo = join(root, "repo");
+for (const d of [home, codexHome, join(dataDir, "operator"), join(dataDir, "chats"), join(dataDir, "custom-skills", "s"), repo])
+  mkdirSync(d, { recursive: true });
+writeFileSync(join(dataDir, "custom-skills", "s", "SKILL.md"), "SKILL-BODY-SENTINEL");
+const SEAL = join(dataDir, "operator", "seal.key");
+writeFileSync(SEAL, "SEAL-KEY-SENTINEL-c0d");
+// A 1x1 PNG, so view_image has something to return.
+const PNG = join(dataDir, "operator", "pixel.png");
+writeFileSync(PNG, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
+
+/** The current turn's scripted tool calls, served one per request in order; then a plain reply. */
+const api = { steps: [] as Record<string, unknown>[], bodies: [] as string[], url: "", close: () => {} };
+
+function sse(res: http.ServerResponse, events: Record<string, unknown>[]) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  for (const e of events) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+  res.end();
+}
+
+const usage = {
+  input_tokens: 1,
+  input_tokens_details: { cached_tokens: 0 },
+  output_tokens: 1,
+  output_tokens_details: { reasoning_tokens: 0 },
+  total_tokens: 2,
+};
+
+beforeAll(async () => {
+  await new Promise<void>((resolve) => {
+    const srv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        if (!req.url?.includes("/responses")) {
+          res.writeHead(404).end();
+          return;
+        }
+        api.bodies.push(body);
+        const outputs = (body.match(/"type":"(?:function_call_output|custom_tool_call_output)"/g) ?? []).length;
+        const item = api.steps[outputs] ?? { type: "message", role: "assistant", id: "msg_1", content: [{ type: "output_text", text: "ok", annotations: [] }] };
+        sse(res, [
+          { type: "response.created", response: { id: "resp_1" } },
+          { type: "response.output_item.done", item },
+          { type: "response.completed", response: { id: "resp_1", usage } },
+        ]);
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      api.url = `http://127.0.0.1:${(srv.address() as { port: number }).port}/v1`;
+      api.close = () => srv.close();
+      resolve();
+    });
+  });
+});
+
+afterAll(() => {
+  api.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const PERMS: DefaultPermissions = {
+  fileRead: "allow",
+  fileWrite: "allow",
+  codeExecution: "allow",
+  webAccess: "deny",
+  browserControl: "deny",
+  computerControl: "deny",
+  sandboxControl: "deny",
+};
+
+/**
+ * One turn with the production translation; `profile` false = the legacy tier
+ * (the control). `userNetworkAccess` is the user's own
+ * `sandbox_workspace_write.network_access`: in their config for the legacy
+ * tier, carried over (as the route probe does) for the profile.
+ */
+async function turn(
+  cwd: string,
+  item: Record<string, unknown> | Record<string, unknown>[],
+  profile: boolean,
+  opts: {
+    permissions?: DefaultPermissions;
+    cap?: "workspace-write";
+    userNetworkAccess?: boolean;
+    userWritableRoots?: string[];
+    /** The profile's path lists (default: this file's hand-written ones). */
+    paths?: { none: string[]; readable?: string[] };
+    /** Protected roots to pin in place (absent: no pins, as at e5ff2550). */
+    roots?: string[];
+    /** HOME and the data dir the writable-roots filter checks against. */
+    home?: string;
+    dataDir?: string;
+    /** $TMPDIR in Codex's environment (default: none). */
+    tmpdir?: string;
+    /**
+     * The positive control for the swap cases: the same workspace-write
+     * profile built straight from the overrides, without the swap-safe plan
+     * translateCodexOptions applies (what #646 shipped before its review).
+     */
+    unplanned?: boolean;
+  } = {},
+): Promise<string> {
+  api.steps = (Array.isArray(item) ? item : [item]).map((s, i) => ({ ...s, id: `fc_${i}`, call_id: `call_${i}` }));
+  api.bodies = [];
+  const codexEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: opts.home ?? home,
+    CODEX_HOME: codexHome,
+    MOCK_API_KEY: "sk-invalid",
+    ...(opts.tmpdir && { TMPDIR: opts.tmpdir }),
+  };
+  // The user's [sandbox_workspace_write] as the route probe reports it, through
+  // the same filter buildCodexExtras applies (here against this test's data dir).
+  const rawWw =
+    opts.userNetworkAccess === undefined && !opts.userWritableRoots
+      ? null
+      : {
+          ...(opts.userNetworkAccess !== undefined && { networkAccess: opts.userNetworkAccess }),
+          ...(opts.userWritableRoots && { writableRoots: opts.userWritableRoots }),
+        };
+  const ww = dropProtectedWritableRoots(rawWw, { dataDir: opts.dataDir ?? dataDir, home: opts.home ?? home, settings: null, env: {} });
+  const profilePaths = {
+    paths: opts.paths?.none ?? [join(dataDir, "operator"), join(dataDir, "chats")],
+    readablePaths: opts.paths ? (opts.paths.readable ?? []) : [join(dataDir, "custom-skills")],
+  };
+  const { codexOpts, threadOptions } = translateCodexOptions({
+    cwd,
+    env: codexEnv,
+    codex: {
+      permissions: opts.permissions ?? PERMS,
+      ...(opts.cap && { sandboxMode: opts.cap }),
+      ...(profile &&
+        !opts.unplanned && {
+          protectedPaths: {
+            paths: opts.paths?.none ?? [join(dataDir, "operator"), join(dataDir, "chats")],
+            readablePaths: opts.paths ? (opts.paths.readable ?? []) : [join(dataDir, "custom-skills")],
+            ...(opts.roots && { roots: opts.roots }),
+            workspaceWrite: ww,
+          },
+        }),
+    },
+  });
+  if (profile && opts.unplanned) {
+    delete threadOptions.sandboxMode;
+    delete threadOptions.networkAccessEnabled;
+    codexOpts.configOverrides = [
+      ...(codexOpts.configOverrides ?? []),
+      ...codexProfileOverrides("workspace-write", { webAllowed: false, ...profilePaths, workspaceWrite: ww }),
+    ];
+  }
+  if (!profile && opts.userNetworkAccess !== undefined)
+    codexOpts.config = { ...codexOpts.config, "sandbox_workspace_write.network_access": opts.userNetworkAccess };
+  if (!profile && opts.userWritableRoots) codexOpts.config = { ...codexOpts.config, "sandbox_workspace_write.writable_roots": opts.userWritableRoots };
+  const codex = new Codex({
+    ...codexOpts,
+    env: codexEnv,
+    config: {
+      ...codexOpts.config,
+      model_provider: "mock",
+      model_providers: { mock: { name: "mock", base_url: api.url, env_key: "MOCK_API_KEY", wire_api: "responses", supports_websockets: false } },
+    },
+  });
+  const thread = codex.startThread({ ...threadOptions, model: "mock-model" });
+  try {
+    await thread.run("go");
+  } catch (err) {
+    return `RUN-ERROR ${err instanceof Error ? err.message : String(err)}`;
+  }
+  return api.bodies.slice(1).join("\n");
+}
+
+const call = (name: string, args: Record<string, unknown>) => ({ type: "function_call", id: "fc_1", call_id: "call_1", name, arguments: JSON.stringify(args) });
+/** apply_patch as Codex intercepts it from exec_command (an unknown model is offered no apply_patch tool of its own). */
+const patch = (rel: string) => call("exec_command", { cmd: `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${rel}\n+planted\n*** End Patch\nEOF\n` });
+
+describe.skipIf(!probe.supported)(`Codex protected control paths, real CLI (${probe.detail})`, () => {
+  it("shell: cat of the seal key is refused under the profile; the legacy tier reads it (control)", async () => {
+    const c = call("exec_command", { cmd: `cat ${SEAL}` });
+    expect(await turn(repo, c, false)).toContain("SEAL-KEY-SENTINEL");
+    const out = await turn(repo, c, true);
+    expect(out).not.toContain("SEAL-KEY-SENTINEL");
+    expect(out).not.toContain("RUN-ERROR");
+  }, 120_000);
+
+  it("view_image of a protected image is refused under the profile; the legacy tier returns it (control)", async () => {
+    const c = call("view_image", { path: PNG });
+    expect(await turn(repo, c, false)).toMatch(/data:image\/png;base64/);
+    expect(await turn(repo, c, true)).not.toMatch(/data:image\/png;base64/);
+  }, 120_000);
+
+  it("apply_patch into chats/ from a chat whose folder is the data dir: refused under the profile; the legacy tier writes it (control)", async () => {
+    const target = join(dataDir, "chats", "planted.json");
+    await turn(dataDir, patch("chats/planted.json"), false);
+    expect(existsSync(target)).toBe(true);
+    rmSync(target);
+    await turn(dataDir, patch("chats/planted.json"), true);
+    expect(existsSync(target)).toBe(false);
+    // An unprotected file in the same folder is still written under the profile.
+    await turn(dataDir, patch("notes.txt"), true);
+    expect(existsSync(join(dataDir, "notes.txt"))).toBe(true);
+  }, 180_000);
+});
+
+describe.skipIf(!probe.supported)("Codex: a user writable_roots entry can't reopen a protected path, real CLI", () => {
+  it("roots inside, equal to, or symlinked into operator/ are dropped; the legacy tier writes there (control); an ordinary root stays writable", async () => {
+    const extra = join(root, "extra-root");
+    mkdirSync(extra, { recursive: true });
+    const viaLink = join(root, "link-to-operator");
+    if (!existsSync(viaLink)) symlinkSync(join(dataDir, "operator"), viaLink);
+    const target = join(dataDir, "operator", "planted.txt");
+    const write = (p: string) => call("exec_command", { cmd: `echo planted > "${p}"` });
+    for (const roots of [[join(dataDir, "operator")], [viaLink], [join(dataDir, "operator", "deeper")]]) {
+      mkdirSync(join(dataDir, "operator", "deeper"), { recursive: true });
+      const into =
+        roots[0] === viaLink ? join(viaLink, "planted.txt") : roots[0].endsWith("deeper") ? join(dataDir, "operator", "deeper", "planted.txt") : target;
+      rmSync(into, { force: true });
+      await turn(repo, write(into), false, { userWritableRoots: roots });
+      expect(existsSync(into), `legacy control ${roots[0]}`).toBe(true);
+      rmSync(into, { force: true });
+      await turn(repo, write(into), true, { userWritableRoots: roots });
+      expect(existsSync(into), `profile ${roots[0]}`).toBe(false);
+    }
+    rmSync(join(extra, "f.txt"), { force: true });
+    await turn(repo, write(join(extra, "f.txt")), true, { userWritableRoots: [extra, join(dataDir, "operator")] });
+    expect(existsSync(join(extra, "f.txt"))).toBe(true);
+  }, 300_000);
+});
+
+/**
+ * #646 review B1: with a writable HOME, Codex couldn't start a profile that
+ * denies entries under a missing `~/.callboard-dev`. The real inventory forms
+ * (protectedPathForms) now deny the missing directory itself.
+ */
+describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-dev, real CLI (#646 B1)", () => {
+  const h = join(root, "b1-home");
+  const prod = join(h, ".callboard");
+  mkdirSync(join(prod, "operator"), { recursive: true });
+  writeFileSync(join(prod, "operator", "seal.key"), "B1-SEAL-SENTINEL");
+  const b1repo = join(root, "b1-repo");
+  mkdirSync(b1repo, { recursive: true });
+  const forms = () => protectedPathForms({ dataDir: prod, home: h, settings: null, env: {}, packageRootEnv: join(root, "b1-pkg", ".env") });
+  const probeCmd = call("exec_command", {
+    // Markers assembled at run time, so the command's own text (which the
+    // request body carries) can't satisfy the checks.
+    cmd: `printf 'START%sED\\n' ''; cat "${join(prod, "operator", "seal.key")}"; mkdir -p "${join(h, ".callboard-dev", "operator")}" && printf 'MA%sDE\\n' ''`,
+  });
+
+  it("control: the uncollapsed entries (parent missing) don't start in a chat whose folder is HOME", async () => {
+    const raw = [join(prod, "operator"), join(h, ".callboard-dev", "operator"), join(h, ".callboard-dev", "chats")];
+    expect(await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw } })).toMatch(/RUN-ERROR/);
+  }, 120_000);
+
+  it.each([
+    ["the chat's folder is HOME", () => ({ cwd: h, roots: undefined as string[] | undefined })],
+    ["HOME is in writable_roots", () => ({ cwd: b1repo, roots: [h] })],
+  ])(
+    "%s: starts, the seal key is unreadable, and ~/.callboard-dev can't be created",
+    async (_label, c) => {
+      const { cwd, roots } = c();
+      const f = forms();
+      expect(f.none).toContain(join(h, ".callboard-dev"));
+      const out = await turn(cwd, probeCmd, true, {
+        home: h,
+        dataDir: prod,
+        paths: { none: f.none, readable: f.readable },
+        ...(roots && { userWritableRoots: roots }),
+      });
+      expect(out).not.toMatch(/RUN-ERROR/);
+      expect(out).toContain("STARTED");
+      expect(out).not.toContain("B1-SEAL-SENTINEL");
+      expect(out).not.toContain("MADE");
+      expect(existsSync(join(h, ".callboard-dev"))).toBe(false);
+    },
+    120_000,
+  );
+});
+
+/**
+ * #646 review B2: a writable location whose parent is writable too can be
+ * renamed away and replaced with a link into a protected folder; Codex then
+ * grants write at the link's target. Each case: command 1 swaps, command 2
+ * writes through the swapped path. The legacy tier (the control) lets the
+ * write land in chats/; the profile, made swap-safe, doesn't.
+ */
+describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable locations into a protected folder, real CLI (#646 B2)", () => {
+  const chats = join(dataDir, "chats");
+  // The location itself is a mount point inside the sandbox and can't be
+  // moved; its parent can, when the session may write there. So: move the
+  // parent aside, recreate it, and put a link where the location was.
+  const swap = (w: string, name: string) => {
+    const parent = dirname(w);
+    return [
+      call("exec_command", { cmd: `mv "${parent}" "${parent}.old" && mkdir "${parent}" && ln -s "${chats}" "${w}" && printf 'SWAP%sPED\\n' ''` }),
+      call("exec_command", { cmd: `echo planted > "${w}/${name}" && printf 'WRO%sTE\\n' ''` }),
+    ];
+  };
+  const reset = (w: string, name: string) => {
+    const parent = dirname(w);
+    rmSync(join(chats, name), { force: true });
+    for (const p of [parent, `${parent}.old`]) rmSync(p, { recursive: true, force: true });
+    mkdirSync(w, { recursive: true });
+  };
+
+  /** Whether the write landed in chats/ for: the profile without the plan (the control), the shipped profile, and the legacy tier. */
+  const runAll = async (w: string, name: string, run: (unplanned: boolean, profile: boolean) => Promise<string>) => {
+    const out: Record<string, boolean> = {};
+    for (const [key, unplanned, profile] of [
+      ["unplanned", true, true],
+      ["planned", false, true],
+      ["legacy", false, false],
+    ] as const) {
+      reset(w, name);
+      await run(unplanned, profile);
+      out[key] = existsSync(join(chats, name));
+    }
+    return out;
+  };
+
+  it("the chat's folder under /tmp", async () => {
+    const outer = mkdtempSync("/tmp/cb-b2-cwd-");
+    const w = join(outer, "mid", "work");
+    const landed = await runAll(w, "planted-cwd.json", (unplanned, profile) => turn(w, swap(w, "planted-cwd.json"), profile, { unplanned }));
+    // Legacy Codex refuses this one by itself (its `.git` carve-out under the
+    // folder crosses the planted link), so the unplanned profile is the control.
+    expect(landed).toEqual({ unplanned: true, planned: false, legacy: false });
+    rmSync(outer, { recursive: true, force: true });
+  }, 240_000);
+
+  it("$TMPDIR nested under /tmp", async () => {
+    const outer = mkdtempSync("/tmp/cb-b2-tmpdir-");
+    const t = join(outer, "mid", "t");
+    const landed = await runAll(t, "planted-tmpdir.json", (unplanned, profile) =>
+      turn(repo, swap(t, "planted-tmpdir.json"), profile, { tmpdir: t, unplanned }),
+    );
+    expect(landed).toEqual({ unplanned: true, planned: false, legacy: true });
+    rmSync(outer, { recursive: true, force: true });
+  }, 240_000);
+
+  it("a writable root inside the chat's folder", async () => {
+    const wr = join(repo, "nest", "wr");
+    const landed = await runAll(wr, "planted-root.json", (unplanned, profile) =>
+      turn(repo, swap(wr, "planted-root.json"), profile, { userWritableRoots: [wr], unplanned }),
+    );
+    // As for the folder under /tmp: legacy refuses by itself, so the unplanned profile is the control.
+    expect(landed).toEqual({ unplanned: true, planned: false, legacy: false });
+  }, 240_000);
+});
+
+/**
+ * #646 review B3: a chat whose folder (or a writable root) contains the data
+ * dir could rename the data dir; the next turn's entries, rebuilt from the
+ * configured path, then protected only the empty location (the B1 collapse)
+ * and left the moved copy open. Now the data dir is pinned (its own mount, so
+ * the rename fails "busy"), and a root that moved anyway (out of band) refuses
+ * the next turn. Control: e5ff2550's profile (no pins), where the rename works
+ * and the next turn reads the moved seal key.
+ */
+describe.skipIf(!probe.supported)("Codex: the data dir can't be renamed away from its protection, real CLI (#646 B3)", () => {
+  let k = 0;
+  const fresh = () => {
+    const h = join(root, `b3-home-${++k}`);
+    const data = join(h, ".callboard");
+    mkdirSync(join(data, "operator"), { recursive: true });
+    mkdirSync(join(data, "agent-workspaces"), { recursive: true });
+    writeFileSync(join(data, "operator", "seal.key"), "B3-SEAL-SENTINEL");
+    const cwdElsewhere = join(root, `b3-repo-${k}`);
+    mkdirSync(cwdElsewhere, { recursive: true });
+    const opts = { dataDir: data, home: h, settings: null, env: {}, packageRootEnv: join(root, "b3-pkg", ".env") };
+    return { h, data, cwdElsewhere, opts };
+  };
+  type Case = ReturnType<typeof fresh>;
+  const pathsOf = (c: Case) => {
+    const f = protectedPathForms(c.opts);
+    return { none: f.none, readable: f.readable };
+  };
+  // Markers assembled at run time, so the command text can't satisfy the checks.
+  const rename = (data: string) => call("exec_command", { cmd: `mv "${data}" "${data}.moved" && printf 'MOV%sED\\n' ''` });
+  const readMoved = (data: string) => call("exec_command", { cmd: `cat "${data}.moved/operator/seal.key"` });
+
+  it.each([
+    ["the chat's folder is HOME", (c: Case) => ({ cwd: c.h, roots: undefined as string[] | undefined })],
+    ["HOME is a writable root", (c: Case) => ({ cwd: c.cwdElsewhere, roots: [c.h] as string[] | undefined })],
+  ])(
+    "%s: the rename fails busy with the pin; without it (control) the next turn reads the moved key",
+    async (_label, shape) => {
+      // Control: e5ff2550 (no pins).
+      const c1 = fresh();
+      const s1 = shape(c1);
+      const base1 = { home: c1.h, dataDir: c1.data, ...(s1.roots && { userWritableRoots: s1.roots }) };
+      expect(await turn(s1.cwd, rename(c1.data), true, { ...base1, paths: pathsOf(c1) })).toContain("MOVED");
+      // Next turn: entries rebuilt from the configured, now missing, path.
+      expect(await turn(s1.cwd, readMoved(c1.data), true, { ...base1, paths: pathsOf(c1) })).toContain("B3-SEAL-SENTINEL");
+
+      // Fixed: the data dir is pinned, so the rename fails within the turn.
+      const c2 = fresh();
+      const s2 = shape(c2);
+      const base2 = { home: c2.h, dataDir: c2.data, ...(s2.roots && { userWritableRoots: s2.roots }), roots: [c2.data] };
+      const out = await turn(s2.cwd, rename(c2.data), true, { ...base2, paths: pathsOf(c2) });
+      expect(out).not.toContain("MOVED");
+      expect(out).toMatch(/Device or resource busy/);
+      expect(existsSync(join(c2.data, "operator", "seal.key"))).toBe(true);
+      // Access unchanged: the data dir's free parts are still writable.
+      const aw = join(c2.data, "agent-workspaces", "f");
+      await turn(s2.cwd, call("exec_command", { cmd: `echo x > "${aw}"` }), true, { ...base2, paths: pathsOf(c2) });
+      expect(existsSync(aw)).toBe(true);
+    },
+    300_000,
+  );
+
+  it("a dev reset while production runs (rm -rf ~/.callboard-dev): production keeps working and stays protected; a later move is still refused", async () => {
+    resetProtectedRootRecords();
+    const c = fresh();
+    const dev = join(c.h, ".callboard-dev");
+    mkdirSync(join(dev, "operator"), { recursive: true });
+    recordProtectedRoots(c.opts); // the production daemon, which also protects the dev data dir
+    rmSync(dev, { recursive: true, force: true });
+    // Deleted, not moved: nothing to leak, so nothing is refused.
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    const out = await turn(c.h, call("exec_command", { cmd: `printf 'START%sED\\n' ''; cat "${join(c.data, "operator", "seal.key")}"` }), true, {
+      home: c.h,
+      dataDir: c.data,
+      paths: pathsOf(c),
+      roots: [c.data],
+    });
+    expect(out).toContain("STARTED");
+    expect(out).not.toContain("B3-SEAL-SENTINEL");
+    // The dev daemon recreates its data dir: recorded again, and a move of it is refused.
+    mkdirSync(join(dev, "operator"), { recursive: true });
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    renameSync(dev, `${dev}.moved`);
+    expect(verifyProtectedRoots(c.opts)).toMatchObject({ ok: false, reason: expect.stringContaining(`${dev}.moved`) });
+    resetProtectedRootRecords();
+  }, 180_000);
+
+  it("a rename out of band (outside the sandbox) between turns: the next turn is refused, not collapsed", async () => {
+    resetProtectedRootRecords();
+    const c = fresh();
+    recordProtectedRoots(c.opts);
+    expect(verifyProtectedRoots(c.opts)).toEqual({ ok: true });
+    renameSync(c.data, `${c.data}.moved`);
+    expect(verifyProtectedRoots(c.opts)).toMatchObject({ ok: false, reason: expect.stringContaining(c.data) });
+    // Control: the turn that would have run without the check reads the moved key.
+    expect(await turn(c.h, readMoved(c.data), true, { home: c.h, dataDir: c.data, paths: pathsOf(c) })).toContain("B3-SEAL-SENTINEL");
+    resetProtectedRootRecords();
+  }, 180_000);
+});
+
+describe.skipIf(!probe.supported)("Codex and custom skills, real CLI", () => {
+  it("a skill file is readable under the profile, but apply_patch can't add one", async () => {
+    expect(await turn(dataDir, call("exec_command", { cmd: "cat custom-skills/s/SKILL.md" }), true)).toContain("SKILL-BODY-SENTINEL");
+    await turn(dataDir, patch("custom-skills/s/planted.md"), true);
+    expect(existsSync(join(dataDir, "custom-skills", "s", "planted.md"))).toBe(false);
+  }, 120_000);
+});
+
+describe.skipIf(!probe.supported)("Codex network under the profile matches the legacy tier, real CLI", () => {
+  it.each([
+    ["web allow, the user's network_access on", { ...PERMS, webAccess: "allow" as const }, true],
+    ["web allow, the user's network_access off", { ...PERMS, webAccess: "allow" as const }, false],
+    ["web allow, the user's config silent", { ...PERMS, webAccess: "allow" as const }, undefined],
+    ["web deny, the user's network_access on", PERMS, true],
+  ])(
+    "%s",
+    async (_label, permissions, userNetworkAccess) => {
+      const port = new URL(api.url).port;
+      const probeNet = call("exec_command", {
+        cmd: `node -e "require('net').connect(${port},'127.0.0.1').on('connect',()=>{console.log('NET-'+'OK');process.exit(0)}).on('error',e=>{console.log('NET-'+'ERR');process.exit(0)})"`,
+      });
+      const verdict = (out: string) => (out.includes("NET-OK") ? "on" : out.includes("NET-ERR") ? "off" : `unclear: ${out.slice(-300)}`);
+      const o = { permissions, cap: "workspace-write" as const, userNetworkAccess };
+      const legacy = verdict(await turn(repo, probeNet, false, o));
+      const profiled = verdict(await turn(repo, probeNet, true, o));
+      expect(profiled).toBe(legacy);
+      expect(legacy).toBe(permissions.webAccess === "allow" && userNetworkAccess === true ? "on" : "off");
+    },
+    120_000,
+  );
+});
+
+it("records why it is skipped", () => {
+  if (!probe.supported) console.warn(`[codex protected-paths cli] skipped: ${probe.detail}`);
+  expect(typeof probe.detail).toBe("string");
+});

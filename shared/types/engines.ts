@@ -590,6 +590,26 @@ export interface EngineStatus {
    */
   drift?: EngineVersionDrift;
   /**
+   * Codex only: whether its filesystem sandbox can run Callboard's permission
+   * profile on this host, which is what keeps confined Codex chats out of
+   * Callboard's protected control files. `supported: false` means confined
+   * chats run on the legacy sandbox tiers with the image viewer off, and their
+   * shell commands and patches can reach those files. Absent: not checked
+   * (another engine, or the operator turned the protection off).
+   */
+  sandboxProfile?: {
+    supported: boolean;
+    detail: string;
+    checkedAt: string;
+    /**
+     * The last chat that ran without the profile although it is supported,
+     * and why ("control paths not protected for this chat because …": a
+     * writable location that could be swapped for a link). Absent: none since
+     * the daemon started.
+     */
+    lastUnprotectedChat?: { reason: string; at: string };
+  };
+  /**
    * What the user can do about this engine, when there is anything.
    *
    * Usually a copyable command; sometimes — when the CLI is already there and

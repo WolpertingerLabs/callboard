@@ -744,3 +744,46 @@ describe("the remedy for a newer version follows the binary that runs", () => {
     expect(screen.getByText(/a Callboard update can pick it up/)).toBeTruthy();
   });
 });
+
+describe("the Sandbox row — Codex permission profiles", () => {
+  const codex = { ...base, id: "codex", label: "Codex", runtime: { kind: "bundled-overridable" as const, package: "@openai/codex-sdk" } };
+  it("says confined chats are on the legacy tiers when the profile can't run here", () => {
+    render(
+      <EngineStatusCard
+        engine={{
+          ...codex,
+          sandboxProfile: { supported: false, detail: "Codex's filesystem sandbox can't start here (bwrap: Permission denied)", checkedAt: "x" },
+        }}
+      />,
+    );
+    expect(screen.getByText("Sandbox")).toBeTruthy();
+    expect(screen.getByText(/protected files not enforced/)).toBeTruthy();
+    expect(screen.getByText(/shell commands and patches can reach/)).toBeTruthy();
+  });
+
+  it("says when a chat ran without protected files although the profile runs here", () => {
+    render(
+      <EngineStatusCard
+        engine={{
+          ...codex,
+          sandboxProfile: {
+            supported: true,
+            detail: "ok",
+            checkedAt: "x",
+            lastUnprotectedChat: { reason: "control paths not protected for this chat because $TMPDIR is inside the chat's folder", at: "x" },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText(/A chat ran without protected files/)).toBeTruthy();
+    expect(screen.getByText(/control paths not protected for this chat because/)).toBeTruthy();
+  });
+
+  it("renders nothing when it runs, or wasn't checked", () => {
+    render(<EngineStatusCard engine={{ ...codex, sandboxProfile: { supported: true, detail: "ok", checkedAt: "x" } }} />);
+    expect(screen.queryByText("Sandbox")).toBeNull();
+    cleanup();
+    render(<EngineStatusCard engine={codex} />);
+    expect(screen.queryByText("Sandbox")).toBeNull();
+  });
+});

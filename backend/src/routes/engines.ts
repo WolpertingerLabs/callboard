@@ -27,6 +27,8 @@ import {
 } from "../services/engine-install.js";
 import { getEngineRetention, RetentionUpdateError, setClaudeCleanupPeriodDays } from "../services/engine-retention.js";
 import { getEngineStatuses, refreshEngineStatuses } from "../services/engine-status.js";
+import { protectedRootStatus, rebaselineProtectedRoots } from "../services/protected-root-identity.js";
+import { controlOriginError, requireSessionAuth } from "../auth.js";
 import { BINARY_OVERRIDE_PHRASING, checkBinaryPathAsync } from "../utils/binary-path.js";
 import { getClientKey, isDirectLocalClient } from "../utils/client-ip.js";
 import { createLogger } from "../utils/logger.js";
@@ -232,6 +234,32 @@ enginesRouter.post("/refresh", async (req, res) => {
     log.error(`failed to re-probe engine statuses: ${err instanceof Error ? err.message : String(err)}`);
     return res.json({ engines: [], probed: false });
   }
+});
+
+/**
+ * `GET /api/engines/protected-roots` — each protected root (data dirs,
+ * drawlatch dirs) and whether it is still where it was recorded. Read-only.
+ */
+enginesRouter.get("/protected-roots", (_req, res) => {
+  // #swagger.tags = ['System']
+  // #swagger.summary = 'Whether Callboard\'s protected folders are where they were recorded'
+  res.json({ roots: protectedRootStatus() });
+});
+
+/**
+ * `POST /api/engines/protected-roots/rebaseline` — re-record every protected
+ * root as it is now, after the operator has checked the layout, so sessions
+ * start again without a restart (protected-root-identity.ts).
+ *
+ * Operator-only: a logged-in session (never an API key) from the same origin.
+ * No agent tool reaches it: a re-record lifts the check that stops a session
+ * whose control files were renamed away from their protection.
+ */
+enginesRouter.post("/protected-roots/rebaseline", requireSessionAuth, (req, res) => {
+  // #swagger.tags = ['System']
+  // #swagger.summary = 'Re-record Callboard\'s protected folders (operator only)'
+  if (controlOriginError(req)) return res.status(403).json({ error: "Re-recording protected folders requires a same-origin browser session." });
+  res.json({ roots: rebaselineProtectedRoots() });
 });
 
 /**
