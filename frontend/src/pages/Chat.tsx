@@ -100,7 +100,7 @@ import { isRetiredProviderId } from "../utils/retiredProviders";
 import { useStopController } from "../hooks/useStopController";
 import { ContinueButton, ContinuedDivider } from "../components/ContinueAfterInterrupt";
 import { useRestartContinue } from "../hooks/useRestartContinue";
-import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT } from "../utils/interruptedRuns";
+import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT, PREVIOUS_RUN_STUCK_TEXT } from "../utils/interruptedRuns";
 import {
   CONTINUE_PROMPT,
   INTERRUPTED_MESSAGE,
@@ -5317,9 +5317,11 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                           ? undefined
                           : restartContinue.state.phase === "note"
                             ? restartContinue.state
-                            : restartContinue.previousRunAlive
-                              ? { text: PREVIOUS_RUN_ALIVE_TEXT, error: false }
-                              : undefined
+                            : restartContinue.oldProcess === "stuck"
+                              ? { text: PREVIOUS_RUN_STUCK_TEXT, error: true }
+                              : restartContinue.oldProcess === "stopping"
+                                ? { text: PREVIOUS_RUN_ALIVE_TEXT, error: false }
+                                : undefined
                       }
                       warning={continueAfterRestart && restartContinue.mayStillBeRunning ? MAY_STILL_BE_RUNNING_TEXT : undefined}
                     />

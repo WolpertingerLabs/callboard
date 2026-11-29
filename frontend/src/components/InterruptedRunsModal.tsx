@@ -7,7 +7,16 @@ import { useSessionContext } from "../contexts/SessionContext";
 import { formatRelativeTime } from "../utils/dateFormat";
 import { errorMessage } from "../utils/errorMessage";
 import ModalOverlay from "./ModalOverlay";
-import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT, autoSkipReasonText, skipReasonText } from "../utils/interruptedRuns";
+import {
+  MAY_STILL_BE_RUNNING_REREAD_MS,
+  MAY_STILL_BE_RUNNING_TEXT,
+  OLD_PROCESS_MAX_READS,
+  OLD_PROCESS_READ_MS,
+  PREVIOUS_RUN_ALIVE_TEXT,
+  PREVIOUS_RUN_STUCK_TEXT,
+  autoSkipReasonText,
+  skipReasonText,
+} from "../utils/interruptedRuns";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 
 /** How often the list is re-read while a Continue batch is still starting chats. */
@@ -93,13 +102,46 @@ export default function InterruptedRunsModal({
     void load();
   }, [load, count]);
 
-  // Also while a previous run is shutting down: that clears in seconds without moving the count.
-  const anyContinuing = !!groups?.some((g) => g.chats.some((c) => c.continuing || c.previousRunAlive));
+  const anyContinuing = !!groups?.some((g) => g.chats.some((c) => c.continuing));
   useEffect(() => {
     if (!anyContinuing) return;
     const timer = setInterval(() => void load(), CONTINUING_REFRESH_MS);
     return () => clearInterval(timer);
   }, [anyContinuing, load]);
+
+  // While a previous run's process is being stopped, which clears in seconds
+  // without moving the count: re-read, but at most OLD_PROCESS_MAX_READS times,
+  // and not for one the daemon says survived (that stays for the whole boot).
+  // Past the bound, those rows say the process hasn't stopped.
+  const anyStopping = !!groups?.some((g) => g.chats.some((c) => c.previousRunAlive && !c.previousRunSurvived));
+  const [stoppingGaveUp, setStoppingGaveUp] = useState(false);
+  useEffect(() => {
+    if (!anyStopping || stoppingGaveUp) return;
+    let reads = 0;
+    const timer = setInterval(() => {
+      if (++reads >= OLD_PROCESS_MAX_READS) {
+        clearInterval(timer);
+        setStoppingGaveUp(true);
+        return;
+      }
+      void load();
+    }, OLD_PROCESS_READ_MS);
+    return () => clearInterval(timer);
+  }, [anyStopping, stoppingGaveUp, load]);
+
+  // `mayStillBeRunning` can clear on its own about 30 s after boot (the CLI
+  // watcher stops seeing the transcript written) without moving the count, so
+  // a list opened in that window reads once more after it.
+  const anyMayStillBeRunning = !!groups?.some((g) => g.chats.some((c) => c.mayStillBeRunning));
+  const mayStillReread = useRef(false);
+  useEffect(() => {
+    if (!anyMayStillBeRunning || mayStillReread.current) return;
+    const timer = setTimeout(() => {
+      mayStillReread.current = true;
+      void load();
+    }, MAY_STILL_BE_RUNNING_REREAD_MS);
+    return () => clearTimeout(timer);
+  }, [anyMayStillBeRunning, load]);
 
   // Escape closes, from `document` (MoveToFolderModal's shape) — held while an action is out.
   useEffect(() => {
@@ -126,6 +168,8 @@ export default function InterruptedRunsModal({
 
   const act = async (verb: "continue" | "dismiss") => {
     if (chosen.length === 0) return;
+    // An action can find an old process alive again: give it a fresh bound.
+    setStoppingGaveUp(false);
     setBusy(true);
     setActionError(null);
     try {
@@ -196,7 +240,15 @@ export default function InterruptedRunsModal({
           )}
           {empty && <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>Nothing left to review.</p>}
           {groups?.map((group) => (
-            <GroupSection key={group.rootChatId} group={group} selected={selected} disabled={busy} onToggle={toggle} onNavigate={onClose} />
+            <GroupSection
+              key={group.rootChatId}
+              group={group}
+              selected={selected}
+              disabled={busy}
+              stoppingGaveUp={stoppingGaveUp}
+              onToggle={toggle}
+              onNavigate={onClose}
+            />
           ))}
         </div>
 
@@ -247,12 +299,14 @@ function GroupSection({
   group,
   selected,
   disabled,
+  stoppingGaveUp,
   onToggle,
   onNavigate,
 }: {
   group: InterruptedRunGroup;
   selected: Set<string>;
   disabled: boolean;
+  stoppingGaveUp: boolean;
   onToggle: (ids: string[], on: boolean) => void;
   onNavigate: () => void;
 }) {
@@ -283,7 +337,15 @@ function GroupSection({
         </label>
       )}
       {group.chats.map((item) => (
-        <ChatRow key={item.chatId} item={item} checked={selected.has(item.chatId)} disabled={disabled} onToggle={onToggle} onNavigate={onNavigate} />
+        <ChatRow
+          key={item.chatId}
+          item={item}
+          checked={selected.has(item.chatId)}
+          disabled={disabled}
+          stoppingGaveUp={stoppingGaveUp}
+          onToggle={onToggle}
+          onNavigate={onNavigate}
+        />
       ))}
     </section>
   );
@@ -293,16 +355,20 @@ function ChatRow({
   item,
   checked,
   disabled,
+  stoppingGaveUp,
   onToggle,
   onNavigate,
 }: {
   item: InterruptedChatItem;
   checked: boolean;
   disabled: boolean;
+  /** The list stopped waiting for old processes to be stopped. */
+  stoppingGaveUp: boolean;
   onToggle: (ids: string[], on: boolean) => void;
   onNavigate: () => void;
 }) {
   const absolute = new Date(item.interruptedAt).toLocaleString();
+  const oldProcessStuck = !!item.previousRunAlive && (!!item.previousRunSurvived || stoppingGaveUp);
   const checkboxId = `interrupted-${item.chatId}`;
   return (
     <div data-testid="interrupted-chat-row" data-depth={item.depth} style={{ ...rowStyle, alignItems: "flex-start", paddingLeft: 10 + item.depth * 18 }}>
@@ -352,8 +418,8 @@ function ChatRow({
           </div>
         )}
         {item.previousRunAlive && (
-          <div data-testid="previous-run-alive" style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>
-            {PREVIOUS_RUN_ALIVE_TEXT}
+          <div data-testid="previous-run-alive" style={{ fontSize: 12, color: oldProcessStuck ? "var(--error)" : "var(--text-muted)", lineHeight: 1.4 }}>
+            {oldProcessStuck ? PREVIOUS_RUN_STUCK_TEXT : PREVIOUS_RUN_ALIVE_TEXT}
           </div>
         )}
         {/* Not when the line above already says the same thing. */}

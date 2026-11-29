@@ -5,6 +5,7 @@ describe("skipReasonText", () => {
   it("words every known reason and passes an unknown one through", () => {
     expect(skipReasonText("not_found")).toBe("chat not found");
     expect(skipReasonText("already_continuing")).toBe("already being continued");
+    expect(skipReasonText("running")).toMatch(/transcript is still being written/);
     expect(skipReasonText("previous_run_alive")).toBe("the previous run is still shutting down — try again in a few seconds");
     expect(skipReasonText("some_new_reason")).toBe("some new reason");
   });

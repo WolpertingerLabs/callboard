@@ -237,7 +237,7 @@ it("says why it was skipped, and leaves the button for another try", async () =>
   vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "running" }] } as never);
   await mount();
   await clickContinue();
-  await waitFor(() => expect(note()).toBe("Not continued: already running"));
+  await waitFor(() => expect(note()).toBe("Not continued: it is running right now, or its transcript is still being written — try again shortly"));
   expect(button().disabled).toBe(false);
 });
 
@@ -279,11 +279,20 @@ it("warns beside Continue when the cut-off run may still be going", async () => 
 it("says a previous_run_alive skip is transient, not an error, and keeps the button", async () => {
   vi.mocked(continueInterruptedChats).mockResolvedValueOnce({ accepted: [], skipped: [{ chatId: "c1", reason: "previous_run_alive" }] } as never);
   await mount();
+  // What the list says by then, as the skip does.
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing({ previousRunAlive: true }) as never);
   await clickContinue();
   await waitFor(() => expect(note()).toBe("The previous run is still shutting down — try again in a few seconds."));
   expect(screen.getByTestId("continue-note").style.color).toBe("var(--text-muted)");
   expect(button().disabled).toBe(false);
   expect(posts).toEqual([]);
+});
+
+it("says the old process hasn't stopped, and to Dismiss or restart, when the daemon says it survived", async () => {
+  vi.mocked(getInterruptedChats).mockResolvedValue(listing({ previousRunAlive: true, previousRunSurvived: true }) as never);
+  await mount();
+  await waitFor(() => expect(note()).toBe("The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone."));
+  expect(screen.getByTestId("continue-note").style.color).toBe("var(--error)");
 });
 
 it("says so before the click while the old process is being stopped, and clears when it's gone", async () => {

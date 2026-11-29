@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { continueInterruptedChats, getInterruptedChats } from "../api";
 import { errorMessage } from "../utils/errorMessage";
-import { PREVIOUS_RUN_ALIVE_TEXT, skipReasonText } from "../utils/interruptedRuns";
+import { OLD_PROCESS_MAX_READS, OLD_PROCESS_READ_MS, skipReasonText } from "../utils/interruptedRuns";
 
 /** How often the Review list is re-read while an accepted Continue has not started yet. */
 export const RESTART_CONTINUE_WATCH_MS = 2_000;
@@ -61,6 +61,18 @@ export function useRestartContinue({
     refreshRef.current = refreshChat;
   });
 
+  // The chat's old-process state; see the effect that reads it, further down.
+  const [info, setInfo] = useState<OldProcessInfo | null>(null);
+  /** A Continue answer said the old process is alive: show it, and (unless it survived) re-read with a fresh bound. */
+  const noteOldProcess = useCallback((forId: string, survived: boolean) => {
+    setInfo((prev) => ({
+      forId,
+      mayStillBeRunning: prev?.forId === forId ? prev.mayStillBeRunning : false,
+      previousRunAlive: true,
+      survived,
+      gaveUp: false,
+    }));
+  }, []);
   const set = useCallback((forId: string | undefined, value: RestartContinueState) => {
     // A reply for a chat the page has left is not this chat's state.
     if (chatIdRef.current === forId) setState({ forId, value });
@@ -79,14 +91,20 @@ export function useRestartContinue({
         set(forId, { phase: "pending" });
         return;
       }
+      // The old process is being stopped: not a note of its own, but the
+      // item state below, which re-reads until it clears (and the message
+      // goes with it) or stops at the bound and says it is stuck.
+      if (reason === "previous_run_alive") {
+        noteOldProcess(forId, false);
+        set(forId, IDLE);
+        return;
+      }
       if (reason === "not_interrupted" || reason === "not_found") refreshRef.current();
-      // Transient, not a failure: the old process is being stopped and Continue works in a few seconds.
-      const text = reason === "previous_run_alive" ? PREVIOUS_RUN_ALIVE_TEXT : `Not continued: ${skipReasonText(reason)}`;
-      set(forId, { phase: "note", text, error: false });
+      set(forId, { phase: "note", text: `Not continued: ${skipReasonText(reason)}`, error: false });
     } catch (err) {
       set(forId, { phase: "note", text: errorMessage(err, "Failed to continue"), error: true });
     }
-  }, [set]);
+  }, [set, noteOldProcess]);
 
   const pending = current.phase === "pending";
   const busy = pending || current.phase === "requesting";
@@ -110,14 +128,8 @@ export function useRestartContinue({
           refreshRef.current();
           set(chatId, IDLE);
         } else if (!item.continuing) {
-          set(
-            chatId,
-            item.previousRunAlive
-              ? { phase: "note", text: PREVIOUS_RUN_ALIVE_TEXT, error: false }
-              : item.continueError
-                ? { phase: "note", text: `Couldn’t continue: ${item.continueError}`, error: true }
-                : IDLE,
-          );
+          if (item.previousRunAlive) noteOldProcess(chatId, !!item.previousRunSurvived);
+          set(chatId, !item.previousRunAlive && item.continueError ? { phase: "note", text: `Couldn’t continue: ${item.continueError}`, error: true } : IDLE);
         }
       } catch {
         // Try again on the next tick; the request already went through.
@@ -128,42 +140,75 @@ export function useRestartContinue({
       stopped = true;
       clearInterval(timer);
     };
-  }, [pending, sessionActive, chatId, set]);
+  }, [pending, sessionActive, chatId, set, noteOldProcess]);
 
   // The chat's Review item, for what the record can't say: whether the cut-off
   // run may still be going (`mayStillBeRunning`) or its old process is still
-  // being stopped (`previousRunAlive`). Read once per flagged chat, and every
-  // few seconds while the old process is being stopped, since that clears on
-  // its own. Informational only: the daemon still decides what Continue does.
-  const [info, setInfo] = useState<{ forId: string; mayStillBeRunning: boolean; previousRunAlive: boolean } | null>(null);
+  // being stopped (`previousRunAlive`). Informational only: the daemon still
+  // decides what Continue does.
+  //
+  // Read once per flagged chat, again whenever the chat's session comes or
+  // goes (the CLI watcher's hold on a just-cut-off transcript ends that way,
+  // and `mayStillBeRunning` with it), and every few seconds while the old
+  // process is being stopped — but at most OLD_PROCESS_MAX_READS times, and
+  // not at all once the daemon says it survived (`previousRunSurvived`): a
+  // process that won't die stays for the whole boot, and so would the reads.
   const shownInfo = info && info.forId === chatId ? info : null;
-  const waitingOnOldProcess = !!shownInfo?.previousRunAlive;
+  const polling = !!shownInfo?.previousRunAlive && !shownInfo.survived && !shownInfo.gaveUp;
   useEffect(() => {
     if (!flagged || !chatId) return;
     let stopped = false;
+    let reads = 0;
     const read = async () => {
       try {
         const list = await getInterruptedChats();
         if (stopped) return;
         const item = list.groups.flatMap((g) => g.chats).find((c) => c.chatId === chatId);
-        setInfo({ forId: chatId, mayStillBeRunning: !!item?.mayStillBeRunning, previousRunAlive: !!item?.previousRunAlive });
+        const alive = !!item?.previousRunAlive;
+        setInfo((prev) => ({
+          forId: chatId,
+          mayStillBeRunning: !!item?.mayStillBeRunning,
+          previousRunAlive: alive,
+          survived: alive && !!item?.previousRunSurvived,
+          // Once given up on, stay given up while it is still alive: a page
+          // left open shouldn't start the clock again on every session change.
+          gaveUp: alive && !!(prev?.forId === chatId && prev.gaveUp),
+        }));
       } catch {
         // No warning is better than a wrong one; Continue still works.
       }
     };
     void read();
-    const timer = waitingOnOldProcess ? setInterval(() => void read(), RESTART_CONTINUE_WATCH_MS) : undefined;
+    const timer = polling
+      ? setInterval(() => {
+          if (++reads >= OLD_PROCESS_MAX_READS) {
+            clearInterval(timer);
+            setInfo((prev) => (prev && prev.forId === chatId && prev.previousRunAlive ? { ...prev, gaveUp: true } : prev));
+            return;
+          }
+          void read();
+        }, OLD_PROCESS_READ_MS)
+      : undefined;
     return () => {
       stopped = true;
       if (timer) clearInterval(timer);
     };
-  }, [flagged, chatId, waitingOnOldProcess]);
+  }, [flagged, chatId, polling, sessionActive]);
 
   return {
     state: current,
     busy,
     start,
     mayStillBeRunning: !!shownInfo?.mayStillBeRunning,
-    previousRunAlive: waitingOnOldProcess,
+    /** `stopping`: being stopped, try again shortly. `stuck`: it survived, or we stopped waiting for it. */
+    oldProcess: !shownInfo?.previousRunAlive ? null : shownInfo.survived || shownInfo.gaveUp ? ("stuck" as const) : ("stopping" as const),
   };
+}
+
+interface OldProcessInfo {
+  forId: string;
+  mayStillBeRunning: boolean;
+  previousRunAlive: boolean;
+  survived: boolean;
+  gaveUp: boolean;
 }

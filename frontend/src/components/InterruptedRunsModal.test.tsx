@@ -5,7 +5,7 @@
  * checked ids, and what came back (skips, refusals) shown in place.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import type { InterruptedChatItem, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
 
@@ -21,6 +21,14 @@ vi.mock("../api", async (importOriginal) => ({
   getInterruptedChats: h.getInterruptedChats,
   continueInterruptedChats: h.continueInterruptedChats,
   dismissInterruptedChats: h.dismissInterruptedChats,
+}));
+
+// Shrunk so the bounded re-reads run in real time.
+vi.mock("../utils/interruptedRuns", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../utils/interruptedRuns")>()),
+  OLD_PROCESS_READ_MS: 20,
+  OLD_PROCESS_MAX_READS: 4,
+  MAY_STILL_BE_RUNNING_REREAD_MS: 60,
 }));
 
 const { default: InterruptedRunsModal } = await import("./InterruptedRunsModal");
@@ -97,7 +105,9 @@ describe("InterruptedRunsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
     await waitFor(() => expect(h.continueInterruptedChats).toHaveBeenCalledWith(["p", "k", "s"]));
     await waitFor(() => expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("Continuing 2 chats."));
-    expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("Skipped Solo: already running");
+    expect(screen.getByTestId("interrupted-runs-result").textContent).toContain(
+      "Skipped Solo: it is running right now, or its transcript is still being written — try again shortly",
+    );
   });
 
   it("posts only the checked ids, and the group toggle unchecks its tree", async () => {
@@ -204,6 +214,40 @@ describe("InterruptedRunsModal", () => {
     await screen.findByTestId("previous-run-alive");
     h.list = { ...h.list, groups: [h.list.groups[0], { rootChatId: "s", rootTitle: "Solo", chats: [item("s", { title: "Solo" })] }] };
     await waitFor(() => expect(screen.queryByTestId("previous-run-alive")).toBeNull(), { timeout: 4000 });
+  });
+
+  it("says a survived process won't go, and doesn't re-read for it", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", previousRunAlive: true, previousRunSurvived: true });
+    renderModal();
+    await waitFor(() =>
+      expect(screen.getByTestId("previous-run-alive").textContent).toBe(
+        "The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone.",
+      ),
+    );
+    const reads = h.getInterruptedChats.mock.calls.length;
+    await act(() => new Promise((r) => setTimeout(r, 150)));
+    expect(h.getInterruptedChats.mock.calls.length).toBe(reads);
+  });
+
+  it("stops re-reading for a process being stopped at the bound, and then says it hasn't stopped", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", previousRunAlive: true });
+    renderModal();
+    await waitFor(() => expect(screen.getByTestId("previous-run-alive").textContent).toMatch(/hasn't stopped/));
+    const reads = h.getInterruptedChats.mock.calls.length;
+    await act(() => new Promise((r) => setTimeout(r, 150)));
+    expect(h.getInterruptedChats.mock.calls.length).toBe(reads);
+  });
+
+  it("reads once more after a while when a row may still be running, so a warning that cleared goes", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", mayStillBeRunning: true });
+    renderModal();
+    await screen.findByTestId("may-still-be-running");
+    h.list = { ...h.list, groups: [h.list.groups[0], { rootChatId: "s", rootTitle: "Solo", chats: [item("s", { title: "Solo" })] }] };
+    await waitFor(() => expect(screen.queryByTestId("may-still-be-running")).toBeNull());
+    // Once, not on a loop.
+    const reads = h.getInterruptedChats.mock.calls.length;
+    await act(() => new Promise((r) => setTimeout(r, 150)));
+    expect(h.getInterruptedChats.mock.calls.length).toBe(reads);
   });
 
   it("says when nothing is left", async () => {
