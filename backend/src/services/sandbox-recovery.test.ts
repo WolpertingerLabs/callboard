@@ -9,11 +9,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputerUseError } from "@wolpertingerlabs/computer-use";
-import { SandboxContainerManager } from "./sandbox-containers.js";
+import { CHAT_LABEL, MANAGED_LABEL, OWNER_LABEL, SESSION_LABEL, SandboxContainerManager, SandboxOwnershipError } from "./sandbox-containers.js";
 import { SandboxDeliveries, type OutboxSource } from "./sandbox-deliverables.js";
 import { SandboxRecovery } from "./sandbox-recovery.js";
 import { resolveSandboxSettings, type ResolvedSandboxSettings } from "./sandbox-desktop-settings.js";
@@ -115,7 +115,8 @@ describe("the drain hook and the manager's keep", () => {
   it("an incomplete copy pauses the container (never docker stop: its outbox is tmpfs) and returns { keep: true }; session.json is the one record", async () => {
     const { manager, docker, box, commands, readMeta, recovery } = await keptOne();
     expect(docker.state.containers.get(box.name)?.paused).toBe(true);
-    expect(commands()).toContain(`pause ${box.name}`);
+    // By the ID whose labels were checked, never by a name.
+    expect(commands()).toContain(`pause ${docker.state.containers.get(box.name)!.id}`);
     expect(commands().some((c) => c.startsWith("stop") || c.startsWith("rm"))).toBe(false);
     expect(manager.containerState(box.sessionId)).toEqual({ phase: "kept" });
     const meta = await readMeta(box.sessionId);
@@ -259,8 +260,11 @@ describe("Retry export, Discard and the sweep", () => {
   it("Retry export: unpause, reconnect (endpoint from Docker, instance proved), copy, release", async () => {
     const { recovery, docker, box, outbox, deliveries, commands, manager } = await keptOne();
     outbox.set("draft.md", "# final");
+    const { id } = docker.state.containers.get(box.name)!;
     expect(await recovery.retry("chat-k", box.sessionId)).toEqual({ outcome: "removed" });
-    expect(commands()).toContain(`unpause ${box.name}`);
+    expect(commands()).toContain(`unpause ${id}`);
+    expect(commands()).toContain(`rm --force`);
+    expect(docker.state.calls.find((c) => c[0] === "rm")?.at(-1)).toBe(id);
     expect(docker.state.containers.has(box.name)).toBe(false);
     expect(existsSync(join(manager.sessionsDir, box.sessionId))).toBe(false);
     const [s] = await deliveries.forChat("chat-k", {});
@@ -329,5 +333,164 @@ describe("Retry export, Discard and the sweep", () => {
     running.docker.state.containers.get(running.box.name)!.paused = false;
     await running.recovery.sweep();
     expect(running.docker.state.containers.get(running.box.name)?.paused).toBe(true);
+  });
+});
+
+describe("kept-container ownership: session.json is a hint, Docker's labels are the proof", () => {
+  /** A session directory written by someone who can write files but not use Docker. */
+  async function forge(manager: SandboxContainerManager, sessionId: string, patch: Record<string, unknown>) {
+    const dir = join(manager.sessionsDir, sessionId);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "token"), "forged\n");
+    const meta = {
+      version: 1,
+      sessionId,
+      chatId: "chat-k",
+      name: manager.nameOf(sessionId),
+      network: "callboard-sandbox",
+      internal: false,
+      createdAt: Date.now() - 10_000,
+      url: "http://127.0.0.1:40000",
+      instanceId: randomUUID(),
+      keptAt: Date.now() - 1_000,
+      keptCause: "session-end",
+      ...patch,
+    };
+    await writeFile(join(dir, "session.json"), JSON.stringify(meta));
+    return dir;
+  }
+  /** Every Docker call that named this container, by name or ID. */
+  const callsAgainst = (docker: ReturnType<typeof fakeDocker>, c: { id: string; name: string }) =>
+    docker.state.calls.filter((args) => args.some((a) => a === c.name || a === c.id || (a.length >= 12 && c.id.startsWith(a))));
+
+  it("forged metadata naming an unrelated container: ignored, and no Docker call is ever made against that container", async () => {
+    const ctx = await setup();
+    const victim = ctx.docker.foreign("victim-production", {});
+    const sessionId = randomUUID();
+    await forge(ctx.manager, sessionId, { name: "victim-production" });
+    // Expired and not: both release paths, plus the pause of a running one.
+    const expiredId = randomUUID();
+    await forge(ctx.manager, expiredId, { name: "victim-production", keptAt: Date.now() - 1_000 * 3_600_000 });
+
+    expect(await ctx.manager.keptSandboxes()).toEqual([]);
+    await ctx.recovery.sweep();
+    await ctx.recovery.sweep(Date.now() + 1_000 * 3_600_000);
+    expect(await ctx.manager.release(sessionId)).toBe(false);
+    await expect(ctx.manager.connectKept(sessionId)).rejects.toMatchObject({ code: "not_found" });
+    await expect(ctx.recovery.retry("chat-k", sessionId)).rejects.toMatchObject({ code: "not_found" });
+    await expect(ctx.recovery.discard("chat-k", sessionId)).rejects.toMatchObject({ code: "not_found" });
+    await ctx.recovery.discardForChat("chat-k");
+    await ctx.manager.reap();
+
+    expect(victim.paused).toBeFalsy();
+    expect(ctx.docker.state.containers.get("victim-production")).toBe(victim);
+    expect(callsAgainst(ctx.docker, victim)).toEqual([]);
+  });
+
+  it.each([
+    ["no labels at all", () => ({})],
+    ["another owner", (s: string) => ({ [MANAGED_LABEL]: "1", [OWNER_LABEL]: "someone-else", [SESSION_LABEL]: s, [CHAT_LABEL]: "chat-k" })],
+    [
+      "our owner, but another session",
+      (_s: string) => ({ [MANAGED_LABEL]: "1", [OWNER_LABEL]: "OWNER", [SESSION_LABEL]: randomUUID(), [CHAT_LABEL]: "chat-k" }),
+    ],
+    ["our owner and session, but another chat", (s: string) => ({ [MANAGED_LABEL]: "1", [OWNER_LABEL]: "OWNER", [SESSION_LABEL]: s, [CHAT_LABEL]: "chat-x" })],
+  ])("a container at the session's own name with %s: refused, never paused, unpaused, connected or removed", async (_what, labels) => {
+    const ctx = await setup();
+    const sessionId = randomUUID();
+    const own: Record<string, string> = Object.fromEntries(
+      Object.entries(labels(sessionId) as Record<string, string>).map(([k, v]) => [k, v === "OWNER" ? ctx.manager.owner : v]),
+    );
+    const squatter = ctx.docker.foreign(ctx.manager.nameOf(sessionId), own);
+    await forge(ctx.manager, sessionId, {});
+    const expected = (await ctx.manager.keptSandboxes()).map((k) => k.sessionId);
+    expect(expected).toEqual([sessionId]); // a well-formed file is listed: only Docker can prove it
+
+    await ctx.recovery.sweep();
+    await ctx.recovery.sweep(Date.now() + 1_000 * 3_600_000);
+    await expect(ctx.manager.release(sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+    await expect(ctx.manager.connectKept(sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+    await expect(ctx.recovery.retry("chat-k", sessionId)).rejects.toMatchObject({ code: "denied" });
+    await expect(ctx.recovery.discard("chat-k", sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+
+    expect(squatter.paused).toBeFalsy();
+    expect(ctx.docker.state.containers.get(squatter.name)).toBe(squatter);
+    // Only ever inspected (by its derived name), never acted on.
+    expect(callsAgainst(ctx.docker, squatter).every((args) => args[0] === "inspect")).toBe(true);
+    expect(ctx.remote.created).toHaveLength(0);
+  });
+
+  it("invalid metadata fields: the file is ignored, with a warning, not trusted for anything", async () => {
+    const ctx = await setup();
+    for (const patch of [
+      { keptAt: "soon" },
+      { chatId: "chat k;$(x)" },
+      { internal: "no" },
+      { keptCause: "whatever" },
+      { sessionId: randomUUID() },
+      { version: 2 },
+    ])
+      await forge(ctx.manager, randomUUID(), patch);
+    expect(await ctx.manager.keptSandboxes()).toEqual([]);
+    expect(ctx.docker.state.calls).toEqual([]);
+  });
+
+  it("a container swapped in under the name after the check: the operation stays pinned to the checked ID, and the impostor is refused", async () => {
+    const base = fakeDocker();
+    let swapAfterInspect = false;
+    let impostor: ReturnType<typeof base.foreign> | undefined;
+    let swappedAt = 0;
+    /** Calls since the swap: earlier ones named the real container, which then had the name. */
+    const sinceSwap = () => ({ ...base, state: { ...base.state, calls: base.state.calls.slice(swappedAt) } });
+    const docker = {
+      ...base,
+      run: (async (args, opts) => {
+        const out = await base.run(args, opts);
+        if (swapAfterInspect && args[0] === "inspect" && args.includes("--type")) {
+          swapAfterInspect = false;
+          const name = args.at(-1)!;
+          const real = base.state.containers.get(name)!;
+          base.state.containers.delete(name);
+          real.name = `${name}-moved`;
+          base.state.containers.set(real.name, real);
+          impostor = base.foreign(name, { ...real.labels, [OWNER_LABEL]: "someone-else" });
+          swappedAt = base.state.calls.length;
+        }
+        return out;
+      }) as typeof base.run,
+    };
+    // Retry: unpause by the checked ID; the reconnect re-checks, finds the impostor, refuses, and re-pauses ours.
+    const ctx = await keptOne({ docker });
+    const real = ctx.docker.state.containers.get(ctx.box.name)!;
+    ctx.outbox.set("draft.md", "done");
+    swapAfterInspect = true;
+    await expect(ctx.recovery.retry("chat-k", ctx.box.sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+    expect(impostor).toBeDefined();
+    expect(impostor!.paused).toBeFalsy();
+    expect(real.paused).toBe(true);
+    expect(callsAgainst(sinceSwap(), impostor!).every((args) => args[0] === "inspect")).toBe(true);
+    expect(base.state.calls.slice(swappedAt).some((args) => args[0] === "unpause" && args[1] === real.id)).toBe(true);
+
+    // Release: removes the checked container by its ID, not whatever holds the name by then.
+    const again = await keptOne({ docker: (() => ((impostor = undefined), docker))() });
+    const ours = again.docker.state.containers.get(again.box.name)!;
+    swapAfterInspect = true;
+    expect(await again.manager.release(again.box.sessionId)).toBe(true);
+    expect([...again.docker.state.containers.values()]).not.toContain(ours);
+    expect(again.docker.state.containers.get(again.box.name)).toBe(impostor);
+    expect(callsAgainst(sinceSwap(), impostor!)).toEqual([]);
+  });
+
+  it("positive control: a genuinely kept container still connects, and releases", async () => {
+    const ctx = await keptOne();
+    const { id } = ctx.docker.state.containers.get(ctx.box.name)!;
+    expect(await ctx.manager.keptContainer(ctx.box.sessionId)).toEqual({ id, status: "paused" });
+    ctx.docker.state.containers.get(ctx.box.name)!.paused = false;
+    const connected = await ctx.manager.connectKept(ctx.box.sessionId, undefined, id);
+    expect(connected).toMatchObject({ sessionId: ctx.box.sessionId, chatId: "chat-k" });
+    await expect(ctx.manager.connectKept(ctx.box.sessionId, undefined, "f".repeat(64))).rejects.toBeInstanceOf(SandboxOwnershipError);
+    expect(await ctx.manager.release(ctx.box.sessionId)).toBe(true);
+    expect(ctx.docker.state.containers.has(ctx.box.name)).toBe(false);
+    expect(existsSync(join(ctx.manager.sessionsDir, ctx.box.sessionId))).toBe(false);
   });
 });

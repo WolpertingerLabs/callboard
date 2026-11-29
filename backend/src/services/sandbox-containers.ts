@@ -258,6 +258,31 @@ export class SandboxInstanceChangedError extends Error {
   }
 }
 
+/**
+ * The container at a session's name does not carry that session's labels
+ * (managed, this owner, the session, its chat): it is not ours, and nothing
+ * was done to it.
+ */
+export class SandboxOwnershipError extends ComputerUseError {
+  constructor(detail: string) {
+    super("denied", `The container for that sandbox session is not one this Callboard manages for it (${detail}); nothing was done to it`);
+    this.name = "SandboxOwnershipError";
+  }
+}
+
+/** A container {@link SandboxContainerManager.ownedContainer} verified: act on it by `id`, never by name. */
+export interface OwnedContainer {
+  /** Docker's full container ID, from the inspect that checked the labels. */
+  id: string;
+  /** `running`, `paused`, `exited`, … as Docker reports it. */
+  status: string;
+}
+
+/** One `docker inspect` row: the ID, name, state and labels, each JSON-encoded, tab-separated. */
+const OWNERSHIP_INSPECT_FORMAT = "{{json .Id}}\t{{json .Name}}\t{{json .State.Status}}\t{{json .Config.Labels}}";
+const FULL_CONTAINER_ID = /^[0-9a-f]{64}$/;
+const KEPT_CAUSES: readonly string[] = ["session-end", "shutdown", "orphan"];
+
 export class SandboxContainerManager {
   readonly owner: string;
   readonly image: string;
@@ -275,6 +300,8 @@ export class SandboxContainerManager {
   private shuttingDown = false;
   private warnedNoDrain = false;
   private readonly keptRecently = new Set<string>();
+  /** Sessions whose `session.json` was found invalid, so the warning is logged once each. */
+  private readonly warnedInvalidMeta = new Set<string>();
   drainBeforeDestroy: DrainBeforeDestroy;
 
   constructor(private readonly options: SandboxManagerOptions) {
@@ -818,14 +845,99 @@ export class SandboxContainerManager {
     await writeFile(temp, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
     await rename(temp, file);
   }
+  /**
+   * A session's `session.json`, if it is exactly what {@link writeMeta}
+   * writes: every field of the right type, the session id the directory's,
+   * the container name the one {@link nameOf} derives, the chat id a label
+   * value. Anything else is ignored (as if there were no metadata), with a
+   * warning once. Even a valid file is only a hint: nothing here acts on a
+   * container without {@link ownedContainer} checking Docker's labels.
+   */
   private async readMeta(sessionId: string): Promise<SessionMeta | undefined> {
+    let text: string;
     try {
-      const meta = JSON.parse(await readFile(join(this.sessionsDir, sessionId, SESSION_META), "utf8")) as Partial<SessionMeta>;
-      if (meta.version !== 1 || meta.sessionId !== sessionId || typeof meta.chatId !== "string" || typeof meta.name !== "string") return undefined;
-      return meta as SessionMeta;
+      text = await readFile(join(this.sessionsDir, sessionId, SESSION_META), "utf8");
     } catch {
       return undefined;
     }
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      value = undefined;
+    }
+    const problem = this.metaProblem(sessionId, value);
+    if (!problem) return value as SessionMeta;
+    if (!this.warnedInvalidMeta.has(sessionId)) {
+      if (this.warnedInvalidMeta.size > 256) this.warnedInvalidMeta.clear();
+      this.warnedInvalidMeta.add(sessionId);
+      log.warn(`Sandbox session ${sessionId}: ignoring its session.json (${problem}); it is not trusted for anything`);
+    }
+    return undefined;
+  }
+  private metaProblem(sessionId: string, value: unknown): string | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return "not an object";
+    const meta = value as Record<string, unknown>;
+    const optional = (key: string, ok: (v: unknown) => boolean) => meta[key] === undefined || ok(meta[key]);
+    const str = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 4096;
+    const time = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0;
+    if (meta.version !== 1) return "unknown version";
+    if (meta.sessionId !== sessionId) return "session id does not match its directory";
+    if (typeof meta.chatId !== "string" || !LABEL_VALUE.test(meta.chatId)) return "invalid chat id";
+    if (meta.name !== this.nameOf(sessionId)) return "container name is not this session's";
+    if (!str(meta.network) || typeof meta.internal !== "boolean") return "invalid network";
+    if (!time(meta.createdAt)) return "invalid createdAt";
+    if (!optional("workspaceId", str) || !optional("folder", str) || !optional("profile", str) || !optional("instanceId", str)) return "invalid field";
+    // The URL is informational: the endpoint always comes from Docker.
+    if (!optional("url", str)) return "invalid url";
+    if (!optional("drainedAt", time) || !optional("keptAt", time)) return "invalid timestamp";
+    if (!optional("keptCause", (v) => typeof v === "string" && KEPT_CAUSES.includes(v))) return "invalid keptCause";
+    return undefined;
+  }
+
+  /**
+   * The container a session's sandbox runs in, verified against Docker
+   * before anything is done to it. The name is derived ({@link nameOf}),
+   * never read from disk; the container found there must carry our managed
+   * label, this daemon's owner label, this session's label and, when given,
+   * this chat's label. Returns its full ID, which every following Docker call
+   * uses (so a container swapped in under the name afterwards is not the one
+   * acted on), or undefined if there is no such container. Throws
+   * {@link SandboxOwnershipError} on any mismatch.
+   */
+  async ownedContainer(sessionId: string, chatId?: string, signal?: AbortSignal): Promise<OwnedContainer | undefined> {
+    if (!SESSION_ID.test(sessionId)) throw new ComputerUseError("invalid_request", "Invalid session id");
+    const name = this.nameOf(sessionId);
+    let out: string;
+    try {
+      out = await this.docker(["inspect", "--type", "container", "--format", OWNERSHIP_INSPECT_FORMAT, name], { signal, timeoutMs: 15_000 });
+    } catch (error) {
+      if (error instanceof DockerError && /no such (container|object)/i.test(error.stderr)) return undefined;
+      throw error;
+    }
+    const lines = out.split("\n").filter((line) => line.trim());
+    if (lines.length !== 1) throw new SandboxOwnershipError("Docker reported an unexpected answer");
+    let id: unknown, actualName: unknown, status: unknown, labels: unknown;
+    try {
+      [id, actualName, status, labels] = lines[0].split("\t").map((part) => JSON.parse(part) as unknown);
+    } catch {
+      throw new SandboxOwnershipError("Docker reported an unexpected answer");
+    }
+    if (typeof id !== "string" || !FULL_CONTAINER_ID.test(id)) throw new SandboxOwnershipError("no container ID");
+    if (actualName !== `/${name}`) throw new SandboxOwnershipError("another name");
+    const label = (key: string) => (labels && typeof labels === "object" ? (labels as Record<string, unknown>)[key] : undefined);
+    if (label(MANAGED_LABEL) !== "1") throw new SandboxOwnershipError("not managed by Callboard");
+    if (label(OWNER_LABEL) !== this.owner) throw new SandboxOwnershipError("another owner");
+    if (label(SESSION_LABEL) !== sessionId) throw new SandboxOwnershipError("another session");
+    if (chatId !== undefined && label(CHAT_LABEL) !== chatId) throw new SandboxOwnershipError("another chat");
+    return { id, status: typeof status === "string" ? status : "unknown" };
+  }
+
+  /** A kept sandbox's container, verified ({@link ownedContainer}) against its recorded chat. `not_found` if it is not kept. */
+  async keptContainer(sessionId: string, signal?: AbortSignal): Promise<OwnedContainer | undefined> {
+    const meta = SESSION_ID.test(sessionId) && !this.boxes.has(sessionId) ? await this.readMeta(sessionId) : undefined;
+    if (!meta?.keptAt) throw new ComputerUseError("not_found", "No kept sandbox for that session");
+    return this.ownedContainer(sessionId, meta.chatId, signal);
   }
 
   /** Merge fields into a session's `session.json`, atomically (temp file, rename), 0600. */
@@ -844,15 +956,20 @@ export class SandboxContainerManager {
    * the endpoint from Docker, never from the file, then the instance proof.
    * Rejects with {@link SandboxInstanceChangedError} if another instance
    * answers (the container restarted, and what it held is gone), `not_found`
-   * if it is not kept.
+   * if it is not kept or its container is gone, and {@link SandboxOwnershipError}
+   * if the container is not this session's ({@link ownedContainer}) or is not
+   * `expectedId` (the one a caller verified and unpaused).
    */
-  async connectKept(sessionId: string, signal?: AbortSignal): Promise<Omit<DrainableSandbox, "cause">> {
+  async connectKept(sessionId: string, signal?: AbortSignal, expectedId?: string): Promise<Omit<DrainableSandbox, "cause">> {
     const meta = SESSION_ID.test(sessionId) && !this.boxes.has(sessionId) ? await this.readMeta(sessionId) : undefined;
-    if (!meta?.keptAt || !meta.instanceId || typeof meta.internal !== "boolean") throw new ComputerUseError("not_found", "No kept sandbox for that session");
+    if (!meta?.keptAt || !meta.instanceId) throw new ComputerUseError("not_found", "No kept sandbox for that session");
     const names = this.options.networks ?? { internet: SANDBOX_NETWORK, none: SANDBOX_INTERNAL_NETWORK };
     const network = meta.internal ? names.none : names.internet;
     if (meta.network !== network) throw new ComputerUseError("not_found", "The kept sandbox's metadata names a network that is not ours");
-    const url = await this.addressOf(meta.name, network, meta.internal, signal);
+    const container = await this.ownedContainer(sessionId, meta.chatId, signal);
+    if (!container) throw new ComputerUseError("not_found", "The kept sandbox's container no longer exists");
+    if (expectedId !== undefined && container.id !== expectedId) throw new SandboxOwnershipError("another container than the one checked");
+    const url = await this.addressOf(container.id, network, meta.internal, signal);
     const driver = this.createRemote({ url, tokenFile: join(this.sessionsDir, sessionId, "token"), ...(meta.internal ? { localDockerBridge: true } : {}) });
     const { instanceId } = await driver.identity(AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]));
     if (instanceId !== meta.instanceId) throw new SandboxInstanceChangedError();
@@ -878,7 +995,7 @@ export class SandboxContainerManager {
         chatId: meta.chatId,
         ...(meta.workspaceId ? { workspaceId: meta.workspaceId } : {}),
         ...(meta.folder ? { folder: meta.folder } : {}),
-        name: meta.name,
+        name: this.nameOf(meta.sessionId),
         keptAt: meta.keptAt,
         ...(meta.keptCause ? { cause: meta.keptCause } : {}),
       });
@@ -890,15 +1007,19 @@ export class SandboxContainerManager {
    * Let go of a kept sandbox: remove its container and its session directory
    * now, without another drain. False if it is not kept (nothing is touched).
    * If Docker will not remove the container, the keep is cleared so the
-   * reaper finishes the job, and this rejects.
+   * reaper finishes the job, and this rejects. A container at the session's
+   * name that is not this session's ({@link ownedContainer}) is left alone,
+   * and so is the record: this rejects with {@link SandboxOwnershipError}.
    */
   async release(sessionId: string): Promise<boolean> {
     if (!SESSION_ID.test(sessionId) || this.boxes.has(sessionId)) return false;
     const meta = await this.readMeta(sessionId);
     if (!meta?.keptAt) return false;
     try {
-      await this.docker(["rm", "--force", meta.name], { timeoutMs: 30_000 });
+      const container = await this.ownedContainer(sessionId, meta.chatId);
+      if (container) await this.docker(["rm", "--force", container.id], { timeoutMs: 30_000 });
     } catch (error) {
+      if (error instanceof SandboxOwnershipError) throw error;
       if (!(error instanceof DockerError && /no such container/i.test(error.stderr))) {
         await this.patchMeta(sessionId, { keptAt: undefined, keptCause: undefined, drainedAt: Date.now() }).catch(() => {});
         throw error;
@@ -1014,7 +1135,7 @@ export class SandboxContainerManager {
    * its container could not be removed. Returns the ids removed.
    */
   async reap(signal?: AbortSignal): Promise<string[]> {
-    const format = `{{.ID}}\t{{.Label "${MANAGED_LABEL}"}}\t{{.Label "${OWNER_LABEL}"}}\t{{.Label "${SESSION_LABEL}"}}\t{{.State}}`;
+    const format = `{{.ID}}\t{{.Label "${MANAGED_LABEL}"}}\t{{.Label "${OWNER_LABEL}"}}\t{{.Label "${SESSION_LABEL}"}}\t{{.State}}\t{{.Label "${CHAT_LABEL}"}}`;
     const out = await this.docker(
       ["ps", "--all", "--no-trunc", "--filter", `label=${MANAGED_LABEL}=1`, "--filter", `label=${OWNER_LABEL}=${this.owner}`, "--format", format],
       { signal, timeoutMs: 30_000 },
@@ -1022,10 +1143,15 @@ export class SandboxContainerManager {
     const removed: string[] = [];
     const keep = new Set<string>();
     for (const line of out.split("\n")) {
-      const [id, managed, owner, session, state] = line.trim().split("\t");
+      const [id, managed, owner, session, state, chat] = line.trim().split("\t");
       if (!id || !CONTAINER_ID.test(id) || managed !== "1" || owner !== this.owner) continue;
       if (session && this.boxes.has(session)) continue;
-      const meta = session && SESSION_ID.test(session) ? await this.readMeta(session) : undefined;
+      let meta = session && SESSION_ID.test(session) ? await this.readMeta(session) : undefined;
+      // The file names the chat its outbox is drained to; it has to be the chat Docker's label says.
+      if (meta && meta.chatId !== chat) {
+        log.warn(`Reaper: sandbox ${session}'s session.json names another chat than its container's label; not trusting it`);
+        meta = undefined;
+      }
       // Kept by a drain hook: not ours to drain, remove or delete until released.
       if (session && meta?.keptAt) {
         keep.add(session);

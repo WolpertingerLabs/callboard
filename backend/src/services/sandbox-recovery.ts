@@ -33,6 +33,7 @@ import { ComputerUseError } from "@wolpertingerlabs/computer-use";
 import type { SandboxKeptContainer, SandboxKeptRetryResult } from "shared/types/index.js";
 import {
   SandboxInstanceChangedError,
+  SandboxOwnershipError,
   type DrainBeforeDestroy,
   type DrainableSandbox,
   type KeptSandbox,
@@ -40,13 +41,14 @@ import {
 } from "./sandbox-containers.js";
 import { DeliveryIncompleteError, type DeliveryContext, type SandboxDeliveries } from "./sandbox-deliverables.js";
 import type { ResolvedSandboxSettings } from "./sandbox-desktop-settings.js";
-import { DockerError, type DockerRunner } from "./sandbox-image.js";
+import type { DockerRunner } from "./sandbox-image.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("sandbox-recovery");
 
 export interface SandboxRecoveryOptions {
-  manager: Pick<SandboxContainerManager, "keptSandboxes" | "release" | "connectKept" | "nameOf">;
+  manager: Pick<SandboxContainerManager, "keptSandboxes" | "release" | "connectKept" | "ownedContainer">;
+  /** Docker, for pause and unpause: only ever with a container ID the manager verified ({@link SandboxContainerManager.ownedContainer}). */
   deliveries: Pick<SandboxDeliveries, "drain" | "markLost" | "forgetSession" | "forChat">;
   docker: DockerRunner;
   settings: () => Pick<ResolvedSandboxSettings, "keepHours" | "maxKept">;
@@ -124,7 +126,10 @@ export class SandboxRecovery {
         return false;
       }
       try {
-        await this.options.docker(["pause", this.options.manager.nameOf(sandbox.sessionId)], { timeoutMs: PAUSE_TIMEOUT_MS });
+        // The session's own container, by the ID its labels were checked on.
+        const container = await this.options.manager.ownedContainer(sandbox.sessionId, sandbox.chatId);
+        if (!container) throw new Error("its container no longer exists");
+        await this.options.docker(["pause", container.id], { timeoutMs: PAUSE_TIMEOUT_MS });
       } catch (error) {
         log.warn(`Sandbox session ${sandbox.sessionId}: could not pause it to keep it (${error instanceof Error ? error.message : "unknown"}); removing it`);
         await this.options.deliveries.markLost(owner(sandbox), "gone");
@@ -194,15 +199,26 @@ export class SandboxRecovery {
     return kept;
   }
 
-  /** `paused`, `running`, or `gone` (no such container, or it exited: its tmpfs is gone with it). */
-  private async state(name: string): Promise<"paused" | "running" | "gone"> {
-    try {
-      const status = (await this.options.docker(["inspect", "--format", "{{.State.Status}}", name], { timeoutMs: 15_000 })).trim();
-      return status === "paused" || status === "running" ? status : "gone";
-    } catch (error) {
-      if (error instanceof DockerError && /no such (container|object)/i.test(error.stderr)) return "gone";
-      throw error;
-    }
+  /**
+   * `paused`, `running`, or `gone` (no such container, or it exited: its
+   * tmpfs is gone with it), with the container's ID when there is one. The
+   * container is the session's derived name, checked against Docker's labels
+   * for this session and its chat; every following call uses the ID. Throws
+   * {@link SandboxOwnershipError} if the container there is not this session's.
+   */
+  private async state(kept: KeptSandbox): Promise<{ state: "paused" | "running"; id: string } | { state: "gone" }> {
+    const container = await this.options.manager.ownedContainer(kept.sessionId, kept.chatId);
+    if (!container) return { state: "gone" };
+    return container.status === "paused" || container.status === "running" ? { state: container.status, id: container.id } : { state: "gone" };
+  }
+
+  /** Warned once per session: a container at a kept session's name that is not its own. */
+  private readonly warnedNotOwned = new Set<string>();
+  private notOwned(sessionId: string, error: SandboxOwnershipError): void {
+    if (this.warnedNotOwned.has(sessionId)) return;
+    if (this.warnedNotOwned.size > 256) this.warnedNotOwned.clear();
+    this.warnedNotOwned.add(sessionId);
+    log.warn(`Kept sandbox ${sessionId}: ${error.message}`);
   }
 
   private async end(kept: KeptSandbox, why: "discarded" | "expired" | "gone" | "exported"): Promise<void> {
@@ -227,17 +243,22 @@ export class SandboxRecovery {
         await this.end(kept, "discarded");
         return { outcome: "gone", reason: "The chat no longer exists, so the kept sandbox was discarded." };
       }
-      const state = await this.state(kept.name);
-      if (state === "gone") {
+      const found = await this.state(kept);
+      if (found.state === "gone") {
         await this.end(kept, "gone");
         return { outcome: "gone", reason: "The kept container no longer exists (Docker or this machine restarted), so what it held is gone." };
       }
-      if (state === "paused") await this.options.docker(["unpause", kept.name], { timeoutMs: 30_000 });
+      if (found.state === "paused") await this.options.docker(["unpause", found.id], { timeoutMs: 30_000 });
       let failed: string | undefined;
       try {
-        const sandbox = await this.options.manager.connectKept(sessionId);
+        // Connected only if Docker still has the very container just checked and unpaused.
+        const sandbox = await this.options.manager.connectKept(sessionId, undefined, found.id);
         await this.options.deliveries.drain(managedDelivery(sandbox), AbortSignal.timeout(this.options.copyBudgetMs ?? 25_000));
       } catch (error) {
+        if (error instanceof SandboxOwnershipError) {
+          await this.options.docker(["pause", found.id], { timeoutMs: PAUSE_TIMEOUT_MS }).catch(() => {});
+          throw error;
+        }
         if (error instanceof SandboxInstanceChangedError) {
           await this.end(kept, "gone");
           return { outcome: "gone", reason: "The kept container restarted, so what it held is gone; it was removed." };
@@ -250,7 +271,7 @@ export class SandboxRecovery {
         return { outcome: "removed" };
       }
       try {
-        await this.options.docker(["pause", kept.name], { timeoutMs: PAUSE_TIMEOUT_MS });
+        await this.options.docker(["pause", found.id], { timeoutMs: PAUSE_TIMEOUT_MS });
       } catch (error) {
         log.warn(`Sandbox session ${sessionId}: could not pause it again (${error instanceof Error ? error.message : "unknown"}); removing it`);
         await this.end(kept, "gone");
@@ -301,12 +322,16 @@ export class SandboxRecovery {
           await this.end(kept, "expired");
           continue;
         }
-        const state = await this.state(kept.name);
-        if (state === "gone") {
+        const found = await this.state(kept);
+        if (found.state === "gone") {
           log.info(`Sandbox session ${kept.sessionId}: its kept container no longer exists; what it held is gone`);
           await this.end(kept, "gone");
-        } else if (state === "running") await this.options.docker(["pause", kept.name], { timeoutMs: PAUSE_TIMEOUT_MS });
+        } else if (found.state === "running") await this.options.docker(["pause", found.id], { timeoutMs: PAUSE_TIMEOUT_MS });
       } catch (error) {
+        if (error instanceof SandboxOwnershipError) {
+          this.notOwned(kept.sessionId, error);
+          continue;
+        }
         log.debug(`Kept sandbox sweep skipped ${kept.sessionId}: ${error instanceof Error ? error.message : "unknown"}`);
       }
     }
