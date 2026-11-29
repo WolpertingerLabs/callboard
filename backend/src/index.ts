@@ -41,6 +41,7 @@ if (existsSync(ENV_FILE)) {
 // Ensure instance name exists in .env (generates one on first run)
 ensureInstanceName();
 
+import { warnIfControlPathsUnprotected } from "./services/protected-paths.js";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } from "./utils/client-ip.js";
@@ -518,6 +519,7 @@ server.once("listening", () => {
   startSandboxReaper({ drainBeforeDestroy: sandboxDrainHook, afterPass: sandboxAfterReaperPass });
   log.info(`Log level: ${process.env.LOG_LEVEL || "info"}`);
   log.info(`Config: ${ENV_FILE}`);
+  warnIfControlPathsUnprotected();
 
   if (__isFirstRun) {
     log.warn(`First run detected — created ${ENV_FILE}`);

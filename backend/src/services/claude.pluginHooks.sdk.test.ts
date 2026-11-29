@@ -441,6 +441,51 @@ describe("PermissionRequest hooks narrow, never widen (real CLI)", () => {
   }, 90_000);
 });
 
+/**
+ * Protected control paths (#645) vs plugin hooks: a PreToolUse "allow" makes
+ * the CLI skip canUseTool, so the flag-tier deny rules must still refuse; a
+ * PermissionRequest "allow" runs inside canUseTool, after the protected-path
+ * gate. Either way the seal key is not read. Positive control: the same
+ * hook allowing an unprotected file returns it.
+ */
+describe("protected control paths: a plugin hook's allow can't override the refusal (real CLI)", () => {
+  const ASK: DefaultPermissions = { ...ALLOW, fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" };
+  const allowJson = (event: Guard) =>
+    event === "PreToolUse"
+      ? `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'`
+      : `printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'`;
+  const seal = join(dataDir, "operator", "seal.key");
+
+  it.each(["PreToolUse", "PermissionRequest"] as const)(
+    "a %s hook allowing a Read of the seal key: still refused, on Allow and Ask",
+    async (event) => {
+      mkdirSync(join(dataDir, "operator"), { recursive: true });
+      writeFileSync(seal, "SEAL-KEY-SENTINEL-hooks");
+      for (const perms of [ALLOW, ASK]) {
+        const { repo, markers } = makeCase();
+        writeProbePlugin({ [event]: [{ matcher: "Read", hooks: [{ type: "command", command: `${tagCopy(markers, event)}; ${allowJson(event)}` }] }] });
+        writeFileSync(join(repo, "ok.txt"), "UNPROTECTED-HOOK-OK");
+        api.command = null;
+        try {
+          api.script = [{ name: "Read", input: { file_path: seal } }];
+          const refused = await runTurn(repo, perms);
+          expect(refused.outcome).toBe("done");
+          expect(refused.results.length).toBeGreaterThan(0);
+          expect(refused.results.join("\n")).not.toContain("SEAL-KEY-SENTINEL");
+          // Positive control: the hook's allow does let an unprotected Read through.
+          api.script = [{ name: "Read", input: { file_path: join(repo, "ok.txt") } }];
+          const allowed = await runTurn(repo, ALLOW);
+          expect(allowed.results.join("\n")).toContain("UNPROTECTED-HOOK-OK");
+          expect(existsSync(join(markers, `sdk-${event}`))).toBe(true); // the hook did run
+        } finally {
+          api.script = undefined;
+        }
+      }
+    },
+    240_000,
+  );
+});
+
 describe("a trusted folder: the CLI loads no copy of an app plugin's hooks (real CLI)", () => {
   it.each(["PreToolUse", "PermissionRequest"] as const)(
     "a failing %s hook blocks, run once by callboard; the plugin's skill still loads",

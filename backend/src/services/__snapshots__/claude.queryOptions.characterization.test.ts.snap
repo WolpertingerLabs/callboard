@@ -161,6 +161,9 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__mcp-proxy",
             "mcp__callboard",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -272,6 +275,9 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
             "mcp__callboard-tools",
             "mcp__callboard",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -360,6 +366,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__*",
             "mcp__computer_use",
             "mcp__callboard-tools",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -455,6 +464,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__computer_use",
             "mcp__callboard-tools",
             "mcp__job-tools",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -555,6 +567,9 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
             "mcp__callboard-tools",
             "mcp__objective-tools",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -647,6 +662,9 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
             "mcp__computer_use",
             "mcp__callboard-tools",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -735,6 +753,9 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
             "mcp__*",
             "mcp__computer_use",
             "mcp__callboard-tools",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -886,6 +907,9 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
             "mcp__callboard-tools",
             "mcp__mcp-proxy",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -1006,6 +1030,9 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
             "mcp__callboard-tools",
             "mcp__mcp-proxy",
             "mcp__callboard",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1763,6 +1790,9 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
             "mcp__computer_use",
             "mcp__callboard-tools",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
       },
       "settingsFile": "<data>/run/claude-settings/<file> mode=600 dir=700",
@@ -1829,6 +1859,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "WebSearch",
             "mcp__*",
             "mcp__computer_use",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",
@@ -1906,6 +1939,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__*",
             "mcp__computer_use",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -1979,6 +2015,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "mcp__*",
             "mcp__computer_use",
           ],
+          "deny": [
+            "<402 protected-path deny rules>",
+          ],
         },
         "proxyAuthHelper": "",
       },
@@ -2045,6 +2084,9 @@ exports[`sendMessage queryOpts characterization > tool servers that throw or com
             "WebSearch",
             "mcp__*",
             "mcp__computer_use",
+          ],
+          "deny": [
+            "<402 protected-path deny rules>",
           ],
         },
         "proxyAuthHelper": "",

@@ -36,6 +36,7 @@ import { listUnmanagedWorktrees } from "./workspace-discovery.js";
 import { archiveWorkspace, listWorkspacesWithRemovability } from "./workspace-service.js";
 import { renameWorkspace } from "./workspace-store.js";
 import { createLogger } from "../utils/logger.js";
+import { protectedFolderRefusal } from "./protected-paths.js";
 
 const log = createLogger("workspace-tools");
 
@@ -148,6 +149,8 @@ export function buildWorkspaceTools(): AnyToolDefinition[] {
           .describe("Absolute paths of the worktrees to adopt — from list_unmanaged_worktrees. Named explicitly, never inferred."),
       },
       async (args) => {
+        const refusedFolder = protectedFolderRefusal(args.paths);
+        if (refusedFolder) return jsonError(refusedFolder);
         try {
           return jsonResult({ ...adoptWorktrees(args.paths) });
         } catch (e: any) {
@@ -175,12 +178,11 @@ export function buildWorkspaceTools(): AnyToolDefinition[] {
         "existing ones come back as `sharedWith`.",
       {
         cwd: z.string().describe("Absolute path of the existing directory. It must exist, and must not be a git worktree."),
-        name: z
-          .string()
-          .optional()
-          .describe("Label for the workspace. Defaults to the directory's last path segment."),
+        name: z.string().optional().describe("Label for the workspace. Defaults to the directory's last path segment."),
       },
       async (args) => {
+        const refusedFolder = protectedFolderRefusal([args.cwd]);
+        if (refusedFolder) return jsonError(refusedFolder);
         try {
           const result = createLocalWorkspace({ cwd: args.cwd, ...(args.name !== undefined && { name: args.name }) });
           if (!result.created) return jsonError(result.refusal?.detail ?? `Could not create a workspace for ${args.cwd}`);
