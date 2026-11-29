@@ -29,6 +29,7 @@
 import { sessionRegistry, type SessionEvent } from "./session-registry.js";
 import { chatFileService, type Chat } from "./chat-file-service.js";
 import { noteRunStarted } from "./interrupted-runs-state.js";
+import type { ProviderProcessRecord } from "./provider-process.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("run-markers");
@@ -36,21 +37,48 @@ const log = createLogger("run-markers");
 let initialized = false;
 let frozen = false;
 
+/**
+ * The session id (record filename) of each running chat, as resolved when its
+ * run registered — so the stop's write reads the record directly instead of
+ * `getChat`'s scan of every record, for a chat whose id is not its session id.
+ */
+const sessionOf = new Map<string, string>();
+
+/**
+ * Chats whose run registered in THIS process. The boot sweep treats any other
+ * marker as the previous process's, whatever its timestamp says — a clock
+ * stepped back across the restart must not hide a cut-off run.
+ */
+const startedHere = new Set<string>();
+
+/** True when a run for `chatId` registered in this process (chat id or session id). */
+export function runStartedInThisProcess(chat: Pick<Chat, "id" | "session_id">): boolean {
+  return startedHere.has(chat.id) || startedHere.has(chat.session_id);
+}
+
 function onChange(event: SessionEvent): void {
   if (event.type !== "web" || event.chatId.startsWith("new-")) return;
   if (event.event === "session_started") {
+    startedHere.add(event.chatId);
     let chat: Chat | null = null;
     try {
-      chat = chatFileService.setRunState(event.chatId, { set: { runStartedAt: new Date().toISOString() }, clear: ["interruptedByRestartAt"] });
+      chat = chatFileService.setRunState(event.chatId, { set: { runStartedAt: new Date().toISOString() }, clear: ["interruptedByRestartAt", "runProcess"] });
     } catch (err) {
       warn(event, err);
+    }
+    if (chat) {
+      startedHere.add(chat.id);
+      sessionOf.set(event.chatId, chat.session_id);
     }
     // In memory, so even a failed write clears the flag: the chat IS running.
     // The registry may key a run by its session id; flags key by chat id.
     noteRunStarted(chat?.id ?? event.chatId);
-  } else if (event.event === "session_stopped" && !frozen) {
+  } else if (event.event === "session_stopped") {
+    const sessionId = sessionOf.get(event.chatId);
+    sessionOf.delete(event.chatId);
+    if (frozen) return;
     try {
-      chatFileService.setRunState(event.chatId, { clear: ["runStartedAt", "restartAutoContinues"] });
+      chatFileService.setRunState(event.chatId, { clear: ["runStartedAt", "restartAutoContinues", "runProcess"] }, sessionId);
     } catch (err) {
       warn(event, err);
     }
@@ -59,6 +87,28 @@ function onChange(event: SessionEvent): void {
 
 function warn(event: SessionEvent, err: unknown): void {
   log.warn(`Recording the run marker of ${event.chatId} (${event.event}) failed: ${err instanceof Error ? err.message : err}`);
+}
+
+/**
+ * Record the provider subprocess a run spawned (`Chat.runProcess`), so the
+ * next boot can stop it if the daemon dies first (provider-process.ts).
+ * `getId` is the run's tracking id, read live: a new chat's is a temp `new-…`
+ * id until its record exists, so this waits (bounded) for the real one.
+ * Dropped when the run is no longer `isCurrent` — a record must never
+ * outlive its run.
+ */
+export function recordRunProcess(getId: () => string, proc: ProviderProcessRecord, isCurrent: () => boolean, deadline = Date.now() + 60_000): void {
+  if (!isCurrent()) return;
+  const id = getId();
+  if (id.startsWith("new-")) {
+    if (Date.now() < deadline) setTimeout(() => recordRunProcess(getId, proc, isCurrent, deadline), 250).unref?.();
+    return;
+  }
+  try {
+    chatFileService.setRunState(id, { set: { runProcess: proc } }, sessionOf.get(id));
+  } catch (err) {
+    log.warn(`Recording the provider process of ${id} failed: ${err instanceof Error ? err.message : err}`);
+  }
 }
 
 /** Install the listener. Idempotent. */
@@ -81,9 +131,26 @@ export function freezeRunMarkers(): void {
   frozen = true;
 }
 
+/**
+ * True once shutdown has frozen the markers. Completion delivery checks it: a
+ * child whose run stops now was cut off by the shutdown, not finished, and its
+ * callback must stay `waiting` for the next boot to settle (as a flagged child).
+ */
+export function isShuttingDown(): boolean {
+  return frozen;
+}
+
+/** Tests only: forget which runs registered here, keeping the listener installed. */
+export function forgetRunsForTesting(): void {
+  sessionOf.clear();
+  startedHere.clear();
+}
+
 /** Tests only. */
 export function resetRunMarkersForTesting(): void {
   sessionRegistry.off("change", onChange);
   initialized = false;
   frozen = false;
+  sessionOf.clear();
+  startedHere.clear();
 }

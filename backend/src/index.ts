@@ -675,6 +675,9 @@ async function gracefulShutdown(signal: string) {
     log.error(`Failed to stop local drawlatch daemon: ${err.message}`);
   }
 
+  // The exit hooks below stop the provider subprocesses, so the next boot can
+  // trust that none of this process's CLIs outlived it.
+  writeHeartbeat({ cleanExit: true });
   process.exit(0);
 }
 

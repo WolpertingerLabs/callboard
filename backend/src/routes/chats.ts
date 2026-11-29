@@ -313,7 +313,7 @@ chatsRouter.get("/interrupted", (_req, res) => {
 chatsRouter.post("/interrupted/continue", (req, res) => {
   // #swagger.tags = ['Chats']
   // #swagger.summary = 'Continue chats a Callboard restart cut off'
-  // #swagger.description = 'Validates now and starts the accepted chats in the background: leaves first (a chat resumes before the chats waiting on it), up to three at a time and one depth per wave, two seconds apart. Each start runs every check a send does (branch drift is never acknowledged); a refusal leaves the chat listed with continueError. A chat whose relatives were cut off too gets a restart briefing instead of the plain Continue prompt.'
+  // #swagger.description = 'Validates now and starts the accepted chats in the background: leaves first (a chat resumes before the chats waiting on it), up to three at a time and one depth per wave, two seconds apart. Each start runs every check a send does (branch drift is never acknowledged); a refusal leaves the chat listed with continueError. A chat whose relatives were cut off too gets a restart briefing instead of the plain Continue prompt. A chat whose provider process from the previous daemon is still being stopped is skipped as previous_run_alive (retry in a few seconds).'
   /* #swagger.requestBody = {
     required: true,
     content: {
@@ -328,7 +328,7 @@ chatsRouter.post("/interrupted/continue", (req, res) => {
       }
     }
   } */
-  /* #swagger.responses[202] = { description: "ContinueInterruptedResponse: { accepted: string[], skipped: [{ chatId, reason: not_interrupted | not_found | running | already_continuing }] }" } */
+  /* #swagger.responses[202] = { description: "ContinueInterruptedResponse: { accepted: string[], skipped: [{ chatId, reason: not_interrupted | not_found | running | already_continuing | previous_run_alive }] }" } */
   /* #swagger.responses[400] = { description: "chatIds must be a non-empty array of at most 200 strings" } */
   const chatIds = interruptedBatchIds(req.body);
   if (!chatIds) return res.status(400).json({ error: `chatIds must be a non-empty array of at most ${MAX_INTERRUPTED_BATCH} strings` });

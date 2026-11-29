@@ -14,6 +14,7 @@ process.env.CALLBOARD_DATA_DIR = tmpRoot;
 const { chatFileService } = await import("./chat-file-service.js");
 const { sessionRegistry } = await import("./session-registry.js");
 const { initRunMarkerRecorder } = await import("./run-markers.js");
+const { resetDaemonHeartbeatForTesting } = await import("./daemon-heartbeat.js");
 const ir = await import("./interrupted-runs.js");
 const state = await import("./interrupted-runs-state.js");
 const callbacks = await import("./session-callbacks.js");
@@ -36,7 +37,21 @@ function settings(s: Record<string, unknown>): void {
   writeFileSync(settingsPath, JSON.stringify({ proxyMode: "local", ...s }));
 }
 
+const heartbeatPath = join(tmpRoot, "daemon-heartbeat.json");
+/** The previous daemon, as its heartbeat file describes it. */
+function previousDaemon(hb: { bootedAt?: number; cleanExit?: boolean }): void {
+  writeFileSync(
+    heartbeatPath,
+    JSON.stringify({
+      ...(hb.bootedAt !== undefined && { bootedAt: iso(hb.bootedAt) }),
+      ...(hb.cleanExit && { cleanExitAt: iso(BOOT - 60_000) }),
+    }),
+  );
+  resetDaemonHeartbeatForTesting();
+}
+
 let started: string[];
+let refuse: Set<string>;
 let counterAtStart: Map<string, number | undefined>;
 const idle = vi.fn(async () => false);
 
@@ -48,15 +63,20 @@ beforeEach(() => {
   ir.resetInterruptedRunsForTesting();
   state.resetInterruptedStateForTesting();
   started = [];
+  refuse = new Set();
   counterAtStart = new Map();
+  // By default the previous daemon exited cleanly an hour after booting.
+  previousDaemon({ bootedAt: Date.now() - HOUR, cleanExit: true });
   idle.mockClear();
   ir.setInterruptedRunsDepsForTesting({
     bootAt: BOOT,
     now: () => BOOT,
     sleep: async () => {},
     handleChatIdle: idle,
+    transcriptMtimeMs: () => undefined,
     startChatTurn: async ({ chatId }) => {
       counterAtStart.set(chatId, chatFileService.getChat(chatId)?.restartAutoContinues);
+      if (refuse.has(chatId)) return { ok: false, status: 409, body: { error: "branch_drift", message: "branch moved" } };
       started.push(chatId);
       const emitter = new EventEmitter();
       sessionRegistry.register(chatId, { type: "web", emitter });
@@ -72,12 +92,43 @@ async function recover(): Promise<void> {
 }
 
 describe("runStartupRecovery", () => {
-  it("delivers callbacks that were already ready", async () => {
+  it("delivers callbacks the previous process left ready", async () => {
     chatFileService.upsertChat("p", "/tmp/folder", "p", { metadata: "{}" });
     callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", kind: "spawned" });
+    callbacks.markChildComplete("gone");
     await recover();
     await new Promise((r) => setTimeout(r, 0));
     expect(idle).toHaveBeenCalledWith("p");
+  });
+
+  it("does not deliver ready callbacks from before the previous process, or with no heartbeat at all", async () => {
+    chatFileService.upsertChat("p", "/tmp/folder", "p", { metadata: "{}" });
+    callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", kind: "spawned" });
+    callbacks.markChildComplete("gone");
+    previousDaemon({ bootedAt: Date.now() + HOUR, cleanExit: true }); // registered before that process booted
+    await recover();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(idle).not.toHaveBeenCalled();
+
+    ir.resetInterruptedRunsForTesting();
+    ir.setInterruptedRunsDepsForTesting({ bootAt: BOOT, now: () => BOOT, sleep: async () => {}, handleChatIdle: idle });
+    rmSync(heartbeatPath, { force: true });
+    resetDaemonHeartbeatForTesting();
+    await recover();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(idle).not.toHaveBeenCalled();
+  });
+
+  it("never delivers at startup to a deleted or archived parent", async () => {
+    chatFileService.upsertChat("root", "/tmp/folder", "root", { metadata: "{}" });
+    chatFileService.upsertChat("archived", "/tmp/folder", "archived", { metadata: JSON.stringify({ parentChatId: "root", childArchived: true }) });
+    callbacks.registerCompletionCallback({ childChatId: "c1", parentChatId: "archived", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "c2", parentChatId: "deleted", kind: "spawned" });
+    callbacks.markChildComplete("c1");
+    callbacks.markChildComplete("c2");
+    await recover();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(idle).not.toHaveBeenCalled();
   });
 
   it("does not auto-continue by default", async () => {
@@ -128,5 +179,56 @@ describe("runStartupRecovery", () => {
     await recover();
     expect(started).toEqual([]);
     expect(state.autoSkipReasons.get("again")).toBe("already_auto_continued");
+  });
+
+  it("a refused auto-continue keeps the run's one try and says why", async () => {
+    settings({ autoContinueInterruptedChats: true });
+    chat("drift", HOUR);
+    refuse.add("drift");
+    await recover();
+    expect(counterAtStart.get("drift")).toBe(1); // spent before the start…
+    expect(chatFileService.getChat("drift")!.restartAutoContinues).toBeUndefined(); // …and refunded
+    expect(state.autoSkipReasons.get("drift")).toBe("auto_continue_refused");
+    expect(state.isAwaitingRestartDecision("drift")).toBe(true);
+  });
+
+  it("waits for the previous daemon's process to be stopped, and skips a chat whose process survives", async () => {
+    settings({ autoContinueInterruptedChats: true });
+    chatFileService.upsertChat("stuck", "/tmp/folder", "stuck", { metadata: JSON.stringify({ provider: "claude-code" }) });
+    chatFileService.setRunState("stuck", { set: { runStartedAt: iso(BOOT - HOUR), runProcess: { pid: 9, startTime: "1", marker: "m" } } });
+    chatFileService.upsertChat("stopped", "/tmp/folder", "stopped", { metadata: JSON.stringify({ provider: "claude-code" }) });
+    chatFileService.setRunState("stopped", { set: { runStartedAt: iso(BOOT - HOUR), runProcess: { pid: 10, startTime: "1", marker: "n" } } });
+    const alive = new Set([9, 10]);
+    ir.setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      now: () => BOOT,
+      sleep: async () => {},
+      handleChatIdle: idle,
+      transcriptMtimeMs: () => undefined,
+      isProcessAlive: (rec) => alive.has(rec.pid),
+      terminateOrphan: async (rec) => {
+        if (rec.pid === 9) return false; // survives
+        alive.delete(rec.pid);
+        return true;
+      },
+      startChatTurn: async ({ chatId }) => {
+        started.push(chatId);
+        const emitter = new EventEmitter();
+        sessionRegistry.register(chatId, { type: "web", emitter });
+        return { ok: true, emitter };
+      },
+    });
+    await recover();
+    expect(started).toEqual(["stopped"]);
+    expect(state.autoSkipReasons.get("stuck")).toBe("previous_run_alive");
+  });
+
+  it("skips a chat it can't vouch for: no process record after an unclean exit", async () => {
+    settings({ autoContinueInterruptedChats: true });
+    previousDaemon({ bootedAt: Date.now() - HOUR }); // no cleanExitAt
+    chat("unknown", HOUR);
+    await recover();
+    expect(started).toEqual([]);
+    expect(state.autoSkipReasons.get("unknown")).toBe("may_still_be_running");
   });
 });

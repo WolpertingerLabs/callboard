@@ -14,6 +14,7 @@
  * life of the process; the record's `interruptedByRestartAt` is what carries a
  * flag nobody resolved into the next boot.
  */
+import type { AutoContinueSkipReason } from "shared/types/index.js";
 import { sessionRegistry } from "./session-registry.js";
 
 export type InterruptedResolution = "pending" | "continued" | "dismissed";
@@ -38,7 +39,34 @@ export const continuing = new Set<string>();
 /** The last refusal or failure of each chat's Continue. */
 export const continueErrors = new Map<string, string>();
 /** Why the startup auto-continue passed a chat over. */
-export const autoSkipReasons = new Map<string, "too_old" | "already_auto_continued">();
+export const autoSkipReasons = new Map<string, AutoContinueSkipReason>();
+/**
+ * Chats whose previous run's provider process (from the daemon before this
+ * one) is still alive and being stopped (provider-process.ts). Nothing may
+ * resume them until it is gone: the old process would keep running the same
+ * work, and writing to the same transcript, alongside the new run.
+ */
+export const orphanedRuns = new Set<string>();
+/**
+ * Cut-off chats for which an outliving process could not be ruled out: no
+ * process record (pi, no `/proc`, a run recorded before this existed) and the
+ * previous daemon did not exit cleanly. Auto-continue skips them; the Review
+ * list warns.
+ */
+export const uncertainRuns = new Set<string>();
+
+/** Thrown when something tries to resume a chat whose previous run is still being stopped. */
+export class PreviousRunAliveError extends Error {
+  constructor(chatId: string) {
+    super(`The run Callboard was doing in chat ${chatId} before it restarted is still being stopped. Try again in a few seconds.`);
+    this.name = "PreviousRunAliveError";
+  }
+}
+
+/** Throws {@link PreviousRunAliveError} while `chatId`'s previous-daemon process is alive. Every send path calls it (`sendMessage`). */
+export function assertNoOrphanedRun(chatId: string): void {
+  if (orphanedRuns.has(chatId)) throw new PreviousRunAliveError(chatId);
+}
 
 /** How many chats are waiting on the user's Continue or Dismiss. */
 export function interruptedCount(): number {
@@ -84,4 +112,6 @@ export function resetInterruptedStateForTesting(): void {
   continuing.clear();
   continueErrors.clear();
   autoSkipReasons.clear();
+  orphanedRuns.clear();
+  uncertainRuns.clear();
 }

@@ -1253,6 +1253,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       chat = fsChat;
     }
     if (!chat) throw new Error("Chat not found");
+    // A provider process the previous daemon left running is still working
+    // in this session (it is being stopped — interrupted-runs.ts). Resuming
+    // now would run the same work twice and fork the transcript.
+    assertNoOrphanedRun(chat.id);
     folder = chat.folder;
     resumeSessionId = chat.session_id;
     // The git trail looks this chat up by id at turn start and end; hand it the
@@ -2474,6 +2478,23 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         // stop can land while it runs: then no process is started at all.
         const prepared = await spawner.prepare(queryOpts);
         if (abortController.signal.aborted) break;
+        // Mark this spawn so the CLI it starts can be recognised if the
+        // daemon dies under it, and stopped before the chat is resumed
+        // (provider-process.ts). pi runs in this process: nothing to mark.
+        if (providerKind === "claude-code" || providerKind === "codex") {
+          const marker = newRunMarker();
+          prepared.options = { ...prepared.options, env: { ...(prepared.options.env as Record<string, string | undefined>), [RUN_MARKER_ENV]: marker } };
+          watchProviderProcess(
+            marker,
+            (proc) =>
+              recordRunProcess(
+                () => trackingId,
+                proc,
+                () => sessionRegistry.get(trackingId)?.emitter === emitter,
+              ),
+            () => !abortController.signal.aborted && sessionRegistry.get(trackingId)?.emitter === emitter,
+          );
+        }
         const conversation = agentProvider.query(prepared);
         // Hand this iteration's query to stopSession (via the registry's
         // closeQuery) so a stop kills the live provider run, not just the
@@ -3127,8 +3148,10 @@ initGitTrailRecorder();
 
 // Mark each chat's record while a web run is registered, so a run the process
 // dies with is found at the next boot (interrupted-runs.ts) — same seam.
-import { initRunMarkerRecorder } from "./run-markers.js";
+import { initRunMarkerRecorder, recordRunProcess } from "./run-markers.js";
 initRunMarkerRecorder();
+import { newRunMarker, RUN_MARKER_ENV, watchProviderProcess } from "./provider-process.js";
+import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
 
 // And the PRs a chat's own transcript names, at every turn's end.
 import { initPrLinkRecorder } from "./chat-pr-links.js";

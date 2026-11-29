@@ -22,6 +22,7 @@ import { assertChatContextUnchanged, chatContextFingerprint } from "../utils/cha
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { findChatForStatus, withSessionProvider } from "../utils/chat-lookup.js";
 import { createLogger } from "../utils/logger.js";
+import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
 
 const log = createLogger("chat-turn");
 
@@ -64,6 +65,13 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   const needsProvenance = !storedChat || storedMeta.provider == null;
   const chatRecord = needsProvenance ? (findChatForStatus(chatId) ?? storedChat) : storedChat;
   if (!chatRecord) return { ok: false, status: 404, body: { error: "Chat not found" } };
+  // The previous daemon's provider process for this chat is still being
+  // stopped (interrupted-runs.ts): resuming now would run its work twice.
+  try {
+    assertNoOrphanedRun(chatRecord.id);
+  } catch (error) {
+    return { ok: false, status: 409, body: { error: "previous_run_alive", message: (error as Error).message } };
+  }
   if (chatRecord._provider_resolution_error) return { ok: false, status: 409, body: { error: chatRecord._provider_resolution_error } };
   const meta = parseChatMetadata(chatRecord.metadata);
   if (isRetiredProvider(meta.provider)) {

@@ -35,8 +35,33 @@ export interface InterruptedChatItem {
   /** Why the last Continue of this chat was refused or failed. In memory only: gone after a restart. */
   continueError?: string;
   /** Why the startup auto-continue passed this chat over, when it was on. Informational. */
-  autoContinueSkippedReason?: "too_old" | "already_auto_continued";
+  autoContinueSkippedReason?: AutoContinueSkipReason;
+  /**
+   * The previous daemon's provider process for this chat is still running and
+   * is being stopped. Continue refuses the chat (`previous_run_alive`) until
+   * it is gone, so the work can't run twice.
+   */
+  previousRunAlive?: boolean;
+  /**
+   * Whether the previous run's process might still be running could not be
+   * checked (no process record: pi, a platform without `/proc`, or a run from
+   * before this was recorded), and the previous daemon did not shut down
+   * cleanly or the transcript has been written since this boot. Continue is
+   * allowed, but the client should warn that the cut-off work may still be
+   * going. Auto-continue skips such a chat.
+   */
+  mayStillBeRunning?: boolean;
 }
+
+/**
+ * Why the startup auto-continue passed a chat over:
+ *  - `too_old`: cut off longer ago than the configured window;
+ *  - `already_auto_continued`: this run was already auto-continued once;
+ *  - `auto_continue_refused`: the auto-continue was attempted but refused (branch drift, a lock) — its one try is not spent;
+ *  - `previous_run_alive`: the previous daemon's process for it was still running;
+ *  - `may_still_be_running`: that could not be ruled out (see `mayStillBeRunning`).
+ */
+export type AutoContinueSkipReason = "too_old" | "already_auto_continued" | "auto_continue_refused" | "previous_run_alive" | "may_still_be_running";
 
 /** Cut-off chats of one lineage tree, grouped under its root. */
 export interface InterruptedRunGroup {
@@ -50,7 +75,8 @@ export interface InterruptedRunsResponse {
   total: number;
 }
 
-export type InterruptedSkipReason = "not_interrupted" | "not_found" | "running" | "already_continuing";
+/** `previous_run_alive`: the previous daemon's provider process for the chat is still being stopped — retry in a few seconds. */
+export type InterruptedSkipReason = "not_interrupted" | "not_found" | "running" | "already_continuing" | "previous_run_alive";
 
 /** `POST /api/chats/interrupted/continue` (202): the starts run in the background. */
 export interface ContinueInterruptedResponse {

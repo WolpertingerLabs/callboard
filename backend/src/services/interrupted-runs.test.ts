@@ -214,8 +214,12 @@ describe("continueInterrupted", () => {
 });
 
 describe("dismissInterrupted", () => {
-  it("clears the flag, settles callbacks waiting on the chat, and wakes the parents and the chat", async () => {
-    chat("parent", {}, iso(BOOT + 1000)); // not cut off itself
+  const plain = (id: string, meta: Record<string, unknown> = {}) =>
+    chatFileService.upsertChat(id, "/tmp/folder", id, { metadata: JSON.stringify({ provider: "claude-code", ...meta }) });
+  const woken = () => idle.mock.calls.map((c) => (c as unknown as [string])[0]).sort();
+
+  it("clears the flag, settles callbacks waiting on the chat, and wakes only their parents", async () => {
+    plain("parent"); // not cut off itself
     chat("child", { parentChatId: "parent" });
     callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
     ir.sweepInterruptedRuns();
@@ -225,7 +229,54 @@ describe("dismissInterrupted", () => {
     expect(state.isAwaitingRestartDecision("child")).toBe(false);
     expect(callbacks.getReadyForParent("parent").map((c) => c.outcome)).toEqual(["interrupted_dismissed"]);
     await new Promise((r) => setTimeout(r, 0));
-    expect(idle.mock.calls.map((c) => (c as unknown as [string])[0]).sort()).toEqual(["child", "parent"]);
+    expect(woken()).toEqual(["parent"]);
+  });
+
+  it("never wakes the dismissed chat itself, even when it holds a ready callback", async () => {
+    chat("dismissed-parent");
+    plain("finished-child", { parentChatId: "dismissed-parent" });
+    callbacks.registerCompletionCallback({ childChatId: "finished-child", parentChatId: "dismissed-parent", kind: "spawned" });
+    ir.sweepInterruptedRuns();
+    callbacks.markChildComplete("finished-child"); // e.g. a child continued and finished meanwhile
+    ir.dismissInterrupted(["dismissed-parent"]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(woken()).toEqual([]);
+    // Still there, for the chat's next stop.
+    expect(callbacks.getReadyForParent("dismissed-parent")).toHaveLength(1);
+  });
+
+  it("also settles a child that a previous-daemon process is still being stopped for", () => {
+    chat("orphaned");
+    ir.sweepInterruptedRuns();
+    state.orphanedRuns.add("orphaned");
+    expect(ir.dismissInterrupted(["orphaned"]).dismissed).toEqual(["orphaned"]);
+  });
+});
+
+describe("a start that outlasts its timeout", () => {
+  it("keeps the chat reading as starting until it settles", async () => {
+    chat("slow");
+    ir.sweepInterruptedRuns();
+    let finish!: () => void;
+    const late = new Promise<void>((r) => (finish = r));
+    ir.setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      sleep: async () => {},
+      handleChatIdle: idle,
+      startTimeoutMs: 5,
+      startChatTurn: async () => {
+        await late;
+        return { ok: false, status: 409, body: { error: "branch_drift", message: "late refusal" } };
+      },
+    });
+    ir.continueInterrupted(["slow"]);
+    await ir.waitForResumeQueuesForTesting();
+    // The queue moved on, but the start is still in flight.
+    expect(sessionRegistry.isStarting("slow")).toBe(true);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sessionRegistry.isStarting("slow")).toBe(false);
+    expect(state.continueErrors.get("slow")).toBe("late refusal");
   });
 });
 

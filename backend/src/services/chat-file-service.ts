@@ -58,7 +58,7 @@ function keepIdentityStamp(previous: string | null | undefined, next: string | u
 export type { Chat };
 
 /** The `Chat` fields {@link ChatFileService.setRunState} writes. */
-export type RunStateField = "runStartedAt" | "interruptedByRestartAt" | "restartAutoContinues";
+export type RunStateField = "runStartedAt" | "interruptedByRestartAt" | "restartAutoContinues" | "runProcess";
 
 const chatsDir = join(DATA_DIR, "chats");
 
@@ -393,9 +393,15 @@ class ChatFileService {
    * stop on a chat with nothing recorded costs a read. Returns the record as
    * it now stands (`id` may differ from the id passed — a session id resolves
    * too), or null when there is no record.
+   *
+   * `sessionIdHint` is the record's filename when the caller knows it (the
+   * run marker's stop path resolved it at start): a direct read, instead of
+   * `getChat`'s scan of every record for a chat whose id is not its session
+   * id. A hint that no longer names this chat (refiled mid-run) falls back.
    */
-  setRunState(id: string, patch: { set?: Partial<Pick<Chat, RunStateField>>; clear?: RunStateField[] }): Chat | null {
-    const chat = this.getChat(id);
+  setRunState(id: string, patch: { set?: Partial<Pick<Chat, RunStateField>>; clear?: RunStateField[] }, sessionIdHint?: string): Chat | null {
+    const hinted = sessionIdHint ? this.getChatBySessionId(sessionIdHint) : null;
+    const chat = hinted && (hinted.id === id || hinted.session_id === id) ? hinted : this.getChat(id);
     if (!chat) return null;
     const next: Chat = { ...chat };
     let changed = false;
@@ -405,8 +411,8 @@ class ChatFileService {
         changed = true;
       }
     }
-    for (const [key, value] of Object.entries(patch.set ?? {}) as [RunStateField, string | number | undefined][]) {
-      if (value === undefined || next[key] === value) continue;
+    for (const [key, value] of Object.entries(patch.set ?? {}) as [RunStateField, unknown][]) {
+      if (value === undefined || JSON.stringify(next[key]) === JSON.stringify(value)) continue;
       (next as unknown as Record<string, unknown>)[key] = value;
       changed = true;
     }

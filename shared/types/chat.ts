@@ -52,6 +52,14 @@ export interface Chat {
    * ends, so a run cut off again by a crash loop is not auto-resumed twice.
    */
   restartAutoContinues?: number;
+  /**
+   * The provider subprocess (Claude Code / Codex CLI) the current run spawned,
+   * fingerprinted: pid, kernel start time, machine boot id and the random
+   * marker it was spawned with. Set and cleared with {@link runStartedAt}.
+   * Lets the next boot stop a CLI that outlived a crashed daemon before the
+   * chat is resumed. Daemon bookkeeping; Linux only.
+   */
+  runProcess?: { pid: number; startTime: string; bootId?: string; marker: string };
   session_id: string;
   session_log_path: string | null;
   metadata: string;
