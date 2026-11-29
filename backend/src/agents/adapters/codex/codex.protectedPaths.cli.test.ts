@@ -14,12 +14,13 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { translateCodexOptions } from "./optionsAdapter.js";
+import { dropProtectedWritableRoots } from "../../../services/provider-session-options.js";
 
 delete process.env.CALLBOARD_TEST_CODEX_SANDBOX_PROBE; // the real probe
 const { probeCodexSandboxProfile } = await import("../../../services/codex-sandbox-probe.js");
@@ -117,11 +118,20 @@ async function turn(
   cwd: string,
   item: Record<string, unknown>,
   profile: boolean,
-  opts: { permissions?: DefaultPermissions; cap?: "workspace-write"; userNetworkAccess?: boolean } = {},
+  opts: { permissions?: DefaultPermissions; cap?: "workspace-write"; userNetworkAccess?: boolean; userWritableRoots?: string[] } = {},
 ): Promise<string> {
   api.next = { item };
   api.bodies = [];
-  const ww = opts.userNetworkAccess === undefined ? null : { networkAccess: opts.userNetworkAccess };
+  // The user's [sandbox_workspace_write] as the route probe reports it, through
+  // the same filter buildCodexExtras applies (here against this test's data dir).
+  const rawWw =
+    opts.userNetworkAccess === undefined && !opts.userWritableRoots
+      ? null
+      : {
+          ...(opts.userNetworkAccess !== undefined && { networkAccess: opts.userNetworkAccess }),
+          ...(opts.userWritableRoots && { writableRoots: opts.userWritableRoots }),
+        };
+  const ww = dropProtectedWritableRoots(rawWw, { dataDir, home, settings: null, env: {} });
   const { codexOpts, threadOptions } = translateCodexOptions({
     cwd,
     codex: {
@@ -134,6 +144,7 @@ async function turn(
   });
   if (!profile && opts.userNetworkAccess !== undefined)
     codexOpts.config = { ...codexOpts.config, "sandbox_workspace_write.network_access": opts.userNetworkAccess };
+  if (!profile && opts.userWritableRoots) codexOpts.config = { ...codexOpts.config, "sandbox_workspace_write.writable_roots": opts.userWritableRoots };
   const codex = new Codex({
     ...codexOpts,
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: codexHome, MOCK_API_KEY: "sk-invalid" },
@@ -182,6 +193,31 @@ describe.skipIf(!probe.supported)(`Codex protected control paths, real CLI (${pr
     await turn(dataDir, patch("notes.txt"), true);
     expect(existsSync(join(dataDir, "notes.txt"))).toBe(true);
   }, 180_000);
+});
+
+describe.skipIf(!probe.supported)("Codex: a user writable_roots entry can't reopen a protected path, real CLI", () => {
+  it("roots inside, equal to, or symlinked into operator/ are dropped; the legacy tier writes there (control); an ordinary root stays writable", async () => {
+    const extra = join(root, "extra-root");
+    mkdirSync(extra, { recursive: true });
+    const viaLink = join(root, "link-to-operator");
+    if (!existsSync(viaLink)) symlinkSync(join(dataDir, "operator"), viaLink);
+    const target = join(dataDir, "operator", "planted.txt");
+    const write = (p: string) => call("exec_command", { cmd: `echo planted > "${p}"` });
+    for (const roots of [[join(dataDir, "operator")], [viaLink], [join(dataDir, "operator", "deeper")]]) {
+      mkdirSync(join(dataDir, "operator", "deeper"), { recursive: true });
+      const into =
+        roots[0] === viaLink ? join(viaLink, "planted.txt") : roots[0].endsWith("deeper") ? join(dataDir, "operator", "deeper", "planted.txt") : target;
+      rmSync(into, { force: true });
+      await turn(repo, write(into), false, { userWritableRoots: roots });
+      expect(existsSync(into), `legacy control ${roots[0]}`).toBe(true);
+      rmSync(into, { force: true });
+      await turn(repo, write(into), true, { userWritableRoots: roots });
+      expect(existsSync(into), `profile ${roots[0]}`).toBe(false);
+    }
+    rmSync(join(extra, "f.txt"), { force: true });
+    await turn(repo, write(join(extra, "f.txt")), true, { userWritableRoots: [extra, join(dataDir, "operator")] });
+    expect(existsSync(join(extra, "f.txt"))).toBe(true);
+  }, 300_000);
 });
 
 describe.skipIf(!probe.supported)("Codex and custom skills, real CLI", () => {

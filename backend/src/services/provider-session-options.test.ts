@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AgentSettings, DefaultPermissions } from "shared";
 import type { CodexExecutionRoute } from "./codex-execution-route.js";
 
@@ -19,7 +22,7 @@ vi.mock("../utils/logger.js", () => {
   const logger = { info: record, warn: record, error: record, debug: record, verbose: record };
   return { createLogger: () => logger, default: () => logger };
 });
-const { buildCodexExtras, CodexConfigUnreadableError } = await import("./provider-session-options.js");
+const { buildCodexExtras, CodexConfigUnreadableError, dropProtectedWritableRoots } = await import("./provider-session-options.js");
 beforeEach(() => {
   logged.length = 0;
   probe.next = [];
@@ -344,5 +347,30 @@ describe("buildCodexExtras — protected control paths (Codex permission profile
     const extras = await withProbe("unsupported", () => buildCodexExtras(ctx({ proxyMode: "local" } as AgentSettings, route)));
     expect(extras.protectedPaths).toBeUndefined();
     expect(extras.sandboxProfileUnavailable).toBe(true);
+  });
+});
+
+describe("dropProtectedWritableRoots — a user writable_roots entry can't reopen a protected path", () => {
+  const data = process.env.CALLBOARD_DATA_DIR!;
+  const scratch = mkdtempSync(join(tmpdir(), "ww-roots-"));
+  mkdirSync(join(data, "operator"), { recursive: true });
+  mkdirSync(join(scratch, "ok"), { recursive: true });
+  symlinkSync(join(data, "operator"), join(scratch, "to-operator"));
+  symlinkSync(data, join(scratch, "to-data"));
+
+  it("drops a root inside, equal to, or reaching through a symlink a protected entry; keeps the rest; logs each once", () => {
+    const roots = [join(data, "operator", "sub"), join(data, "chats"), join(scratch, "to-operator"), join(scratch, "to-data"), join(scratch, "ok"), data];
+    logged.length = 0;
+    const out = dropProtectedWritableRoots({ networkAccess: true, writableRoots: roots });
+    // The data dir itself contains the entries by name, so their own `none` wins inside it: kept.
+    expect(out).toEqual({ networkAccess: true, writableRoots: [join(scratch, "ok"), data] });
+    expect(logged.filter((l) => l.includes("left out of Callboard's permission profile"))).toHaveLength(4);
+    dropProtectedWritableRoots({ writableRoots: roots });
+    expect(logged.filter((l) => l.includes("left out of Callboard's permission profile"))).toHaveLength(4); // once each
+  });
+
+  it("no roots left: the key goes, the rest of the table stays", () => {
+    expect(dropProtectedWritableRoots({ excludeSlashTmp: true, writableRoots: [join(data, "jobs")] })).toEqual({ excludeSlashTmp: true });
+    expect(dropProtectedWritableRoots(null)).toBeNull();
   });
 });

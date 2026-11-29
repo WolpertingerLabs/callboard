@@ -8,8 +8,10 @@
  * ("fs sandbox helper failed"), where the legacy `--sandbox` tiers fail only
  * when a command runs (measured on codex-cli 0.172.0). So before a chat uses a
  * profile, the binary runs one — `codex sandbox` with the same profile shape,
- * running `true` — and the answer is cached per binary for the daemon's life
- * (until {@link resetCodexSandboxProbe}, which engine status' Recheck calls).
+ * reading a file under a `none` entry, which must fail — and the answer is
+ * cached per binary for the daemon's life (until {@link resetCodexSandboxProbe},
+ * which engine status' Recheck calls). A timed-out probe is retried after
+ * {@link PROBE_TIMEOUT_RETRY_MS}.
  *
  * On failure the chat falls back to the legacy tier with `view_image` off,
  * which is logged and shown in engine status: shell commands and `apply_patch`
@@ -21,7 +23,7 @@
  * profile isn't seen here; the chat itself reports that.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { DATA_DIR } from "../utils/paths.js";
@@ -43,9 +45,15 @@ export interface CodexSandboxProbeResult {
   detail: string;
   /** When the probe ran (ISO). */
   checkedAt: string;
+  /** The probe timed out: an answer about a slow machine, not about the sandbox, so it is retried later. */
+  timedOut?: boolean;
 }
 
-const cache = new Map<string, Promise<CodexSandboxProbeResult>>();
+/** How long a timed-out probe's answer stands before the next session probes again. */
+export const PROBE_TIMEOUT_RETRY_MS = 60_000;
+
+/** Per binary: the probe, and (for a timed-out one) when its answer expires. */
+const cache = new Map<string, { pending: Promise<CodexSandboxProbeResult>; expiresAt?: number }>();
 
 /** Forget every cached answer (engine status Recheck, tests). */
 export function resetCodexSandboxProbe(): void {
@@ -74,31 +82,43 @@ function cacheKey(binary: string | undefined): string {
 
 /** Injected in tests. */
 export interface ProbeDeps {
-  run?: (cmd: string, args: string[], opts: { cwd: string; env: Record<string, string> }) => Promise<{ code: number | null; stderr: string }>;
+  run?: (cmd: string, args: string[], opts: { cwd: string; env: Record<string, string> }) => Promise<ProbeRun>;
   probeDir?: string;
   timeoutMs?: number;
+  /** Default {@link PROBE_TIMEOUT_RETRY_MS}. */
+  retryAfterMs?: number;
 }
 
-function defaultRun(
-  cmd: string,
-  args: string[],
-  opts: { cwd: string; env: Record<string, string> },
-  timeoutMs: number,
-): Promise<{ code: number | null; stderr: string }> {
+export interface ProbeRun {
+  code: number | null;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+/** The probe's command exits 3 when it could read the `none` file: the profile ran but didn't deny. */
+const READ_THROUGH_EXIT = 3;
+
+function defaultRun(cmd: string, args: string[], opts: { cwd: string; env: Record<string, string> }, timeoutMs: number): Promise<ProbeRun> {
   return new Promise((resolve) => {
     let stderr = "";
     let done = false;
-    const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "ignore", "pipe"] });
-    const finish = (code: number | null) => {
+    // Its own process group, so a timeout kills the whole tree: the node
+    // wrapper (codex.js), the native codex behind it, and the sandboxed child.
+    const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "ignore", "pipe"], detached: true });
+    const finish = (code: number | null, timedOut = false) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ code, stderr });
+      resolve({ code, stderr, ...(timedOut && { timedOut: true }) });
     };
     const timer = setTimeout(() => {
       stderr += "timed out";
-      child.kill("SIGKILL");
-      finish(null);
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      finish(null, true);
     }, timeoutMs);
     child.stderr.on("data", (c: Buffer) => {
       if (stderr.length < 4096) stderr += c.toString();
@@ -109,6 +129,15 @@ function defaultRun(
     });
     child.on("exit", (code) => finish(code));
   });
+}
+
+/**
+ * The probe's command, run inside the profile: succeeds only when the `none`
+ * file can't be read (a no-op succeeding isn't enough: a profile that runs but
+ * doesn't deny must not pass).
+ */
+export function probeCommand(blockedFile: string): string[] {
+  return ["sh", "-c", `cat "$1" >/dev/null 2>&1 && exit ${READ_THROUGH_EXIT}; exit 0`, "sh", blockedFile];
 }
 
 /** The `-c` arguments of the probe's profile: the same shape a chat gets. */
@@ -134,14 +163,17 @@ export function probeCodexSandboxProfile(binary: string | undefined, deps: Probe
   if (pinned && !deps.run)
     return Promise.resolve({ supported: pinned === "supported", detail: "pinned by the test setup", checkedAt: new Date(0).toISOString() });
   const key = cacheKey(binary);
-  let pending = cache.get(key);
+  const cached = cache.get(key);
+  let pending = cached && (cached.expiresAt === undefined || Date.now() < cached.expiresAt) ? cached.pending : undefined;
   if (!pending) {
-    pending = (async () => {
+    pending = (async (): Promise<CodexSandboxProbeResult> => {
       const dir = deps.probeDir ?? join(DATA_DIR, "run", "codex-sandbox-probe");
       const home = join(dir, "codex-home");
       const blocked = join(dir, "blocked");
+      const blockedFile = join(blocked, "probe.txt");
       try {
         for (const d of [home, blocked]) mkdirSync(d, { recursive: true, mode: 0o700 });
+        writeFileSync(blockedFile, "callboard sandbox probe\n", { mode: 0o600 });
       } catch (err) {
         return {
           supported: false,
@@ -151,11 +183,14 @@ export function probeCodexSandboxProfile(binary: string | undefined, deps: Probe
       }
       const { cmd, prefix } = command(binary);
       const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? dir, CODEX_HOME: home };
-      const args = [...prefix, "sandbox", ...probeProfileArgs(blocked), "--", "true"];
+      const args = [...prefix, "sandbox", ...probeProfileArgs(blocked), "--", ...probeCommand(blockedFile)];
       const run = deps.run ?? ((c: string, a: string[], o: { cwd: string; env: Record<string, string> }) => defaultRun(c, a, o, deps.timeoutMs ?? 15_000));
-      const { code, stderr } = await run(cmd, args, { cwd: dir, env });
+      const { code, stderr, timedOut } = await run(cmd, args, { cwd: dir, env });
       const checkedAt = new Date().toISOString();
       if (code === 0) return { supported: true, detail: "Codex's filesystem sandbox runs Callboard's permission profile here", checkedAt };
+      if (code === READ_THROUGH_EXIT)
+        return { supported: false, detail: "Codex ran Callboard's permission profile but a `none` path stayed readable", checkedAt };
+      if (timedOut) return { supported: false, detail: "Codex's sandbox probe timed out; it is tried again later", checkedAt, timedOut: true };
       // Only a short, fixed-shape reason: the first line, control characters stripped.
       const reason =
         stderr
@@ -166,8 +201,13 @@ export function probeCodexSandboxProfile(binary: string | undefined, deps: Probe
           .slice(0, 200) || `exit ${code ?? "(none)"}`;
       return { supported: false, detail: `Codex's filesystem sandbox can't start here (${reason})`, checkedAt };
     })();
-    cache.set(key, pending);
+    const entry: { pending: Promise<CodexSandboxProbeResult>; expiresAt?: number } = { pending };
+    cache.set(key, entry);
+    const retryAfter = deps.retryAfterMs ?? PROBE_TIMEOUT_RETRY_MS;
     void pending.then((r) => {
+      // A timeout says the machine was slow, not that the sandbox can't run:
+      // the next session after the backoff probes again.
+      if (r.timedOut) entry.expiresAt = Date.now() + retryAfter;
       if (!r.supported)
         log.warn(
           `Codex permission profiles unavailable for ${binary ?? "the bundled Codex"}: ${r.detail}. Confined Codex chats fall back to the legacy sandbox tiers with view_image off; their shell commands and apply_patch can reach Callboard's protected control files.`,

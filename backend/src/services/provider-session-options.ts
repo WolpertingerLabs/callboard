@@ -17,12 +17,18 @@ import { codexPolicyNote, codexUnconfinedToolsBlocker } from "../agents/adapters
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
 import { getSessionProvider } from "../agents/factory.js";
 import { detectCodexOpenRouterEnv } from "../agents/adapters/codex/codexAuth.js";
-import { describeCodexProbeFailure, resolveCodexExecutionRoute, type CodexExecutionRoute, type CodexProbeFailure } from "./codex-execution-route.js";
+import {
+  describeCodexProbeFailure,
+  resolveCodexExecutionRoute,
+  type CodexExecutionRoute,
+  type CodexProbeFailure,
+  type CodexSandboxWorkspaceWrite,
+} from "./codex-execution-route.js";
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
-import { CONTROL_PATHS_UNPROTECTED, protectedPathForms } from "./protected-paths.js";
+import { CONTROL_PATHS_UNPROTECTED, protectedPathForms, writableRootConflict, type ProtectedEntryOptions } from "./protected-paths.js";
 
 const log = createLogger("claude");
 
@@ -206,7 +212,37 @@ export async function codexProtectedPathFields(
   const probe = await probeCodexSandboxProfile(codexBinary);
   if (!probe.supported) return { sandboxProfileUnavailable: true };
   const forms = protectedPathForms();
-  return { protectedPaths: { paths: forms.none, readablePaths: forms.readable, workspaceWrite: route.sandboxWorkspaceWrite } };
+  return { protectedPaths: { paths: forms.none, readablePaths: forms.readable, workspaceWrite: dropProtectedWritableRoots(route.sandboxWorkspaceWrite) } };
+}
+
+/** Writable roots already reported, so each is logged once per daemon. */
+const reportedWritableRoots = new Set<string>();
+
+/**
+ * The user's `[sandbox_workspace_write]` with every writable root that would
+ * reopen a protected entry removed (protected-paths.ts `writableRootConflict`):
+ * one inside or equal to an entry, or reaching one through a symlink. Each is
+ * logged once.
+ */
+export function dropProtectedWritableRoots(
+  ww: CodexSandboxWorkspaceWrite | null | undefined,
+  entryOptions?: ProtectedEntryOptions,
+): CodexSandboxWorkspaceWrite | null | undefined {
+  if (!ww?.writableRoots?.length) return ww;
+  const kept = ww.writableRoots.filter((root) => {
+    const hit = writableRootConflict(root, entryOptions);
+    if (!hit) return true;
+    if (!reportedWritableRoots.has(root)) {
+      reportedWritableRoots.add(root);
+      log.warn(
+        `Codex writable_roots entry ${root} left out of Callboard's permission profile: it ${hit.relation === "ancestor" ? "reaches" : "is inside"} the protected ${hit.entry || "path"}.`,
+      );
+    }
+    return false;
+  });
+  const { writableRoots: _drop, ...rest } = ww;
+  void _drop;
+  return kept.length > 0 ? { ...rest, writableRoots: kept } : rest;
 }
 
 /**

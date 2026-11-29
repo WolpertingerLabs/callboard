@@ -257,6 +257,28 @@ export function protectedPathForms(opts: ProtectedEntryOptions = {}): { none: st
   return { none: [...none], readable: [...readable].filter((p) => !none.has(p)) };
 }
 
+/**
+ * Why a directory can't be handed to an engine's sandbox as a writable root,
+ * or null when it can. Refused when it is a protected entry, lies inside one,
+ * or (through a symlink) reaches one that its own path doesn't spell: read
+ * lexically and as its realpath, against each entry's lexical and real form.
+ * A root that merely contains an entry by name (the data dir, `$HOME`) is
+ * fine: the entry's own, more specific `none` wins inside it.
+ */
+export function writableRootConflict(root: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (typeof root !== "string" || !root || root.includes("\0")) return { path: String(root), entry: "", class: "invalid", relation: "invalid" };
+  const lexical = resolve(expandHome(root, opts.home ?? homedir()));
+  const real = realOfPrefix(lexical);
+  for (const { entry, forms } of entryForms(protectedEntries(opts))) {
+    for (const f of forms) {
+      if (isWithin(f, lexical) || isWithin(f, real)) return { path: root, entry: entry.path, class: entry.class, relation: "inside" };
+      // The real root contains the entry, but its lexical path doesn't: a symlinked root.
+      if (isWithin(real, f) && !isWithin(lexical, entry.path)) return { path: root, entry: entry.path, class: entry.class, relation: "ancestor" };
+    }
+  }
+  return null;
+}
+
 const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";
 const key = (p: string) => (CASE_INSENSITIVE ? p.toLowerCase() : p);
 
