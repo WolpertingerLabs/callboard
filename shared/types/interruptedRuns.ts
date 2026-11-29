@@ -43,6 +43,13 @@ export interface InterruptedChatItem {
    */
   previousRunAlive?: boolean;
   /**
+   * Set with {@link previousRunAlive} when stopping that process failed (it
+   * survived SIGKILL, or its liveness couldn't be checked): it stays alive for
+   * the rest of this boot, so retrying won't help. Dismiss the chat, or restart
+   * Callboard once the process is gone. Absent while it is still being stopped.
+   */
+  previousRunSurvived?: true;
+  /**
    * Whether the previous run's process might still be running could not be
    * checked (no process record: pi, a platform without `/proc`, or a run from
    * before this was recorded), and the previous daemon did not shut down

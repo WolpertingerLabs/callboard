@@ -554,6 +554,7 @@ export function listInterrupted(): InterruptedRunsResponse {
       ...(error && { continueError: error }),
       ...(skip && { autoContinueSkippedReason: skip }),
       ...(orphanedRuns.has(id) && { previousRunAlive: true }),
+      ...(orphanedRuns.has(id) && survivedOrphans.has(id) && { previousRunSurvived: true as const }),
       ...(!orphanedRuns.has(id) && mayStillBeRunning(id) && { mayStillBeRunning: true }),
     };
     // Lineage, never cwd or workspace: the point is "this tree was cut off".
