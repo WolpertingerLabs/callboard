@@ -15,7 +15,7 @@ import path from 'node:path';
 
 import {
   generateKeyBundle,
-  saveKeyBundle,
+  serializeKeyBundle,
   loadKeyBundle,
   loadPublicKeys,
   extractPublicKeys,
@@ -25,6 +25,7 @@ import {
   type SerializedPublicKeys,
 } from './keys.js';
 import { getCallerKeysDir, getServerKeysDir, getConfigDir } from '../config.js';
+import { callerChildPath, ensureCallerDir, replaceFile, writeNewFile } from '../caller-paths.js';
 
 export interface CreateCallerResult {
   publicKeys: SerializedPublicKeys;
@@ -45,6 +46,11 @@ function callerKeysDir(opts?: KeyManagerOpts): string {
   return getCallerKeysDir();
 }
 
+/** `keys/callers/<alias>`, refused if the alias or the path is unsafe. */
+function callerDir(alias: string, opts?: KeyManagerOpts): string {
+  return callerChildPath(callerKeysDir(opts), alias);
+}
+
 function serverKeysDir(opts?: KeyManagerOpts): string {
   if (opts?.configDir) return path.join(opts.configDir, 'keys', 'server');
   return getServerKeysDir();
@@ -52,18 +58,36 @@ function serverKeysDir(opts?: KeyManagerOpts): string {
 
 /**
  * Create a new caller identity (Ed25519 + X25519 keypairs).
- * Saves under `keys/callers/<alias>/`.
- * Throws if the alias already exists.
+ * Saves under `keys/callers/<alias>/`, which must be a real directory (a
+ * symlink is refused). Throws if any of the caller's key files already exist.
  */
 export function createCaller(alias: string, opts?: KeyManagerOpts): CreateCallerResult {
-  const dir = path.join(callerKeysDir(opts), alias);
-  if (fs.existsSync(path.join(dir, 'signing.key.pem'))) {
-    throw new Error(`Caller "${alias}" already exists at ${dir}`);
-  }
-
   fs.mkdirSync(resolveConfigDir(opts), { recursive: true, mode: 0o700 });
+  const dir = ensureCallerDir(callerKeysDir(opts), alias);
+
   const bundle = generateKeyBundle();
-  saveKeyBundle(bundle, dir);
+  const serialized = serializeKeyBundle(bundle);
+  const files: [string, string, number][] = [
+    ['signing.pub.pem', serialized.signing.publicKey, 0o644],
+    ['exchange.pub.pem', serialized.exchange.publicKey, 0o644],
+    ['signing.key.pem', serialized.signing.privateKey, 0o600],
+    ['exchange.key.pem', serialized.exchange.privateKey, 0o600],
+  ];
+  const written: string[] = [];
+  try {
+    for (const [name, data, mode] of files) {
+      const file = path.join(dir, name);
+      writeNewFile(file, data, mode);
+      written.push(file);
+    }
+  } catch (err) {
+    // Remove only what this call created; anything already there stays.
+    for (const file of written) fs.rmSync(file, { force: true });
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`Caller "${alias}" already exists`);
+    }
+    throw err;
+  }
 
   const pub = extractPublicKeys(bundle);
   return {
@@ -98,19 +122,16 @@ export function saveCallerPublicKeys(
   keys: SerializedPublicKeys,
   opts?: KeyManagerOpts,
 ): void {
-  const dir = path.join(callerKeysDir(opts), alias);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-
-  // Validate the keys are parseable before writing
+  // Validate the keys are parseable before touching the disk.
   deserializePublicKeys(keys);
 
-  fs.writeFileSync(path.join(dir, 'signing.pub.pem'), keys.signing, { mode: 0o644 });
-  fs.writeFileSync(path.join(dir, 'exchange.pub.pem'), keys.exchange, { mode: 0o644 });
+  const dir = ensureCallerDir(callerKeysDir(opts), alias);
+  replaceFile(dir, 'signing.pub.pem', keys.signing, 0o644);
+  replaceFile(dir, 'exchange.pub.pem', keys.exchange, 0o644);
 
   // Drop any private key material from an earlier on-disk mint.
   for (const f of ['signing.key.pem', 'exchange.key.pem']) {
-    const p = path.join(dir, f);
-    if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+    fs.rmSync(path.join(dir, f), { force: true });
   }
 }
 
@@ -118,7 +139,7 @@ export function saveCallerPublicKeys(
  * Get the fingerprint of a caller's keys.
  */
 export function callerFingerprint(alias: string, opts?: KeyManagerOpts): string {
-  const dir = path.join(callerKeysDir(opts), alias);
+  const dir = callerDir(alias, opts);
   // Try full bundle first (has private keys), fall back to public-only
   try {
     const bundle = loadKeyBundle(dir);

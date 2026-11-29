@@ -6,7 +6,7 @@ import { useFrameSizing } from "./useFrameSizing";
 import { createArtifactBridge, type ArtifactBridge, type BridgeStorageApi } from "./artifactBridge";
 import { artifactRenderUrl, getArtifact, getArtifactVersionSource } from "../api";
 import type { RenderArtifactToolResult, ArtifactStorageAccess } from "../api";
-import { artifactLookup, judgeRender, recheckGrant, type Verdict } from "./artifactGrant";
+import { USER_OWNER, artifactLookup, capVerdict, judgeRender, policyCeiling, recheckGrant, type ArtifactOwner, type Verdict } from "./artifactGrant";
 import type { RequestBudget } from "./artifactBudget";
 import { standaloneArtifactHref } from "./artifactStandalone";
 
@@ -30,6 +30,12 @@ interface ArtifactRendererProps {
   standaloneLatest?: boolean;
   /** The access the mounted render holds now (live-lowered included); "none" while nothing is mounted. */
   onAccessChange?: (access: ArtifactStorageAccess) => void;
+  /**
+   * On whose authority it runs (see {@link ArtifactOwner}). Default: the user,
+   * who opened it themselves. A chat's render passes its chat, and its storage
+   * grant is then capped by that chat's live permissions.
+   */
+  owner?: ArtifactOwner;
 }
 
 /** The readable refusal: no frame, just why. Shared with the standalone page for failures before a render exists. */
@@ -209,7 +215,15 @@ const FULLSCREEN_FRAME_BOX: CSSProperties = {
  * reload the document (and a reload revokes the bridge). SVG and markdown are
  * stateless, so they use a plain modal.
  */
-export default function ArtifactRenderer({ data, maxWidth = "92%", bridgeApi, fill = false, standaloneLatest = false, onAccessChange }: ArtifactRendererProps) {
+export default function ArtifactRenderer({
+  data,
+  maxWidth = "92%",
+  bridgeApi,
+  fill = false,
+  standaloneLatest = false,
+  onAccessChange,
+  owner = USER_OWNER,
+}: ArtifactRendererProps) {
   const [expanded, setExpanded] = useState(!fill && data.display_mode === "fullscreen");
   const [loading, setLoading] = useState(true);
   // Keyed by the result they belong to, so switching result (another version,
@@ -225,7 +239,8 @@ export default function ArtifactRenderer({ data, maxWidth = "92%", bridgeApi, fi
 
   const isHtml = data.content_type === "html";
   const storageKey = data.storage_key ?? null;
-  const renderKey = `${data.artifact_id}|${data.version}|${data.sha256 ?? ""}|${data.content_type}|${storageKey ?? ""}|${data.storage_access}`;
+  const ownerKey = owner.kind === "user" ? "user" : `chat:${owner.chatId ?? ""}`;
+  const renderKey = `${data.artifact_id}|${data.version}|${data.sha256 ?? ""}|${data.content_type}|${storageKey ?? ""}|${data.storage_access}|${data.storage_write_approved === true}|${ownerKey}`;
   const verdict: Verdict = judged?.key === renderKey ? judged.verdict : { status: "checking" };
   const error = errorFor?.key === renderKey ? errorFor.message : null;
   const setError = (message: string) => setErrorFor({ key: renderKey, message });
@@ -251,14 +266,28 @@ export default function ArtifactRenderer({ data, maxWidth = "92%", bridgeApi, fi
   // Re-judge whenever the result changes; a failure to look is a refusal. The
   // fetch is always fresh (a preview just after a save must see the new
   // version) and seeds the shared re-check, so the mount starts checked.
+  //
+  // A bound render in a chat is also checked against that chat's live
+  // permissions, fresh, before it mounts; failing to look refuses the mount
+  // (fail closed, like the artifact). Unbound renders have nothing to cap.
   useEffect(() => {
     let cancelled = false;
     const key = renderKey;
     const startedAt = Date.now();
+    const ceiling: Promise<ArtifactStorageAccess> = storageKey ? policyCeiling(owner, data, 0, null) : Promise.resolve("none");
+    ceiling.catch(() => undefined); // read below; never an unhandled rejection when the artifact check fails first
     getArtifact(data.artifact_id)
-      .then((artifact) => {
+      .then(async (artifact) => {
         artifactLookup.seed(data.artifact_id, startedAt, artifact);
-        if (!cancelled) setJudged({ key, verdict: judgeRender(data, artifact), declared: artifact.storageAccess });
+        const verdict = judgeRender(data, artifact);
+        let cap: ArtifactStorageAccess;
+        try {
+          cap = await ceiling;
+        } catch (err) {
+          if (!cancelled) setJudged({ key, verdict: { status: "refused", reason: `could not check this chat's permissions (${(err as Error).message}).` } });
+          return;
+        }
+        if (!cancelled) setJudged({ key, verdict: capVerdict(verdict, cap), declared: artifact.storageAccess });
       })
       .catch((err: Error) => {
         if (cancelled) return;
@@ -337,7 +366,7 @@ export default function ArtifactRenderer({ data, maxWidth = "92%", bridgeApi, fi
                   title={data.name}
                   storageKey={storageKey}
                   access={access}
-                  recheck={(maxAgeMs, budget) => recheckGrant(data, verdict.sha256, maxAgeMs, budget)}
+                  recheck={(maxAgeMs, budget) => recheckGrant(data, verdict.sha256, owner, maxAgeMs, budget)}
                   onAccessChange={(next) => setLowered({ frameKey, access: next })}
                   bridgeApi={bridgeApi}
                   onLoaded={() => setLoading(false)}

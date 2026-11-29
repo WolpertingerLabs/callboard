@@ -53,6 +53,23 @@ export function normalizePermissions(value: unknown): DefaultPermissions {
   return result;
 }
 
+/**
+ * A chat's effective permissions, from the `defaultPermissions` value stored in
+ * its metadata: normalized, or `null` when it has none — which
+ * `decidePermission` reads as "ask" on every axis and "deny" for browser,
+ * computer and sandbox use.
+ *
+ * Every ceiling a chat inherits (a `start_chat_session` child, an aside, an
+ * agent, cron, trigger or job run) is applied once, when the chat is created,
+ * and stored here — nothing caps it later at run time. So this is the whole of
+ * what a live session decides with (`getDefaultPermissions` in
+ * backend/src/services/claude.ts), and `GET /api/chats/:id/permissions`
+ * reports it through the same function.
+ */
+export function effectivePermissions(stored: unknown): DefaultPermissions | null {
+  return stored ? normalizePermissions(stored) : null;
+}
+
 /** Partial updates preserve omitted axes, including existing browser/computer/sandbox-control denial.
  * This is a settings merge, not a child-grant operation or authority intersection.
  */

@@ -49,7 +49,7 @@ import type { DefaultPermissions, PermissionLevel } from "shared/types/index.js"
 import { normalizePermissions } from "shared/types/index.js";
 import { jsonResult } from "../agents/ports/tools.js";
 import type { AnyToolDefinition, ToolCallResult, ToolServerSpec } from "../agents/ports/tools.js";
-import { callboardToolGate, decideGate, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
+import { callboardRefusalHint, callboardToolGate, decideGate, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import type { PermissionCategory } from "../agents/permissions/ToolPermissionPolicy.js";
 import { unattendedPermissions } from "./session-spawn.js";
 
@@ -253,8 +253,9 @@ export function policyRefusal(toolName: string, category: PermissionCategory, re
     tool: toolName,
     category,
     message:
-      reason === "deny"
+      (reason === "deny"
         ? `${toolName} needs the ${category} permission, which is set to deny for this chat, so it was not run. Ask the user to allow ${category} for this chat, or to do this themselves.`
-        : `${toolName} needs the ${category} permission and was not approved, so it was not run${detail ? ` (${detail})` : ""}.`,
+        : `${toolName} needs the ${category} permission and was not approved, so it was not run${detail ? ` (${detail})` : ""}.`) +
+      callboardRefusalHint(toolName, category),
   });
 }

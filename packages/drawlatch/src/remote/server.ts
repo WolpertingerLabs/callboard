@@ -63,6 +63,7 @@ import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { releaseAllWaits, resumeWaits } from './wait-for-events.js';
 import { setTunnelUrl, getTunnelUrl } from './tunnel-state.js';
 import { migrateConfigDir } from '../shared/migrations.js';
+import { callerChildPath } from '../shared/caller-paths.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
 import {
@@ -244,7 +245,15 @@ function loadCallerPeers(callers: Record<string, CallerConfig>): AuthorizedPeer[
   const callersDir = getCallerKeysDir();
 
   for (const [alias, caller] of Object.entries(callers)) {
-    const keysDir = path.join(callersDir, alias);
+    let keysDir: string;
+    try {
+      keysDir = callerChildPath(callersDir, alias);
+    } catch (err) {
+      console.error(
+        `[remote] Skipping peer "${alias}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
     if (!fs.existsSync(keysDir)) {
       console.error(`[remote] Caller keys not found for "${alias}": ${keysDir}`);
       continue;

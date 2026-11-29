@@ -30,3 +30,10 @@ export {
   callerFingerprint,
   serverFingerprint,
 } from './key-manager.js';
+
+export {
+  MAX_CALLER_ALIAS_CHARS,
+  UnsafeCallerPathError,
+  isValidCallerAlias,
+  callerChildPath,
+} from '../caller-paths.js';

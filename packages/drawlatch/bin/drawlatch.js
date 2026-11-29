@@ -33,7 +33,7 @@ const { getConfigDir, getEnvFilePath, getCallerKeysDir, getServerKeysDir, getPro
 );
 
 // Import crypto helpers for init command
-const { generateKeyBundle, saveKeyBundle, extractPublicKeys, fingerprint, loadKeyBundle, loadPublicKeys } = await import(
+const { generateKeyBundle, saveKeyBundle, extractPublicKeys, fingerprint, loadKeyBundle, loadPublicKeys, callerChildPath } = await import(
   join(PKG_ROOT, "dist/shared/crypto/index.js")
 );
 
@@ -850,10 +850,20 @@ async function cmdDoctor() {
       const config = loadRemoteConfig();
       const callersDir = getCallerKeysDir();
       for (const [alias] of Object.entries(config.callers)) {
-        const callerDir = join(callersDir, alias);
+        let callerDir;
+        try {
+          callerDir = callerChildPath(callersDir, alias);
+        } catch {
+          check(`Caller keys for "${alias}"`, false, `unsafe caller key path: replace keys/callers/${alias} with a real directory (drawlatch won't follow a symlink), then run: drawlatch generate-keys caller ${alias}`);
+          continue;
+        }
         const hasCallerKeys = existsSync(join(callerDir, "signing.pub.pem")) &&
                               existsSync(join(callerDir, "exchange.pub.pem"));
-        check(`Caller keys for "${alias}" (keys/callers/${alias}/)`, hasCallerKeys, `Run: drawlatch generate-keys caller ${alias}`);
+        // generate-keys refuses a dir that already holds a private key, so say so.
+        const callerFix = existsSync(join(callerDir, "signing.key.pem"))
+          ? `keys/callers/${alias}/ holds a private key but not both public keys: remove that directory, then run: drawlatch generate-keys caller ${alias}`
+          : `Run: drawlatch generate-keys caller ${alias}`;
+        check(`Caller keys for "${alias}" (keys/callers/${alias}/)`, hasCallerKeys, callerFix);
 
         if (hasCallerKeys) {
           try {

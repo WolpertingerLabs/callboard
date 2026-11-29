@@ -1513,6 +1513,7 @@ exports[`sendMessage queryOpts characterization > pi: configured, new 1`] = `
         "baseUrl": "https://pi.example",
         "effort": "high",
         "gateContext": {
+          "artifactStorageAccess": "[Function]",
           "ownsCanvas": "[Function]",
         },
         "getPermissions": "[Function]",
@@ -1589,6 +1590,7 @@ exports[`sendMessage queryOpts characterization > pi: resume whose session file 
       "permissionMode": "default",
       "pi": {
         "gateContext": {
+          "artifactStorageAccess": "[Function]",
           "ownsCanvas": "[Function]",
         },
         "getPermissions": "[Function]",
@@ -1663,6 +1665,7 @@ exports[`sendMessage queryOpts characterization > pi: resume with a resolvable s
       "permissionMode": "default",
       "pi": {
         "gateContext": {
+          "artifactStorageAccess": "[Function]",
           "ownsCanvas": "[Function]",
         },
         "getPermissions": "[Function]",

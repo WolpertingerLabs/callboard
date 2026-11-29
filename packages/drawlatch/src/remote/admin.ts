@@ -64,7 +64,7 @@ import type {
   AdminConnectionStatus,
   AdminConnectionAuth,
 } from './admin-types.js';
-import path from 'node:path';
+import { callerChildPath } from '../shared/caller-paths.js';
 
 interface AdminRouterDeps extends AdminMutationDeps {
   /** Sanitized session snapshot — see Session in server.ts. */
@@ -132,7 +132,13 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       vaultCounts = null;
     }
     const out: AdminCaller[] = Object.entries(config.callers).map(([alias, caller]) => {
-      const keysDirExists = fs.existsSync(path.join(callersKeysDir, alias));
+      // An unsafe key path (bad alias, symlinked dir) shows as no keys.
+      let keysDirExists = false;
+      try {
+        keysDirExists = fs.existsSync(callerChildPath(callersKeysDir, alias));
+      } catch {
+        keysDirExists = false;
+      }
       let fingerprint: string | null = null;
       try {
         fingerprint = keysDirExists ? callerFingerprint(alias) : null;

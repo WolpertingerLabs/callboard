@@ -25,7 +25,8 @@
  *   chats, storage, artifacts, canvases, skills, jobs, workspace and vault
  *   metadata, listener configuration), or a host file named by an argument.
  * - **fileWrite** — creates, changes or deletes persistent Callboard state or
- *   files on the host.
+ *   files on the host, or hands a rendered artifact a readwrite storage
+ *   binding (`render_artifact`).
  * - **webAccess** — makes an outbound request or pulls in external data.
  * - **codeExecution** — reveals a secret, plants instructions in future runs,
  *   or runs git (checkout runs hooks and filters).
@@ -37,7 +38,7 @@
  * on any tool with no entry, so a new tool cannot ship unclassified. At runtime
  * a tool that is somehow missing resolves to `codeExecution` — fail closed.
  */
-import type { DefaultPermissions } from "shared/types/index.js";
+import type { ArtifactStorageAccess, DefaultPermissions } from "shared/types/index.js";
 import { decidePermission, type PermissionCategory, type PermissionDecision } from "./ToolPermissionPolicy.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -53,6 +54,12 @@ export type ToolGate = typeof UNGATED | readonly PermissionCategory[];
 export interface GateContext {
   /** Whether canvas `canvasId` belongs to this chat (created by it). */
   ownsCanvas?: (canvasId: string) => boolean;
+  /**
+   * The storage access artifact `id` currently declares, or `undefined` when
+   * it cannot be looked up (missing artifact, no store). Absent or
+   * `undefined` reads as readwrite — `render_artifact` then needs fileWrite.
+   */
+  artifactStorageAccess?: (id: string) => ArtifactStorageAccess | undefined;
 }
 type Entry = ToolGate | ((input: Record<string, unknown>, ctx: GateContext) => ToolGate);
 
@@ -182,7 +189,18 @@ const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
   read_storage_item: R,
   list_artifacts: R,
   read_artifact: R,
-  render_artifact: R,
+  // A storage binding lets the rendered document write and delete that key's
+  // items from the browser, so a readwrite binding is a write. The access is
+  // the requested `storage_access`, else what the artifact declares — unknown
+  // reads as readwrite. The handler never grants more than this gate saw
+  // requested, and the browser bridge re-checks the chat's policy per write.
+  render_artifact: (input, ctx) => {
+    if (input.storage_key === undefined || input.storage_key === null) return R;
+    if (input.storage_access === "read") return R;
+    if (input.storage_access === "readwrite") return [...R, ...W];
+    const declared = typeof input.id === "string" ? ctx.artifactStorageAccess?.(input.id) : undefined;
+    return declared === "read" || declared === "none" ? R : [...R, ...W];
+  },
   create_storage_key: W,
   delete_storage_item: W,
   delete_storage_key: W,
@@ -254,6 +272,18 @@ export const CALLBOARD_TOOL_POLICY: Readonly<Record<CallboardServerKey, Readonly
   "job-tools": { complete_job_step: UNGATED, set_job_run_title: UNGATED },
   "objective-tools": { objective_complete: UNGATED },
 };
+
+/**
+ * What a model refused on `category` can do instead, appended to the refusal
+ * it reads (handler-side `policyRefusal`, pi's block reason). Empty when there
+ * is no narrower call to suggest. `name` is the bare tool name.
+ */
+export function callboardRefusalHint(name: string, category: PermissionCategory | null): string {
+  if (name === "render_artifact" && category === "fileWrite") {
+    return ' To show the artifact without letting it change the storage key, call render_artifact again with storage_access: "read" (needs only fileRead).';
+  }
+  return "";
+}
 
 /** The fail-closed gate for a Callboard tool missing from the table. */
 const MISSING: ToolGate = EXEC;
