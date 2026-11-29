@@ -406,7 +406,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'control_listener',
-  'Start, stop, or restart an event listener for a connection. Stopping a listener pauses event collection; starting resumes it. Use restart after configuration changes.',
+  'Start, stop, or restart an event listener for a connection. Stopping a listener pauses event collection; starting resumes it. Use restart after configuration changes. Only configured instances (list_listener_instances) can be started, and one the operator has disabled is refused until the operator enables it. Starting one that is already running returns its status.',
   {
     connection: z.string().describe('Connection alias (e.g., "discord-bot")'),
     action: z.enum(['start', 'stop', 'restart']).describe('Lifecycle action to perform'),

@@ -80,7 +80,7 @@ Listeners start when the daemon starts, for every caller connection that has an 
 
 | Tool | Behaviour |
 | --- | --- |
-| `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running returns its status. |
+| `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running (or already starting) returns its status, so a listener never gets a second consumer. An agent can start or restart only what the config defines and doesn't mark `disabled`: an `instance_id` must be an entry in `listenerInstances`, and a disabled instance or default listener is refused until the operator removes `disabled`. Starting all instances skips disabled ones. The dashboard can also start a disabled or unlisted instance. |
 | `list_listener_configs` | The configurable fields for each connection, and whether it supports multiple instances. |
 | `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. A running listener is restarted to apply the change. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
 | `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. |
@@ -123,7 +123,7 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 
 | Field | Applies to | Effect |
 | --- | --- | --- |
-| `disabled` | all | Don't start this listener at boot. |
+| `disabled` | all | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). Only the dashboard can still start it. |
 | `bufferSize` | all | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Use 10–1000; the daemon doesn't enforce limits, and 0 breaks the buffer. |
 | `intervalMs` | poll | Poll interval. Minimum 5000. |
 | `eventFilter` | WebSocket | Keep only these event types. Empty means all. |
