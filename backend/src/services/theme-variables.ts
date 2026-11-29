@@ -114,3 +114,36 @@ export const THEME_VARIABLE_NAMES = [
  * identical in both modes — the property that justifies the exclusion.
  */
 export const THEME_INVARIANT_VARIABLES = ["media-control-bg", "media-control-bg-strong", "media-control-text", "canvas-bg"] as const;
+
+/**
+ * CSS that makes the browser fetch something: `url()` and the image functions
+ * that take one (`image()`, `image-set()` and its `-webkit-` form,
+ * `cross-fade()`, `element()`, `src()`), plus `@import`. A theme is applied as
+ * inline custom properties on `<html>`, and custom properties are substituted
+ * wherever the stylesheet uses them, so a value like this would make the app
+ * request whatever it names. Themes can be written by agents (`update_theme`,
+ * `generate_theme`), which makes that a way to send data to an outside server
+ * without the user doing anything. The main SPA CSP's `img-src` backs this up;
+ * this keeps the value from being stored at all.
+ *
+ * A backslash is refused outright: CSS escapes (`u\72l(`) would otherwise
+ * spell any of the above past the pattern, and no colour, length or shadow a
+ * theme sets needs one.
+ */
+const FETCHING_CSS = /\\|@import|(?:^|[^a-z0-9_-])(?:url|image|-webkit-image-set|image-set|cross-fade|element|src)\s*\(/i;
+
+/** True if `value` is not a string or could make the browser fetch something; see {@link FETCHING_CSS}. */
+export function isUnsafeThemeValue(value: unknown): boolean {
+  return typeof value !== "string" || FETCHING_CSS.test(value);
+}
+
+/** `vars` without its unsafe values, and the names that were removed. */
+export function withoutUnsafeThemeValues<T extends Record<string, unknown>>(vars: T | undefined): { kept: Record<string, string>; removed: string[] } {
+  const kept: Record<string, string> = {};
+  const removed: string[] = [];
+  for (const [name, value] of Object.entries(vars ?? {})) {
+    if (isUnsafeThemeValue(value)) removed.push(name);
+    else kept[name] = value as string;
+  }
+  return { kept, removed };
+}
