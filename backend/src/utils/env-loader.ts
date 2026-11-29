@@ -23,7 +23,8 @@ import { isValidInstanceName } from "./paths.js";
 
 /** The per-key checks applied to every `.env` the daemon loads. */
 export const ENV_VALUE_VALIDATORS: Record<string, (value: string) => boolean> = {
-  INSTANCE_NAME: isValidInstanceName,
+  // Empty is "not set": ensureInstanceName fills it in, so it is not warned about.
+  INSTANCE_NAME: (value) => value === "" || isValidInstanceName(value),
 };
 
 /**

@@ -487,7 +487,7 @@ function readInstanceNameFromEnvFile(): string | undefined {
 export function ensureInstanceName(): string {
   ensureEnvFile();
   const existing = readInstanceNameFromEnvFile();
-  if (existing !== undefined) {
+  if (existing !== undefined && existing !== "") {
     if (isValidInstanceName(existing)) return existing;
     // A valid name from the package-root .env (or the environment) still wins.
     const fromEnv = process.env.INSTANCE_NAME;
@@ -498,8 +498,16 @@ export function ensureInstanceName(): string {
     return name;
   }
 
+  // Missing, or an empty `INSTANCE_NAME=` line: generate one name and write it
+  // (replacing the empty line), so the next start finds the same name.
   const name = generateInstanceName();
-  writeEnvAssignments({ INSTANCE_NAME: name });
+  try {
+    writeEnvAssignments({ INSTANCE_NAME: name });
+  } catch (err) {
+    console.warn(`[callboard] Could not write INSTANCE_NAME to ${ENV_FILE} (${(err as Error).message}); using "${name}" for this run.`);
+  }
+  const fromEnv = process.env.INSTANCE_NAME;
+  if (fromEnv && isValidInstanceName(fromEnv)) return fromEnv;
   process.env.INSTANCE_NAME = name;
   return name;
 }

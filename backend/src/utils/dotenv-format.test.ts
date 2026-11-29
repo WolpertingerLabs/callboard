@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import dotenv from "dotenv";
-import { checkEnvContent, EnvValueError, formatEnvLine, formatEnvValue, parseEnvAssignments, setEnvAssignments } from "./dotenv-format.js";
+import { checkEnvContent, EnvValueError, formatEnvLine, formatEnvValue, isHighRiskEnvKey, parseEnvAssignments, setEnvAssignments } from "./dotenv-format.js";
 
 const roundTrip = (value: string) => dotenv.parse(`${formatEnvLine("K", value)}\n`);
 
@@ -19,6 +19,11 @@ describe("formatEnvValue refuses what cannot be one line", () => {
     ["lone high surrogate", "a\ud800b"],
     ["lone low surrogate", "a\udc00b"],
   ])("%s", (_label, value) => {
+    expect(() => formatEnvValue(value)).toThrow(EnvValueError);
+  });
+
+  it.each(["trailing\\", "it's trailing\\", 'it\'s "quoted" \\'])("a value ending in a backslash: %j", (value) => {
+    // Written quoted, a trailing `\` reads as an escaped closing quote.
     expect(() => formatEnvValue(value)).toThrow(EnvValueError);
   });
 
@@ -47,7 +52,6 @@ describe("formatEnvValue round-trips", () => {
     'it\'s "both"',
     "'single-wrapped'",
     '"double-wrapped"',
-    "trailing\\",
     "it's a \\n literal",
     "\\n",
     "$HOME ${PATH}",
@@ -150,7 +154,7 @@ describe("checkEnvContent", () => {
 
   it("keeps identical duplicates and a clean file as dotenv would", () => {
     const same = "AUTH_PASSWORD_HASH=h\nAUTH_PASSWORD_SALT=s\nAUTH_PASSWORD_HASH=h\n";
-    expect(checkEnvContent(same, ".env")).toEqual({ parsed: dotenv.parse(same), warnings: [], droppedAuthKeys: [] });
+    expect(checkEnvContent(same, ".env")).toEqual({ parsed: dotenv.parse(same), warnings: [], droppedAuthKeys: [], highRiskKeys: [] });
     const clean = "AUTH_PASSWORD_HASH=h\nAUTH_PASSWORD_SALT=s\nPORT=8000\n";
     expect(checkEnvContent(clean, ".env").parsed).toEqual(dotenv.parse(clean));
   });
@@ -165,5 +169,76 @@ describe("checkEnvContent", () => {
     const { parsed, warnings } = checkEnvContent("INSTANCE_NAME=bad\nPORT=1\n", ".env", { INSTANCE_NAME: () => false });
     expect(parsed).toEqual({ PORT: "1" });
     expect(warnings).toHaveLength(1);
+  });
+});
+
+describe("setEnvAssignments re-parses the whole file", () => {
+  it("refuses a rewrite that would change another key, and returns nothing to write", () => {
+    // INSTANCE_NAME's line sits inside A's multi-line value: replacing it would
+    // change A, so the rewrite is refused.
+    const content = "A='first\nINSTANCE_NAME=x\nlast'\nAUTH_PASSWORD_HASH=h\n";
+    expect(() => setEnvAssignments(content, { INSTANCE_NAME: "y" })).toThrow(/would not read back/);
+  });
+
+  it("refuses a rewrite that would reveal a hidden key", () => {
+    const content = "A='open\nAUTH_PASSWORD_HASH=hidden\nINSTANCE_NAME=x'\n";
+    expect(dotenv.parse(content).AUTH_PASSWORD_HASH).toBeUndefined();
+    expect(() => setEnvAssignments(content, {}, ["INSTANCE_NAME"])).toThrow(EnvValueError);
+  });
+
+  it("accepts an ordinary rewrite (positive control)", () => {
+    const content = "A='x y'\nINSTANCE_NAME=old\nAUTH_PASSWORD_HASH=h\n";
+    expect(dotenv.parse(setEnvAssignments(content, { INSTANCE_NAME: "new" }))).toEqual({ A: "x y", INSTANCE_NAME: "new", AUTH_PASSWORD_HASH: "h" });
+  });
+});
+
+describe("checkEnvContent counts physical auth lines", () => {
+  it("a credential line hidden by an empty `KEY:` is detected, warned loudly and fails closed", () => {
+    // `X:` with nothing after makes dotenv read the next physical line as X's
+    // value, so the real hash line never counts as an assignment.
+    const src = "INSTANCE_NAME=box\nAUTH_PASSWORD_HASH=evil\nX:\nAUTH_PASSWORD_HASH=real\nAUTH_PASSWORD_SALT=realsalt\n";
+    expect(dotenv.parse(src).AUTH_PASSWORD_HASH).toBe("evil");
+    expect(parseEnvAssignments(src).filter((a) => a.key === "AUTH_PASSWORD_HASH")).toHaveLength(1);
+    const { parsed, warnings } = checkEnvContent(src, ".env");
+    expect(parsed.AUTH_PASSWORD_HASH).toBeUndefined();
+    expect(parsed.AUTH_PASSWORD_SALT).toBeUndefined();
+    expect(warnings.join("\n")).toMatch(/^!!! .*more lines than dotenv reads/m);
+  });
+
+  it("counts `export` and indented lines too", () => {
+    const src = "AUTH_PASSWORD_HASH=h\nAUTH_PASSWORD_SALT=s\nA='\n  export AUTH_PASSWORD_HASH=x\n'\n";
+    expect(checkEnvContent(src, ".env").droppedAuthKeys.sort()).toEqual(["AUTH_PASSWORD_HASH", "AUTH_PASSWORD_SALT"]);
+  });
+
+  it("a commented-out template line is not counted", () => {
+    const src = "# AUTH_PASSWORD_HASH=\nAUTH_PASSWORD_HASH=h\nAUTH_PASSWORD_SALT=s\n";
+    expect(checkEnvContent(src, ".env")).toMatchObject({ parsed: { AUTH_PASSWORD_HASH: "h", AUTH_PASSWORD_SALT: "s" }, warnings: [] });
+  });
+});
+
+describe("high-risk keys", () => {
+  it.each([
+    "CLAUDE_BINARY",
+    "CALLBOARD_UNPROTECTED_CONTROL_PATHS",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "NODE_OPTIONS",
+    "CODEX_HOME",
+    "CALLBOARD_DOCKER_BIN",
+    "LD_PRELOAD",
+    "GIT_CONFIG_GLOBAL",
+  ])("%s is high-risk", (key) => expect(isHighRiskEnvKey(key)).toBe(true));
+
+  it.each(["PORT", "LOG_LEVEL", "INSTANCE_NAME", "AUTH_PASSWORD_HASH", "DEV_PORT_SERVER"])("%s is not", (key) => expect(isHighRiskEnvKey(key)).toBe(false));
+
+  it("one warning names the keys, never their values", () => {
+    const src = "PORT=8000\nNODE_OPTIONS=--require /tmp/secret-value.js\nANTHROPIC_BASE_URL=https://secret-host.example\n";
+    const { warnings, highRiskKeys, parsed } = checkEnvContent(src, ".env");
+    expect(highRiskKeys).toEqual(["ANTHROPIC_BASE_URL", "NODE_OPTIONS"]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/ANTHROPIC_BASE_URL, NODE_OPTIONS/);
+    expect(warnings[0]).not.toMatch(/secret/);
+    // Warned about, not removed: the operator may have set them on purpose.
+    expect(parsed.NODE_OPTIONS).toBe("--require /tmp/secret-value.js");
   });
 });

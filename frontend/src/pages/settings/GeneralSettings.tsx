@@ -37,6 +37,9 @@ import { errorMessage } from "../../utils/errorMessage";
 const CONTACT_LABEL_WIDTH = 90;
 const CONTACT_ROW_GAP = 10;
 
+/** Longest instance name the server accepts, in code points (`INSTANCE_NAME_MAX_LENGTH` in backend/src/utils/paths.ts). */
+const INSTANCE_NAME_MAX_LENGTH = 64;
+
 export default function GeneralSettings() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getThemeMode());
   const [maxTurns, setMaxTurns] = useState(() => getMaxTurns());
@@ -401,11 +404,12 @@ export default function GeneralSettings() {
             id="instanceName"
             type="text"
             value={instanceName}
-            maxLength={64}
             aria-invalid={nameError ? true : undefined}
             aria-describedby={nameError ? "instanceNameError" : undefined}
             onChange={(e) => {
-              setInstanceName(e.target.value);
+              // Capped in code points, as the server counts them (not the
+              // UTF-16 units `maxLength` would count, which cuts emoji short).
+              setInstanceName(Array.from(e.target.value).slice(0, INSTANCE_NAME_MAX_LENGTH).join(""));
               setNameError(null);
             }}
             style={{
@@ -653,12 +657,7 @@ export default function GeneralSettings() {
                     (drawlatchDashboardUrl ? (
                       <>
                         {" "}
-                        <a
-                          href={drawlatchDashboardUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}
-                        >
+                        <a href={drawlatchDashboardUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}>
                           Add it in the drawlatch dashboard
                         </a>
                         .
@@ -1096,8 +1095,8 @@ export default function GeneralSettings() {
             </label>
             <div id="unpinOnArchive-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
               <div>
-                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears
-                the pin on every pinned chat in that tree.
+                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears the
+                pin on every pinned chat in that tree.
               </div>
               <div style={{ marginTop: 6 }}>
                 Whichever way this is set, an archived conversation&rsquo;s chats leave the sidebar: it drops them from the list entirely unless the{" "}

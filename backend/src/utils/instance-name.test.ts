@@ -224,6 +224,43 @@ describe("an already-injected .env does not change auth after a restart", () => 
   });
 });
 
+describe("a name ending in a backslash", () => {
+  it("is refused, leaving the file and the auth keys intact even with a later line ending in a quote", () => {
+    writeFileSync(ENV, "INSTANCE_NAME=box\nAUTH_PASSWORD_HASH=realhash\nAUTH_PASSWORD_SALT=realsalt\nNOTE='done'\n");
+    const before = read();
+    for (const name of ["box\\", "it's box\\"]) {
+      expect(isValidInstanceName(name)).toBe(false);
+      expect(() => saveInstanceName(name)).toThrow(InvalidInstanceNameError);
+    }
+    expect(read()).toBe(before);
+    expect(dotenv.parse(read())).toMatchObject({ AUTH_PASSWORD_HASH: "realhash", AUTH_PASSWORD_SALT: "realsalt", NOTE: "done" });
+  });
+
+  it("a backslash elsewhere in the name still works", () => {
+    writeFileSync(ENV, "INSTANCE_NAME=box\nAUTH_PASSWORD_HASH=realhash\nNOTE='done'\n");
+    saveInstanceName("a\\b box");
+    expect(dotenv.parse(read())).toEqual({ INSTANCE_NAME: "a\\b box", AUTH_PASSWORD_HASH: "realhash", NOTE: "done" });
+  });
+});
+
+describe("an empty INSTANCE_NAME=", () => {
+  it("is filled in once, through the safe writer, and kept on the next start", () => {
+    writeFileSync(ENV, "INSTANCE_NAME=\nAUTH_PASSWORD_HASH=realhash\n");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const target: Record<string, string | undefined> = {};
+    const warnings: string[] = [];
+    loadCheckedEnvFile(ENV, { target, warn: (m) => warnings.push(m) });
+    expect(warnings).toEqual([]);
+    const first = ensureInstanceName();
+    expect(isValidInstanceName(first)).toBe(true);
+    expect(read()).toBe(`INSTANCE_NAME=${first}\nAUTH_PASSWORD_HASH=realhash\n`);
+    delete process.env.INSTANCE_NAME;
+    expect(ensureInstanceName()).toBe(first);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
 describe("updateEnvFile", () => {
   it("refuses a value with a line break and writes nothing", () => {
     const before = read();

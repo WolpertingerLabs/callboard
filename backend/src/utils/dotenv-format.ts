@@ -51,16 +51,19 @@ export function formatEnvValue(value: string): string {
   let encoded: string;
   if (BARE_VALUE_PATTERN.test(value)) {
     encoded = value;
-  } else if (!value.includes("'")) {
-    // dotenv does no escape processing inside single quotes.
+  } else if (!value.includes("'") && !value.endsWith("\\")) {
+    // dotenv does no escape processing inside single quotes. A trailing
+    // backslash is refused here and below: dotenv's grammar reads `\'` as an
+    // escaped quote, so the value would run on to the next line that ends in
+    // the same quote and swallow everything between.
     encoded = `'${value}'`;
   } else if (!value.includes('"') && !value.includes("\\")) {
     // Inside double quotes dotenv expands `\n` and `\r`, so no backslashes at all.
     encoded = `"${value}"`;
-  } else if (!value.includes("`")) {
+  } else if (!value.includes("`") && !value.endsWith("\\")) {
     encoded = `\`${value}\``;
   } else {
-    throw new EnvValueError("A .env value may not contain all three of ' \" and `.");
+    throw new EnvValueError("A .env value may not end in a backslash or contain all three of ' \" and ` (unless it has none of them).");
   }
 
   // The proof: whatever the rules above decided, dotenv must read back one key
@@ -110,8 +113,9 @@ const LINE_KEY = /^\s*(?:export\s+)?([\w.-]+)(?:\s*=|:\s)/;
  * every other line assigning it is dropped, and every key in `keysToRemove`
  * is dropped entirely. Other lines are kept byte for byte.
  *
- * Throws {@link EnvValueError} before touching anything if any key or value
- * is unsafe.
+ * Throws {@link EnvValueError} — and returns nothing to write — if any key or
+ * value is unsafe, or if the rewritten text would not parse to exactly the
+ * old assignments with these changes applied.
  */
 export function setEnvAssignments(content: string, updates: Record<string, string>, keysToRemove: readonly string[] = []): string {
   const formatted = new Map<string, string>();
@@ -141,7 +145,25 @@ export function setEnvAssignments(content: string, updates: Record<string, strin
     result.splice(insertIdx, 0, line);
   }
 
-  return result.join("\n");
+  const updated = result.join("\n");
+
+  // The whole-file proof, as drawlatch's `assembleEnv` does it: the rewritten
+  // file must parse to exactly what was intended — every key that was there
+  // before with its old value, the updates with their new ones, the removed
+  // keys gone — or nothing is written. A per-value check alone cannot see a
+  // value that interacts with a line elsewhere in the file.
+  const expected: Record<string, string> = dotenv.parse(content);
+  for (const key of keysToRemove) delete expected[key];
+  Object.assign(expected, updates);
+  if (!sameEnvMap(dotenv.parse(updated), expected)) {
+    throw new EnvValueError("Refusing to write .env: the result would not read back as intended. Check the file for an unterminated quote.");
+  }
+  return updated;
+}
+
+function sameEnvMap(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }
 
 // ── Reading back ─────────────────────────────────────────────────────
@@ -158,6 +180,66 @@ export function setEnvAssignments(content: string, updates: Record<string, strin
 // modules load, before any .env is applied).
 export const AUTH_ENV_KEY_GROUPS: readonly (readonly string[])[] = [["AUTH_PASSWORD_HASH", "AUTH_PASSWORD_SALT"]];
 
+/** A physical line that starts by assigning `key`, whatever dotenv's grammar makes of it. */
+function rawAssignmentLines(lines: readonly string[], key: string): number {
+  const re = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*[=:]`);
+  return lines.filter((l) => re.test(l)).length;
+}
+
+/**
+ * Keys whose value changes what the daemon runs, where it connects or what it
+ * protects: a binary path, an endpoint, a loader option. Callboard never
+ * writes any of them to `.env`, so their presence is worth a look — before
+ * this release an API key could have put them there. Exact names, then
+ * patterns.
+ */
+export const HIGH_RISK_ENV_KEYS: readonly string[] = [
+  "CLAUDE_BINARY",
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_TMPDIR",
+  "CALLBOARD_UNPROTECTED_CONTROL_PATHS",
+  "CALLBOARD_DOCKER_BIN",
+  "CALLBOARD_BROWSER_EXECUTABLE",
+  "CALLBOARD_SANDBOX_IMAGE",
+  "CALLBOARD_DOCKER_IMAGE",
+  "CALLBOARD_DOCKER_MANAGED_IMAGE",
+  "CALLBOARD_SANDBOX_PROFILE_REPOSITORY",
+  "CALLBOARD_DOCKER_PROFILE_REPOSITORY",
+  "CALLBOARD_SANDBOX_DESKTOP_URL",
+  "CALLBOARD_SANDBOX_DESKTOP_TOKEN",
+  "CALLBOARD_SANDBOX_DESKTOP_TOKEN_FILE",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "EVENT_WATCHER_REMOTE_URL",
+  "EVENT_WATCHER_KEYS_DIR",
+  "EVENT_WATCHER_REMOTE_KEYS_DIR",
+  "DRAWLATCH_LOCAL_HOST",
+  "DRAWLATCH_LOCAL_PORT",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "PATH",
+  "HOME",
+  "SHELL",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+];
+const HIGH_RISK_ENV_PATTERNS: readonly RegExp[] = [/_BASE_URL$/, /^CODEX_/, /^DYLD_/, /^GIT_CONFIG/];
+
+export function isHighRiskEnvKey(key: string): boolean {
+  return HIGH_RISK_ENV_KEYS.includes(key) || HIGH_RISK_ENV_PATTERNS.some((re) => re.test(key));
+}
+
 export interface CheckedEnv {
   /** What to apply: `dotenv.parse` of the file, minus anything refused below. */
   parsed: Record<string, string>;
@@ -165,6 +247,8 @@ export interface CheckedEnv {
   warnings: string[];
   /** Auth keys dropped because their assignments disagree. */
   droppedAuthKeys: string[];
+  /** {@link isHighRiskEnvKey} keys the file sets — names only, never values. */
+  highRiskKeys: string[];
 }
 
 /**
@@ -174,8 +258,13 @@ export interface CheckedEnv {
  * - an auth key ({@link AUTH_ENV_KEY_GROUPS}) assigned more than once with
  *   different values drops its whole group, so login falls back to "no
  *   password configured" for this file rather than to whichever line is last;
+ * - an auth key with more physical lines starting `KEY=` (or `export KEY=`,
+ *   `KEY:`) than dotenv's grammar counts as assignments — a line hidden inside
+ *   another value — also drops its group, with a louder warning;
  * - any other key assigned more than once with different values is warned
  *   about (dotenv's last-one-wins still applies);
+ * - the {@link isHighRiskEnvKey} keys it sets are listed, by name, in one
+ *   warning;
  * - `validate[key]` returning false removes that key, with a warning.
  */
 export function checkEnvContent(src: string, label: string, validate: Record<string, (value: string) => boolean> = {}): CheckedEnv {
@@ -190,16 +279,23 @@ export function checkEnvContent(src: string, label: string, validate: Record<str
   }
   const conflicting = new Set([...values].filter(([, v]) => v.size > 1).map(([k]) => k));
 
+  const physicalLines = src.replace(/\r\n?/g, "\n").split("\n");
+  const assignmentCount = (key: string) => parseEnvAssignments(src).filter((a) => a.key === key).length;
+
   for (const group of AUTH_ENV_KEY_GROUPS) {
-    if (!group.some((k) => conflicting.has(k))) continue;
+    const hidden = group.filter((k) => rawAssignmentLines(physicalLines, k) !== assignmentCount(k));
+    if (!hidden.length && !group.some((k) => conflicting.has(k))) continue;
     for (const key of group) {
       if (key in parsed) {
         delete parsed[key];
         droppedAuthKeys.push(key);
       }
     }
+    const them = group.length > 1 ? "them" : "it";
     warnings.push(
-      `${label}: ${group.join("/")} is assigned more than once with different values — ignoring ${group.length > 1 ? "them" : "it"} from this file. Remove the extra lines, or run \`callboard set-password\`.`,
+      hidden.length
+        ? `!!! ${label}: ${hidden.join("/")} appears on more lines than dotenv reads as assignments — a line is hidden inside another value, which callboard never writes. Ignoring ${group.join("/")} from this file; login stays disabled until you review the whole file and run \`callboard set-password\`.`
+        : `${label}: ${group.join("/")} is assigned more than once with different values — ignoring ${them} from this file. Remove the extra lines, or run \`callboard set-password\`.`,
     );
   }
   for (const key of conflicting) {
@@ -214,5 +310,12 @@ export function checkEnvContent(src: string, label: string, validate: Record<str
     }
   }
 
-  return { parsed, warnings, droppedAuthKeys };
+  const highRiskKeys = Object.keys(dotenv.parse(src)).filter(isHighRiskEnvKey).sort();
+  if (highRiskKeys.length) {
+    warnings.push(
+      `${label} sets ${highRiskKeys.join(", ")}. Callboard never writes ${highRiskKeys.length > 1 ? "these" : "this"} to .env; if you did not set ${highRiskKeys.length > 1 ? "them" : "it"} yourself, review the whole file.`,
+    );
+  }
+
+  return { parsed, warnings, droppedAuthKeys, highRiskKeys };
 }
