@@ -145,12 +145,52 @@ export interface JobWriteOptions extends JobValidationOptions {
    * against the resulting principal.
    */
   principal?: JobPrincipal | null;
+  /**
+   * Whether this write came from a logged-in operator in the browser
+   * (`JobDefinition.gateRoutesByOperator`). create: absent = false. update:
+   * absent keeps the existing value (a system edit such as a space move).
+   */
+  gateRoutesByOperator?: boolean;
+  /**
+   * Refuse an approval step whose `onTimeout` routes anywhere but "fail". Set
+   * for writes through the job tools, where such a route could never run (the
+   * definition is not operator-written) and would only mislead.
+   */
+  forbidApprovalTimeoutRoutes?: boolean;
+}
+
+/** Approval steps whose timeout would route to a step instead of failing the run. */
+export function approvalTimeoutRouteErrors(input: Pick<JobDefinitionInput, "steps">): string[] {
+  const steps = Array.isArray(input.steps) ? input.steps : [];
+  return steps
+    .filter((s) => s?.type === "approval" && s.onTimeout !== undefined && s.onTimeout !== JOB_TARGET_FAIL)
+    .map(
+      (s) =>
+        `steps.${s.id}.onTimeout: an approval step in a job written through the tools must fail on timeout ("fail" or omitted) — only the user, in Callboard, can make a gate's timeout continue the run`,
+    );
+}
+
+/**
+ * May this (frozen) definition's approval steps follow `onTimeout` to a step?
+ * Only when a logged-in operator wrote it. Definitions from before the marker
+ * existed fall back to who created them: only one created from the jobs page
+ * (`createdBy.kind === "ui"`) with no principal. An API import may have come
+ * from a bearer key, so it is not trusted. A wrong guess fails the run on
+ * timeout, the safe way, until the operator saves the job again.
+ */
+export function definitionHasOperatorGateRoutes(def: Pick<JobDefinition, "gateRoutesByOperator" | "principal" | "createdBy">): boolean {
+  if (def.gateRoutesByOperator !== undefined) return def.gateRoutesByOperator === true;
+  return !def.principal && def.createdBy?.kind === "ui";
 }
 
 export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
   const id = input.id?.trim() || slugifyJobId(input.name);
   const principal = opts?.principal ?? undefined;
-  const errors = [...validateJobDefinition({ ...input, id }, opts), ...principalViolations(input, principal)];
+  const errors = [
+    ...validateJobDefinition({ ...input, id }, opts),
+    ...principalViolations(input, principal),
+    ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
+  ];
   if (errors.length > 0) throw new JobValidationError(errors);
   if (getJob(id)) throw new JobConflictError(`Job "${id}" already exists — use update_job to modify it`);
 
@@ -169,6 +209,7 @@ export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): Jo
     updatedAt: now,
     ...(input.createdBy && { createdBy: input.createdBy }),
     ...(principal && { principal }),
+    gateRoutesByOperator: opts?.gateRoutesByOperator === true,
   };
   atomicWrite(join(definitionsDir, `${id}.json`), JSON.stringify(job, null, 2));
   log.info(`Created job "${id}" (${job.steps.length} steps)`);
@@ -179,7 +220,11 @@ export function updateJob(id: string, input: JobDefinitionInput, opts?: JobWrite
   const existing = getJob(id);
   if (!existing) throw new JobNotFoundError(`Job "${id}" not found`);
   const principal = opts && "principal" in opts ? (opts.principal ?? undefined) : existing.principal;
-  const errors = [...validateJobDefinition({ ...input, id }, opts), ...principalViolations(input, principal)];
+  const errors = [
+    ...validateJobDefinition({ ...input, id }, opts),
+    ...principalViolations(input, principal),
+    ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
+  ];
   if (errors.length > 0) throw new JobValidationError(errors);
 
   const job: JobDefinition = {
@@ -196,6 +241,7 @@ export function updateJob(id: string, input: JobDefinitionInput, opts?: JobWrite
     principal,
   };
   if (!principal) delete job.principal;
+  if (opts && "gateRoutesByOperator" in opts) job.gateRoutesByOperator = opts.gateRoutesByOperator === true;
   atomicWrite(join(definitionsDir, `${id}.json`), JSON.stringify(job, null, 2));
   log.info(`Updated job "${id}" → version ${job.version}`);
   return job;
@@ -276,7 +322,10 @@ export function uniqueJobId(base: string): string {
  *
  * Validation errors propagate as JobValidationError.
  */
-export function importJobDefinition(raw: unknown, opts?: { mode?: "copy" | "overwrite"; createdBy?: JobDefinition["createdBy"] }): JobDefinition {
+export function importJobDefinition(
+  raw: unknown,
+  opts?: { mode?: "copy" | "overwrite"; createdBy?: JobDefinition["createdBy"]; gateRoutesByOperator?: boolean },
+): JobDefinition {
   if (!raw || typeof raw !== "object") throw new Error("Import payload must be a JSON object");
   const obj = raw as Record<string, unknown>;
 
@@ -297,7 +346,7 @@ export function importJobDefinition(raw: unknown, opts?: { mode?: "copy" | "over
   // arbitrary order (parent before child must work), and dangling references
   // fail cleanly at runtime via the job step's onFailure route. This also
   // keeps copy-mode from being validated under its pre-rename id.
-  const lenient = { crossJob: false };
+  const lenient = { crossJob: false, gateRoutesByOperator: opts?.gateRoutesByOperator === true };
   const payload = toPayload(defLike);
   const id = payload.id?.trim() || slugifyJobId(typeof payload.name === "string" ? payload.name : "");
   const errors = validateJobDefinition({ ...payload, id }, lenient);
