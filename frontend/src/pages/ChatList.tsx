@@ -1747,6 +1747,7 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
     // with no second branch — see SelectionBar's `position` prop.
     <div
       ref={listRootRef}
+      data-chat-list-root=""
       // Focusable programmatically only — it takes no tab stop, and it is what
       // gives the selection's shortcuts a scope. See the keydown effect.
       tabIndex={-1}

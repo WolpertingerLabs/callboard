@@ -23,7 +23,7 @@ vi.mock("../api", async (importOriginal) => ({
   dismissInterruptedChats: h.dismissInterruptedChats,
 }));
 
-const { default: InterruptedRunsModal, skipReasonText } = await import("./InterruptedRunsModal");
+const { default: InterruptedRunsModal } = await import("./InterruptedRunsModal");
 
 const item = (chatId: string, over: Partial<InterruptedChatItem> = {}): InterruptedChatItem => ({
   chatId,
@@ -58,10 +58,10 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-const renderModal = (onClose = () => {}) =>
+const renderModal = (onClose = () => {}, restoreFocusFallback?: () => HTMLElement | null) =>
   render(
     <MemoryRouter>
-      <InterruptedRunsModal onClose={onClose} />
+      <InterruptedRunsModal onClose={onClose} restoreFocusFallback={restoreFocusFallback} />
     </MemoryRouter>,
   );
 
@@ -130,10 +130,45 @@ describe("InterruptedRunsModal", () => {
     expect((screen.getByRole("button", { name: /Dismiss selected/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("shows a spinner on a chat that is being continued", async () => {
+  it("shows a chat being continued with a spinner, unchecked, disabled and not counted", async () => {
     h.list.groups[1].chats[0] = item("s", { title: "Solo", continuing: true });
     renderModal();
     await waitFor(() => expect(screen.getByText("Continuing…")).toBeTruthy());
+    const box = screen.getByRole("checkbox", { name: "Select Solo" }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(box.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Continue selected (2)" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Dismiss selected/ }));
+    await waitFor(() => expect(h.dismissInterruptedChats).toHaveBeenCalledWith(["p", "k"]));
+  });
+
+  it("drops chats from the selection once a Continue is starting them, and leaves them out if it is refused", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    // After Continue the daemon reports all three as starting…
+    h.list = {
+      ...h.list,
+      groups: h.list.groups.map((g) => ({ ...g, chats: g.chats.map((c) => ({ ...c, continuing: true, continueError: undefined })) })),
+    };
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() => expect(screen.getAllByText("Continuing…")).toHaveLength(3));
+    expect((screen.getByRole("button", { name: /Continue selected/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("checkbox", { name: "Select all in Parent" }) as HTMLInputElement).disabled).toBe(true);
+    // …and then one start is refused: it is listed again, not re-checked for a retry nobody chose.
+    h.list = {
+      ...h.list,
+      groups: [h.list.groups[0], { rootChatId: "s", rootTitle: "Solo", chats: [item("s", { title: "Solo", continueError: "branch moved" })] }],
+    };
+    await waitFor(() => expect(screen.getByText(/Couldn.t continue: branch moved/)).toBeTruthy(), { timeout: 4000 });
+    expect((screen.getByRole("checkbox", { name: "Select Solo" }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("says why auto-continue passed a chat over, an unknown reason included", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", autoContinueSkippedReason: "refused_at_start" as never });
+    h.list.groups[0].chats[1] = item("k", { title: "Kid", depth: 1, autoContinueSkippedReason: "too_old" });
+    renderModal();
+    await waitFor(() => expect(screen.getByText("Not resumed automatically: refused at start")).toBeTruthy());
+    expect(screen.getByText("Not resumed automatically: cut off too long ago")).toBeTruthy();
   });
 
   it("says when nothing is left", async () => {
@@ -162,9 +197,51 @@ describe("InterruptedRunsModal", () => {
   });
 });
 
-describe("skipReasonText", () => {
-  it("words every known reason and passes an unknown one through", () => {
-    expect(skipReasonText("not_found")).toBe("chat not found");
-    expect(skipReasonText("some_new_reason")).toBe("some new reason");
+describe("InterruptedRunsModal focus", () => {
+  it("is a modal dialog named by its heading, and focuses the heading on open", async () => {
+    renderModal();
+    const dialog = screen.getByRole("dialog", { name: "Chats cut off by a restart" });
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Chats cut off by a restart" }));
+  });
+
+  it("keeps Tab inside the dialog", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    const dialog = screen.getByRole("dialog");
+    const continueButton = screen.getByRole("button", { name: /Continue selected/ });
+    continueButton.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("checkbox", { name: "Select all in Parent" }));
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(continueButton);
+  });
+
+  it("gives focus back to what opened it", async () => {
+    const opener = document.createElement("button");
+    document.body.appendChild(opener);
+    opener.focus();
+    const { unmount } = renderModal();
+    expect(document.activeElement).not.toBe(opener);
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
+  it("falls back when what opened it has gone", async () => {
+    const opener = document.createElement("button");
+    const list = document.createElement("div");
+    list.tabIndex = -1;
+    document.body.append(opener, list);
+    opener.focus();
+    const { unmount } = renderModal(
+      () => {},
+      () => list,
+    );
+    opener.remove();
+    unmount();
+    expect(document.activeElement).toBe(list);
+    list.remove();
   });
 });

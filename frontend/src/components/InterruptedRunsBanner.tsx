@@ -5,6 +5,9 @@ import { getInterruptedChats } from "../api";
 import { getDismissedInterruptedRuns, saveDismissedInterruptedRuns, type DismissedInterruptedRuns } from "../utils/localStorage";
 import InterruptedRunsModal from "./InterruptedRunsModal";
 
+/** Where focus lands when the Review list closes after the banner has gone: the chat list itself. */
+const chatListRoot = () => document.querySelector<HTMLElement>("[data-chat-list-root]");
+
 /** The newest cut-off time in the list, or null for an empty list. */
 function newestInterruptedAt(times: string[]): string | null {
   let newest: string | null = null;
@@ -77,7 +80,7 @@ export default function InterruptedRunsBanner() {
 
   // The Review list outlives the banner: Continue can bring the count to 0
   // while it is open, and its results are worth reading.
-  const modal = reviewing && <InterruptedRunsModal onClose={() => setReviewing(false)} />;
+  const modal = reviewing && <InterruptedRunsModal onClose={() => setReviewing(false)} restoreFocusFallback={chatListRoot} />;
 
   if (!count || coveredByDismissal(dismissed, count, newestAt)) return modal || null;
 

@@ -1,32 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import type { InterruptedChatItem, InterruptedRunGroup, InterruptedSkipReason } from "shared/types/interruptedRuns.js";
+import type { InterruptedChatItem, InterruptedRunGroup } from "shared/types/interruptedRuns.js";
 import { continueInterruptedChats, dismissInterruptedChats, getInterruptedChats } from "../api";
 import { useSessionContext } from "../contexts/SessionContext";
 import { formatRelativeTime } from "../utils/dateFormat";
 import { errorMessage } from "../utils/errorMessage";
 import ModalOverlay from "./ModalOverlay";
+import { autoSkipReasonText, skipReasonText } from "../utils/interruptedRuns";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 
 /** How often the list is re-read while a Continue batch is still starting chats. */
 const CONTINUING_REFRESH_MS = 2_000;
-
-const SKIP_REASON_TEXT: Record<InterruptedSkipReason, string> = {
-  not_interrupted: "no longer cut off",
-  not_found: "chat not found",
-  running: "already running",
-  already_continuing: "already being continued",
-};
-
-/** A skip reason as words; an unknown one (a newer daemon) as itself. */
-export function skipReasonText(reason: string): string {
-  return SKIP_REASON_TEXT[reason as InterruptedSkipReason] ?? reason.replace(/_/g, " ");
-}
-
-const AUTO_SKIP_TEXT: Record<string, string> = {
-  too_old: "Not resumed automatically: cut off too long ago",
-  already_auto_continued: "Not resumed automatically: it was already resumed once after a restart",
-};
 
 function chatLabel(title: string | null | undefined): string {
   return title?.trim() || "Untitled chat";
@@ -53,7 +38,19 @@ interface ActionResult {
  * Grouping is the daemon's — by lineage root, never by folder or workspace —
  * and within a group a chat is indented by how many cut-off ancestors it has.
  */
-export default function InterruptedRunsModal({ onClose }: { onClose: () => void }) {
+export default function InterruptedRunsModal({
+  onClose,
+  restoreFocusFallback,
+}: {
+  onClose: () => void;
+  /** Where focus goes on close when the element that opened the list is gone (the banner unmounts once the count reaches 0). */
+  restoreFocusFallback?: () => HTMLElement | null;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  // The heading, not the first checkbox: a screen reader hears what this is
+  // before it hears what to tick, and nothing is toggled by a stray Space.
+  useDialogFocus(dialogRef, { initial: headingRef, fallback: restoreFocusFallback });
   const count = useSessionContext().interruptedCount ?? null;
   const [groups, setGroups] = useState<InterruptedRunGroup[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -77,11 +74,14 @@ export default function InterruptedRunsModal({ onClose }: { onClose: () => void 
     try {
       const list = await getInterruptedChats();
       if (!mountedRef.current) return;
-      const ids = list.groups.flatMap((g) => g.chats.map((c) => c.chatId));
-      const fresh = ids.filter((id) => !seenRef.current.has(id));
-      for (const id of fresh) seenRef.current.add(id);
-      const listed = new Set(ids);
-      setSelected((prev) => new Set([...[...prev].filter((id) => listed.has(id)), ...fresh]));
+      const all = list.groups.flatMap((g) => g.chats);
+      const fresh = all.filter((c) => !seenRef.current.has(c.chatId));
+      for (const c of fresh) seenRef.current.add(c.chatId);
+      // A chat a Continue is already starting can be neither continued nor
+      // dismissed, so it leaves the selection — and stays out if the start is
+      // refused, rather than coming back checked for a retry nobody chose.
+      const selectable = new Set(all.filter((c) => !c.continuing).map((c) => c.chatId));
+      setSelected((prev) => new Set([...[...prev].filter((id) => selectable.has(id)), ...fresh.filter((c) => selectable.has(c.chatId)).map((c) => c.chatId)]));
       setGroups(list.groups);
       setLoadError(null);
     } catch (err) {
@@ -111,7 +111,7 @@ export default function InterruptedRunsModal({ onClose }: { onClose: () => void 
 
   const items = groups?.flatMap((g) => g.chats) ?? [];
   const titleOf = (chatId: string) => chatLabel(items.find((c) => c.chatId === chatId)?.title);
-  const chosen = items.filter((c) => selected.has(c.chatId)).map((c) => c.chatId);
+  const chosen = items.filter((c) => selected.has(c.chatId) && !c.continuing).map((c) => c.chatId);
 
   const toggle = (ids: string[], on: boolean) =>
     setSelected((prev) => {
@@ -159,8 +159,11 @@ export default function InterruptedRunsModal({ onClose }: { onClose: () => void 
   return (
     <ModalOverlay onClose={onClose} onBackdropClick={closeUnlessBusy}>
       <div
+        ref={dialogRef}
         role="dialog"
-        aria-label="Chats cut off by a restart"
+        aria-modal="true"
+        aria-labelledby="interrupted-runs-title"
+        tabIndex={-1}
         data-testid="interrupted-runs-modal"
         style={{
           background: "var(--bg)",
@@ -173,9 +176,12 @@ export default function InterruptedRunsModal({ onClose }: { onClose: () => void 
           flexDirection: "column",
           border: "1px solid var(--border)",
           boxSizing: "border-box",
+          outline: "none",
         }}
       >
-        <h2 style={{ margin: "0 0 6px", fontSize: 17 }}>Chats cut off by a restart</h2>
+        <h2 ref={headingRef} id="interrupted-runs-title" tabIndex={-1} style={{ margin: "0 0 6px", fontSize: 17, outline: "none" }}>
+          Chats cut off by a restart
+        </h2>
         <p style={{ margin: "0 0 14px", fontSize: 13, color: "var(--text-muted)", lineHeight: 1.4 }}>
           These were running when Callboard stopped. Continue picks each one up where it left off; Dismiss leaves it as it is.
         </p>
@@ -249,9 +255,10 @@ function GroupSection({
   onToggle: (ids: string[], on: boolean) => void;
   onNavigate: () => void;
 }) {
-  const ids = group.chats.map((c) => c.chatId);
+  // Only chats that can be acted on: one a Continue is starting has no box to tick.
+  const ids = group.chats.filter((c) => !c.continuing).map((c) => c.chatId);
   const checkedCount = ids.filter((id) => selected.has(id)).length;
-  const all = checkedCount === ids.length;
+  const all = ids.length > 0 && checkedCount === ids.length;
   const groupRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (groupRef.current) groupRef.current.indeterminate = checkedCount > 0 && !all;
@@ -266,7 +273,7 @@ function GroupSection({
             ref={groupRef}
             type="checkbox"
             checked={all}
-            disabled={disabled}
+            disabled={disabled || ids.length === 0}
             onChange={(e) => onToggle(ids, e.target.checked)}
             aria-label={`Select all in ${chatLabel(group.rootTitle)}`}
           />
@@ -301,8 +308,8 @@ function ChatRow({
       <input
         id={checkboxId}
         type="checkbox"
-        checked={checked}
-        disabled={disabled}
+        checked={checked && !item.continuing}
+        disabled={disabled || !!item.continuing}
         onChange={(e) => onToggle([item.chatId], e.target.checked)}
         aria-label={`Select ${chatLabel(item.title)}`}
         style={{ marginTop: 3 }}
@@ -335,9 +342,7 @@ function ChatRow({
           <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>Will be told which of its chats were resumed</div>
         )}
         {item.autoContinueSkippedReason && (
-          <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>
-            {AUTO_SKIP_TEXT[item.autoContinueSkippedReason] ?? "Not resumed automatically"}
-          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.4 }}>{autoSkipReasonText(item.autoContinueSkippedReason)}</div>
         )}
         {item.continueError && (
           <div role="alert" style={{ fontSize: 12, color: "var(--error)", lineHeight: 1.4, overflowWrap: "anywhere" }}>
