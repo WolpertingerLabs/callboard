@@ -205,6 +205,28 @@ describe("checkEnvContent counts physical auth lines", () => {
     expect(warnings.join("\n")).toMatch(/^!!! .*more lines than dotenv reads/m);
   });
 
+  it.each([
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+  ])("an assignment revealed after %s cannot balance a hidden real line", (_label, sep) => {
+    // The real hash is hidden as X's value; an injected one starts after a
+    // Unicode line separator, which dotenv treats as a line start. Counting
+    // only \n-separated lines would see one of each and miss it.
+    const src = `INSTANCE_NAME=box\nX:\nAUTH_PASSWORD_HASH=real\nAUTH_PASSWORD_SALT=realsalt\nY='z'${sep}AUTH_PASSWORD_HASH=evil\n`;
+    expect(dotenv.parse(src).AUTH_PASSWORD_HASH).toBe("evil");
+    expect(parseEnvAssignments(src).filter((a) => a.key === "AUTH_PASSWORD_HASH")).toHaveLength(1);
+    expect(src.split("\n").filter((l) => l.startsWith("AUTH_PASSWORD_HASH"))).toHaveLength(1);
+    const { parsed, warnings } = checkEnvContent(src, ".env");
+    expect(parsed.AUTH_PASSWORD_HASH).toBeUndefined();
+    expect(parsed.AUTH_PASSWORD_SALT).toBeUndefined();
+    expect(warnings.join("\n")).toMatch(/^!!! .*more lines than dotenv reads/m);
+  });
+
+  it("a lone CR line break is counted like any other", () => {
+    const src = "AUTH_PASSWORD_HASH=h\rAUTH_PASSWORD_SALT=s\r";
+    expect(checkEnvContent(src, ".env")).toMatchObject({ parsed: { AUTH_PASSWORD_HASH: "h", AUTH_PASSWORD_SALT: "s" }, warnings: [] });
+  });
+
   it("counts `export` and indented lines too", () => {
     const src = "AUTH_PASSWORD_HASH=h\nAUTH_PASSWORD_SALT=s\nA='\n  export AUTH_PASSWORD_HASH=x\n'\n";
     expect(checkEnvContent(src, ".env").droppedAuthKeys.sort()).toEqual(["AUTH_PASSWORD_HASH", "AUTH_PASSWORD_SALT"]);

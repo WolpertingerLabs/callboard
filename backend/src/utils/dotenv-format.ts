@@ -279,7 +279,10 @@ export function checkEnvContent(src: string, label: string, validate: Record<str
   }
   const conflicting = new Set([...values].filter(([, v]) => v.size > 1).map(([k]) => k));
 
-  const physicalLines = src.replace(/\r\n?/g, "\n").split("\n");
+  // Every break dotenv's grammar starts a line at: it folds \r\n and \r into
+  // \n, then runs LINE with the `m` flag, where JS `^` also matches after
+  // U+2028 and U+2029.
+  const physicalLines = src.split(/\r\n?|\n|\u2028|\u2029/);
   const assignmentCount = (key: string) => parseEnvAssignments(src).filter((a) => a.key === key).length;
 
   for (const group of AUTH_ENV_KEY_GROUPS) {
