@@ -137,4 +137,34 @@ describe.skipIf(!built)('drawlatch doctor', () => {
     expect(run.stdout).not.toContain('google-sheetz (custom connector)');
     expect(run.stdout).toContain('google-docs: Connection "google-docs" was removed');
   });
+  it('fails the caller-keys check for a symlinked caller key dir', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-doctor-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-doctor-outside-'));
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'remote.config.json'),
+        JSON.stringify({
+          host: '127.0.0.1',
+          port: 1,
+          rateLimitPerMinute: 60,
+          callers: { linked: { connections: [] } },
+        }),
+      );
+      fs.writeFileSync(path.join(outside, 'signing.pub.pem'), 'x');
+      fs.writeFileSync(path.join(outside, 'exchange.pub.pem'), 'x');
+      fs.mkdirSync(path.join(dir, 'keys', 'callers'), { recursive: true });
+      fs.symlinkSync(outside, path.join(dir, 'keys', 'callers', 'linked'));
+      const run = spawnSync(process.execPath, [path.join(repoRoot, 'bin/drawlatch.js'), 'doctor'], {
+        env: { ...process.env, MCP_CONFIG_DIR: dir },
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      expect(run.stdout).toMatch(/Caller keys for "linked"\s+FAIL/);
+      expect(run.stdout).toContain('unsafe caller key path');
+      expect(run.status).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

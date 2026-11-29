@@ -47,6 +47,14 @@ import {
   encryptBundleField,
   DEFAULT_SCRYPT_PARAMS,
 } from '../shared/protocol/caller-bundle-crypto.js';
+import {
+  MAX_CALLER_ALIAS_CHARS,
+  callerChildPath,
+  ensureCallerDir,
+  isValidCallerAlias,
+  removeCallerDir,
+  replaceFile,
+} from '../shared/caller-paths.js';
 import { setEnvVars } from '../shared/env-utils.js';
 import { createLogger } from '../shared/logger.js';
 import { purgeCaller } from './vault/service.js';
@@ -79,10 +87,10 @@ export interface CreateCallerResult {
 }
 
 function assertValidAlias(alias: string): void {
-  if (!CALLER_ALIAS_REGEX.test(alias)) {
+  if (!isValidCallerAlias(alias)) {
     throw new Error(
-      'Invalid alias: must start with a letter or number and contain only ' +
-        'letters, numbers, hyphens, and underscores',
+      'Invalid alias: must start with a letter or number, contain only ' +
+        `letters, numbers, hyphens, and underscores, and be at most ${MAX_CALLER_ALIAS_CHARS} characters`,
     );
   }
 }
@@ -106,12 +114,14 @@ export function createCallerWithKeys(
   assertValidAlias(alias);
 
   const config = loadRemoteConfig();
+  // Throws on an unsafe key path, before anything is written.
   if (alias in config.callers || callerKeyDirExists(alias)) {
     throw new Error(`Caller "${alias}" already exists`);
   }
 
   // Generate the caller's keypair under keys/callers/<alias>/.
   const { publicKeys, fingerprint: fp } = createCaller(alias);
+  const keysDir = callerChildPath(getCallerKeysDir(), alias);
 
   const name = opts.name ?? alias;
   const connections = opts.connections ?? defaultConnections(config);
@@ -130,14 +140,17 @@ export function createCallerWithKeys(
     name,
     fingerprint: fp,
     publicKeys,
-    keysDir: path.join(getCallerKeysDir(), alias),
+    keysDir,
     connections,
   };
 }
 
-/** Whether a caller key directory already holds key material. */
+/**
+ * Whether a caller key directory already holds key material. Throws
+ * UnsafeCallerPathError if the alias or its key directory is unsafe.
+ */
 function callerKeyDirExists(alias: string): boolean {
-  const dir = path.join(getCallerKeysDir(), alias);
+  const dir = callerChildPath(getCallerKeysDir(), alias);
   return (
     fs.existsSync(path.join(dir, 'signing.pub.pem')) ||
     fs.existsSync(path.join(dir, 'signing.key.pem'))
@@ -198,6 +211,12 @@ export function issueCallerBundle(opts: IssueCallerOptions): CallerBundleV1 {
   const name = opts.name ?? existing?.name ?? alias;
   const connections = opts.connections ?? existing?.connections ?? defaultConnections(config);
 
+  // Check the key directory and read the server keys before saving the config,
+  // so a refused path or a missing server key leaves the config unchanged.
+  ensureCallerDir(getCallerKeysDir(), alias);
+  const serverPub = exportServerPublicKeys();
+  const serverFp = serverFingerprint();
+
   // Register/update the caller, preserving any unrelated fields (env, overrides…).
   config.callers[alias] = {
     // New callers start locked (selfManage: false); a re-issue keeps whatever
@@ -211,9 +230,6 @@ export function issueCallerBundle(opts: IssueCallerOptions): CallerBundleV1 {
 
   // Persist ONLY the public keys (drops any stale private files from a prior mint).
   saveCallerPublicKeys(alias, publicKeys);
-
-  const serverPub = exportServerPublicKeys();
-  const serverFp = serverFingerprint();
 
   // Optionally passphrase-wrap the two private PEMs. The derived key is zeroed
   // immediately after use; the plaintext PEMs are only referenced transiently.
@@ -314,6 +330,14 @@ export function issueLocalCaller(opts: IssueLocalCallerOptions): IssueLocalCalle
   const connections = opts.connections ?? existing?.connections ?? defaultConnections(config);
   const name = opts.name ?? existing?.name ?? alias;
 
+  // Resolve and create every target directory, and read the server keys,
+  // before saving the config: a refused path leaves the config unchanged.
+  ensureCallerDir(getCallerKeysDir(), alias);
+  const callerKeysDir = ensureCallerDir(path.join(opts.keysDir, 'callers'), alias);
+  const serverDir = path.join(opts.keysDir, 'server');
+  fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
+  const serverPub = exportServerPublicKeys();
+
   config.callers[alias] = {
     // New callers start locked; an existing entry keeps its own setting.
     ...(existing ?? { selfManage: false }),
@@ -327,27 +351,14 @@ export function issueLocalCaller(opts: IssueLocalCallerOptions): IssueLocalCalle
   saveCallerPublicKeys(alias, publicKeys);
 
   // Write the unpacked key files into callboard's keys dir.
-  const callerKeysDir = path.join(opts.keysDir, 'callers', alias);
-  fs.mkdirSync(callerKeysDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(callerKeysDir, 'signing.pub.pem'), serialized.signing.publicKey, {
-    mode: 0o644,
-  });
-  fs.writeFileSync(path.join(callerKeysDir, 'exchange.pub.pem'), serialized.exchange.publicKey, {
-    mode: 0o644,
-  });
-  fs.writeFileSync(path.join(callerKeysDir, 'signing.key.pem'), serialized.signing.privateKey, {
-    mode: 0o600,
-  });
-  fs.writeFileSync(path.join(callerKeysDir, 'exchange.key.pem'), serialized.exchange.privateKey, {
-    mode: 0o600,
-  });
+  replaceFile(callerKeysDir, 'signing.pub.pem', serialized.signing.publicKey, 0o644);
+  replaceFile(callerKeysDir, 'exchange.pub.pem', serialized.exchange.publicKey, 0o644);
+  replaceFile(callerKeysDir, 'signing.key.pem', serialized.signing.privateKey, 0o600);
+  replaceFile(callerKeysDir, 'exchange.key.pem', serialized.exchange.privateKey, 0o600);
 
   // And the server's public keys so callboard can pin the server identity.
-  const serverPub = exportServerPublicKeys();
-  const serverDir = path.join(opts.keysDir, 'server');
-  fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(serverDir, 'signing.pub.pem'), serverPub.signing, { mode: 0o644 });
-  fs.writeFileSync(path.join(serverDir, 'exchange.pub.pem'), serverPub.exchange, { mode: 0o644 });
+  replaceFile(serverDir, 'signing.pub.pem', serverPub.signing, 0o644);
+  replaceFile(serverDir, 'exchange.pub.pem', serverPub.exchange, 0o644);
 
   log.info(
     `Auto-shared local caller "${alias}" to ${callerKeysDir} ` +
@@ -369,12 +380,6 @@ export function maybeIssueLocalCaller(): IssueLocalCallerResult | null {
   if (!keysDir) return null;
 
   const alias = process.env.DRAWLATCH_LOCAL_CALLER_ALIAS ?? 'callboard-local';
-  const config = loadRemoteConfig();
-  if (alias in config.callers && callerKeyDirExists(alias)) {
-    // Already provisioned on a prior boot — nothing to do.
-    return null;
-  }
-
   const connectionsEnv = process.env.DRAWLATCH_LOCAL_CALLER_CONNECTIONS;
   const connections = connectionsEnv
     ? connectionsEnv
@@ -384,6 +389,11 @@ export function maybeIssueLocalCaller(): IssueLocalCallerResult | null {
     : undefined;
 
   try {
+    const config = loadRemoteConfig();
+    if (alias in config.callers && callerKeyDirExists(alias)) {
+      // Already provisioned on a prior boot — nothing to do.
+      return null;
+    }
     return issueLocalCaller({ alias, keysDir, ...(connections && { connections }) });
   } catch (err) {
     log.error(`Could not auto-share local caller "${alias}":`, err);
@@ -406,6 +416,11 @@ export function deleteCaller(alias: string): void {
   if (!(alias in config.callers)) {
     throw new Error(`Caller "${alias}" not found`);
   }
+
+  // Resolve the key directory before changing anything, so an unsafe alias or
+  // a symlinked key directory fails with the caller fully intact.
+  const callersRoot = getCallerKeysDir();
+  callerChildPath(callersRoot, alias);
 
   // Purge the caller's vault namespace first, so a later caller with the same
   // alias inherits nothing. If the vault can't be read (say its key is
@@ -434,11 +449,8 @@ export function deleteCaller(alias: string): void {
   config.callers = remainingCallers;
   saveRemoteConfig(config);
 
-  // Remove the caller's key directory.
-  const keysDir = path.join(getCallerKeysDir(), alias);
-  if (fs.existsSync(keysDir)) {
-    fs.rmSync(keysDir, { recursive: true, force: true });
-  }
+  // Remove the caller's key directory (checked again: never follows a symlink).
+  removeCallerDir(callersRoot, alias);
 
   log.info(`Deleted caller "${alias}"`);
 }

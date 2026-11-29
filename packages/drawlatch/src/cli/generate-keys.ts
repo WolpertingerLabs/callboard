@@ -15,6 +15,7 @@
 import {
   generateKeyBundle,
   saveKeyBundle,
+  serializeKeyBundle,
   loadKeyBundle,
   fingerprint,
   extractPublicKeys,
@@ -25,6 +26,7 @@ import {
   getConfigDir,
   CALLER_ALIAS_REGEX,
 } from '../shared/config.js';
+import { callerChildPath, ensureCallerDir, writeNewFile } from '../shared/caller-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -49,7 +51,26 @@ Keys are saved as PEM files:
 `);
 }
 
-function generateAndSave(targetDir: string, label: string): void {
+/**
+ * A caller's keys go only into a real `keys/callers/<alias>/` directory, and
+ * each file is created new: a symlink there, dangling or not, is refused.
+ */
+function callerKeyWriter(alias: string): (bundle: ReturnType<typeof generateKeyBundle>) => void {
+  return (bundle) => {
+    const dir = ensureCallerDir(getCallerKeysDir(), alias);
+    const s = serializeKeyBundle(bundle);
+    writeNewFile(path.join(dir, 'signing.pub.pem'), s.signing.publicKey, 0o644);
+    writeNewFile(path.join(dir, 'exchange.pub.pem'), s.exchange.publicKey, 0o644);
+    writeNewFile(path.join(dir, 'signing.key.pem'), s.signing.privateKey, 0o600);
+    writeNewFile(path.join(dir, 'exchange.key.pem'), s.exchange.privateKey, 0o600);
+  };
+}
+
+function generateAndSave(
+  targetDir: string,
+  label: string,
+  save: (bundle: ReturnType<typeof generateKeyBundle>) => void = (b) => saveKeyBundle(b, targetDir),
+): void {
   // Check if keys already exist
   if (fs.existsSync(path.join(targetDir, 'signing.key.pem'))) {
     console.error(`\n⚠️  Keys already exist in ${targetDir}`);
@@ -63,7 +84,12 @@ function generateAndSave(targetDir: string, label: string): void {
 
   console.log(`\nGenerating ${label} keypair...`);
   const bundle = generateKeyBundle();
-  saveKeyBundle(bundle, targetDir);
+  try {
+    save(bundle);
+  } catch (err) {
+    console.error(`\n✗ Could not save keys: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 
   const pub = extractPublicKeys(bundle);
   const fp = fingerprint(pub);
@@ -104,7 +130,14 @@ if (args[0] === 'caller') {
     );
     process.exit(1);
   }
-  generateAndSave(path.join(getCallerKeysDir(), alias), `caller — alias "${alias}"`);
+  let callerDir: string;
+  try {
+    callerDir = callerChildPath(getCallerKeysDir(), alias);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+  generateAndSave(callerDir, `caller — alias "${alias}"`, callerKeyWriter(alias));
 } else if (args[0] === 'server') {
   generateAndSave(getServerKeysDir(), 'server');
 } else if (args[0] === '--dir' && args[1]) {
