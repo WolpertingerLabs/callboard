@@ -3,10 +3,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { StrictMode } from "react";
 import { render, screen, cleanup, fireEvent, waitFor, act } from "@testing-library/react";
 import ArtifactRenderer from "./ArtifactRenderer";
-import { artifactLookup, judgeRender } from "./artifactGrant";
+import { artifactLookup, chatPolicyLookup, judgeRender } from "./artifactGrant";
 import { BRIDGE_HELLO, BRIDGE_INIT, BRIDGE_REPLY, BRIDGE_REQUEST, type BridgeStorageApi } from "./artifactBridge";
 import { ARTIFACT_BRIDGE_READ_RECHECK_MS, ARTIFACT_BRIDGE_WRITE_RECHECK_MS } from "../api";
-import type { Artifact, RenderArtifactToolResult } from "../api";
+import type { Artifact, DefaultPermissions, RenderArtifactToolResult } from "../api";
 
 /**
  * ArtifactRenderer as mounted — the wiring `artifactBridge.test.ts` cannot see.
@@ -22,11 +22,11 @@ import type { Artifact, RenderArtifactToolResult } from "../api";
  * running document.
  */
 
-const h = vi.hoisted(() => ({ getArtifactVersionSource: vi.fn(), getArtifact: vi.fn() }));
+const h = vi.hoisted(() => ({ getArtifactVersionSource: vi.fn(), getArtifact: vi.fn(), getChatPermissions: vi.fn() }));
 
 vi.mock("../api", async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
-  return { ...actual, getArtifactVersionSource: h.getArtifactVersionSource, getArtifact: h.getArtifact };
+  return { ...actual, getArtifactVersionSource: h.getArtifactVersionSource, getArtifact: h.getArtifact, getChatPermissions: h.getChatPermissions };
 });
 
 const SHA = "a".repeat(64);
@@ -56,7 +56,12 @@ function artifact(over: Partial<Artifact> = {}): Artifact {
   };
 }
 
-function api(): BridgeStorageApi & { readText: ReturnType<typeof vi.fn>; write: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> } {
+function api(): BridgeStorageApi & {
+  readText: ReturnType<typeof vi.fn>;
+  write: ReturnType<typeof vi.fn>;
+  list: ReturnType<typeof vi.fn>;
+  remove: ReturnType<typeof vi.fn>;
+} {
   return {
     list: vi.fn(async () => []),
     readText: vi.fn(async () => "hello"),
@@ -113,6 +118,7 @@ beforeEach(() => {
   );
   h.getArtifact.mockResolvedValue(artifact());
   artifactLookup.clear(); // the tab-wide re-check cache outlives mounts — and cases
+  chatPolicyLookup.clear();
 });
 
 afterEach(() => {
@@ -483,6 +489,133 @@ describe("ArtifactRenderer — the live grant and the port's lifetime", () => {
   });
 });
 
+
+/**
+ * A render in a chat runs on that chat's authority: before mounting and on
+ * every re-check its grant is capped by the chat's live permissions
+ * (artifactPolicyCeiling), so File Write denied — or lowered while it runs —
+ * stops writes and deletes before they reach the storage API.
+ */
+describe("ArtifactRenderer — a render in a chat is held to that chat's live permissions", () => {
+  const ALLOW_ALL: DefaultPermissions = {
+    fileRead: "allow",
+    fileWrite: "allow",
+    codeExecution: "allow",
+    webAccess: "allow",
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+  };
+  const READ_ONLY: DefaultPermissions = { ...ALLOW_ALL, fileWrite: "deny", codeExecution: "deny", webAccess: "deny" };
+  const rw: RenderArtifactToolResult = { ...base, storage_access: "readwrite", storage_write_approved: true };
+  const chat = { kind: "chat", chatId: "chat-1" } as const;
+
+  async function mounted(owner: { kind: "chat"; chatId?: string }, data: RenderArtifactToolResult = rw) {
+    const storage = api();
+    const { container } = render(<ArtifactRenderer data={data} bridgeApi={storage} owner={owner} />);
+    const frame = await frameOf(container);
+    const token = tokenOf(frame);
+    const port = hello(frame);
+    fireEvent.load(frame);
+    return { storage, port, token, frame, container };
+  }
+
+  it("File Write denied: mounted read-only — writes and deletes refused and never reach the API, reads still work", async () => {
+    h.getChatPermissions.mockResolvedValue(READ_ONLY);
+    const { storage, port, token } = await mounted(chat);
+    expect(h.getChatPermissions).toHaveBeenCalledWith("chat-1");
+    expect(sent(port)[0]).toMatchObject({ storageKey: "birds", access: "read" });
+    request(port, token, { id: "w1", op: "write", name: "deck.json", data: "x" });
+    request(port, token, { id: "d1", op: "delete", name: "deck.json" });
+    request(port, token, { id: "r1", op: "read", name: "deck.json" });
+    await waitFor(() => expect(sent(port)).toHaveLength(4));
+    const replies = Object.fromEntries(sent(port).slice(1).map((m) => [m.id, m]));
+    expect(replies.w1).toMatchObject({ ok: false });
+    expect(replies.d1).toMatchObject({ ok: false });
+    expect(replies.r1).toMatchObject({ ok: true, result: "hello" });
+    expect(storage.write).not.toHaveBeenCalled();
+    expect(storage.remove).not.toHaveBeenCalled();
+  });
+
+  it("allow-all: writes and deletes go through as before", async () => {
+    h.getChatPermissions.mockResolvedValue(ALLOW_ALL);
+    const { storage, port, token } = await mounted(chat);
+    expect(sent(port)[0]).toMatchObject({ access: "readwrite" });
+    request(port, token, { id: "w1", op: "write", name: "deck.json", data: "x" });
+    await waitFor(() => expect(sent(port)).toHaveLength(2));
+    request(port, token, { id: "d1", op: "delete", name: "deck.json" });
+    await waitFor(() => expect(sent(port)).toHaveLength(3));
+    expect(sent(port).slice(1)).toEqual([expect.objectContaining({ id: "w1", ok: true }), expect.objectContaining({ id: "d1", ok: true })]);
+    expect(storage.write).toHaveBeenCalledTimes(1);
+    expect(storage.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it(`File Write lowered to deny while it runs: the next write and delete after ${ARTIFACT_BRIDGE_WRITE_RECHECK_MS} ms are refused with no API call`, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    h.getChatPermissions.mockResolvedValue(ALLOW_ALL);
+    const { storage, port, token, frame, container } = await mounted(chat);
+    request(port, token, { id: "w0", op: "write", name: "deck.json", data: "x" });
+    await waitFor(() => expect(sent(port)).toHaveLength(2));
+    expect(sent(port)[1]).toMatchObject({ id: "w0", ok: true });
+
+    vi.setSystemTime(Date.now() + ARTIFACT_BRIDGE_WRITE_RECHECK_MS);
+    h.getChatPermissions.mockResolvedValue(READ_ONLY);
+    request(port, token, { id: "w1", op: "write", name: "deck.json", data: "x" });
+    await waitFor(() => expect(sent(port)).toHaveLength(3));
+    request(port, token, { id: "d1", op: "delete", name: "deck.json" });
+    await waitFor(() => expect(sent(port)).toHaveLength(4));
+    expect(sent(port)[2]).toMatchObject({ id: "w1", ok: false, error: expect.stringMatching(/read-only/) });
+    expect(sent(port)[3]).toMatchObject({ id: "d1", ok: false });
+    expect(storage.write).toHaveBeenCalledTimes(1);
+    expect(storage.remove).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByTestId("artifact-key-badge").textContent).toBe("birds · read"));
+    expect(container.querySelector("iframe")).toBe(frame);
+  });
+
+  it("File Write ask: a render from before the marker existed is read-only; one granted through File Write writes", async () => {
+    h.getChatPermissions.mockResolvedValue({ ...ALLOW_ALL, fileWrite: "ask" });
+    const legacy = await mounted(chat, { ...rw, storage_write_approved: undefined });
+    expect(sent(legacy.port)[0]).toMatchObject({ access: "read" });
+    cleanup();
+    chatPolicyLookup.clear();
+    const approved = await mounted(chat);
+    expect(sent(approved.port)[0]).toMatchObject({ access: "readwrite" });
+  });
+
+  it("a chat render with no chat id gets no storage, and the policy is never fetched", async () => {
+    const { port } = await mounted({ kind: "chat" });
+    expect(sent(port)[0]).toMatchObject({ access: "none" });
+    expect(h.getChatPermissions).not.toHaveBeenCalled();
+  });
+
+  it("a chat the API says does not exist gets no storage", async () => {
+    h.getChatPermissions.mockRejectedValue(new Error("Chat not found"));
+    const { port } = await mounted(chat);
+    expect(sent(port)[0]).toMatchObject({ access: "none" });
+  });
+
+  it("failing to look at the chat's permissions refuses the mount (fail closed)", async () => {
+    h.getChatPermissions.mockRejectedValue(new Error("Failed to get chat permissions"));
+    const { container } = render(<ArtifactRenderer data={rw} bridgeApi={api()} owner={chat} />);
+    await waitFor(() => expect(container.textContent).toMatch(/could not check this chat's permissions/));
+    expect(container.querySelector("iframe")).toBeNull();
+  });
+
+  it("an unbound render in a chat needs no policy check", async () => {
+    const { port } = await mounted(chat, { ...base, storage_key: undefined, storage_access: "none" });
+    expect(sent(port)[0]).toMatchObject({ access: "none" });
+    expect(h.getChatPermissions).not.toHaveBeenCalled();
+  });
+
+  it("the user's own viewer (default owner) is not capped by any chat", async () => {
+    h.getChatPermissions.mockResolvedValue(READ_ONLY);
+    const storage = api();
+    const { container } = render(<ArtifactRenderer data={rw} bridgeApi={storage} />);
+    const port = hello(await frameOf(container));
+    expect(sent(port)[0]).toMatchObject({ access: "readwrite" });
+    expect(h.getChatPermissions).not.toHaveBeenCalled();
+  });
+});
 
 describe("ArtifactRenderer — the standalone page's link and fill layout", () => {
   const linkOf = async () => (await screen.findByTestId("artifact-standalone-link")) as HTMLAnchorElement;

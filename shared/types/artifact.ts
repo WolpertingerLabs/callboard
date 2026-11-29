@@ -15,6 +15,8 @@
  * outside `stream.ts`.
  */
 
+import type { DefaultPermissions } from "./permissions.js";
+
 /** Artifact id: lowercase slug, e.g. `cramhouse`. */
 export const ARTIFACT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 /** Maximum source size of one version, in utf-8 bytes. */
@@ -113,8 +115,39 @@ export interface RenderArtifactToolResult {
   content_type: ArtifactContentType;
   storage_key?: string;
   storage_access: ArtifactStorageAccess;
+  /**
+   * `true` when this readwrite binding was granted through the chat's File
+   * Write permission (allowed, or approved at an "ask"). Only ever set beside
+   * `storage_access: "readwrite"`. Absent on results written before it
+   * existed — {@link artifactPolicyCeiling} then grants writes only to a chat
+   * whose File Write is "allow".
+   */
+  storage_write_approved?: boolean;
   caption?: string;
   display_mode?: "inline" | "fullscreen";
+}
+
+/**
+ * The most a render in a chat may use its storage binding, given that chat's
+ * live effective permissions (`GET /api/chats/:id/permissions`). The browser
+ * bridge takes the lesser of this and the artifact's own grant on every
+ * re-check, so lowering a chat's permissions takes effect at the next write.
+ *
+ * - File Read deny → nothing (a read returns stored user content).
+ * - File Write allow → up to readwrite.
+ * - File Write ask, or no permissions (ask on every axis) → readwrite only
+ *   when the render was granted through File Write (`writeApproved`),
+ *   otherwise read.
+ * - File Write deny → read.
+ */
+export function artifactPolicyCeiling(perms: DefaultPermissions | null, writeApproved: boolean): ArtifactStorageAccess {
+  // Anything but a known level fails closed, like normalizePermissions.
+  const fileRead = perms ? perms.fileRead : "ask";
+  const fileWrite = perms ? perms.fileWrite : "ask";
+  if (fileRead !== "allow" && fileRead !== "ask") return "none";
+  if (fileWrite === "allow") return "readwrite";
+  if (fileWrite === "ask") return writeApproved ? "readwrite" : "read";
+  return "read";
 }
 
 // ─── Storage bridge protocol (iframe ⇄ host renderer) ──────────────────────

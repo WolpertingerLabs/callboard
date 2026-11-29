@@ -4,6 +4,7 @@ import { listChatsSnapshot } from "../services/chats-snapshot.js";
 import { createCardMembership, isNativeRecord } from "../services/card-membership.js";
 import { bindChatView, ChatViewError, chatViews } from "../services/chat-view.js";
 import { resolveAsidePermissions } from "../services/aside.js";
+import { chatEffectivePermissions } from "../services/chat-permissions.js";
 import { startChatTurn } from "../services/chat-turn.js";
 import { discoverChatCorpus } from "../services/chat-discovery.js";
 import { indexChatSessions, indexStoredChatsBySession, rowIdForSession } from "../services/chat-row-index.js";
@@ -2948,6 +2949,24 @@ chatsRouter.post("/:id/regenerate-title", async (req, res) => {
   } catch (err: any) {
     log.error(`Error regenerating chat title: ${err}`);
     res.status(500).json({ error: "Failed to regenerate chat title", details: err.message });
+  }
+});
+
+// A chat's effective permissions — what its live session decides with.
+chatsRouter.get("/:id/permissions", (req, res) => {
+  // #swagger.tags = ['Chats']
+  // #swagger.summary = 'Get effective chat permissions'
+  // #swagger.description = 'The permissions the chat\'s session currently decides tool calls with: the stored defaultPermissions, normalized (a missing browserControl, computerControl or sandboxControl axis reads as deny). Includes every ceiling the chat inherited when it was started (a spawned child, an aside, an agent, cron, trigger or job run), since those are applied when it is created. null means the chat has none, which reads as ask on every axis and deny for browser, computer and sandbox use. Cheap enough to poll: the chat view re-checks it before an artifact writes to its storage.'
+  /* #swagger.parameters['id'] = { in: 'path', required: true, type: 'string', description: 'Chat ID or session ID' } */
+  /* #swagger.responses[200] = { description: "{ defaultPermissions: DefaultPermissions | null }" } */
+  /* #swagger.responses[404] = { description: "Chat not found" } */
+  try {
+    const permissions = chatEffectivePermissions(req.params.id);
+    if (permissions === undefined) return res.status(404).json({ error: "Chat not found" });
+    res.json({ defaultPermissions: permissions });
+  } catch (err: any) {
+    log.error(`Error reading chat permissions: ${err}`);
+    res.status(500).json({ error: "Failed to read chat permissions", details: err.message });
   }
 });
 

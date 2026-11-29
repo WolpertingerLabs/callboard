@@ -58,7 +58,7 @@
 import type { ExtensionAPI, ExtensionFactory, ToolCallEvent, ToolCallEventResult, CreateAgentSessionServicesOptions } from "@earendil-works/pi-coding-agent";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { decidePermission, type PermissionCategory, type PermissionDecision } from "../../permissions/ToolPermissionPolicy.js";
-import { callboardToolGateByBareName, decideGate, type GateContext } from "../../permissions/callboardToolPolicy.js";
+import { callboardRefusalHint, callboardToolGateByBareName, decideGate, type GateContext } from "../../permissions/callboardToolPolicy.js";
 import { isToolIdentifier, makeNameCategorizer, MOST_RESTRICTIVE_CATEGORY } from "../../permissions/nameCategorizer.js";
 import { createLogger } from "../../../utils/logger.js";
 
@@ -298,7 +298,7 @@ export async function decidePiToolCall(ctx: PiPermissionContext, event: ToolCall
       block: true,
       reason:
         gate !== undefined
-          ? `Auto-denied: ${toolName} needs the ${category} permission, which is set to deny for this chat. Ask the user to allow ${category} for this chat, or to do this themselves.`
+          ? `Auto-denied: ${toolName} needs the ${category} permission, which is set to deny for this chat. Ask the user to allow ${category} for this chat, or to do this themselves.${callboardRefusalHint(toolName, category)}`
           : `Auto-denied by default ${category} policy`,
     };
   }
