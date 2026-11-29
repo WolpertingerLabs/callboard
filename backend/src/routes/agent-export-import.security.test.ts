@@ -563,6 +563,15 @@ describe("agent import/export: caller binding", () => {
     expect((res.body as { agent?: Record<string, unknown> }).agent).not.toHaveProperty("mcpKeyAliasLocal");
   });
 
+  it("an import never inherits a grant left behind under its alias", async () => {
+    const { getCallerGrant, setCallerGrant } = await import("../services/caller-grants.js");
+    setCallerGrant("orphan", "local", "privileged");
+    const zip = new AdmZip();
+    zip.addFile("agent.json", Buffer.from(JSON.stringify({ name: "Orphan", alias: "orphan", description: "d" })));
+    expect((await upload(zip.toBuffer())).status).toBe(201);
+    expect(getCallerGrant("orphan", "local")).toBeUndefined();
+  });
+
   it("an export carries no binding fields, and keeps the rest of agent.json", async () => {
     mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
     writeFileSync(

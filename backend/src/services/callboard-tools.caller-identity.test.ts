@@ -30,8 +30,10 @@ vi.mock("./claude.js", () => ({ getActiveSession: () => undefined }));
 const { buildCallboardToolsSpec, setCallboardMessageSender } = await import("./callboard-tools.js");
 const { createAgent } = await import("./agent-file-service.js");
 const { getJob } = await import("./job-store.js");
+const { setCallerGrant } = await import("./caller-grants.js");
 
-createAgent({ name: "Bound", alias: "bound", description: "d", createdAt: 0, mcpKeyAliasLocal: "agent-caller" });
+createAgent({ name: "Bound", alias: "bound", description: "d", createdAt: 0 });
+setCallerGrant("bound", "local", "agent-caller");
 createAgent({ name: "Unbound", alias: "unbound", description: "d", createdAt: 0 });
 
 const ALLOW_ALL = { fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" } as never;
@@ -129,6 +131,31 @@ describe("continue_chat identity ceiling", () => {
     const text = await tools(agentAlias, proxyCaller)("continue_chat", { chatId: target, prompt: "go" });
     expect(text).not.toMatch(/caller_identity_ceiling/);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("continue_chat on a legacy child (no stored pin) uses the caller derived from its lineage", () => {
+  writeChat("unbound-agent-chat", { agentAlias: "unbound" });
+  writeChat("legacy-child-of-unbound", { parentChatId: "unbound-agent-chat" });
+  writeChat("operator-root", {});
+  writeChat("legacy-child-of-operator", { parentChatId: "operator-root" });
+
+  it("an agent may continue its own legacy child", async () => {
+    const calls = stubSender();
+    const text = await tools("unbound")("continue_chat", { chatId: "legacy-child-of-unbound", prompt: "go" });
+    expect(text).not.toMatch(/caller_identity_ceiling/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("an agent may not continue an operator's legacy child, nor another agent its child", async () => {
+    for (const [agent, target] of [
+      ["unbound", "legacy-child-of-operator"],
+      ["bound", "legacy-child-of-unbound"],
+    ]) {
+      const calls = stubSender();
+      expect(await tools(agent)("continue_chat", { chatId: target, prompt: "go" })).toMatch(/caller_identity_ceiling/);
+      expect(calls).toHaveLength(0);
+    }
   });
 });
 

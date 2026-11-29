@@ -277,7 +277,7 @@ Each agent gets:
 - **A workspace** at `~/.callboard/agent-workspaces/<alias>/`, seeded with `CLAUDE.md`, `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md`.
 - **Two-tier memory:** daily journals in `memory/YYYY-MM-DD.md`, plus a curated `MEMORY.md`. Every session preloads `SOUL.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md`, `MEMORY.md`, today's journal and yesterday's journal. Yesterday's journal is capped by the **journal budget** on the Memory tab, which defaults to 16k tokens. A capped journal keeps its tail and includes a note telling the agent to read the full file.
 - **Permissions:** the four original axes default to allow, and Browser Use and Computer Use are denied.
-- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach. Only you can assign it, on the agent's Overview page, and only to a caller enrolled on this machine. Agent tools can't set or clear it, and exported or imported agents carry no caller, so an imported agent arrives unbound.
+- **A caller identity** for the connection proxy, which decides which external APIs the agent can reach. Only you can assign it, on the agent's Overview page, and only to a caller enrolled on this machine. Agent tools can't set or clear it, and exported or imported agents carry no caller, so an imported agent arrives unbound. A deleted agent's caller is cleared, so an agent re-created under the same alias also starts unbound.
 
 Setting `enabled: false` turns off an agent's crons, triggers and sessions.
 
@@ -286,12 +286,15 @@ Setting `enabled: false` turns off an agent's crons, triggers and sessions.
 - A chat it starts with `start_chat_session` runs as the agent's caller, or with no proxy access if the agent has none. It never gets the default caller. The same holds for that chat's own children, its continuations, forks and reruns.
 - `continue_chat` from an agent can't drive a non-agent chat that runs as a different caller, such as one of your own chats.
 - A job an agent writes (`create_job`, or `update_job` on any job) can only run steps as that agent or with no agent. A step with no agent gets no caller. A sub-job it calls inherits that restriction. Your edits to a job in Settings → Jobs lift it.
+- A job an agent spawns runs as the agent, even one you wrote: its steps with no agent get the agent's caller, a step that names a different agent refuses the spawn, and a job written by another agent is refused. An agent can't resume, retry, approve or reject a run that belongs to a different identity (ask the user to do it in Callboard), but it can cancel or pause one.
+- Every chat records who it runs as when it is created: an agent, a caller pinned from an agent's context, or you (the default caller), so deleting or splitting off its parent never changes it. An older chat from before that takes its caller from its parent chain once (when it is resumed, split off, or its parent is deleted) and records it. If its chain was already broken when it is first resumed, it gets no caller.
 
 Some things remain by design or are open follow-ups:
 
 - One agent can steer another: `deploy_agent` and `talk_to_agent` run the target agent with its own caller, and `update_agent` can rewrite any agent's prompt and identity. Only bind sensitive callers to agents whose peers you trust.
-- An agent can spawn a job you wrote, and that job runs as you wrote it.
-- An agent's `agent.json` is trusted when a session starts. An agent with file-write access to `~/.callboard/agents/` can edit it directly, so keep that directory out of agents' write reach.
+- Chat records and job definitions under `~/.callboard/` record who a chat or job runs as. An agent with file-write access there can edit them, so keep that directory out of agents' write reach.
+- Caller identities are stored in `~/.callboard/operator/caller-grants.json`, sealed with a key in `operator/seal.key`, and never in an agent's `agent.json`. A grant that has been edited, or that fails the seal check for any other reason, leaves every agent unbound until you reassign callers on their Overview pages (the error is in the log). The key is a file in the data directory, so the seal only holds against agents that can't read or replace files under `~/.callboard/operator/`. Keep that directory out of agents' file reach (Callboard doesn't enforce this yet). Any agent that can run code as your user can do whatever Callboard can. Only OS-level isolation, such as the sandbox or a separate user, protects against that.
+- Upgrading moves each agent's existing caller from `agent.json` into the sealed store once, keeping only callers enrolled on this machine. Check each agent's Overview page after upgrading. The move is recorded outside `operator/`, so deleting that directory later leaves every agent unbound and doesn't repeat it.
 - The caller rule works by setting `MCP_KEY_ALIAS` (to `-no-caller-` when the session has no caller), so it doesn't reach every MCP server. It doesn't cover stdio servers that read a different variable or set their own `MCP_CONFIG_DIR` or credentials, HTTP/SSE servers that send their own headers, or servers the Claude Code CLI loads from outside Callboard's app plugins that hard-code `MCP_KEY_ALIAS`. Only enable such servers where any agent may use them.
 
 ### Triggering agents

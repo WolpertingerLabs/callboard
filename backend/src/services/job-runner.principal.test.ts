@@ -157,3 +157,129 @@ describe("job principal when a step session spawns", () => {
     expect(sent.some((s) => s.agentAlias === "other")).toBe(false);
   });
 });
+
+/**
+ * The job tools run under the calling session's principal: a run an agent
+ * (or pinned chat) starts runs as that identity even when an operator wrote
+ * the job, and an agent may not restart, retry or answer a run that belongs
+ * to another identity. Operator callers (no principal) are unchanged.
+ */
+describe("job tools act under the caller's principal", () => {
+  const ALLOW_ALL = { fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" } as never;
+
+  async function jobTools(principal?: { agentAlias?: string; proxyCaller?: string }) {
+    const { buildJobManagementTools } = await import("./job-management-tools.js");
+    const tools = buildJobManagementTools({
+      getCreatedBy: () => ({ kind: "chat", ref: "c" }),
+      getPrincipal: () => principal,
+      via: "agent",
+      getPermissions: () => ALLOW_ALL,
+    });
+    return async (name: string, args: Record<string, unknown>) => {
+      const found = tools.find((t) => t.name === name);
+      if (!found) throw new Error(`tool ${name} not found`);
+      const result = await found.handler(args as never);
+      return (result.content as Array<{ text: string }>).map((c) => c.text).join("");
+    };
+  }
+
+  const runIdOf = (text: string) => (JSON.parse(text) as { runId: string }).runId;
+
+  it("an unbound agent spawning an operator no-agent job runs it with no caller, not the default one", async () => {
+    store.createJob({ id: "op", name: "op", steps: [step()] } as never);
+    const text = await (await jobTools({ agentAlias: "writer" }))("spawn_job", { jobId: "op" });
+    await flush(() => sent.length > 0);
+    expect(sent[0].proxyCaller).toBe("");
+    expect(store.getRun(runIdOf(text))?.definition.principal).toEqual({ agentAlias: "writer" });
+  });
+
+  it("a pinned chat spawning an operator job runs its steps as the pinned caller", async () => {
+    store.createJob({ id: "op", name: "op", steps: [step()] } as never);
+    await (
+      await jobTools({ proxyCaller: "x" })
+    )("spawn_job", { jobId: "op" });
+    await flush(() => sent.length > 0);
+    expect(sent[0].proxyCaller).toBe("x");
+  });
+
+  it("an agent may not spawn an operator job that runs a step as another agent", async () => {
+    store.createJob({ id: "op", name: "op", steps: [step({ agentAlias: "other" })] } as never);
+    const text = await (await jobTools({ agentAlias: "writer" }))("spawn_job", { jobId: "op" });
+    expect(text).toMatch(/error/);
+    expect(store.listRuns({})).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("an agent may not spawn a job written by a different agent; its own job runs", async () => {
+    store.createJob({ id: "theirs", name: "theirs", steps: [step()] } as never, { principal: { agentAlias: "other" } });
+    store.createJob({ id: "mine", name: "mine", steps: [step()] } as never, { principal: { agentAlias: "writer" } });
+    const call = await jobTools({ agentAlias: "writer" });
+    expect(await call("spawn_job", { jobId: "theirs" })).toMatch(/different identity/);
+    expect(store.listRuns({ jobId: "theirs" })).toHaveLength(0);
+    const text = await call("spawn_job", { jobId: "mine" });
+    await flush(() => sent.length > 0);
+    expect(store.getRun(runIdOf(text))?.definition.principal).toEqual({ agentAlias: "writer" });
+  });
+
+  it("an operator caller (no principal) is unchanged", async () => {
+    store.createJob({ id: "op", name: "op", steps: [step({ agentAlias: "other" })] } as never);
+    const text = await (await jobTools())("spawn_job", { jobId: "op" });
+    await flush(() => sent.length > 0);
+    expect(sent[0].agentAlias).toBe("other");
+    expect("proxyCaller" in sent[0]).toBe(false);
+    expect(store.getRun(runIdOf(text))?.definition.principal).toBeUndefined();
+  });
+
+  const approvalJob = (principal?: { agentAlias: string }) =>
+    store.createJob(
+      {
+        id: principal ? "own-approval" : "op-approval",
+        name: "approval",
+        steps: [
+          { id: "ask", type: "approval", message: "ok?", notify: false, onReject: "work", next: "end" },
+          { ...step(), next: "end" },
+        ],
+      } as never,
+      principal && { principal },
+    );
+
+  it.each([
+    ["approve", "respond_job_approval", { decision: "approve" }, "waiting_approval"],
+    ["reject (starts the onReject step)", "respond_job_approval", { decision: "reject" }, "waiting_approval"],
+    ["resume", "resume_job_run", {}, "paused"],
+    ["retry", "retry_job_step", {}, "failed"],
+  ])("an agent may not %s an operator run", async (_label, tool, extra, state) => {
+    const job = approvalJob();
+    const run = runner.spawnJobRun(job.id, {});
+    if (state === "paused") runner.pauseRun(run.runId);
+    if (state === "failed") {
+      const r = store.getRun(run.runId)!;
+      store.saveRun({ ...r, status: "failed" });
+    }
+    const before = store.getRun(run.runId)!;
+    const text = await (await jobTools({ agentAlias: "writer" }))(tool, { runId: run.runId, ...extra });
+    expect(text).toMatch(/ask the user/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const after = store.getRun(run.runId)!;
+    expect(after.status).toBe(before.status);
+    expect(after.history).toEqual(before.history);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("an agent may answer and resume its own run", async () => {
+    const job = approvalJob({ agentAlias: "writer" });
+    const call = await jobTools({ agentAlias: "writer" });
+    const run = runner.spawnJobRun(job.id, {});
+    runner.pauseRun(run.runId);
+    expect(await call("resume_job_run", { runId: run.runId })).not.toMatch(/error/);
+    expect(await call("respond_job_approval", { runId: run.runId, decision: "reject" })).not.toMatch(/error/);
+    await flush(() => sent.length > 0);
+    expect(sent[0].proxyCaller).toBe("");
+  });
+
+  it("an operator caller may still answer an operator run", async () => {
+    const job = approvalJob();
+    const run = runner.spawnJobRun(job.id, {});
+    expect(await (await jobTools())("respond_job_approval", { runId: run.runId, decision: "approve" })).not.toMatch(/error/);
+  });
+});

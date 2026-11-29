@@ -24,7 +24,7 @@ import { agentExportImportRouter } from "./agent-export-import.js";
 import { cancelAllJobsForAgent, scheduleJob } from "../services/cron-scheduler.js";
 import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs.js";
 import { appendActivity } from "../services/agent-activity.js";
-import { assertCallerAssignable, CallerNotAssignableError, resolveAgentKeyAlias, routeKeyAliasForPersist } from "../services/agent-settings.js";
+import { assertCallerAssignable, CallerNotAssignableError, grantAgentCaller, resolveAgentKeyAlias } from "../services/agent-settings.js";
 
 export const agentsRouter = Router();
 
@@ -249,7 +249,7 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
   }
 
   // Build updated config — only override fields present in request body
-  let updated: AgentConfig = {
+  const updated: AgentConfig = {
     ...existing,
     ...(name !== undefined && { name: name.trim() }),
     ...(description !== undefined && { description: description.trim() }),
@@ -270,10 +270,10 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
     ...(journalTokenBudget !== undefined && { journalTokenBudget }),
   };
 
-  // Route mcpKeyAlias to the correct per-mode field and strip before persist.
   // This route is the only writer of the caller binding (operator-only; see
   // assertCallerAssignable), so it only accepts an enrolled caller, a clear,
-  // or the agent's current binding unchanged.
+  // or the agent's current binding unchanged. The binding goes to the sealed
+  // grant store once the config is saved, never into agent.json.
   if (mcpKeyAlias !== undefined) {
     try {
       assertCallerAssignable(existing, mcpKeyAlias);
@@ -284,11 +284,8 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
       }
       throw error;
     }
-    updated = routeKeyAliasForPersist(updated, mcpKeyAlias);
-  } else {
-    // Even if mcpKeyAlias wasn't sent, strip the transient field from persisted config
-    delete updated.mcpKeyAlias;
   }
+  delete updated.mcpKeyAlias;
 
   // Validate required fields
   if (!updated.name || updated.name.length === 0 || updated.name.length > 128) {
@@ -303,6 +300,7 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
 
   // Persist (createAgent acts as upsert — mkdirSync with recursive is a no-op)
   createAgent(updated);
+  if (mcpKeyAlias !== undefined) grantAgentCaller(alias, mcpKeyAlias);
 
   const resolved = resolveAgentKeyAlias(updated);
 

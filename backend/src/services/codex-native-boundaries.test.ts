@@ -162,7 +162,7 @@ describe("native caller boundaries with real storage and registry", () => {
     const parsed = JSON.parse((status.content[0] as { text: string }).text);
     expect(parsed).toMatchObject({ chatId: CHILD, status: "complete" }); // the ordinary stored-and-idle reading
     expect(JSON.stringify(parsed)).not.toContain("read-only");
-    expect(chatFileService.getChat(CHILD)!.metadata).toBe(metadata);
+    expect(JSON.parse(chatFileService.getChat(CHILD)!.metadata)).toEqual({ ...JSON.parse(metadata), callerPinned: true });
     // Cancellation of an actual owned root remains independent of disk uncertainty.
     const abortController = new AbortController();
     sessionRegistry.register(CHILD, { type: "web", abortController, emitter: new EventEmitter() });

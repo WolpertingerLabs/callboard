@@ -159,7 +159,7 @@ describe("POST /api/chats/:id/detach", () => {
     const res = await detach(root.id);
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/no parent/);
-    expect(metaOf(root.id)).toEqual({ title: "root" });
+    expect(metaOf(root.id)).toEqual({ callerPinned: true, title: "root" });
   });
 
   it("answers 404 for an unknown chat", async () => {
@@ -316,7 +316,7 @@ describe("POST /api/chats/:id/detach", () => {
     const res = await detach(childThread);
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/native Codex subagent/);
-    expect(metaOf(childThread)).toEqual({ provider: "codex" });
+    expect(metaOf(childThread)).toEqual({ callerPinned: true, provider: "codex" });
   });
 });
 
