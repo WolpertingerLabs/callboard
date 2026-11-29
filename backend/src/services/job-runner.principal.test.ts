@@ -266,20 +266,36 @@ describe("job tools act under the caller's principal", () => {
     expect(sent).toHaveLength(0);
   });
 
-  it("an agent may answer and resume its own run", async () => {
+  it("an agent may resume its own run, but an onReject route on it is the user's to take", async () => {
     const job = approvalJob({ agentAlias: "writer" });
     const call = await jobTools({ agentAlias: "writer" });
     const run = runner.spawnJobRun(job.id, {});
     runner.pauseRun(run.runId);
     expect(await call("resume_job_run", { runId: run.runId })).not.toMatch(/error/);
-    expect(await call("respond_job_approval", { runId: run.runId, decision: "reject" })).not.toMatch(/error/);
+    // Rejecting here would start "work": an advance, so only the user may.
+    expect(await call("respond_job_approval", { runId: run.runId, decision: "reject" })).toMatch(/only the user can reject/);
+    expect(store.getRun(run.runId)?.status).toBe("waiting_approval");
+    // The operator's decision starts the onReject step under the run's own identity.
+    runner.respondToApproval(run.runId, "reject", undefined, "ui", "operator");
     await flush(() => sent.length > 0);
     expect(sent[0].proxyCaller).toBe("");
   });
 
-  it("an operator caller may still answer an operator run", async () => {
+  it("an agent may reject its own run where rejecting fails it", async () => {
+    const job = store.createJob(
+      { id: "own-fail", name: "own-fail", steps: [{ id: "ask", type: "approval", message: "ok?", notify: false, next: "end" }] } as never,
+      { principal: { agentAlias: "writer" } },
+    );
+    const run = runner.spawnJobRun(job.id, {});
+    expect(await (await jobTools({ agentAlias: "writer" }))("respond_job_approval", { runId: run.runId, decision: "reject" })).not.toMatch(/error/);
+    expect(store.getRun(run.runId)?.status).toBe("failed");
+  });
+
+  it("an operator chat may not approve an operator run either: only the user, in the browser", async () => {
     const job = approvalJob();
     const run = runner.spawnJobRun(job.id, {});
-    expect(await (await jobTools())("respond_job_approval", { runId: run.runId, decision: "approve" })).not.toMatch(/error/);
+    expect(await (await jobTools())("respond_job_approval", { runId: run.runId, decision: "approve" })).toMatch(/can only be approved by the user/);
+    expect(store.getRun(run.runId)?.status).toBe("waiting_approval");
+    expect(sent).toHaveLength(0);
   });
 });

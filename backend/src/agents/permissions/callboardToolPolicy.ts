@@ -104,8 +104,7 @@ const EXEC = ["codeExecution"] as const satisfies readonly PermissionCategory[];
  * Job management tools — on `callboard-tools` for regular chats and on
  * `callboard` for agent sessions; the same gate on both.
  *
- * The five that start unattended allow-all work, and `respond_job_approval`'s
- * approve, are ungated here because `guardUnattendedTools` /
+ * The five that start unattended allow-all work are ungated here because `guardUnattendedTools` /
  * `unattendedRefusal` already refuse them unless the caller is allow-all on
  * every axis — stricter than any single-axis gate. Prompting first would only
  * lead to that refusal. A reject starts nothing but does stop another run's
@@ -125,7 +124,9 @@ const JOB_TOOLS: Readonly<Record<string, Entry>> = {
   spawn_job: UNGATED,
   retry_job_step: UNGATED,
   resume_job_run: UNGATED,
-  respond_job_approval: (input) => (input.decision === "approve" ? UNGATED : W),
+  // Approve is refused for every tool caller (only the user, in the browser,
+  // approves); a reject stops another run's job, so it is a write.
+  respond_job_approval: W,
 };
 
 const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
