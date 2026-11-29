@@ -11,7 +11,6 @@
 
 import crypto from 'node:crypto';
 import { existsSync } from 'node:fs';
-import path from 'node:path';
 
 import {
   loadProxyConfig,
@@ -29,6 +28,8 @@ import {
   EncryptedChannel,
   extractPublicKeys,
   fingerprint,
+  callerChildPath,
+  UnsafeCallerPathError,
 } from '../shared/crypto/index.js';
 import {
   HandshakeInitiator,
@@ -83,7 +84,18 @@ export function createChannelClient(opts: ChannelClientOptions = {}): ChannelCli
     // Refused, never defaulted: a host that set NO_CALLER_ALIAS (or a
     // malformed alias) must not end up authenticating as "default".
     const alias = assertUsableCallerAlias(opts.callerAlias ?? resolveCallerKeyAlias());
-    const callerKeysDir = path.join(getCallerKeysDir(), alias);
+    let callerKeysDir: string;
+    try {
+      callerKeysDir = callerChildPath(getCallerKeysDir(), alias);
+    } catch (err) {
+      if (err instanceof UnsafeCallerPathError) {
+        throw new Error(
+          `Refusing caller keys for "${alias}": the key directory must be a real directory ` +
+            'under keys/callers/, not a symlink',
+        );
+      }
+      throw err;
+    }
     const serverKeysDir = getServerKeysDir();
 
     log(`Using caller alias: "${alias}"`);

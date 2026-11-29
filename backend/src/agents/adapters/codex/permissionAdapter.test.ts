@@ -10,7 +10,9 @@ import type { SandboxMode } from "@openai/codex-sdk";
 import type { DefaultPermissions, PermissionLevel } from "shared/types/index.js";
 import {
   BUILTIN_FEATURE_GATES,
+  codexAllowsUnconfinedTools,
   codexPolicyNote,
+  codexUnconfinedToolsBlocker,
   EXEC_FEATURES,
   hasAnyAsk,
   resolveCodexPolicy,
@@ -46,6 +48,18 @@ function* everyCombination(): Generator<[DefaultPermissions, SandboxMode | undef
           for (const control of ["allow", "deny"] as const)
             for (const cap of CAPS) yield [perms({ fileRead, fileWrite, codeExecution, webAccess, browserControl: control, computerControl: control }), cap];
 }
+
+const UNCONFINED_FEATURES = [
+  "hooks",
+  "apps",
+  "plugins",
+  "skill_mcp_dependency_install",
+  "tool_suggest",
+  "remote_plugin",
+  "plugin_sharing",
+  "workspace_dependencies",
+  "skill_search",
+];
 
 const ALLOW_ALL = perms({ fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" });
 const ALL_ASK = perms({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask" });
@@ -92,7 +106,15 @@ function checkInvariants(p: DefaultPermissions, cap: SandboxMode | undefined): v
   expect(policy.config.approvals_reviewer).toBe("user");
   // Codex's other built-ins follow the axes they reach.
   const off = (feature: string, isOff: boolean) => expect(policy.config[`features.${feature}`]).toBe(isOff ? false : undefined);
-  for (const feature of ["hooks", "apps", "plugins", "skill_mcp_dependency_install", "tool_suggest"]) off(feature, p.codeExecution !== "allow");
+  // Tools that run outside the sandbox: only when every built-in axis is Allow and the cap doesn't narrow.
+  const unconfined =
+    p.fileRead === "allow" &&
+    p.fileWrite === "allow" &&
+    p.codeExecution === "allow" &&
+    p.webAccess === "allow" &&
+    (cap === undefined || cap === "danger-full-access");
+  expect(codexAllowsUnconfinedTools(p, cap)).toBe(unconfined);
+  for (const feature of UNCONFINED_FEATURES) off(feature, !unconfined);
   for (const feature of ["browser_use", "browser_use_external", "in_app_browser"]) off(feature, p.browserControl !== "allow" || p.webAccess !== "allow");
   off("computer_use", true);
   off("view_image", p.fileRead !== "allow");
@@ -115,6 +137,10 @@ describe("resolveCodexPolicy — named rows", () => {
           "features.plugins": false,
           "features.skill_mcp_dependency_install": false,
           "features.tool_suggest": false,
+          "features.remote_plugin": false,
+          "features.plugin_sharing": false,
+          "features.workspace_dependencies": false,
+          "features.skill_search": false,
           "features.browser_use": false,
           "features.browser_use_external": false,
           "features.in_app_browser": false,
@@ -187,9 +213,33 @@ describe("resolveCodexPolicy — named rows", () => {
     expect(resolveCodexPolicy(ALLOW_ALL).config["features.view_image"]).toBeUndefined();
   });
 
-  it("tool_suggest follows Code execution", () => {
-    expect(resolveCodexPolicy({ ...ALLOW_ALL, codeExecution: "ask" }).config["features.tool_suggest"]).toBe(false);
-    expect(resolveCodexPolicy(ALLOW_ALL).config["features.tool_suggest"]).toBeUndefined();
+  it("hooks, apps, plugins, skill installs and tool suggestions need all four axes on Allow", () => {
+    const offIn = (p: DefaultPermissions, cap?: SandboxMode) => {
+      const { config } = resolveCodexPolicy(p, cap);
+      for (const feature of UNCONFINED_FEATURES) expect(config[`features.${feature}`], `${feature} ${JSON.stringify(p)} ${cap}`).toBe(false);
+    };
+    offIn({ ...ALLOW_ALL, codeExecution: "ask" });
+    for (const axis of ["fileRead", "fileWrite", "webAccess"] as const)
+      for (const level of ["ask", "deny"] as const) {
+        const p = { ...ALLOW_ALL, [axis]: level };
+        offIn(p);
+        // The shell itself stays on: it runs inside the sandbox.
+        expect(resolveCodexPolicy(p).config["features.shell_tool"]).toBeUndefined();
+        expect(resolveCodexPolicy(p).config["features.unified_exec"]).toBeUndefined();
+      }
+    // A cap that narrows the tier withholds them from an allow-all chat too.
+    offIn(ALLOW_ALL, "workspace-write");
+    offIn(ALLOW_ALL, "read-only");
+    for (const cap of [undefined, "danger-full-access"] as const) {
+      const { config } = resolveCodexPolicy(ALLOW_ALL, cap);
+      for (const feature of UNCONFINED_FEATURES) expect(config[`features.${feature}`]).toBeUndefined();
+    }
+  });
+
+  it("view_image and the browser tools keep their own gates with Web access denied", () => {
+    const p = { ...ALLOW_ALL, webAccess: "deny" as const, browserControl: "allow" as const };
+    expect(resolveCodexPolicy(p).config["features.view_image"]).toBeUndefined();
+    expect(resolveCodexPolicy(p).config["features.browser_use"]).toBe(false);
   });
 
   it("leaves image_generation and goals alone", () => {
@@ -210,6 +260,28 @@ describe("resolveCodexPolicy — named rows", () => {
   it("an unknown cap is ignored rather than trusted", () => {
     expect(resolveCodexPolicy(ALLOW_ALL, "bogus" as SandboxMode).sandboxMode).toBe("danger-full-access");
     expect(resolveCodexPolicy(ALL_ASK, "bogus" as SandboxMode).sandboxMode).toBe("read-only");
+  });
+});
+
+describe("codexAllowsUnconfinedTools", () => {
+  it.each([null, undefined, {}, { fileWrite: "bogus" }, { ...ALLOW_ALL, webAccess: "bogus" }] as unknown[])(
+    "absent or malformed permissions (%j) → false",
+    (value) => {
+      expect(codexAllowsUnconfinedTools(value as DefaultPermissions | null)).toBe(false);
+    },
+  );
+
+  it("an unknown cap is ignored", () => {
+    expect(codexAllowsUnconfinedTools(ALLOW_ALL, "bogus" as SandboxMode)).toBe(true);
+  });
+
+  it("names the blocker: permissions first, then the global cap", () => {
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL)).toBeUndefined();
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "danger-full-access")).toBeUndefined();
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "workspace-write")).toBe("globalCap");
+    expect(codexUnconfinedToolsBlocker(ALLOW_ALL, "read-only")).toBe("globalCap");
+    expect(codexUnconfinedToolsBlocker({ ...ALLOW_ALL, webAccess: "ask" }, "workspace-write")).toBe("permissions");
+    expect(codexUnconfinedToolsBlocker(null)).toBe("permissions");
   });
 });
 
@@ -246,6 +318,7 @@ describe("EXEC_FEATURES / BUILTIN_FEATURE_GATES", () => {
 
 describe("codexPolicyNote", () => {
   it("is omitted when everything is allow and nothing is capped", () => {
+    expect(codexAllowsUnconfinedTools(ALLOW_ALL)).toBe(true);
     expect(codexPolicyNote(ALLOW_ALL)).toBeUndefined();
     expect(codexPolicyNote(ALLOW_ALL, "danger-full-access")).toBeUndefined();
   });
@@ -257,8 +330,34 @@ describe("codexPolicyNote", () => {
     expect(note).toContain("(Web access)");
     const execOnly = codexPolicyNote({ ...ALLOW_ALL, codeExecution: "deny" })!;
     expect(execOnly).toContain("Code execution");
-    expect(execOnly).not.toContain("File write");
+    expect(execOnly).not.toContain("(File write)");
     expect(execOnly).not.toContain("(Web access)");
+  });
+
+  it("the shell item appears only when Code execution isn't Allow", () => {
+    expect(codexPolicyNote({ ...ALLOW_ALL, webAccess: "deny" })).not.toContain("no shell");
+    expect(codexPolicyNote({ ...ALLOW_ALL, codeExecution: "ask" })).toContain("no shell (Code execution)");
+  });
+
+  it.each([
+    ["webAccess", "deny"],
+    ["webAccess", "ask"],
+    ["fileRead", "deny"],
+    ["fileRead", "ask"],
+    ["fileWrite", "deny"],
+    ["fileWrite", "ask"],
+  ] as const)("Code execution Allow with %s %s: says hooks, plugins and outside MCP servers are off", (axis, level) => {
+    const note = codexPolicyNote({ ...ALLOW_ALL, [axis]: level })!;
+    expect(note).toContain("hooks, apps, plugins");
+    expect(note).toContain("MCP servers from plugins and the user's Codex config");
+    expect(note).toContain("all on Allow");
+  });
+
+  it("an allow-all chat under a narrowing cap is told the outside tools are off", () => {
+    const note = codexPolicyNote(ALLOW_ALL, "workspace-write")!;
+    expect(note).toContain("hooks, apps, plugins");
+    expect(note).toContain("no narrower global sandbox setting");
+    expect(codexPolicyNote(ALLOW_ALL, "read-only")).toContain("hooks, apps, plugins");
   });
 
   it("names the browser, desktop and image tools when they're off", () => {

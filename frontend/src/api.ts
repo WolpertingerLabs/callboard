@@ -508,6 +508,18 @@ export async function updateChatPermissions(id: string, permissions: DefaultPerm
   });
 }
 
+/**
+ * `GET /chats/:id/permissions`: the chat's effective permissions, the ones its
+ * live session decides with (`null` = none, ask on every axis). Throws on
+ * anything but that answer, so a caller never reads a malformed body as a policy.
+ */
+export async function getChatPermissions(id: string): Promise<DefaultPermissions | null> {
+  const value = await requestField<unknown>(`/chats/${seg(id)}/permissions`, "defaultPermissions", { error: "Failed to get chat permissions" });
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("Malformed chat permissions response");
+  return normalizePermissions(value);
+}
+
 export async function markAsRead(id: string): Promise<Chat> {
   return request(`/chats/${seg(id)}/read`, { method: "PATCH", error: "Failed to mark chat as read" });
 }
@@ -2919,6 +2931,7 @@ export {
   isValidStorageItemName,
   isValidStorageKey,
   minArtifactStorageAccess,
+  artifactPolicyCeiling,
 } from "shared/types/index.js";
 
 /** Same-origin URL of one stored item's raw bytes (inline only for raster images and text/plain). */

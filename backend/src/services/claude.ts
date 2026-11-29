@@ -24,6 +24,7 @@ import { getCallboardGateResolver, getToolCategorizer } from "../agents/permissi
 import { CALLBOARD_SERVER_KEYS, isAlwaysUngated, type CallboardServerKey, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import { canvasOwnerChatId, setCanvasOwnerChatId } from "./canvas-service.js";
 import { guardSpecByPolicy, type PolicyAskMode } from "./permission-ceiling.js";
+import { artifactStorageAccessOf } from "./storage-artifact-tools.js";
 import { policyAskContributor } from "./claude-permission-rules.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
@@ -32,7 +33,7 @@ import { findChat } from "../utils/chat-lookup.js";
 import { setSlashCommandsForDirectory } from "./slashCommands.js";
 import type { DefaultPermissions, PermissionReviewSettings } from "shared/types/index.js";
 import type { StreamEvent, TaskListItem } from "shared/types/index.js";
-import { TASK_LIST_TOOLS, normalizePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
+import { TASK_LIST_TOOLS, effectivePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermissionRequestGate, type PluginDescriptor } from "./claude-session-options.js";
 import type { PermissionRequestGate } from "./claude-session-options.js";
@@ -1661,7 +1662,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     const live = readLiveMetadata().defaultPermissions as DefaultPermissions | undefined;
     const raw = live ?? (isNewChat ? defaultPermissions : (initialMetadata.defaultPermissions as DefaultPermissions | undefined));
     log.info(`[PERM-DIAG] getDefaultPermissions: isNewChat=${isNewChat}, ${live ? "live" : "fallback"}=${JSON.stringify(raw ?? null)}`);
-    return raw ? normalizePermissions(raw) : null;
+    return effectivePermissions(raw);
   };
 
   // Policy: provider-specific tool-name → category map, neutral allow/deny/ask
@@ -1710,6 +1711,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       }
       return !!me && canvasOwnerChatId(canvasId) === me;
     },
+    artifactStorageAccess: artifactStorageAccessOf,
   };
   const toolPermissionPolicy = new ToolPermissionPolicy(
     getToolCategorizer(providerKind),

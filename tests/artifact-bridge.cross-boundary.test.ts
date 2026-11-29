@@ -50,7 +50,7 @@ const { artifactsRouter } = await import("../backend/src/routes/artifacts.js");
 const storage = await import("../backend/src/services/storage-service.js");
 const artifacts = await import("../backend/src/services/artifact-service.js");
 const { createArtifactBridge, RATE_LIMITED } = await import("../frontend/src/components/artifactBridge.js");
-const { recheckGrant } = await import("../frontend/src/components/artifactGrant.js");
+const { USER_OWNER, recheckGrant } = await import("../frontend/src/components/artifactGrant.js");
 const { createRequestBudget, createSharedLookup } = await import("../frontend/src/components/artifactBudget.js");
 const { getArtifact } = await import("../frontend/src/api.js");
 
@@ -183,7 +183,7 @@ async function mount(storageKey: string | null, access: ArtifactStorageAccess, i
     getFrameWindow: () => frameWindow as unknown as Window,
     storageKey,
     access,
-    recheck: (maxAgeMs, budget) => recheckGrant(result, pin, maxAgeMs, budget, lookup),
+    recheck: (maxAgeMs, budget) => recheckGrant(result, pin, USER_OWNER, maxAgeMs, budget, { artifact: lookup }),
     budget: createRequestBudget(clock),
   });
   runDocument(frameWindow, await servedShim(bridge.token, id), now);

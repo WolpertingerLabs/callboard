@@ -20,23 +20,38 @@
  * All functions are idempotent and safe to call on every startup.
  */
 
-import { existsSync, mkdirSync, renameSync, readdirSync, rmSync, copyFileSync } from 'node:fs';
+import {
+  constants,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  readdirSync,
+  rmSync,
+  copyFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 
 import { getKeysDir } from './config.js';
+import { callerChildPath, ensureCallerDir } from './caller-paths.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('migrations');
 
-/** Copy *.pub.pem files from src to dest, creating dest if needed. */
-function copyPublicKeys(src: string, dest: string): void {
+/**
+ * Copy *.pub.pem files from src to dest, creating dest if needed (or with
+ * `ensureDest`, which must create it). Never overwrites: anything already at
+ * a target name, a symlink included, is left alone.
+ */
+function copyPublicKeys(src: string, dest: string, ensureDest?: () => void): void {
   if (!existsSync(src)) return;
-  mkdirSync(dest, { recursive: true, mode: 0o700 });
+  if (ensureDest) ensureDest();
+  else mkdirSync(dest, { recursive: true, mode: 0o700 });
   const files = readdirSync(src).filter((f) => f.endsWith('.pub.pem'));
   for (const file of files) {
-    const destFile = join(dest, file);
-    if (!existsSync(destFile)) {
-      copyFileSync(join(src, file), destFile);
+    try {
+      copyFileSync(join(src, file), join(dest, file), constants.COPYFILE_EXCL);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
   }
 }
@@ -78,6 +93,7 @@ export function migrateKeyLayout(keysDir: string = getKeysDir()): void {
     // keys/peers/ — merge individual peer dirs into callers/server
     if (existsSync(oldPeers)) {
       const entries = readdirSync(oldPeers, { withFileTypes: true });
+      let skipped = false;
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
 
@@ -87,18 +103,30 @@ export function migrateKeyLayout(keysDir: string = getKeysDir()): void {
           log.info(`Migrated ${join(oldPeers, entry.name)} -> ${newServer}`);
         } else {
           // peers/<alias>/ → callers/<alias>/ (copy .pub.pem files)
-          const targetDir = join(newCallers, entry.name);
-          copyPublicKeys(join(oldPeers, entry.name), targetDir);
+          let targetDir: string;
+          try {
+            targetDir = callerChildPath(newCallers, entry.name);
+            copyPublicKeys(join(oldPeers, entry.name), targetDir, () =>
+              ensureCallerDir(newCallers, entry.name),
+            );
+          } catch (err) {
+            log.warn(`Skipped migrating peer "${entry.name}": ${String(err)}`);
+            skipped = true;
+            continue;
+          }
           log.info(`Migrated ${join(oldPeers, entry.name)} -> ${targetDir}`);
         }
       }
 
-      // Remove the now-merged peers directory
-      try {
-        rmSync(oldPeers, { recursive: true });
-        log.info(`Removed old ${oldPeers} directory`);
-      } catch {
-        // Not critical — may still have unexpected files
+      // Remove the now-merged peers directory, unless a peer was skipped:
+      // its keys stay where they are for the operator to sort out.
+      if (!skipped) {
+        try {
+          rmSync(oldPeers, { recursive: true });
+          log.info(`Removed old ${oldPeers} directory`);
+        } catch {
+          // Not critical — may still have unexpected files
+        }
       }
     }
 

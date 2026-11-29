@@ -759,11 +759,19 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
   {
     name: "render_artifact",
     qualifiedName: "mcp__callboard-tools__render_artifact",
-    description: "Render an artifact in the chat UI, optionally bound to one storage key.",
+    description:
+      "Render an artifact in the chat UI, optionally bound to one storage key. A readwrite binding needs File Write; pass storage_access: \"read\" to bind read-only.",
     parameters: [
       { name: "id", type: "string", description: "The artifact id", required: true },
       { name: "version", type: "number", description: "A specific version (default: current)", required: false },
       { name: "storage_key", type: "string", description: "An existing storage key to bind to this render", required: false },
+      {
+        name: "storage_access",
+        type: "enum",
+        description: "With storage_key: the access this render asks for (default: the artifact's declared access). readwrite needs File Write",
+        required: false,
+        enumValues: ["read", "readwrite"],
+      },
       { name: "caption", type: "string", description: "Optional caption shown below the artifact", required: false },
       {
         name: "display_mode",

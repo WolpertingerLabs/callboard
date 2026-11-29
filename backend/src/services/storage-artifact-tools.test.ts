@@ -199,11 +199,27 @@ describe("artifact tools", () => {
       content_type: "html",
       storage_key: "deck",
       storage_access: "readwrite",
+      storage_write_approved: true,
       caption: "Deck",
       display_mode: "fullscreen",
     });
     await call("save_artifact", { id: "ro", name: "RO", content_type: "html", content: "x", storage_access: "read" });
-    expect((await call("render_artifact", { id: "ro", storage_key: "deck" })).storage_access).toBe("read");
+    const ro = await call("render_artifact", { id: "ro", storage_key: "deck" });
+    expect(ro.storage_access).toBe("read");
+    expect(ro).not.toHaveProperty("storage_write_approved");
+  });
+
+  it("render_artifact storage_access: asks for less, never more, than the artifact declares; needs a key", async () => {
+    await call("save_artifact", { id: "rw", name: "RW", content_type: "html", content: "x", storage_access: "readwrite" });
+    await call("save_artifact", { id: "ro", name: "RO", content_type: "html", content: "x", storage_access: "read" });
+    await call("create_storage_key", { key: "deck" });
+    const read = await call("render_artifact", { id: "rw", storage_key: "deck", storage_access: "read" });
+    expect(read.storage_access).toBe("read");
+    expect(read).not.toHaveProperty("storage_write_approved");
+    const capped = await call("render_artifact", { id: "ro", storage_key: "deck", storage_access: "readwrite" });
+    expect(capped.storage_access).toBe("read");
+    expect(capped).not.toHaveProperty("storage_write_approved");
+    expect((await call("render_artifact", { id: "rw", storage_access: "read" })).error).toMatch(/storage_access applies only to a storage binding/);
   });
 
   it("render_artifact errors: missing key, access none, missing version or artifact", async () => {

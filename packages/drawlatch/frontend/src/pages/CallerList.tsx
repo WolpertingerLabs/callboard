@@ -120,7 +120,9 @@ export default function CallerList() {
       setDeleteError(res.error);
       return;
     }
-    toast.show(`Deleted caller ${confirmDeleteAlias}`);
+    // The key directory may have been left in place (unsafe): say so.
+    if (res.data.warning) toast.show(res.data.warning, { kind: "error" });
+    else toast.show(`Deleted caller ${confirmDeleteAlias}`);
     if (newCallerRef.current) returnFocusRef.current = newCallerRef.current;
     setConfirmDeleteAlias(null);
     await refetch();
