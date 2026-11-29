@@ -84,6 +84,23 @@ export default function JobRunPanel({ runId, compact, nested }: JobRunPanelProps
     }
   };
 
+  // A gate decision that fails (most often: the gate changed or the token
+  // expired) re-fetches the run, so the panel shows what is pending now and
+  // the next click carries a fresh token.
+  const decide = async (decision: "approve" | "reject") => {
+    if (!run) return;
+    setActing(true);
+    setError(null);
+    try {
+      setRun(await respondJobApproval(run.runId, decision, run.approvalToken, comment || undefined));
+    } catch (err: any) {
+      await refresh();
+      setError(err.message);
+    } finally {
+      setActing(false);
+    }
+  };
+
   if (!run) {
     return <div style={{ padding: 16, color: "var(--text-muted)", fontSize: 13 }}>{error || "Loading job run…"}</div>;
   }
@@ -323,14 +340,14 @@ export default function JobRunPanel({ runId, compact, nested }: JobRunPanelProps
           />
           <div style={{ display: "flex", gap: 8 }}>
             <button
-              onClick={() => act(() => respondJobApproval(run.runId, "approve", comment || undefined))}
+              onClick={() => decide("approve")}
               disabled={acting}
               style={{ ...actionButtonStyle, background: "var(--success)", color: "var(--text-on-accent)", border: "none", fontWeight: 600 }}
             >
               Approve
             </button>
             <button
-              onClick={() => act(() => respondJobApproval(run.runId, "reject", comment || undefined))}
+              onClick={() => decide("reject")}
               disabled={acting}
               style={{ ...actionButtonStyle, background: "var(--danger-solid)", color: "var(--text-on-danger)", border: "none", fontWeight: 600 }}
             >

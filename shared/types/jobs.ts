@@ -221,6 +221,16 @@ export interface JobDefinition {
    * See {@link JobPrincipal}.
    */
   principal?: JobPrincipal;
+  /**
+   * `true` when the definition was last written by a logged-in operator in
+   * the browser (a cookie session on the jobs routes); `false` after any write
+   * through the tools or a bearer API key; absent on definitions written
+   * before the field existed. Unless it is true, an approval step's timeout
+   * fails the run instead of following `onTimeout`, so a job written by an
+   * agent cannot turn a human gate into a timer. Never accepted from a
+   * create/update/import payload.
+   */
+  gateRoutesByOperator?: boolean;
 }
 
 /**
@@ -333,6 +343,12 @@ export interface JobRunActiveStep {
   startedAt: string;
   /** Written by the complete_job_step tool, harvested when the session ends. */
   pendingResult?: JobStepResult;
+  /**
+   * The open instance of an approval gate. A fresh `gateId` is minted every
+   * time the run enters an approval step, and cleared when it is decided, so
+   * an approval token bound to it is single-use. Not secret.
+   */
+  approvalGate?: { gateId: string; openedAt: string };
   parallel?: {
     mode: "race" | "all";
     branches: Record<string, JobRunActiveBranch>;
@@ -394,6 +410,13 @@ export interface JobRun {
   pausedFrom?: JobRunStatus;
   /** When the run was paused — used to extend nextWakeAt by the paused duration on resume. */
   pausedAt?: string;
+  /**
+   * Only on `GET /api/jobs/runs/:runId` responses to a logged-in browser
+   * session, for a run waiting at an approval step: the token that session
+   * must send back to approve or reject this gate instance. Never stored on
+   * the run, pushed over SSE or returned by any tool.
+   */
+  approvalToken?: string;
 }
 
 /** Compact row for run listings. */

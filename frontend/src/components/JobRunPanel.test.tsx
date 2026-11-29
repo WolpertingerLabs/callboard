@@ -9,7 +9,7 @@
  * and the component is wrapped in a MemoryRouter for its useNavigate() call.
  */
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import type { JobRun } from "../api";
 import JobRunPanel from "./JobRunPanel";
@@ -23,7 +23,7 @@ vi.mock("../api", () => ({
   retryJobStep: vi.fn(),
 }));
 
-import { getJobRun } from "../api";
+import { getJobRun, respondJobApproval } from "../api";
 
 afterEach(() => {
   cleanup();
@@ -195,5 +195,44 @@ describe("JobRunPanel — parallel rendering (item 10)", () => {
 
     // No winner badge in all-mode.
     expect(screen.queryByText("winner")).toBeNull();
+  });
+});
+
+describe("JobRunPanel approval gate", () => {
+  const waiting = (token: string) =>
+    baseRun({
+      status: "waiting_approval",
+      currentStepId: "ask",
+      definition: {
+        id: "job-test",
+        name: "Test Job",
+        version: 1,
+        steps: [{ id: "ask", type: "approval", message: "Deploy?" }],
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+      activeStep: { stepId: "ask", attempt: 1, startedAt: NOW, pendingResult: { summary: "Deploy?" }, approvalGate: { gateId: "g", openedAt: NOW } },
+      approvalToken: token,
+    });
+
+  it("sends the approval token of the run it shows", async () => {
+    (getJobRun as Mock).mockResolvedValue(waiting("tok-1"));
+    (respondJobApproval as Mock).mockResolvedValue(baseRun({ status: "running" }));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(respondJobApproval).toHaveBeenCalledWith("run-test", "approve", "tok-1", undefined));
+  });
+
+  it("refreshes the run when the decision is refused, so the next click carries a fresh token", async () => {
+    (getJobRun as Mock).mockResolvedValueOnce(waiting("stale")).mockResolvedValue(waiting("fresh"));
+    (respondJobApproval as Mock)
+      .mockRejectedValueOnce(new Error("This approval request has changed or expired."))
+      .mockResolvedValue(baseRun({ status: "running" }));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Reject" }));
+    expect(await screen.findByText(/changed or expired/)).toBeTruthy();
+    expect(getJobRun).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(respondJobApproval).toHaveBeenLastCalledWith("run-test", "reject", "fresh", undefined));
   });
 });

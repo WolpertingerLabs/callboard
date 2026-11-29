@@ -23,6 +23,7 @@ import { resolveJobSessionModel } from "./job-session-model.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import type { EventEmitter } from "events";
 import { existsSync } from "fs";
+import { randomUUID } from "node:crypto";
 import type {
   AgentJobStep,
   ApprovalJobStep,
@@ -49,6 +50,7 @@ import {
   listResumableRuns,
   validateJobDefinition,
   principalViolations,
+  definitionHasOperatorGateRoutes,
   JobValidationError,
   JobNotFoundError,
   JobConflictError,
@@ -279,6 +281,9 @@ function resumeRunAfterRestart(run: JobRun): void {
       break;
     }
     case "waiting_approval":
+      // A gate opened before gate instances existed gets one now, so the
+      // operator can still answer it; nothing is decided on its behalf.
+      ensureApprovalGate(run);
       // Re-adopt the badge this run was already showing before the restart,
       // so answering the approval still clears it. syncApprovalSignal only
       // announces a release for a run it believes it announced a park for.
@@ -441,13 +446,58 @@ export function assertRunWithinPrincipal(run: JobRun, principal: JobPrincipal | 
   );
 }
 
-export function respondToApproval(runId: string, decision: "approve" | "reject", comment?: string, via?: string): JobRun {
+/**
+ * Who is deciding an approval gate:
+ *
+ * - `operator`: a logged-in browser session that presented a valid approval
+ *   token for this gate instance (checked by the jobs route). May approve or
+ *   reject.
+ * - `agent`: a tool call from any session. May only reject, and only where
+ *   rejecting fails the run — an `onReject` route would start the step it
+ *   names, unattended, as surely as an approval would.
+ */
+export type ApprovalActor = "operator" | "agent";
+
+/** Thrown when an agent asks for a gate decision only the user can make. */
+export class JobApprovalForbiddenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JobApprovalForbiddenError";
+  }
+}
+
+/**
+ * Give a waiting run's open gate an instance id if it has none (a gate opened
+ * before instances existed). Saves the run when it changed it. Returns the run.
+ */
+export function ensureApprovalGate(run: JobRun): JobRun {
+  if (run.status !== "waiting_approval" || !run.activeStep || run.activeStep.approvalGate) return run;
+  run.activeStep.approvalGate = { gateId: randomUUID(), openedAt: run.activeStep.startedAt ?? new Date().toISOString() };
+  saveRun(run);
+  return run;
+}
+
+export function respondToApproval(runId: string, decision: "approve" | "reject", comment?: string, via?: string, actor: ApprovalActor = "agent"): JobRun {
   const run = mustGetRun(runId);
   if (run.status !== "waiting_approval") {
     throw new JobConflictError(`Run ${runId} is not waiting for approval (status: ${run.status})`);
   }
   const step = findStep(run, run.currentStepId!) as ApprovalJobStep;
+  if (actor !== "operator") {
+    if (decision === "approve") {
+      throw new JobApprovalForbiddenError(
+        `Run ${runId} can only be approved by the user, in Callboard (the run's Job panel). Ask them to review it — summon_user or notify_user can reach them.`,
+      );
+    }
+    if ((step.onReject ?? JOB_TARGET_FAIL) !== JOB_TARGET_FAIL) {
+      throw new JobApprovalForbiddenError(
+        `Rejecting run ${runId} would start step "${step.onReject}", so only the user can reject it, in Callboard. Ask them to review it, or cancel the run.`,
+      );
+    }
+  }
   clearWakeTimer(run);
+  // The gate instance is spent: any token bound to it is now void.
+  if (run.activeStep) delete run.activeStep.approvalGate;
 
   appendHistory(run, {
     stepId: step.id,
@@ -747,6 +797,9 @@ function enterApprovalStep(run: JobRun, step: ApprovalJobStep): void {
   if (step.timeoutHours) run.nextWakeAt = new Date(Date.now() + step.timeoutHours * 3_600_000).toISOString();
   // Stash the rendered message so the UI and MCP tools can show it.
   run.activeStep!.pendingResult = { summary: message };
+  // A fresh instance on every entry, so a token for an earlier visit to this
+  // step (a loop, a retry) cannot decide this one.
+  run.activeStep!.approvalGate = { gateId: randomUUID(), openedAt: new Date().toISOString() };
   saveRun(run);
   notifyRunUpdated(run);
   armWakeTimer(run);
@@ -761,8 +814,8 @@ function enterApprovalStep(run: JobRun, step: ApprovalJobStep): void {
       message,
       ``,
       `Use the notify_user tool to find the user's contact channels and the mcp__mcp-proxy__* tools to deliver the message. ` +
-        `Tell them to approve or reject in Callboard (Settings → Jobs, or the Job tab of any chat in this run) — or by telling any Callboard agent ` +
-        `to run respond_job_approval with runId "${run.runId}". If no contact channels are configured, call summon_user with a short version instead. ` +
+        `Tell them to approve or reject it in Callboard (Settings → Jobs, or the Job tab of any chat in this run): only the user can approve it, ` +
+        `there. If no contact channels are configured, call summon_user with a short version instead. ` +
         `Do not attempt to approve or reject the run yourself.`,
     ].join("\n");
     void spawnStepSession(run.runId, step.id, prompt, { advisory: true }).catch((err) => {
@@ -1789,7 +1842,16 @@ function onWake(run: JobRun): void {
         result: "timeout",
         detail: `No response within ${approval.timeoutHours}h`,
       });
-      routeTimeout(run, approval, `Approval step "${step.id}" timed out after ${approval.timeoutHours}h`);
+      if (run.activeStep) delete run.activeStep.approvalGate;
+      const timeoutMessage = `Approval step "${step.id}" timed out after ${approval.timeoutHours}h`;
+      if ((approval.onTimeout ?? JOB_TARGET_FAIL) !== JOB_TARGET_FAIL && !definitionHasOperatorGateRoutes(run.definition)) {
+        // A timer may only continue past a gate the operator wrote. Anything
+        // else would let a job written by an agent approve itself by waiting.
+        warnGateRouteIgnored(run);
+        failRun(run, `${timeoutMessage}; its onTimeout route was not followed because the job was not last saved by the user in Callboard`);
+      } else {
+        routeTimeout(run, approval, timeoutMessage);
+      }
       break;
     }
     case "waiting_event": {
@@ -1834,6 +1896,20 @@ function onWake(run: JobRun): void {
       break;
     }
   }
+}
+
+/** Definitions already warned about by {@link warnGateRouteIgnored} (`jobId@version`). */
+const gateRouteWarned = new Set<string>();
+
+/** Once per definition version: say why a gate timeout failed instead of routing, and how to fix it. */
+function warnGateRouteIgnored(run: JobRun): void {
+  const key = `${run.definition.id}@${run.definition.version}`;
+  if (gateRouteWarned.has(key)) return;
+  gateRouteWarned.add(key);
+  log.warn(
+    `Job "${run.definition.id}" (version ${run.definition.version}): an approval step's onTimeout route was not followed and run ${run.runId} failed, ` +
+      `because the job was not last saved by the user in Callboard. If the route is intended, open the job in Settings → Jobs and save it.`,
+  );
 }
 
 /** Route an exhausted/timed-out step via its onTimeout target (default: fail). */
