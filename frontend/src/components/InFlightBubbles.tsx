@@ -3,6 +3,7 @@ import MarkdownRenderer from "./MarkdownRenderer";
 import { ContinuedDivider } from "./ContinueAfterInterrupt";
 import { inFlightImageCount, type InFlightMessage } from "../utils/inFlightMessages";
 import { CONTINUE_PROMPT } from "../utils/continueAfterInterrupt";
+import { isRestartContinuePrompt } from "shared/types/continuePrompt.js";
 
 /**
  * Optimistic user bubbles, styled like a sent message but dimmed and without
@@ -23,14 +24,15 @@ import { CONTINUE_PROMPT } from "../utils/continueAfterInterrupt";
  *
  * The Continue button's prompt is the exception to rendering the text at
  * all: it shows as the compact "Continued" divider it becomes once persisted
- * (see isContinuePrompt), never as a bubble of boilerplate.
+ * (see isContinuePrompt), never as a bubble of boilerplate. So does a
+ * restart briefing, sent by the Continue button on a chat a restart cut off.
  */
 export default function InFlightBubbles({ messages }: { messages: InFlightMessage[] }) {
   return (
     <>
       {messages.map((message) =>
-        message.text === CONTINUE_PROMPT && !message.fileNames?.length && inFlightImageCount(message) === 0 ? (
-          <ContinuedDivider key={message.key} />
+        (message.text === CONTINUE_PROMPT || isRestartContinuePrompt(message.text)) && !message.fileNames?.length && inFlightImageCount(message) === 0 ? (
+          <ContinuedDivider key={message.key} afterRestart={isRestartContinuePrompt(message.text)} />
         ) : (
           <div key={message.key} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", margin: "6px 0" }}>
             <div

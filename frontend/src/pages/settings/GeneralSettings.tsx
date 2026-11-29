@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
-import { Sun, Moon, Monitor, RefreshCw, Trash2, Sparkles, Palette, FolderX, Plus, RotateCcw, Contact, PhoneOutgoing, Pin } from "lucide-react";
+import { Sun, Moon, Monitor, RefreshCw, Trash2, Sparkles, Palette, FolderX, Plus, RotateCcw, Contact, PhoneOutgoing, Pin, PlayCircle } from "lucide-react";
 import { getMaxTurns, saveMaxTurns, getThemeMode, saveThemeMode, getCustomThemeName, saveCustomThemeName } from "../../utils/localStorage";
 import type { ThemeMode } from "../../utils/localStorage";
 import {
@@ -19,6 +19,7 @@ import {
   getAgentSettings,
   updateAgentSettings,
 } from "../../api";
+import { DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS } from "shared/types/agentSettings.js";
 
 const DEFAULT_MAX_CALLBACK_CHAIN_DEPTH = 10;
 const DEFAULT_MAX_PENDING_CALLBACKS = 25;
@@ -81,6 +82,18 @@ export default function GeneralSettings() {
   const [unpinSaved, setUnpinSaved] = useState(false);
   const [unpinError, setUnpinError] = useState<string | null>(null);
 
+  // Interrupted chats: resume chats a restart cut off. Absent means OFF, so
+  // this one is seeded off and read as `=== true`.
+  const [autoContinue, setAutoContinue] = useState(false);
+  const [autoContinueSaving, setAutoContinueSaving] = useState(false);
+  const [autoContinueSaved, setAutoContinueSaved] = useState(false);
+  const [autoContinueError, setAutoContinueError] = useState<string | null>(null);
+  // A string, so the field can be empty while typing; empty saves as the default.
+  const [autoContinueHours, setAutoContinueHours] = useState<string>(String(DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS));
+  const [hoursSaving, setHoursSaving] = useState(false);
+  const [hoursSaved, setHoursSaved] = useState(false);
+  const [hoursError, setHoursError] = useState<string | null>(null);
+
   // Session completion callback ("phone home") loop-safety state
   const [maxChainDepth, setMaxChainDepth] = useState<number>(DEFAULT_MAX_CALLBACK_CHAIN_DEPTH);
   const [maxPending, setMaxPending] = useState<number>(DEFAULT_MAX_PENDING_CALLBACKS);
@@ -123,6 +136,8 @@ export default function GeneralSettings() {
         // `!== false`, never `=== true` — the stored field is absent until
         // someone turns the behaviour off, and absent means on.
         setUnpinOnArchive(s.unpinChatsOnArchive !== false);
+        setAutoContinue(s.autoContinueInterruptedChats === true);
+        setAutoContinueHours(String(s.autoContinueInterruptedMaxAgeHours ?? DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS));
       })
       .catch(() => {});
   }, []);
@@ -156,6 +171,48 @@ export default function GeneralSettings() {
       setUnpinError(errorMessage(err, "Failed to save"));
     } finally {
       setUnpinSaving(false);
+    }
+  };
+
+  /** Saves on the flip, the same pattern (and reasons) as {@link persistUnpinOnArchive}. */
+  const persistAutoContinue = async (next: boolean) => {
+    if (autoContinueSaving) return;
+    setAutoContinueSaving(true);
+    setAutoContinueError(null);
+    const previous = autoContinue;
+    setAutoContinue(next);
+    try {
+      const updated = await updateAgentSettings({ autoContinueInterruptedChats: next });
+      // `=== true`: this one is off when absent.
+      setAutoContinue(updated.autoContinueInterruptedChats === true);
+      setAutoContinueSaved(true);
+      setTimeout(() => setAutoContinueSaved(false), 2000);
+    } catch (err) {
+      setAutoContinue(previous);
+      setAutoContinueError(errorMessage(err, "Failed to save"));
+    } finally {
+      setAutoContinueSaving(false);
+    }
+  };
+
+  const handleAutoContinueHoursSave = async () => {
+    const trimmed = autoContinueHours.trim();
+    const hours = trimmed === "" ? DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS : Number(trimmed);
+    if (!Number.isFinite(hours) || hours < 0) {
+      setHoursError("Enter a number of hours, 0 or more");
+      return;
+    }
+    setHoursSaving(true);
+    setHoursError(null);
+    try {
+      const updated = await updateAgentSettings({ autoContinueInterruptedMaxAgeHours: hours });
+      setAutoContinueHours(String(updated.autoContinueInterruptedMaxAgeHours ?? DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS));
+      setHoursSaved(true);
+      setTimeout(() => setHoursSaved(false), 2000);
+    } catch (err) {
+      setHoursError(errorMessage(err, "Failed to save"));
+    } finally {
+      setHoursSaving(false);
     }
   };
 
@@ -1241,6 +1298,135 @@ export default function GeneralSettings() {
             {callbackSaved ? "Saved!" : callbackSaving ? "Saving…" : "Save"}
           </button>
           {callbackError && <span style={{ fontSize: 12, color: "var(--error)" }}>{callbackError}</span>}
+        </div>
+      </div>
+
+      {/* Interrupted Chats Section */}
+      <div
+        style={{
+          border: "1px solid var(--border)",
+          borderRadius: 8,
+          padding: 20,
+          background: "var(--bg)",
+          marginBottom: 16,
+        }}
+      >
+        <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 8 }}>
+          <PlayCircle size={16} style={{ color: "var(--accent-text)" }} />
+          <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Interrupted Chats</span>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 14, lineHeight: 1.5 }}>
+          A restart, crash or power loss cuts off every chat that was running. Callboard flags them when it starts again, and the sidebar offers to review
+          them: continue each where it left off, or dismiss it.
+        </div>
+
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
+          <div>
+            <label htmlFor="autoContinueInterrupted" style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
+              Resume interrupted chats automatically on startup
+            </label>
+            <div id="autoContinueInterrupted-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
+              Continues them a few seconds after Callboard starts, children before the chats waiting on them. Each run is resumed automatically at most
+              once, so a crash loop can&rsquo;t keep restarting it; you can still continue it yourself. Off by default. Saved as soon as you flip it.
+            </div>
+          </div>
+          <button
+            id="autoContinueInterrupted"
+            type="button"
+            role="switch"
+            aria-checked={autoContinue}
+            aria-label="Resume interrupted chats automatically on startup"
+            aria-describedby="autoContinueInterrupted-note autoContinueInterrupted-status"
+            onClick={() => void persistAutoContinue(!autoContinue)}
+            disabled={autoContinueSaving}
+            style={{
+              position: "relative",
+              width: 44,
+              height: 24,
+              borderRadius: 999,
+              border: "none",
+              cursor: autoContinueSaving ? "default" : "pointer",
+              flexShrink: 0,
+              background: autoContinue ? "var(--accent)" : "var(--border)",
+              transition: "background 0.15s",
+              opacity: autoContinueSaving ? 0.6 : 1,
+            }}
+          >
+            <span
+              style={{
+                position: "absolute",
+                top: 2,
+                left: autoContinue ? 22 : 2,
+                width: 20,
+                height: 20,
+                borderRadius: "50%",
+                background: "var(--toggle-knob)",
+                transition: "left 0.15s",
+              }}
+            />
+          </button>
+        </div>
+        {/* A live region, for the same reason as the Chat List switch's. */}
+        <div id="autoContinueInterrupted-status" aria-live="polite" style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10, minHeight: 16 }}>
+          {autoContinueError ? (
+            <span role="alert" style={{ fontSize: 12, color: "var(--error)" }}>
+              {autoContinueError}
+            </span>
+          ) : autoContinueSaved ? (
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Saved!</span>
+          ) : null}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
+          <div style={{ flex: 1 }}>
+            <label htmlFor="autoContinueMaxAgeHours" style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
+              Only if cut off within (hours)
+            </label>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+              Older chats wait for you to review them. 0 never resumes any automatically. Default {DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS}.
+            </div>
+          </div>
+          <input
+            id="autoContinueMaxAgeHours"
+            type="number"
+            min={0}
+            step="any"
+            value={autoContinueHours}
+            onChange={(e) => setAutoContinueHours(e.target.value)}
+            style={{
+              width: 110,
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--surface)",
+              color: "var(--text)",
+              fontSize: 14,
+              boxSizing: "border-box",
+            }}
+          />
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 16 }}>
+          <button
+            onClick={handleAutoContinueHoursSave}
+            disabled={hoursSaving}
+            style={{
+              background: "var(--accent)",
+              color: "var(--text-on-accent)",
+              padding: "10px 20px",
+              borderRadius: 8,
+              border: "none",
+              fontSize: 14,
+              cursor: hoursSaving ? "not-allowed" : "pointer",
+            }}
+          >
+            {hoursSaved ? "Saved!" : hoursSaving ? "Saving…" : "Save"}
+          </button>
+          {hoursError && (
+            <span role="alert" style={{ fontSize: 12, color: "var(--error)" }}>
+              {hoursError}
+            </span>
+          )}
         </div>
       </div>
 

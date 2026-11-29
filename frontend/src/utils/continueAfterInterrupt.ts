@@ -14,12 +14,79 @@ import { withoutRideAlongBlock } from "shared/types/rideAlong.js";
 // The prompt text lives in shared (the daemon's restart recovery sends it too);
 // re-exported so the page and its tests keep importing it from here.
 export { CONTINUE_PROMPT } from "shared/types/continuePrompt.js";
-import { CONTINUE_PROMPTS } from "shared/types/continuePrompt.js";
+import { CONTINUE_PROMPTS, RESTART_CONTINUE_HEAD, isRestartContinuePrompt } from "shared/types/continuePrompt.js";
+import type { Chat } from "shared/types/index.js";
 
-/** True when a user message is the Continue button's prompt (ride-along notices aside). */
-export function isContinuePrompt(message: Pick<ParsedMessage, "role" | "type" | "content" | "imageIds">): boolean {
-  if (message.role !== "user" || message.type !== "text" || message.imageIds?.length) return false;
-  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(message.content ?? "").trim());
+type PromptCandidate = Pick<ParsedMessage, "role" | "type" | "content" | "imageIds">;
+
+/** A plain text user message with no images: the only shape a Continue prompt is ever sent in. */
+function isPlainUserText(message: PromptCandidate): boolean {
+  return message.role === "user" && message.type === "text" && !message.imageIds?.length;
+}
+
+/**
+ * True when a user message is a Continue prompt (ride-along notices aside):
+ * the Continue button's {@link CONTINUE_PROMPT}, or a restart briefing the
+ * daemon (or the button, after a restart) sent a chat whose relatives were
+ * cut off too.
+ */
+export function isContinuePrompt(message: PromptCandidate): boolean {
+  if (!isPlainUserText(message)) return false;
+  const content = message.content ?? "";
+  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(content).trim()) || isRestartContinuePrompt(content);
+}
+
+/** True when a user message is a restart briefing — the "Continued after Callboard restarted" divider. */
+export function isRestartContinueMessage(message: PromptCandidate): boolean {
+  return isPlainUserText(message) && isRestartContinuePrompt(message.content ?? "");
+}
+
+/** The chats a restart briefing names, by section, as their quoted titles (or ids). */
+export interface RestartBriefingSummary {
+  resumed: string[];
+  pending: string[];
+  dismissed: string[];
+}
+
+/**
+ * Read back the chat lists of a restart briefing (`buildRestartContinuePrompt`
+ * in shared), for the divider's small print. Each section is recognised by
+ * its fixed opening words, and each listed chat by its `- ` line; anything
+ * else is ignored, so a reworded section reads as empty, never as wrong.
+ */
+export function summarizeRestartBriefing(text: string): RestartBriefingSummary {
+  const summary: RestartBriefingSummary = { resumed: [], pending: [], dismissed: [] };
+  const body = withoutRideAlongBlock(text).trimStart();
+  if (!body.startsWith(RESTART_CONTINUE_HEAD)) return summary;
+  for (const section of body.split(/\n\n+/)) {
+    const key = section.startsWith("These chats you were working with")
+      ? "resumed"
+      : section.startsWith("Also cut off, not resumed yet")
+        ? "pending"
+        : section.startsWith("Cut off and not resumed")
+          ? "dismissed"
+          : null;
+    if (!key) continue;
+    for (const line of section.split("\n")) {
+      if (!line.startsWith("- ")) continue;
+      const item = line.slice(2).trim();
+      // `- "Title" (id)` or `- id`: show the title when there is one.
+      const titled = /^"(.*)" \([^()]*\)$/.exec(item);
+      summary[key].push(titled ? titled[1] : item);
+    }
+  }
+  return summary;
+}
+
+/**
+ * Whether a Callboard restart, crash or power loss cut the chat's last run
+ * off, so there is work to Continue. The record's flag alone: the daemon
+ * clears it authoritatively when the chat's next run registers (whoever
+ * starts it), and its cut-off time is only an estimate — it can be earlier
+ * than the cut-off run's own prompt — so no transcript timestamp is compared.
+ */
+export function endsWithRestartCutoff(chat: Pick<Chat, "interruptedByRestartAt"> | null | undefined): boolean {
+  return !!chat?.interruptedByRestartAt;
 }
 
 // The page's notice for a run that ended aborted. Appended whenever the run's

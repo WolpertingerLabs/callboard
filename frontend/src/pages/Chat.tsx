@@ -64,6 +64,7 @@ import {
   rerunChatFrom,
   RerunError,
   getChatTree,
+  getInterruptedChats,
   handshakeHeaders,
   stopChat,
   type ChatActivityResponse,
@@ -99,7 +100,16 @@ import { providerKindOf, useChatMeta } from "../hooks/useChatMeta";
 import { isRetiredProviderId } from "../utils/retiredProviders";
 import { useStopController } from "../hooks/useStopController";
 import { ContinueButton, ContinuedDivider } from "../components/ContinueAfterInterrupt";
-import { CONTINUE_PROMPT, INTERRUPTED_MESSAGE, INTERRUPTED_NOTICE, endsWithUserStop, isContinuePrompt } from "../utils/continueAfterInterrupt";
+import {
+  CONTINUE_PROMPT,
+  INTERRUPTED_MESSAGE,
+  INTERRUPTED_NOTICE,
+  endsWithRestartCutoff,
+  endsWithUserStop,
+  isContinuePrompt,
+  isRestartContinueMessage,
+  summarizeRestartBriefing,
+} from "../utils/continueAfterInterrupt";
 import { useMessageNavigation } from "../hooks/useMessageNavigation";
 import { useStableStarred, useStarredMessages, useStarredNavigation } from "../hooks/useStarredMessages";
 import { resolveStarred, starKeysByIndex } from "../utils/starredMessages";
@@ -475,6 +485,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     setMessagesState(value);
   }, []);
   const [streaming, setStreaming] = useState(transitionInFlightMessages.length > 0);
+  // The restart Continue's prompt lookup is out: the button hides, so a second click can't send twice.
+  const [continueFetching, setContinueFetching] = useState(false);
   const [responseError, setResponseError] = useState("");
   const [controlNotice, setControlNotice] = useState("");
   const {
@@ -4154,14 +4166,41 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     (!pendingAction || pendingAction.nonBlocking) &&
     visibleInFlightMessages.length === 0 &&
     heldMessages.length === 0 &&
-    endsWithUserStop(messages, chat?.stoppedByUserAt);
+    !continueFetching &&
+    (endsWithUserStop(messages, chat?.stoppedByUserAt) || endsWithRestartCutoff(chat));
+  const continueAfterRestart = continueOffered && endsWithRestartCutoff(chat) && !endsWithUserStop(messages, chat?.stoppedByUserAt);
   // Not the composer's contents (see handleSend): an open draft stays put.
   // The button unmounts as the send starts, which would drop focus to
   // <body>; the composer is where the user's next move is.
-  const handleContinue = useCallback(() => {
+  //
+  // After a restart the prompt is the server's: a chat whose relatives were
+  // cut off too gets a briefing naming them (`continuePrompt` on the Review
+  // list), which only the daemon can build. The page still sends it itself,
+  // so it owns the stream as for any send; the flag clears as the run
+  // registers. A failed or empty lookup falls back to the plain prompt — a
+  // Continue that works without the briefing beats one that does nothing.
+  const handleContinue = useCallback(async () => {
     focusComposer?.();
-    void handleSend(CONTINUE_PROMPT, undefined, { notFromComposer: true });
-  }, [handleSend, focusComposer]);
+    if (!chat?.interruptedByRestartAt || !id) {
+      void handleSend(CONTINUE_PROMPT, undefined, { notFromComposer: true });
+      return;
+    }
+    const forId = id;
+    setContinueFetching(true);
+    let prompt = CONTINUE_PROMPT;
+    try {
+      const list = await getInterruptedChats();
+      const item = list.groups.flatMap((g) => g.chats).find((c) => c.chatId === forId);
+      if (item?.continuePrompt) prompt = item.continuePrompt;
+    } catch {
+      // The plain prompt, below.
+    } finally {
+      setContinueFetching(false);
+    }
+    // Switched chats while the lookup was out: this prompt is not for the chat on screen.
+    if (currentIdRef.current !== forId) return;
+    void handleSend(prompt, undefined, { notFromComposer: true });
+  }, [handleSend, focusComposer, chat?.interruptedByRestartAt, id]);
 
   const handleReconnect = useCallback(async () => {
     setNetworkError(null);
@@ -5159,9 +5198,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     // interruption it answers, rather than a bubble of
                     // boilerplate the user never typed.
                     if (isContinuePrompt(item.message)) {
+                      const afterRestart = isRestartContinueMessage(item.message);
                       return (
                         <div key={item.originalIndex} data-message-index={item.originalIndex}>
-                          <ContinuedDivider />
+                          <ContinuedDivider afterRestart={afterRestart} briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined} />
                         </div>
                       );
                     }
@@ -5255,7 +5295,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       </span>
                     </ThinkingIndicator>
                   )}
-                  {continueOffered && <ContinueButton onContinue={handleContinue} />}
+                  {continueOffered && <ContinueButton onContinue={() => void handleContinue()} afterRestart={continueAfterRestart} />}
                   {/* After the turn they wait on: what goes next. */}
                   <HeldMessageList
                     items={heldMessages}
