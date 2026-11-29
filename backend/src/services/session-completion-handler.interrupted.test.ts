@@ -47,7 +47,7 @@ beforeEach(() => {
 
 describe("a flagged parent's callbacks", () => {
   it("wait for the decision, then deliver once it is dismissed", async () => {
-    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.markChildComplete("child");
     state.flagged.add("parent");
 
@@ -63,7 +63,7 @@ describe("a flagged parent's callbacks", () => {
   });
 
   it("deliver with the cut-off wording for a dismissed child", async () => {
-    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.settleCallbacksForChild(["child"], "interrupted_dismissed");
     await handleChatIdle("parent");
     const text = await promptText(sendMessage.mock.calls[0][0].prompt);
@@ -96,7 +96,7 @@ describe("buildNotification", () => {
 describe("a child stopping during a shutdown", () => {
   it("leaves its callback waiting, and the next boot settles it as a flagged child's", async () => {
     chatFileService.upsertChat("kid", "/tmp/folder", "kid", { metadata: JSON.stringify({ provider: "claude-code", parentChatId: "parent" }) });
-    callbacks.registerCompletionCallback({ childChatId: "kid", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "kid", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     sessionRegistry.register("kid", { type: "web", emitter: new EventEmitter() });
     runMarkers.freezeRunMarkers();
     try {
@@ -119,7 +119,7 @@ describe("a child stopping during a shutdown", () => {
   });
 
   it("delivers nothing while shutting down", async () => {
-    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.markChildComplete("child");
     runMarkers.freezeRunMarkers();
     try {

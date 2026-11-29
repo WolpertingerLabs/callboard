@@ -18,7 +18,6 @@ const stopSession = vi.hoisted(() => vi.fn());
 vi.mock("./claude.js", () => ({ getActiveSession: (id: string) => (active.has(id) ? {} : undefined), stopSession }));
 vi.mock("./chat-turn.js", () => ({ startChatTurn }));
 vi.mock("./agent-executor.js", () => ({ executeAgent: vi.fn() }));
-vi.mock("../utils/chat-lookup.js", () => ({ findChat: (id: string) => ({ id }) }));
 vi.mock("./image-storage.js", () => ({
   loadImageBuffers: (ids: string[]) => ids.filter((id) => presentImages.has(id)).map((id) => ({ id })),
 }));
@@ -38,6 +37,10 @@ vi.mock("./session-callbacks.js", () => ({
 }));
 
 const { sessionRegistry } = await import("./session-registry.js");
+/** Chats with no stored record — every other chat here has one (delivery requires it). */
+const noRecord = new Set<string>();
+const { chatFileService } = await import("./chat-file-service.js");
+vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) => (noRecord.has(id) ? null : ({ id } as never)));
 const { initSessionCompletionHandler, handleChatIdle, setIdleDeliveryHook } = await import("./session-completion-handler.js");
 const { initHeldMessageDispatcher, deliverHeld, cancelHeldDelivery, dispatcherDeps, hasTimedOutStart } = await import("./held-message-dispatcher.js");
 const { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } = await import("./held-message-service.js");
@@ -184,6 +187,20 @@ describe("held-message dispatcher", () => {
     await stop(id);
     expect(startChatTurn).not.toHaveBeenCalled();
     expect(heldMessageService.list(id)[0]).toMatchObject({ state: "failed", reason: "An attachment is gone." });
+  });
+
+  it("marks an item failed for a chat with no stored record, without starting a turn", async () => {
+    // A deleted chat whose session log outlived it, or an unreadable record:
+    // a turn there would recreate the record with no stored policy.
+    const id = chat();
+    noRecord.add(id);
+    heldMessageService.add(id, { text: "one" });
+    heldMessageService.add(id, { text: "two" });
+    await stop(id);
+    expect(startChatTurn).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(heldMessageService.list(id)[0]).toMatchObject({ state: "failed", reason: "The chat no longer has a readable record." });
+    noRecord.delete(id);
   });
 
   it("marks an item failed with the refusal message (branch drift is never auto-acknowledged)", async () => {

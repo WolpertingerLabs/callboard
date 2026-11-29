@@ -247,8 +247,10 @@ describe("POST /api/chats/:id/detach", () => {
     const parent = makeChat();
     const child = makeChat({ parentChatId: parent.id, rootChatId: parent.id });
     const other = makeChat({ parentChatId: parent.id, rootChatId: parent.id });
-    expect(registerCompletionCallback({ childChatId: child.id, parentChatId: parent.id, kind: "spawned" }).registered).toBe(true);
-    const kept = registerCompletionCallback({ childChatId: other.id, parentChatId: parent.id, kind: "spawned" });
+    expect(registerCompletionCallback({ childChatId: child.id, parentChatId: parent.id, ceiling: { permissions: null }, kind: "spawned" }).registered).toBe(
+      true,
+    );
+    const kept = registerCompletionCallback({ childChatId: other.id, parentChatId: parent.id, ceiling: { permissions: null }, kind: "spawned" });
     expect(listPendingForParent(parent.id)).toHaveLength(2);
 
     expect((await detach(child.id)).status).toBe(200);
@@ -261,7 +263,9 @@ describe("POST /api/chats/:id/detach", () => {
     const parent = makeChat();
     const child = makeChat({ parentChatId: parent.id, rootChatId: parent.id });
     expect(child.session_id).not.toBe(child.id);
-    expect(registerCompletionCallback({ childChatId: child.session_id, parentChatId: parent.id, kind: "continued" }).registered).toBe(true);
+    expect(
+      registerCompletionCallback({ childChatId: child.session_id, parentChatId: parent.id, ceiling: { permissions: null }, kind: "continued" }).registered,
+    ).toBe(true);
     expect(listPendingForParent(parent.id)).toHaveLength(1);
 
     expect((await detach(child.id)).status).toBe(200);

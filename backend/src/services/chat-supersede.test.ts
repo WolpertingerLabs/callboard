@@ -215,8 +215,8 @@ describe("supersedeChat — live linkage", () => {
     const root = makeChat({ title: "Parent" });
     const child = makeChat({ parentChatId: root.id, rootChatId: root.id, chatRole: "subagent", parentAnswers: true });
     const unrelated = makeChat({});
-    const cb = registerCompletionCallback({ childChatId: child.id, parentChatId: root.id, kind: "spawned" });
-    const other = registerCompletionCallback({ childChatId: child.id, parentChatId: unrelated.id, kind: "spawned" });
+    const cb = registerCompletionCallback({ childChatId: child.id, parentChatId: root.id, ceiling: { permissions: null }, kind: "spawned" });
+    const other = registerCompletionCallback({ childChatId: child.id, parentChatId: unrelated.id, ceiling: { permissions: null }, kind: "spawned" });
     openPrompt(child.id, root.id);
     openPrompt(`${child.id}-2`, unrelated.id);
     try {
@@ -239,9 +239,9 @@ describe("supersedeChat — live linkage", () => {
     const late = makeChat({ parentChatId: root.id, rootChatId: root.id, chatRole: "subagent" });
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(before));
-    const earlyCb = registerCompletionCallback({ childChatId: early.id, parentChatId: root.id, kind: "spawned" });
+    const earlyCb = registerCompletionCallback({ childChatId: early.id, parentChatId: root.id, ceiling: { permissions: null }, kind: "spawned" });
     vi.setSystemTime(new Date(after));
-    const lateCb = registerCompletionCallback({ childChatId: late.id, parentChatId: root.id, kind: "spawned" });
+    const lateCb = registerCompletionCallback({ childChatId: late.id, parentChatId: root.id, ceiling: { permissions: null }, kind: "spawned" });
     vi.useRealTimers();
     try {
       const result = supersede(root, "continue");
@@ -260,7 +260,7 @@ describe("supersedeChat — live linkage", () => {
     // Registered after X (T) but before the prompt the rerun keeps through.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(new Date(T).getTime() + 3000));
-    const cb = registerCompletionCallback({ childChatId: child.id, parentChatId: root.id, kind: "spawned" });
+    const cb = registerCompletionCallback({ childChatId: child.id, parentChatId: root.id, ceiling: { permissions: null }, kind: "spawned" });
     vi.useRealTimers();
     try {
       const keepThrough = new Date(new Date(T).getTime() + 5000).toISOString();
