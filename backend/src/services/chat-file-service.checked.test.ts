@@ -7,7 +7,7 @@
  * before the service is imported.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -67,5 +67,55 @@ describe("getChatBySessionIdChecked / getChatChecked", () => {
     chatFileService.upsertChat("r", "/srv/project", "r-2", {});
     expect(chatFileService.getChatBySessionIdChecked("r-1")).toBeNull();
     expect(chatFileService.getChatChecked("r")?.session_id).toBe("r-2");
+  });
+});
+
+describe("creating a record never duplicates or overwrites one", () => {
+  const chatsDir = () => join(tmpRoot, "chats");
+  const recordsWithId = (id: string) =>
+    readdirSync(chatsDir()).filter((f) => {
+      try {
+        return JSON.parse(readFileSync(join(chatsDir(), f), "utf8")).id === id;
+      } catch {
+        return false;
+      }
+    });
+
+  it("upsertChat updates a record refiled under a later session id instead of creating a second", () => {
+    chatFileService.upsertChat("orig", "/srv/project", "orig", {});
+    chatFileService.upsertChat("orig", "/srv/project", "later", {});
+    chatFileService.upsertChat("orig", "/srv/project", "orig", { metadata: "{}" });
+    expect(recordsWithId("orig")).toHaveLength(1);
+  });
+
+  it("refuses to create while an unreadable file might be the record; a fresh id is not blocked", () => {
+    writeFileSync(join(chatsDir(), "later2.json"), "{ not json");
+    expect(() => chatFileService.upsertChat("orig2", "/srv/project", "orig2", {})).toThrow(/could not be read/);
+    expect(() =>
+      chatFileService.insertChat({ id: "orig2", folder: "/srv/project", session_id: "orig2", metadata: "{}", created_at: "", updated_at: "" }),
+    ).toThrow(/could not be read/);
+    expect(recordsWithId("orig2")).toEqual([]);
+    // A just-minted id cannot be the unreadable record, so new chats still start.
+    expect(chatFileService.upsertChat("fresh-1", "/srv/project", "fresh-1", {}, { freshId: true }).id).toBe("fresh-1");
+    expect(chatFileService.createChat("/srv/project", "fresh-2").session_id).toBe("fresh-2");
+    rmSync(join(chatsDir(), "later2.json"));
+  });
+
+  it("never writes over a file already at the target path", () => {
+    chatFileService.upsertChat("owner", "/srv/project", "taken", {});
+    expect(() => chatFileService.upsertChat("other", "/srv/project", "taken", {})).toThrow(/already stored/);
+    expect(() => chatFileService.createChat("/srv/project", "taken")).toThrow(/already stored/);
+    writeFileSync(join(chatsDir(), "broken-target.json"), "{ not json");
+    expect(() => chatFileService.upsertChat("x", "/srv/project", "broken-target", {}, { freshId: true })).toThrow(/could not be read/);
+    expect(readFileSync(join(chatsDir(), "broken-target.json"), "utf8")).toBe("{ not json");
+    rmSync(join(chatsDir(), "broken-target.json"));
+  });
+
+  it("insertChat finds an existing record by id whatever its filename", () => {
+    chatFileService.upsertChat("ins", "/srv/project", "ins", {});
+    chatFileService.upsertChat("ins", "/srv/project", "ins-later", {});
+    const { created } = chatFileService.insertChat({ id: "ins", folder: "/srv/project", session_id: "ins", metadata: "{}", created_at: "", updated_at: "" });
+    expect(created).toBe(false);
+    expect(recordsWithId("ins")).toEqual(["ins-later.json"]);
   });
 });

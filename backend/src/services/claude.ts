@@ -959,6 +959,8 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
 export function liveChatMetadataReader(ctx: {
   isNewChat: boolean;
   getTrackingId: () => string;
+  /** For a new chat: whether its record has been written yet (its tracking id is then its session id). */
+  hasRecord: () => boolean;
   chatId?: string;
   initialMetadata: Record<string, unknown>;
   store?: Pick<typeof chatFileService, "getChat" | "getChatBySessionId">;
@@ -972,7 +974,7 @@ export function liveChatMetadataReader(ctx: {
   const store = ctx.store ?? chatFileService;
   return () => {
     const trackingId = ctx.getTrackingId();
-    const liveId = ctx.isNewChat ? (trackingId.startsWith("new-") ? null : trackingId) : ctx.chatId;
+    const liveId = ctx.isNewChat ? (ctx.hasRecord() ? trackingId : null) : ctx.chatId;
     if (!liveId) return ctx.initialMetadata;
     try {
       const fresh = ctx.isNewChat ? store.getChatBySessionId(liveId) : store.getChat(liveId);
@@ -1257,19 +1259,22 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Existing chat flow — check file storage first, then fall back to filesystem.
     // CLI-created conversations only exist as JSONL files in ~/.claude/projects/
     // and won't have a record in data/chats/ until they're first used from the UI.
-    const storedChat = chatFileService.getChat(opts.chatId);
+    //
+    // Looked up by id across every record file (a chat refiled under a later
+    // session id keeps its original id). A record for it that exists but
+    // cannot be read is not "no record": resuming from the session logs would
+    // adopt the session as a second record with none of its permissions. So
+    // an unreadable record that is, or might be, this chat refuses the resume
+    // (throws) until it is repaired — and upsertChat refuses the adoption
+    // below on the same grounds.
+    const storedChat = chatFileService.getChatChecked(opts.chatId);
     const expectedContext = chatContextFingerprint(storedChat);
     let chat = storedChat;
     if (!chat) {
-      // A record that exists but cannot be read is not "no record": resuming
-      // from the session logs would adopt the session as a new record over it,
-      // with none of its permissions. Refused until it is repaired; throws.
-      chatFileService.getChatBySessionIdChecked(opts.chatId);
       // Discovery is read-only until all awaited validation and freshness
       // checks succeed; concurrent adoption must still be detected.
       const fsChat = findChat(opts.chatId, false);
       if (!fsChat) throw new Error("Chat not found");
-      if (fsChat.session_id && fsChat.session_id !== opts.chatId) chatFileService.getChatBySessionIdChecked(fsChat.session_id);
       if (fsChat._provider_resolution_error) throw new Error(fsChat._provider_resolution_error);
       chat = fsChat;
     }
@@ -1571,6 +1576,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // options. Not inferred from `trackingId`: a client-supplied tracking id has
   // no `new-` prefix.
   let newChatRecorded = false;
+  /** Whether this chat has a stored record (an existing chat always does) — read under `trackingId`. */
+  const hasChatRecord = (): boolean => !isNewChat || newChatRecorded;
   // The query currently backing this session. Reassigned on every iteration of
   // the query loop below (nudge / stream-recovery / model-switch continuations
   // each build a fresh one), so stopSession always closes the live one rather
@@ -1680,6 +1687,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   const readLiveMetadata = liveChatMetadataReader({
     isNewChat,
     getTrackingId: () => trackingId,
+    hasRecord: hasChatRecord,
     chatId: opts.chatId,
     initialMetadata,
   });
@@ -1698,7 +1706,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   const readLivePermissions = livePermissionsReader({
     isNewChat,
     getTrackingId: () => trackingId,
-    hasRecord: () => newChatRecorded,
+    hasRecord: hasChatRecord,
     chatId: opts.chatId,
     creationPermissions: defaultPermissions,
     unattended,
@@ -1750,7 +1758,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // Canvases created this session — its own even before its chat record (and
   // so a stable owner id) exists.
   const sessionCanvases = new Set<string>();
-  const chatRecordId = (): string | undefined => (trackingId.startsWith("new-") ? undefined : (chatFileService.getChat(trackingId)?.id ?? undefined));
+  const chatRecordId = (): string | undefined => (hasChatRecord() ? (chatFileService.getChat(trackingId)?.id ?? undefined) : undefined);
   const gateContext: GateContext = {
     ownsCanvas: (canvasId) => {
       const me = chatRecordId();
@@ -1782,6 +1790,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   const readLiveMetadataStrict = liveChatMetadataReader({
     isNewChat,
     getTrackingId: () => trackingId,
+    hasRecord: hasChatRecord,
     chatId: opts.chatId,
     initialMetadata,
     strict: true,
@@ -1794,7 +1803,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // A superseded parent is answered for by the chat that took its place.
       // Called only when a prompt is about to be offered to the parent, so the
       // lookups here are per prompt, not per tool call.
-      const childCreatedAt = trackingId.startsWith("new-") ? undefined : chatFileService.getChatBySessionId(trackingId)?.created_at;
+      const childCreatedAt = hasChatRecord() ? chatFileService.getChatBySessionId(trackingId)?.created_at : undefined;
       return answeringParentFor(parent, childCreatedAt);
     },
     cwd: folder,
@@ -1819,7 +1828,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // Read live on every scoped tool call, so it must stay cheap: a temp
   // tracking id has no record by construction, and spaceOfChat's reads are
   // direct session-id reads (see space-service.ts — never `getChat`).
-  const getSpaceId = (): string => (trackingId.startsWith("new-") ? initialSpaceId : spaceOfChat(trackingId, { ifUnknown: initialSpaceId }));
+  const getSpaceId = (): string => (hasChatRecord() ? spaceOfChat(trackingId, { ifUnknown: initialSpaceId }) : initialSpaceId);
   const space = spaceRecord(initialSpaceId);
 
   // Always build plugin options (includes app-wide plugins even when no per-directory plugins are active)
@@ -2719,12 +2728,19 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                 initialMetadata.session_ids = [sessionId];
                 const meta = { ...initialMetadata };
                 log.debug(`Creating chat record — sessionId=${sessionId}, folder=${folder}`);
-                const chat = chatFileService.upsertChat(sessionId, folder, sessionId, {
-                  metadata: JSON.stringify(meta),
-                  // Additive linkage — `folder` above stays the truth for
-                  // log paths (plans/workspace-object.md).
-                  ...(opts.workspaceId && { workspaceId: opts.workspaceId }),
-                });
+                const chat = chatFileService.upsertChat(
+                  sessionId,
+                  folder,
+                  sessionId,
+                  {
+                    metadata: JSON.stringify(meta),
+                    // Additive linkage — `folder` above stays the truth for
+                    // log paths (plans/workspace-object.md).
+                    ...(opts.workspaceId && { workspaceId: opts.workspaceId }),
+                  },
+                  // The engine minted this id just now: no record can hold it.
+                  { freshId: true },
+                );
 
                 const oldTrackingId = trackingId;
                 trackingId = sessionId;
@@ -2799,19 +2815,25 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                 // by then the snapshot can be minutes stale, and overwriting
                 // with it would silently drop anything written concurrently
                 // (card membership, generated title, read state, ...).
-                // A record that exists but cannot be read (or whose metadata
-                // does not parse) is left alone: rewriting it from the
-                // snapshot would replace what it holds — a permission change
-                // made since this message started, among others — with the
-                // session-start policy, which the live permission read would
-                // then trust. Until it is repaired, that read fails closed.
+                // Only ever an update of the record as it stands now, never a
+                // rewrite from that snapshot:
+                // - A record that exists but cannot be read (or whose metadata
+                //   does not parse) is left alone. Rewriting it would replace
+                //   what it holds — a permission change made since this
+                //   message started, among others — with the session-start
+                //   policy, which the live permission read would then trust.
+                // - A record deleted mid-run stays deleted, as a deleted parent
+                //   does for callbacks: recreating it would revive the chat
+                //   with its session-start permissions.
+                // Either way the live permission read fails closed meanwhile.
                 let stored: Chat | null = null;
-                let unreadable: string | undefined;
+                let unrecorded: string | undefined;
                 try {
                   stored = chatFileService.getChatChecked(trackingId);
+                  if (!stored) unrecorded = `the record of chat ${trackingId} is gone`;
                 } catch (err) {
                   if (!(err instanceof ChatRecordUnreadableError)) throw err;
-                  unreadable = err.message;
+                  unrecorded = err.message;
                 }
                 let meta: Record<string, any> | null = null;
                 if (stored) {
@@ -2819,30 +2841,17 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                     const parsed = JSON.parse(stored.metadata || "{}");
                     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) meta = parsed;
                   } catch {}
-                  if (!meta) unreadable = `the metadata of chat ${trackingId} does not parse`;
+                  if (!meta) unrecorded = `the metadata of chat ${trackingId} does not parse`;
                 }
-                if (unreadable) {
-                  log.error(`Not recording session ${sessionId} on chat ${trackingId}: ${unreadable}`);
+                if (unrecorded || !meta) {
+                  log.error(`Not recording session ${sessionId} on chat ${trackingId}: ${unrecorded}`);
                   break;
                 }
-                // Record missing mid-run — fall back to the snapshot so a
-                // deleted record is recreated and the live session stays
-                // reachable from the UI.
-                if (!meta) meta = initialMetadata;
                 const ids: string[] = Array.isArray(meta.session_ids) ? meta.session_ids : initialMetadata.session_ids || [];
                 if (!ids.includes(sessionId)) ids.push(sessionId);
                 meta.session_ids = ids;
-                // Keep the snapshot's list in sync so the fallback above
-                // stays complete on later resumes in this run.
                 initialMetadata.session_ids = ids;
-                chatFileService.upsertChat(trackingId, folder, sessionId, {
-                  metadata: JSON.stringify(meta),
-                  // Only reaches the record when this upsert *recreates* a
-                  // deleted one (upsertChat ignores it for an existing chat) —
-                  // without it the recreated chat would silently lose its
-                  // workspace linkage mid-run.
-                  ...(opts.workspaceId && { workspaceId: opts.workspaceId }),
-                });
+                chatFileService.upsertChat(trackingId, folder, sessionId, { metadata: JSON.stringify(meta) });
               }
               break;
             }

@@ -192,6 +192,9 @@ describe("a parent with no readable record", () => {
     expect(sessionsStarted()).toEqual([]);
     expect(callbacks.listPendingForParent("corrupt-parent")).toEqual([]);
     expect(readFileSync(recordPath, "utf8")).toBe("{ not json");
+    // An unreadable record blocks creating any record it might be; later
+    // cases create theirs.
+    rmSync(recordPath);
   });
 
   it("gets none of its notices delivered", async () => {

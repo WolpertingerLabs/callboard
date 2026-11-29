@@ -16,7 +16,7 @@
  * The runs are `triggered`, i.e. unattended: failing closed denies.
  */
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -46,6 +46,13 @@ vi.mock("./reasoning-capabilities.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./reasoning-capabilities.js")>()),
   assertStoredReasoningEffort: async () => undefined,
 }));
+// Session-log discovery stands in for a session's logs on disk: a chat named
+// here "still has logs", so a resume without a readable record would adopt it.
+const discovered = new Map<string, Record<string, unknown>>();
+vi.mock("../utils/chat-lookup.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/chat-lookup.js")>();
+  return { ...actual, findChat: ((id: string, ...rest: unknown[]) => discovered.get(id) ?? (actual.findChat as any)(id, ...rest)) as typeof actual.findChat };
+});
 vi.mock("./proxy-singleton.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./proxy-singleton.js")>()),
   ensureCallerEnrolled: async () => true,
@@ -56,7 +63,18 @@ const { sendMessage } = await import("./claude.js");
 const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { chatFileService } = await import("./chat-file-service.js");
 
-afterEach(() => setAgentProviderForTesting(null));
+afterEach(() => {
+  setAgentProviderForTesting(null);
+  // Each case damages only its own record: remove what it left unreadable, so
+  // no case passes (or fails) because of another's corrupt file.
+  for (const f of readdirSync(join(dataDir, "chats"))) {
+    try {
+      JSON.parse(readFileSync(join(dataDir, "chats", f), "utf8"));
+    } catch {
+      rmSync(join(dataDir, "chats", f), { force: true });
+    }
+  }
+});
 afterAll(() => {
   rmSync(dataDir, { recursive: true, force: true });
   rmSync(workDir, { recursive: true, force: true });
@@ -76,6 +94,8 @@ type Kind = "claude-code" | "codex" | "pi";
 
 interface Session {
   chatId: string;
+  /** The session id this turn's engine reported — the record's filename after it. */
+  sessionId: string;
   request: AgentQueryRequest & { options: Record<string, any> };
   specs: ToolServerSpec[];
 }
@@ -147,7 +167,7 @@ async function turn(kind: Kind, sendOpts: Record<string, unknown>, beforeSession
     });
   });
   expect(requests.length).toBeGreaterThanOrEqual(1);
-  return { chatId, request: requests[0], specs };
+  return { chatId, sessionId, request: requests[0], specs };
 }
 
 const recordPath = (chatId: string) => join(dataDir, "chats", `${chatId}.json`);
@@ -249,5 +269,63 @@ describe("attended runs", () => {
     const perms = pi.request.options.pi.getPermissions() as DefaultPermissions;
     expect(perms).toMatchObject({ fileRead: "ask", fileWrite: "ask", codeExecution: "ask", webAccess: "ask", computerControl: "deny" });
     expect(pi.request.options.pi.getPermissionFailure()).toMatch(/asked about/);
+  });
+});
+
+/**
+ * A chat whose session id changed after creation is filed under the later
+ * session id but keeps its original id. Every path that could create a record
+ * for it must find it by id across all files — and, when a file that might be
+ * it cannot be read, refuse rather than write a second record.
+ */
+describe.each<Kind>(["claude-code", "codex", "pi"])("%s: a record refiled under a later session id", (kind) => {
+  const recordsWithId = (id: string) =>
+    readdirSync(join(dataDir, "chats"))
+      .filter((f) => f.endsWith(".json"))
+      .flatMap((f) => {
+        try {
+          return JSON.parse(readFileSync(join(dataDir, "chats", f), "utf8")).id === id ? [f] : [];
+        } catch {
+          return [];
+        }
+      });
+
+  it("resumes normally, keeping its id and policy (positive control)", async () => {
+    const first = await turn(kind, {});
+    const second = await turn(kind, { chatId: first.chatId });
+    expect(recordsWithId(first.chatId)).toEqual([`${second.sessionId}.json`]);
+    const third = await turn(kind, { chatId: first.chatId });
+    expect(recordsWithId(first.chatId)).toEqual([`${third.sessionId}.json`]);
+    expect(await probeGuard(third)).toBe("ran");
+  });
+
+  it("refuses to resume when the refiled file is corrupt, writing no second record — and a repair leaves exactly one", async () => {
+    const first = await turn(kind, {});
+    const second = await turn(kind, { chatId: first.chatId });
+    const refiled = recordPath(second.sessionId);
+    const good = readFileSync(refiled, "utf8");
+    writeFileSync(refiled, "{ not json");
+    // Its original session's logs are still discoverable.
+    discovered.set(first.chatId, { id: first.chatId, folder: workDir, session_id: first.chatId, metadata: "{}", _from_filesystem: true });
+    try {
+      await expect(turn(kind, { chatId: first.chatId })).rejects.toThrow(/could not be read/);
+      expect(readFileSync(refiled, "utf8")).toBe("{ not json");
+      expect(recordsWithId(first.chatId)).toEqual([]);
+
+      writeFileSync(refiled, good);
+      expect(recordsWithId(first.chatId)).toEqual([`${second.sessionId}.json`]);
+      const resumed = await turn(kind, { chatId: first.chatId });
+      expect(recordsWithId(first.chatId)).toHaveLength(1);
+      expect(await probeGuard(resumed)).toBe("ran");
+    } finally {
+      discovered.delete(first.chatId);
+    }
+  });
+
+  it("does not recreate a record deleted mid-run", async () => {
+    const first = await turn(kind, {});
+    const resumed = await turn(kind, { chatId: first.chatId }, () => rmSync(recordPath(first.chatId)));
+    expect(recordsWithId(first.chatId)).toEqual([]);
+    expect(await probeGuard(resumed)).toBe("refused");
   });
 });

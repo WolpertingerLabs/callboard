@@ -52,7 +52,7 @@ describe("livePermissionsReader", () => {
   it("uses the creation permissions only while a new chat has no record", () => {
     let trackingId = "new-1";
     const store = storeOf(() => record(JSON.stringify({ defaultPermissions: { ...ALLOW, codeExecution: "deny" } })));
-    const read = livePermissionsReader({ isNewChat: true, getTrackingId: () => trackingId, creationPermissions: ALLOW, unattended: false, store });
+    const read = livePermissionsReader({ isNewChat: true, getTrackingId: () => trackingId, hasRecord: () => !trackingId.startsWith("new-"), creationPermissions: ALLOW, unattended: false, store });
     expect(read()).toEqual(ALLOW);
     expect(store.getChatChecked).not.toHaveBeenCalled();
     trackingId = "sess-1";
@@ -77,7 +77,7 @@ describe("livePermissionsReader", () => {
   });
 
   it("reads a chat with no stored permissions as null (ask on every axis)", () => {
-    const read = livePermissionsReader({ isNewChat: false, getTrackingId: () => "c", chatId: "c", unattended: true, store: storeOf(() => record("{}")) });
+    const read = livePermissionsReader({ isNewChat: false, hasRecord: () => true, getTrackingId: () => "c", chatId: "c", unattended: true, store: storeOf(() => record("{}")) });
     expect(read()).toBeNull();
     expect(read.failure()).toBeUndefined();
   });
@@ -95,10 +95,10 @@ describe("livePermissionsReader", () => {
     ["non-object metadata", () => storeOf(() => record("[1]"))],
     ["a non-object defaultPermissions", () => storeOf(() => record(JSON.stringify({ defaultPermissions: "allow" })))],
   ])("fails closed on %s: ask when attended, deny when unattended", (_label, makeStore) => {
-    const attended = livePermissionsReader({ isNewChat: false, getTrackingId: () => "c", chatId: "c", unattended: false, store: makeStore() });
+    const attended = livePermissionsReader({ isNewChat: false, hasRecord: () => true, getTrackingId: () => "c", chatId: "c", unattended: false, store: makeStore() });
     expect(attended()).toEqual(ASK_ALL);
     expect(attended.failure()).toBeTruthy();
-    const unattended = livePermissionsReader({ isNewChat: false, getTrackingId: () => "c", chatId: "c", unattended: true, store: makeStore() });
+    const unattended = livePermissionsReader({ isNewChat: false, hasRecord: () => true, getTrackingId: () => "c", chatId: "c", unattended: true, store: makeStore() });
     expect(unattended()).toEqual(DENY_ALL);
   });
 
@@ -107,7 +107,7 @@ describe("livePermissionsReader", () => {
     logged.warn.length = 0;
     let broken = true;
     const store = storeOf(() => (broken ? record("{ nope") : record(JSON.stringify({ defaultPermissions: ALLOW }))));
-    const read = livePermissionsReader({ isNewChat: false, getTrackingId: () => "c", chatId: "c", unattended: false, store });
+    const read = livePermissionsReader({ isNewChat: false, hasRecord: () => true, getTrackingId: () => "c", chatId: "c", unattended: false, store });
     read();
     read();
     read();

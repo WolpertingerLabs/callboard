@@ -52,7 +52,7 @@ const idsOf = (body: any) => body.cards.map((c: any) => c.id).sort();
 let visibleId: string;
 let hiddenId: string;
 beforeEach(() => {
-  for (const chat of chatFileService.getAllChats() || []) chatFileService.deleteChat(chat.id);
+  for (const chat of chatFileService.getAllChats() || []) chatFileService.deleteChat(chat.session_id);
   visibleId = chatFileService.createChat("/tmp/proj", "visible", JSON.stringify({ title: "visible" })).id;
   hiddenId = chatFileService.createChat("/tmp/proj", "hidden", JSON.stringify({ title: "hidden", card: { hidden: true } })).id;
 });

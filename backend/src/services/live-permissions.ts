@@ -37,9 +37,9 @@ export interface LivePermissionsContext {
   /**
    * For a new chat: whether its record has been written yet. Until then it
    * decides with `creationPermissions`; after, with the record, under
-   * `getTrackingId()` (its session id). Absent: inferred from a `new-` tracking id.
+   * `getTrackingId()` (its session id). Ignored for an existing chat.
    */
-  hasRecord?: () => boolean;
+  hasRecord: () => boolean;
   /** An existing chat's id (the one the session was started with). */
   chatId?: string;
   /** A new chat's creation permissions — used only while it has no record. */
@@ -89,8 +89,7 @@ export function livePermissionsReader(ctx: LivePermissionsContext): LivePermissi
   let lastFailure: string | undefined;
   const read = (() => {
     const trackingId = ctx.getTrackingId();
-    const recorded = ctx.hasRecord ? ctx.hasRecord() : !trackingId.startsWith("new-");
-    const liveId = ctx.isNewChat ? (recorded ? trackingId : null) : ctx.chatId;
+    const liveId = ctx.isNewChat ? (ctx.hasRecord() ? trackingId : null) : ctx.chatId;
     if (!liveId) {
       // An existing chat always has its id; a new one without a record yet
       // has only what it was created with.

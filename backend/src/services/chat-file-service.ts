@@ -415,6 +415,8 @@ class ChatFileService {
       updated_at: now,
     };
 
+    // A fresh id: nothing can claim it, but the file may already be taken.
+    this.assertCreatable(id, sessionId, { freshId: true });
     this.saveChat(chat);
     return chat;
   }
@@ -435,12 +437,12 @@ class ChatFileService {
       updated_at: new Date().toISOString(),
     };
 
-    // If session_id changed, we need to rename the file
+    // If session_id changed, the file is renamed — written under the new name
+    // first, then the old one removed, as in upsertChat.
+    this.saveChat(updatedChat);
     if (updates.session_id && updates.session_id !== oldSessionId) {
       this.deleteChat(oldSessionId);
     }
-
-    this.saveChat(updatedChat);
     return true;
   }
 
@@ -506,7 +508,11 @@ class ChatFileService {
   // be silently dropped. For field-level changes use updateChatMetadata,
   // which read-merge-writes atomically; only pass metadata here when it was
   // derived from a fresh synchronous read (or the record is known not to exist).
-  upsertChat(id: string, folder: string, sessionId: string, updates: Partial<Chat>): Chat {
+  //
+  // Creates only when no record for `id` exists or might: see assertCreatable,
+  // which throws otherwise. `freshId` is for an id minted just now (a new
+  // chat's first session id), which no record can already hold.
+  upsertChat(id: string, folder: string, sessionId: string, updates: Partial<Chat>, opts?: { freshId?: boolean }): Chat {
     log.debug(`upsertChat — id=${id}, folder=${folder}, sessionId=${sessionId}`);
     const existingChat = this.getChat(id);
 
@@ -556,6 +562,7 @@ class ChatFileService {
         updated_at: updates.updated_at || now,
       };
 
+      this.assertCreatable(id, sessionId, { freshId: opts?.freshId === true });
       this.saveChat(newChat);
       return newChat;
     }
@@ -569,22 +576,48 @@ class ChatFileService {
   // caller's, so a view-only materialisation keeps the session's real
   // updated_at.
   //
-  // "Believes", because a snapshot can be wrong about one file: it skips a
-  // record it could not parse, and a session id two records claim resolves to
-  // neither. So the target path is checked first — one stat, not a scan — and
-  // a file already there is never overwritten. A readable one is returned
-  // untouched with `created: false`, so the caller can tell its assumption was
-  // wrong and decide again from the real record; an unreadable one throws,
-  // because replacing it would destroy whatever it still holds.
-  insertChat(chat: Pick<Chat, "id" | "folder" | "session_id" | "metadata" | "created_at" | "updated_at">): { chat: Chat; created: boolean } {
-    if (existsSync(join(chatsDir, `${chat.session_id}.json`))) {
-      const existing = this.getChatBySessionId(chat.session_id);
-      if (existing) return { chat: existing, created: false };
-      throw new Error(`A chat record for session "${chat.session_id}" exists but could not be read; refusing to overwrite it`);
-    }
+  // "Believes", because a snapshot can be wrong: it skips a record it could
+  // not parse, and a session id two records claim resolves to neither. So
+  // unless `knownAbsent` — the caller's snapshot read every record and none
+  // has this id — the id is looked up across every record file (the scan the
+  // method otherwise exists to avoid), and a file already at the target path
+  // is never overwritten. A readable record for this id (or at its target
+  // path) is returned untouched with `created: false`, so the caller can tell
+  // its assumption was wrong and decide again from the real record; an
+  // unreadable one — or one that might be it — throws, because writing would
+  // duplicate or destroy whatever it still holds.
+  insertChat(
+    chat: Pick<Chat, "id" | "folder" | "session_id" | "metadata" | "created_at" | "updated_at">,
+    opts?: { knownAbsent?: boolean },
+  ): { chat: Chat; created: boolean } {
+    const byId = opts?.knownAbsent ? null : this.getChatChecked(chat.id);
+    if (byId) return { chat: byId, created: false };
+    const atPath = this.getChatBySessionIdChecked(chat.session_id);
+    if (atPath) return { chat: atPath, created: false };
     const newChat: Chat = { ...chat, metadata: withCreationIdentity(chat.metadata, chat.id), session_log_path: null };
     this.saveChat(newChat);
     return { chat: newChat, created: true };
+  }
+
+  /**
+   * Throws unless a new record for `id` may be written at `<sessionId>.json`.
+   * Never a second record for an id that has one, readable or not, and never
+   * a write over an existing file:
+   *
+   * - a record for `id` under any filename (a chat refiled under a later
+   *   session id keeps its original id) → refused;
+   * - an unreadable record file that might be it (its id cannot be read) →
+   *   refused, conservatively ({@link getChatChecked});
+   * - a file already at `<sessionId>.json` → refused.
+   *
+   * `freshId` skips the by-id search: an id minted just now (a random id, a
+   * new chat's first session id) cannot already be held by a record, and
+   * searching would let one unreadable file block every new chat. Its target
+   * file is still checked.
+   */
+  private assertCreatable(id: string, sessionId: string, opts: { freshId: boolean }): void {
+    if (!opts.freshId && this.getChatChecked(id)) throw new Error(`A chat record for "${id}" already exists; refusing to create another`);
+    if (this.getChatBySessionIdChecked(sessionId)) throw new Error(`A chat record is already stored as "${sessionId}"; refusing to overwrite it`);
   }
 
   // Update specific metadata fields on a chat (read-merge-write).
