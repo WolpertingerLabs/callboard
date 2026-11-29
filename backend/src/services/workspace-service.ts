@@ -9,7 +9,7 @@ import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAg
  * **Removal is quarantine, not deletion.** The directory is moved into
  * `~/.callboard/trash/` and that one worktree unregistered (never a
  * repository-wide `git worktree prune`, which would take unrelated missing
- * worktrees with it — see unregisterMissingWorktree in utils/git.ts); nothing is
+ * worktrees with it — see detachMissingWorktree in utils/git.ts); nothing is
  * deleted until the retention sweep in utils/worktree-trash.ts, and the whole
  * move is one `rename(2)`. That is what makes the ignored-file problem go away
  * rather than needing an (unsatisfiable) policy — see that file for the
@@ -41,8 +41,8 @@ import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAg
  *
  * @see plans/workspace-object.md — Phase 2
  */
-import { existsSync, realpathSync } from "fs";
-import { resolve } from "path";
+import { existsSync, lstatSync, realpathSync } from "fs";
+import { join, resolve } from "path";
 import type {
   ArchiveWorkspaceResult,
   Chat,
@@ -60,14 +60,14 @@ import {
   checkWorktreeClean,
   isRegisteredWorktree,
   listIgnoredEntries,
-  unregisterMissingWorktree,
+  detachMissingWorktree,
   resolveCommit,
   resolveRepoCommonRoot,
   resolveWorktreeToMainRepo,
   worktreeContainsSubmodules,
 } from "../utils/git.js";
 import { readWorktreeToken, verifyWorktreeToken } from "../utils/worktree-token.js";
-import { quarantineDirectory, sweepTrash } from "../utils/worktree-trash.js";
+import { quarantineDirectory, SAVED_GIT_ADMIN_DIR, sweepTrash } from "../utils/worktree-trash.js";
 import { chatFileService } from "./chat-file-service.js";
 import { sessionRegistry } from "./session-registry.js";
 import { archiveWorkspace as markWorkspaceArchived, getWorkspace, listWorkspaces } from "./workspace-store.js";
@@ -293,7 +293,13 @@ export function evaluateWorktreeRemoval(workspace: Workspace, ctx: RemovalContex
     // wrong admin dir — the exact case the token exists to catch.
     const resolution = resolveWorktreeToMainRepo(cwd);
     if (!resolution.isWorktree) {
-      add("not-a-worktree-on-disk", `${cwd} is no longer a git worktree`);
+      add(
+        "not-a-worktree-on-disk",
+        isGitFile(cwd)
+          ? `${cwd} has a .git file, but it does not point into a "<repo>/.git/worktrees/" admin directory (a repository with a ` +
+              `separate git dir, say). Callboard only removes a worktree whose admin directory it can locate exactly, so it is kept.`
+          : `${cwd} is no longer a git worktree`,
+      );
     } else if (workspace.repoPath && !repoPathNamesSameRepo(workspace.repoPath, resolution.mainRepoPath)) {
       add("not-a-worktree-on-disk", `${cwd} is a worktree of ${resolution.mainRepoPath}, not of the recorded ${workspace.repoPath}`);
     } else {
@@ -652,16 +658,21 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
     return result;
   }
 
-  // Unregister this worktree — only this one — and drop its admin dir (taking
-  // the identity token with it). Never a repository-wide `git worktree prune`:
-  // that would also unregister every other worktree whose directory is absent
-  // right now (an unmounted volume, a rename in progress) and delete their
-  // admin dirs. The directory is already safe in the trash, so a failure here
-  // does not undo the quarantine — but it does leave git's bookkeeping stale,
-  // which is a partial state and gets reported as one.
-  const unregistered: ReturnType<typeof unregisterMissingWorktree> = adminDir
-    ? unregisterMissingWorktree(repoPath, cwd, { expectedAdminDir: adminDir })
+  // Unregister this worktree — only this one — by moving its admin dir into
+  // the trash entry beside the files, so its reflogs, refs/worktree and
+  // identity token go wherever they go. No git command removes or prunes: a
+  // repository-wide `git worktree prune` would also unregister every other
+  // worktree whose directory is absent right now, and `git worktree remove`
+  // re-matches the entry by path under rules (case folding, suffixes) that can
+  // pick a different one. The directory is already safe in the trash, so a
+  // failure here does not undo the quarantine — but it does leave git's
+  // bookkeeping stale, which is a partial state and gets reported as one.
+  const unregistered: ReturnType<typeof detachMissingWorktree> = adminDir
+    ? detachMissingWorktree(repoPath, cwd, join(quarantine.trashPath, SAVED_GIT_ADMIN_DIR), { expectedAdminDir: adminDir })
     : { ok: false, error: `could not read the admin directory of ${cwd} before moving it` };
+  if (unregistered.ok && !unregistered.detached) {
+    log.warn(`No admin entry claimed ${cwd} after it moved; nothing to unregister`);
+  }
   result.worktree.removed = true;
   result.worktree.trashPath = quarantine.trashPath;
   result.worktree.ignored = ignored;
@@ -676,8 +687,9 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
         detail:
           `${cwd} was quarantined to ${quarantine.trashPath}, but the directory is not fully detached from git afterwards` +
           (unregistered.ok ? "" : `: unregistering it failed: ${unregistered.error}`) +
-          `. The moved directory is intact; git's registration of ${cwd} may need removing by hand ` +
-          `("git -C ${repoPath} worktree remove ${cwd}" — not "git worktree prune", which unregisters every missing worktree).`,
+          `. The moved directory is intact. git's registration of ${cwd} may need removing by hand: move aside only the entry under ` +
+          `the repository's worktrees admin directory whose gitdir names this path. Not "git worktree prune", which unregisters ` +
+          `every missing worktree.`,
       },
     ];
     log.error(`Partial quarantine of ${cwd}: ${JSON.stringify(state)}`);
@@ -709,4 +721,13 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
   }
 
   return result;
+}
+
+/** Is `<dir>/.git` a regular file (a linked worktree's pointer), not a directory or a symlink? */
+function isGitFile(dir: string): boolean {
+  try {
+    return lstatSync(join(dir, ".git")).isFile();
+  } catch {
+    return false;
+  }
 }

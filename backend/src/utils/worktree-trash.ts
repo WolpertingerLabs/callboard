@@ -130,6 +130,14 @@ export interface QuarantineOptions {
   manifest: Omit<TrashManifest, "quarantinedAt" | "restore">;
 }
 
+/**
+ * Inside a trash entry: the worktree's git admin dir (`<common dir>/worktrees/<id>`),
+ * moved here when the worktree was unregistered so its reflogs, `refs/worktree/*`
+ * and any submodule object database are kept with the files. Not part of the
+ * checkout: a restore must not copy it back.
+ */
+export const SAVED_GIT_ADMIN_DIR = ".callboard-git-admin";
+
 /** `2026-07-27T11-22-33-456Z` — sortable, and legal in a path on every OS. */
 function timestampForPath(now: Date): string {
   return now.toISOString().replace(/[:.]/g, "-");
@@ -151,7 +159,37 @@ function restoreRecipe(manifest: Omit<TrashManifest, "quarantinedAt" | "restore"
       : []),
     `# then copy anything git does not track (.env, local databases, node_modules)`,
     `# from this directory back into ${manifest.originalPath}`,
+    `# — but not ${TRASH_MANIFEST_FILE} or ${SAVED_GIT_ADMIN_DIR}/. The latter is git's old admin dir for this`,
+    `# worktree (reflogs, refs/worktree, submodule object stores), kept for recovery by hand.`,
   ];
+}
+
+/**
+ * A trash entry path nothing is at yet. A collision means two quarantines of the
+ * same workspace inside one millisecond. Suffix rather than overwrite — an
+ * existing entry is somebody's recoverable work.
+ */
+function freeEntryPath(root: string, prefix: string, now: Date): string {
+  let trashPath = join(root, `${prefix}-${timestampForPath(now)}`);
+  for (let n = 2; existsSync(trashPath); n++) {
+    trashPath = join(root, `${prefix}-${timestampForPath(now)}-${n}`);
+  }
+  return trashPath;
+}
+
+/**
+ * A new, empty trash entry with its manifest — for keeping something that has
+ * no checkout to travel with (a failed `git worktree add`'s admin dir when the
+ * directory was never made). Throws when the trash cannot be written.
+ */
+export function createTrashEntry(opts: QuarantineOptions): string {
+  const root = opts.root ?? trashRoot();
+  mkdirSync(root, { recursive: true });
+  const now = new Date();
+  const trashPath = freeEntryPath(root, opts.entryPrefix, now);
+  mkdirSync(trashPath);
+  writeManifestNoFollow(trashPath, JSON.stringify({ ...opts.manifest, quarantinedAt: now.toISOString(), restore: restoreRecipe(opts.manifest) }, null, 2));
+  return trashPath;
 }
 
 /**
@@ -200,13 +238,7 @@ export function quarantineDirectory(source: string, opts: QuarantineOptions): Qu
   }
 
   const now = new Date();
-  // A collision means two quarantines of the same workspace inside one
-  // millisecond. Suffix rather than overwrite — an existing entry is somebody's
-  // recoverable work.
-  let trashPath = join(root, `${opts.entryPrefix}-${timestampForPath(now)}`);
-  for (let n = 2; existsSync(trashPath); n++) {
-    trashPath = join(root, `${opts.entryPrefix}-${timestampForPath(now)}-${n}`);
-  }
+  const trashPath = freeEntryPath(root, opts.entryPrefix, now);
 
   try {
     renameSync(source, trashPath);
