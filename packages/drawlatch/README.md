@@ -134,6 +134,7 @@ data/sessions.json     dashboard login sessions
 audit/<caller>/        append-only audit logs shipped by callers (see Audit log)
 vault.enc.json         encrypted vault, created on the first save (see Vault)
 keys/vault.key         the vault's key, mode 0600, created with vault.enc.json (SENSITIVE)
+events-stream.token    token for drawlatch watch, mode 0600, replaced at every daemon start
 drawlatch.pid          PID of the background daemon
 ```
 
@@ -705,7 +706,7 @@ logs                     Show the log (~/.drawlatch/logs/drawlatch.log)
     -n, --lines <n>        Lines to show (default 50)
     --follow               Keep tailing
     --requests             Include per-request [audit] lines (hidden by default)
-watch [connection]       Stream listener events live (loopback only)
+watch [connection]       Stream listener events live (this machine only, uses the local token)
     --full                 Print full payloads instead of a 100-character preview
 config                   Show effective config and per-caller secret status (--path: config file path)
 doctor                   Check config, keys, required secrets, dropped connections, custom
@@ -746,7 +747,12 @@ vault git-credential <get|store|erase>
 - **Encryption:** AES-256-GCM with per-session X25519 ECDH keys, and monotonic counters against replay.
 - **Sessions** expire after 30 minutes idle.
 - **Rate limits** apply per session (`rateLimitPerMinute`) and per IP on unauthenticated endpoints.
-- **Loopback-only routes** (`/events/stream`, used by `drawlatch watch`) accept only a direct connection from this machine: the socket must be loopback and the request must carry no forwarding header (`X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`, `Forwarded`, `Via`, and similar). A reverse proxy in front of drawlatch connects from loopback, so these routes refuse proxied requests (403); don't expect them to work through a proxy. Caddy and Cloudflare (including the built-in tunnel) add these headers by default, so they're refused. A forwarder that adds none, such as a default nginx `proxy_pass` (no `proxy_set_header X-Forwarded-For …`), `ssh -R`, or socat, can't be told apart from a local client, so don't put one in front of drawlatch. The per-IP rate limits also see such a proxy as one client.
+- **Local event stream** (`/events/stream`, used by `drawlatch watch`) carries every caller's events, so it needs all of these:
+  - A direct connection from this machine. The socket must be loopback and the request must carry no forwarding header (`X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`, `Forwarded`, `Via`, and similar). A reverse proxy in front of drawlatch connects from loopback, so the stream refuses proxied requests (403). Caddy and Cloudflare (including the built-in tunnel) add these headers by default, so they're refused. A forwarder that adds none, such as a default nginx `proxy_pass` (no `proxy_set_header X-Forwarded-For …`), `ssh -R`, or socat, can't be told apart from a local client, so don't put one in front of drawlatch. The per-IP rate limits also see such a proxy as one client.
+  - A `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port the daemon is listening on, no `Origin` other than that same local address, and no `Sec-Fetch-Site` other than `same-origin` or `none`. This stops a web page that points its own hostname at 127.0.0.1 (DNS rebinding). Anything else gets 403.
+  - The local token, sent as `Authorization: Bearer …`. At every start the daemon writes a new random token to `events-stream.token` in the config directory (mode 0600), and `drawlatch watch` reads it from there. A missing or wrong token gets 401. The daemon won't issue a token if the config directory is group- or world-writable or owned by another user. It logs why, and the stream answers 503 until you fix the directory (`chmod go-w`) and restart. Nothing else is affected.
+
+  **Upgrading:** restart the daemon after upgrading so it writes the token. A new `drawlatch watch` stops with an error, rather than connecting without a token, when the running daemon predates the token. An older `drawlatch watch` gets 401 from a new daemon, so upgrade both together. Any script that read the stream directly must now send the token and a local `Host`.
 - **Request log:** every request and response is logged with caller and session (`drawlatch logs --requests`).
 - **Caller audit log:** `ingest_logs` is append-only and write-only over the protocol, stamped with the authenticated caller ([Audit log](#audit-log)).
 - **Vault:** each caller's [vault](#vault) is encrypted at rest under a key file only the daemon reads. No tool returns a vault value except `vault_get` on an item the caller may reveal (its own `reveal` item, or one granted to it at effective mode `reveal`), which is audit-logged first, and none returns the vault file, its ciphertext, or the key. Access to another caller's item needs a grant, and only the operator can grant, deny, or revoke: no MCP tool can, since any authenticated caller can call any tool by name. A value injected with `${vault:…}` is scrubbed from the response like a withheld secret and can't choose the request's host. An agent can only tighten an item's exposure, never loosen it.
