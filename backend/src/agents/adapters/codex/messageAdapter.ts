@@ -53,6 +53,7 @@ import type {
 import type { AgentEvent, TokenUsage } from "../../ports/events.js";
 import { createLogger } from "../../../utils/logger.js";
 import { codexModelNotFoundMessage, type CodexModelNotFoundContext } from "./modelNotFound.js";
+import { formatProviderError, maskSecrets } from "shared/types/providerError.js";
 
 const log = createLogger("codex-events");
 
@@ -77,6 +78,17 @@ export async function* translateCodexEvents(events: AsyncIterable<ThreadEvent>, 
   try {
     for await (const event of events) {
       eventCount++;
+      // "Reconnecting... 2/5 (…)" — the CLI telling us it is retrying, on the
+      // same `error` event type as a real failure. Not fatal: the turn may
+      // still complete, and if the retries run out the CLI sends the final
+      // failure as its own `error` + `turn.failed`, which is handled below.
+      if (isReconnectNotice(event)) {
+        // Logged formatted: masked, and without the HTML page a cause can carry.
+        const notice = formatProviderError(event.message);
+        log.warn(`event error (retrying) — ${notice}`);
+        yield { type: "adapter_specific", adapter: "codex", payload: { kind: "reconnecting", message: notice } };
+        continue;
+      }
       const fatal = fatalMessage(event);
       if (fatal !== null && fatal === reportedFatal) {
         log.debug(`event ${event.type} — repeats the fatal error already reported; dropped`);
@@ -134,6 +146,18 @@ function fatalMessage(event: ThreadEvent): string | null {
   if (event.type === "error") return event.message;
   if (event.type === "turn.failed") return event.error.message;
   return null;
+}
+
+/**
+ * The CLI's stream-retry notice. `codex exec` reports each reconnect attempt as
+ * an `error` event whose message is `Reconnecting... <n>/<max> (<cause>)`, then
+ * either carries on or, once the attempts are spent, sends the cause alone as
+ * the turn's real `error` / `turn.failed`.
+ */
+const RECONNECT_NOTICE = /^Reconnecting\.{3}\s*\d+\s*\/\s*\d+\b/;
+
+export function isReconnectNotice(event: ThreadEvent): event is ThreadEvent & { type: "error"; message: string } {
+  return event.type === "error" && typeof event.message === "string" && RECONNECT_NOTICE.test(event.message.trim());
 }
 
 /** The SDK's throw when the `codex exec` child exits non-zero (`CodexExec.run`). */
@@ -194,12 +218,14 @@ export function translateCodexEvent(event: ThreadEvent): AgentEvent | AgentEvent
     case "turn.completed":
       return { type: "result", status: "success", usage: buildUsage(event.usage) };
     case "turn.failed":
-      return { type: "result", status: "error", reason: event.error.message };
+      return { type: "result", status: "error", reason: formatProviderError(event.error.message) };
     case "error":
       // Fatal, stream-terminating error (distinct from the per-item ErrorItem,
       // which rides inside item.* events). Project onto a result-error so the
       // service layer ends the run the same way it does for other providers.
-      return { type: "result", status: "error", reason: event.message };
+      // Formatted the way the transcript parser formats the rollout's
+      // `task_complete.error`, so live and reload show one wording.
+      return { type: "result", status: "error", reason: formatProviderError(event.message) };
     case "item.started":
       return translateItemStarted(event.item);
     case "item.updated":
@@ -427,10 +453,10 @@ function logEvent(event: ThreadEvent): void {
       log.debug(`event turn.completed — inputTokens=${event.usage?.input_tokens ?? "n/a"}, outputTokens=${event.usage?.output_tokens ?? "n/a"}`);
       break;
     case "turn.failed":
-      log.error(`event turn.failed — ${event.error.message}`);
+      log.error(`event turn.failed — ${maskSecrets(event.error.message)}`);
       break;
     case "error":
-      log.error(`event error (fatal) — ${event.message}`);
+      log.error(`event error (fatal) — ${maskSecrets(event.message)}`);
       break;
     case "item.started":
     case "item.updated":

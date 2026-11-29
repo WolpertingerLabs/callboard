@@ -547,3 +547,55 @@ it("sending skips the wait, and the reconnect after the send's stream is immedia
   expect(connectsTo("a")).toBe(before + 1);
   await expectRetryAfter("a", 500);
 });
+
+// --- Provider errors already in the transcript ---------------------------
+
+const KEY_LIMIT = "403 Key limit exceeded (daily limit).";
+
+/** The run fails on its first frame with `content`; the next connect is refused. */
+function runFailsWith(content: string) {
+  connectPlan = (i, c) => {
+    if (i > 0) return REFUSAL(c);
+    const live = open(c);
+    live.send({ type: "message_error", content });
+    live.close();
+  };
+}
+
+/** Wait for the message_error handler's refetch of A's transcript (after the load's own read) to land. */
+async function untilErrorRefetched() {
+  await pollUntil(() => messageReadsOf("a") >= 2, "the error's transcript refetch");
+  await unwind();
+}
+
+it("shows one error when this turn's transcript already carries it (pi/Codex session_error)", async () => {
+  vi.mocked(getMessages).mockImplementation(async (id: string) =>
+    id === "a"
+      ? [
+          { role: "user", type: "text", content: "message in a" },
+          { role: "system", type: "system", subtype: "session_error", content: KEY_LIMIT },
+        ]
+      : [{ role: "user", type: "text", content: `message in ${id}` }],
+  );
+  runFailsWith(KEY_LIMIT);
+  await openA();
+  await untilErrorRefetched();
+  expect(screen.getAllByTestId("provider-error")).toHaveLength(1);
+});
+
+it("still shows the new error when only an earlier turn's identical error is persisted", async () => {
+  vi.mocked(getMessages).mockImplementation(async (id: string) =>
+    id === "a"
+      ? [
+          { role: "user", type: "text", content: "first try" },
+          { role: "system", type: "system", subtype: "session_error", content: KEY_LIMIT },
+          { role: "user", type: "text", content: "message in a" },
+        ]
+      : [{ role: "user", type: "text", content: `message in ${id}` }],
+  );
+  runFailsWith(KEY_LIMIT);
+  await openA();
+  await untilErrorRefetched();
+  // The earlier turn's row, and this run's own.
+  expect(screen.getAllByTestId("provider-error")).toHaveLength(2);
+});

@@ -55,10 +55,40 @@ export const orphanedRuns = new Set<string>();
  */
 export const uncertainRuns = new Set<string>();
 
+/**
+ * Chats whose previous-daemon process survived even SIGKILL (uninterruptible
+ * sleep): unresumable for the rest of this boot. The flag can still be
+ * dismissed, and the next boot checks afresh.
+ */
+export const survivedOrphans = new Set<string>();
+
+/**
+ * The sweep's kill of each chat's previous-daemon process, keyed by chat id
+ * and by session id. Resolves when it is over, however it ended.
+ */
+export const orphanKillPromises = new Map<string, Promise<void>>();
+
+/**
+ * Resolves once the previous daemon's process for `chatId` (chat or session
+ * id) has been stopped — at once when there is none. For the job runner, which
+ * harvests and retries step chats the sweep leaves to it: it must not read a
+ * transcript the old CLI is still writing.
+ */
+export function waitForOrphanKill(chatId: string): Promise<void> {
+  return orphanKillPromises.get(chatId) ?? Promise.resolve();
+}
+
+/** The refusal for a chat whose previous run is still alive. */
+export function previousRunAliveMessage(chatId: string): string {
+  return survivedOrphans.has(chatId)
+    ? `A process from the run Callboard was doing in chat ${chatId} before it restarted survived even SIGKILL, so the chat can't be resumed safely this boot. Dismiss it, or restart Callboard once that process is gone.`
+    : `The run Callboard was doing in chat ${chatId} before it restarted is still being stopped. Try again in a few seconds.`;
+}
+
 /** Thrown when something tries to resume a chat whose previous run is still being stopped. */
 export class PreviousRunAliveError extends Error {
   constructor(chatId: string) {
-    super(`The run Callboard was doing in chat ${chatId} before it restarted is still being stopped. Try again in a few seconds.`);
+    super(previousRunAliveMessage(chatId));
     this.name = "PreviousRunAliveError";
   }
 }
@@ -114,4 +144,6 @@ export function resetInterruptedStateForTesting(): void {
   autoSkipReasons.clear();
   orphanedRuns.clear();
   uncertainRuns.clear();
+  survivedOrphans.clear();
+  orphanKillPromises.clear();
 }

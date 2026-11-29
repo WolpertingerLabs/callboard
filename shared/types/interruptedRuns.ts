@@ -46,9 +46,12 @@ export interface InterruptedChatItem {
    * Whether the previous run's process might still be running could not be
    * checked (no process record: pi, a platform without `/proc`, or a run from
    * before this was recorded), and the previous daemon did not shut down
-   * cleanly or the transcript has been written since this boot. Continue is
-   * allowed, but the client should warn that the cut-off work may still be
-   * going. Auto-continue skips such a chat.
+   * cleanly or the transcript has been written since this boot. Also set
+   * while the CLI watcher reports the chat's transcript active (a stopped
+   * CLI's last writes, typically for ~30 s after boot), when Continue skips
+   * the chat as `running`. Continue is otherwise allowed, but the client should
+   * warn that the cut-off work may still be going. Auto-continue skips such a
+   * chat.
    */
   mayStillBeRunning?: boolean;
 }

@@ -23,7 +23,7 @@ import type { PollIngestorConfig } from '../types.js';
 import { registerIngestorFactory } from '../registry.js';
 import { OAUTH2_TOKEN_TIMEOUT_MS, scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { safeFetch, sameOriginAs } from '../../safe-fetch.js';
+import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
 import { oauth2Authorize, type OAuth2Route } from '../../oauth/authenticate.js';
 import { normalizeOutboundUrl } from '../../url-policy.js';
 import type { TokenManager } from '../../oauth/token-manager.js';
@@ -50,6 +50,12 @@ export class PollIngestor extends BaseIngestor {
   private consecutiveErrors = 0;
 
   private readonly url: string;
+  /** The poll URL as the template wrote it, placeholders and all. This is
+   *  what logs and errors show: the resolved URL can carry secrets
+   *  (Telegram's bot token is a path segment). */
+  private readonly shownUrl: string;
+  /** The connection's allowlist; every redirect hop is checked against it. */
+  private readonly allowedEndpoints: string[];
   private readonly intervalMs: number;
   private readonly method: string;
   private readonly body: unknown;
@@ -95,6 +101,8 @@ export class PollIngestor extends BaseIngestor {
     // normalized URL must be allowlisted. `CAL_ID=../../drive/v3/files#`
     // would otherwise send the connection's token elsewhere on the host and
     // hand back the response as events.
+    this.shownUrl = pollConfig.url;
+    this.allowedEndpoints = allowedEndpoints;
     const resolvedUrl = PollIngestor.resolvePlaceholders(pollConfig.url, secrets);
     try {
       this.url = normalizeOutboundUrl(resolvedUrl, allowedEndpoints, pollConfig.url);
@@ -132,9 +140,11 @@ export class PollIngestor extends BaseIngestor {
       return;
     }
     this.state = 'starting';
+    // Never the resolved URL: it can carry secrets. The template is scrubbed
+    // too, in case a template author wrote a literal secret into it.
     log.info(
       `Starting poll ingestor for ${this.connectionAlias} ` +
-        `(${this.method} ${this.url}, every ${this.intervalMs}ms)`,
+        `(${this.method} ${this.scrub(this.shownUrl)}, every ${this.intervalMs}ms)`,
     );
 
     // Do an initial poll immediately
@@ -199,9 +209,16 @@ export class PollIngestor extends BaseIngestor {
       if (this.oauth2) await this.applyToken(headers, false);
 
       // Route headers carry the connection's credentials, so a redirect is
-      // only followed on the poll URL's own origin; any other 3xx is an error.
+      // only followed to a URL on the poll URL's own origin that the
+      // connection's allowlist also accepts (the same per-hop check as a
+      // proxied request); any other 3xx comes back unfollowed and is an
+      // error. Fetch failures are redacted: their text can quote the URL.
       const send = () =>
-        safeFetch(this.url, { ...fetchOptions, isAllowed: sameOriginAs(this.url) });
+        safeFetch(this.url, {
+          ...fetchOptions,
+          isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: this.url }),
+          redactErrors: true,
+        });
       let { response } = await send();
 
       // A 401 on an oauth2 route: mint a fresh token and poll again, once. A
@@ -223,11 +240,11 @@ export class PollIngestor extends BaseIngestor {
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         if (response.status >= 300 && response.status < 400) {
-          const location = response.headers.get('location');
           throw new Error(
             `HTTP ${response.status} redirect not followed` +
-              (location ? ` (Location: ${scrubSecrets(location, this.secrets)})` : '') +
-              ": polls only follow redirects on the poll URL's own origin",
+              this.shownLocation(response.headers.get('location')) +
+              ": polls only follow redirects on the poll URL's own origin to URLs the " +
+              "connection's allowlist accepts",
           );
         }
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
@@ -275,7 +292,7 @@ export class PollIngestor extends BaseIngestor {
     } catch (err) {
       this.consecutiveErrors++;
       const raw = err instanceof Error ? err.message : String(err);
-      const message = scrubSecrets(raw, { ...this.secrets, ...this.extraScrubValues() });
+      const message = this.scrub(raw);
       this.errorMessage = message;
       // A terminal OAuth2 failure (invalid_grant, refused scopes…) will fail
       // the same way on every poll: stop now rather than spin.
@@ -424,7 +441,19 @@ export class PollIngestor extends BaseIngestor {
     return Object.fromEntries(this.recentTokens.map((t, i) => [`OAUTH2_ACCESS_TOKEN_${i}`, t]));
   }
 
-  /** Mint (or reuse) the token and set `Authorization`, replacing any casing. */
+  /** ` (Location: origin/path)` for an error message, or ''. The query is
+   *  dropped and the rest scrubbed: an upstream can echo request secrets. */
+  private shownLocation(location: string | null): string {
+    if (!location || !URL.canParse(location, this.url)) return '';
+    const target = new URL(location, this.url);
+    return ` (Location: ${this.scrub(target.origin + target.pathname)})`;
+  }
+
+  /** Replace every secret and recent token in `text` with its placeholder. */
+  private scrub(text: string): string {
+    return scrubSecrets(text, { ...this.secrets, ...this.extraScrubValues() });
+  }
+
   /** Mint (or reuse) the token and set it; returns whether it changed. */
   private async applyToken(
     headers: Record<string, string>,

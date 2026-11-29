@@ -17,6 +17,8 @@ import { getToolSummary, getToolDisplayName } from "./toolFormatting";
 import ImageLightbox, { type LightboxItem } from "./gallery/ImageLightbox";
 import { useGalleryItem } from "./gallery/ChatGallery";
 import { CALLBOARD_NOTICE_SUBTYPE } from "shared/types/rideAlong.js";
+import { isSyntheticApiError, linkifyErrorText } from "../utils/providerErrors";
+import { formatProviderError } from "shared/types/providerError.js";
 
 /**
  * The task list this message carries, or null when it is an ordinary tool call.
@@ -114,6 +116,44 @@ const StatusIcon = ({ status }: { status: string }) => {
       return <Square size={14} style={{ color: "var(--text-muted)" }} />;
   }
 };
+
+/**
+ * A provider/API failure, rendered as a hard error block — unlike boundary
+ * markers, the user needs to actually read this one. Shared by pi/Codex
+ * `session_error` rows and Claude Code's `<synthetic>` API-error lines, so the
+ * three engines show the same failure the same way.
+ */
+function ProviderErrorBlock({ content }: { content: string }) {
+  const parts = useMemo(() => linkifyErrorText(content), [content]);
+  return (
+    <div
+      data-testid="provider-error"
+      style={{
+        margin: "12px 0",
+        padding: "10px 14px",
+        background: "var(--danger-bg)",
+        border: "1px solid var(--danger-border)",
+        borderRadius: 8,
+        fontSize: 13,
+        color: "var(--danger)",
+        wordBreak: "break-word",
+      }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>⚠ Model provider error</div>
+      <div style={{ whiteSpace: "pre-wrap" }}>
+        {parts.map((part, i) =>
+          part.href ? (
+            <a key={i} href={part.href} target="_blank" rel="noopener noreferrer" style={{ color: "var(--danger)", textDecoration: "underline" }}>
+              {part.text}
+            </a>
+          ) : (
+            part.text
+          ),
+        )}
+      </div>
+    </div>
+  );
+}
 
 /**
  * The message-level copy affordance in hover slot 0, revealed on
@@ -989,6 +1029,16 @@ function MessageBubble({
     return <TodoList items={todoItems} />;
   }
 
+  // A Claude Code API error. The CLI writes it into the transcript as an
+  // assistant line under the model name `<synthetic>`; it is not something the
+  // model said, and pi and Codex chats show the same failure as a
+  // `session_error` row — so it renders as one.
+  if (isSyntheticApiError(message)) {
+    // Same formatter as the backend's pi/Codex rows: `API Error: 500 {json}`
+    // reads as `API Error: 500 <message>`.
+    return <ProviderErrorBlock content={formatProviderError(message.content)} />;
+  }
+
   if (message.type === "system" && message.subtype === "agent_message") {
     const agent = message.collaboration;
     const label =
@@ -1014,23 +1064,7 @@ function MessageBubble({
     // Rendered as a hard error block — unlike boundary markers, the user
     // needs to actually read this one.
     if (message.subtype === "session_error") {
-      return (
-        <div
-          style={{
-            margin: "12px 0",
-            padding: "10px 14px",
-            background: "var(--danger-bg)",
-            border: "1px solid var(--danger-border)",
-            borderRadius: 8,
-            fontSize: 13,
-            color: "var(--danger)",
-            wordBreak: "break-word",
-          }}
-        >
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>⚠ Model provider error</div>
-          <div style={{ whiteSpace: "pre-wrap" }}>{message.content}</div>
-        </div>
-      );
+      return <ProviderErrorBlock content={message.content} />;
     }
     // A ride-along notice block, split off the front of the human's message:
     // what Callboard told the agent at the start of that turn (a withdrawn

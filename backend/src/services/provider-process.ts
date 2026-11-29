@@ -30,10 +30,18 @@
  * hold: the machine has not rebooted (same boot id), the pid exists, its start
  * time is the recorded one, and its environment carries the recorded marker.
  * A reused pid fails the start-time check and the marker check, so an
- * unrelated process is never signalled. The process (and anything else still
- * carrying its marker: the tool commands it started, which inherit the
- * environment) is sent SIGTERM, then SIGKILL after a bounded wait; identity
- * is re-checked before every signal.
+ * unrelated process is never signalled.
+ *
+ * What is then signalled is the CLI's own process tree, snapshotted by walking
+ * parent pids down from it before the first signal — never "everything
+ * carrying the marker". The marker is inherited by whatever a chat's tools
+ * start, including processes deliberately detached from the tree (`setsid`,
+ * `nohup`: a dev daemon an agent started, and that daemon's own runs), and it
+ * can't be scrubbed from `/proc/<pid>/environ`. Those are left alone, exactly
+ * as a graceful shutdown leaves them. Within the tree the marker is an extra
+ * requirement, a Callboard daemon (and its ancestors) is never signalled, and
+ * identity is re-checked before every signal: SIGTERM, then SIGKILL after a
+ * bounded wait.
  *
  * ## Where this cannot see
  *
@@ -46,6 +54,7 @@
  */
 import { readFileSync, readdirSync, existsSync } from "fs";
 import { randomUUID } from "crypto";
+import { join } from "path";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("provider-process");
@@ -54,8 +63,11 @@ const log = createLogger("provider-process");
 export const RUN_MARKER_ENV = "CALLBOARD_RUN_MARKER";
 
 // A daemon started from inside a chat's tool (an agent running `callboard
-// restart`) inherits that run's marker. It is not this process's own, and must
-// not leak to children spawned with the daemon's environment.
+// restart`, or starting a dev daemon) inherits that run's marker. It is not
+// this process's own, so it must not leak to children spawned with the
+// daemon's environment. This only changes `process.env`: `/proc/self/environ`
+// keeps the value it was started with, which is why the marker is never used
+// to *select* processes — see {@link terminateOrphan}.
 delete process.env[RUN_MARKER_ENV];
 
 /** A provider subprocess as recorded on the chat (`Chat.runProcess`). */
@@ -204,16 +216,113 @@ function selfAndAncestors(): Set<number> {
   return out;
 }
 
-/** Every live process carrying `marker` (the recorded CLI and the tool commands it started), minus us and our ancestors. */
-function processesWithMarker(marker: string): { pid: number; startTime: string }[] {
-  const skip = selfAndAncestors();
-  const out: { pid: number; startTime: string }[] = [];
+/** pid → parent pid for every process, read once. */
+function parentMap(): Map<number, number> {
+  const out = new Map<number, number>();
   for (const pid of allPids()) {
-    if (skip.has(pid) || isZombie(pid) || !environHasMarker(pid, marker)) continue;
+    const ppid = parentPid(pid);
+    if (ppid !== null) out.set(pid, ppid);
+  }
+  return out;
+}
+
+/** `root` and every process below it, walking parent pids down from it. */
+function descendantsOf(root: number, parents: Map<number, number> = parentMap()): number[] {
+  const children = new Map<number, number[]>();
+  for (const [pid, ppid] of parents) {
+    const list = children.get(ppid);
+    if (list) list.push(pid);
+    else children.set(ppid, [pid]);
+  }
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const queue = [root];
+  while (queue.length) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    out.push(pid);
+    queue.push(...(children.get(pid) ?? []));
+  }
+  return out;
+}
+
+/** The environment `pid` started with, or null when unreadable. */
+function environOf(pid: number): Map<string, string> | null {
+  try {
+    const env = new Map<string, string>();
+    for (const entry of readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")) {
+      const eq = entry.indexOf("=");
+      if (eq > 0) env.set(entry.slice(0, eq), entry.slice(eq + 1));
+    }
+    return env;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `pid` is itself a Callboard daemon: its data directory (from its own
+ * environment) names it in `daemon-heartbeat.json` or `callboard.pid`. A
+ * daemon a chat started is never signalled, whatever tree it sits in.
+ */
+export function isCallboardDaemon(pid: number): boolean {
+  const env = environOf(pid);
+  if (!env) return false;
+  const dataDir = env.get("CALLBOARD_DATA_DIR") || (env.get("HOME") ? join(env.get("HOME")!, ".callboard") : null);
+  if (!dataDir) return false;
+  try {
+    const beat = JSON.parse(readFileSync(join(dataDir, "daemon-heartbeat.json"), "utf8")) as { pid?: unknown };
+    if (beat.pid === pid) return true;
+  } catch {
+    // No heartbeat there.
+  }
+  try {
+    if (Number(readFileSync(join(dataDir, "callboard.pid"), "utf8").trim()) === pid) return true;
+  } catch {
+    // No pid file there.
+  }
+  return false;
+}
+
+interface TreeMember {
+  pid: number;
+  startTime: string;
+}
+
+/**
+ * The recorded CLI's process tree, as it is now: the CLI and everything below
+ * it, each fingerprinted, keeping only processes that carry the run's marker,
+ * and dropping this process and its ancestors, any Callboard daemon, and every
+ * ancestor of one (a `tsx watch` wrapper around a dev daemon).
+ *
+ * Selection is by the tree, never by the marker: a process that left the tree
+ * before the crash (`setsid`, `nohup`, a double fork — re-parented to init)
+ * still carries the marker, and is left alone exactly as a graceful shutdown
+ * leaves it. That includes a daemon a chat started, and that daemon's runs.
+ */
+function treeSnapshot(rec: ProviderProcessRecord): TreeMember[] {
+  if (isCallboardDaemon(rec.pid)) return [];
+  const parents = parentMap();
+  const skip = selfAndAncestors();
+  const tree = descendantsOf(rec.pid, parents);
+  for (const pid of tree) {
+    if (!isCallboardDaemon(pid)) continue;
+    // Spare the daemon, and the chain between it and the CLI.
+    for (let p: number | undefined = pid; p !== undefined && p !== rec.pid; p = parents.get(p)) skip.add(p);
+  }
+  const out: TreeMember[] = [];
+  for (const pid of tree) {
+    if (skip.has(pid) || isZombie(pid) || !environHasMarker(pid, rec.marker)) continue;
     const startTime = processStartTime(pid);
     if (startTime) out.push({ pid, startTime });
   }
   return out;
+}
+
+/** Members of `snapshot` still alive and still the same process (start time and marker). */
+function stillAlive(snapshot: TreeMember[], marker: string): TreeMember[] {
+  return snapshot.filter((m) => !isZombie(m.pid) && processStartTime(m.pid) === m.startTime && environHasMarker(m.pid, marker));
 }
 
 function signal(pid: number, startTime: string, marker: string, sig: NodeJS.Signals): void {
@@ -234,34 +343,34 @@ export interface TerminateOptions {
 }
 
 /**
- * Stop a recorded orphan and everything still carrying its marker: SIGTERM,
- * then SIGKILL for whatever is left after `graceMs`. Resolves true once
- * nothing carrying the marker is alive, false if something survived SIGKILL
- * (another user's process, uninterruptible sleep). Never signals a process
- * whose start time or marker don't match.
+ * Stop a recorded orphan and the processes in its tree: SIGTERM the CLI (which
+ * takes its own tool tree down, as at a graceful shutdown), then SIGTERM and
+ * finally SIGKILL whatever is left of the tree as it was snapshotted before
+ * the first signal. Resolves true once none of those is alive, false if
+ * something survived SIGKILL (uninterruptible sleep). Never signals a process
+ * outside that tree, or one whose start time or marker no longer match.
  */
 export async function terminateOrphan(rec: ProviderProcessRecord, opts: TerminateOptions = {}): Promise<boolean> {
   const graceMs = opts.graceMs ?? 15_000;
   const pollMs = opts.pollMs ?? 250;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const remaining = () => processesWithMarker(rec.marker);
+  if (!isRecordedProcessAlive(rec)) return true;
 
-  // The recorded CLI first: on SIGTERM it takes its own tool tree down.
-  if (isRecordedProcessAlive(rec)) signal(rec.pid, rec.startTime, rec.marker, "SIGTERM");
+  // The tree before anything is signalled: once the CLI dies its children are
+  // re-parented, and could no longer be told from processes that left on purpose.
+  const snapshot = treeSnapshot(rec);
+  const cli = snapshot.find((m) => m.pid === rec.pid);
+  if (cli) signal(cli.pid, cli.startTime, rec.marker, "SIGTERM");
   const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline) {
-    if (!isRecordedProcessAlive(rec)) break;
-    await sleep(pollMs);
-  }
-  // Anything still carrying the marker: the CLI if it ignored SIGTERM, or a
-  // tool command it left behind.
-  for (const p of remaining()) signal(p.pid, p.startTime, rec.marker, p.pid === rec.pid ? "SIGKILL" : "SIGTERM");
+  while (Date.now() < deadline && cli && stillAlive([cli], rec.marker).length) await sleep(pollMs);
+
+  for (const m of stillAlive(snapshot, rec.marker)) signal(m.pid, m.startTime, rec.marker, m.pid === rec.pid ? "SIGKILL" : "SIGTERM");
   const second = Date.now() + Math.min(graceMs, 5_000);
-  while (Date.now() < second && remaining().length) await sleep(pollMs);
-  for (const p of remaining()) signal(p.pid, p.startTime, rec.marker, "SIGKILL");
+  while (Date.now() < second && stillAlive(snapshot, rec.marker).length) await sleep(pollMs);
+  for (const m of stillAlive(snapshot, rec.marker)) signal(m.pid, m.startTime, rec.marker, "SIGKILL");
   const last = Date.now() + 2_000;
-  while (Date.now() < last && remaining().length) await sleep(pollMs);
-  const left = remaining();
+  while (Date.now() < last && stillAlive(snapshot, rec.marker).length) await sleep(pollMs);
+  const left = stillAlive(snapshot, rec.marker);
   if (left.length) log.warn(`Processes from a previous run survived SIGKILL: ${left.map((p) => p.pid).join(", ")}`);
   return left.length === 0;
 }

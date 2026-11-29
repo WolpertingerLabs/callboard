@@ -93,7 +93,19 @@ import { handleChatIdle } from "./session-completion-handler.js";
 import { listReadyCallbacks, listWaitingCallbacks, settleCallbacksForChild, settleOrphanedCallbacks } from "./session-callbacks.js";
 import { getAgentSettings } from "./agent-settings.js";
 import { BOOT_AT, readPreviousHeartbeat } from "./daemon-heartbeat.js";
-import { autoSkipReasons, bootInterrupted, continueErrors, continuing, flagged, noteResolved, orphanedRuns, uncertainRuns } from "./interrupted-runs-state.js";
+import {
+  autoSkipReasons,
+  bootInterrupted,
+  continueErrors,
+  continuing,
+  flagged,
+  noteResolved,
+  orphanedRuns,
+  orphanKillPromises,
+  previousRunAliveMessage,
+  survivedOrphans,
+  uncertainRuns,
+} from "./interrupted-runs-state.js";
 import { forgetRunsForTesting, runStartedInThisProcess } from "./run-markers.js";
 import { isRecordedProcessAlive, terminateOrphan, type ProviderProcessRecord } from "./provider-process.js";
 import { statSync } from "fs";
@@ -319,7 +331,7 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
         if (chat.runProcess) {
           // Checkable: alive (and being stopped) or gone, never "uncertain".
           recordedRuns.add(chat.id);
-          stopOrphanIfAlive(chat.id, chat.runProcess);
+          stopOrphanIfAlive(chat, chat.runProcess);
         } else if (!prevExitedCleanly) uncertainRuns.add(chat.id);
       }
       const excluded = exclusionReason(chat, read);
@@ -364,14 +376,25 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
   // nobody opting in, and tell it something false. Never for a parent that is
   // gone, archived (delivery would un-archive it) or a job's.
   const prevBootedAt = prev?.bootedAt ? Date.parse(prev.bootedAt) : NaN;
+  let leftAlone = 0;
   const lost = settleOrphanedCallbacks((cb) => {
     const child = idOf(cb.childChatId);
     const parent = read(cb.parentChatId);
     if (flagged.has(child) || isJobOwned(child, read) || sessionRegistry.has(cb.childChatId)) return true;
     if (!parent || isJobOwned(parent.id, read) || isChatArchived(parent.id, read)) return true;
     const fromPreviousLifetime = Number.isFinite(prevBootedAt) && cb.createdAt >= prevBootedAt;
-    return !(fromPreviousLifetime || leftRunningIds.has(child));
+    if (fromPreviousLifetime || leftRunningIds.has(child)) return false;
+    leftAlone++;
+    return true;
   });
+  // Findable, since they are not settled: a parent may be waiting on one for good.
+  if (leftAlone) {
+    log.info(
+      prev
+        ? `${leftAlone} waiting callback(s) whose child is not running were left alone: registered before the previous process booted, so it can't have been running their child`
+        : `${leftAlone} waiting callback(s) whose child is not running were left alone: there is no heartbeat from a previous process to date them (first boot with restart recovery)`,
+    );
+  }
   for (const cb of lost) startupDeliveries.add(cb.id);
 
   if (newlyFlagged.length || cleared || lost.length || flagged.size || orphanedRuns.size) {
@@ -393,9 +416,6 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
  */
 const recordedRuns = new Set<string>();
 
-/** Kills started by the sweep, by chat — `runStartupRecovery` waits (bounded) for them. */
-const orphanKills = new Map<string, Promise<void>>();
-
 /**
  * Callbacks the sweep itself made ready (`lost`): the only ones, besides those
  * registered during the previous process's lifetime, that startup delivers.
@@ -403,7 +423,8 @@ const orphanKills = new Map<string, Promise<void>>();
 const startupDeliveries = new Set<string>();
 
 /** If `rec` names a live process from the previous daemon, mark the chat and stop it in the background. */
-function stopOrphanIfAlive(chatId: string, rec: ProviderProcessRecord): void {
+function stopOrphanIfAlive(chat: Pick<Chat, "id" | "session_id">, rec: ProviderProcessRecord): void {
+  const chatId = chat.id;
   if (!deps.isProcessAlive(rec)) return;
   orphanedRuns.add(chatId);
   log.warn(`Chat ${chatId}: its provider process (pid ${rec.pid}) outlived the previous daemon — stopping it before the chat can be resumed`);
@@ -411,7 +432,10 @@ function stopOrphanIfAlive(chatId: string, rec: ProviderProcessRecord): void {
     .terminateOrphan(rec)
     .then((gone) => {
       if (gone) log.info(`Chat ${chatId}: the previous daemon's provider process is gone`);
-      else log.warn(`Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot`);
+      else
+        log.warn(
+          `Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot (Dismiss it, or restart once it is gone)`,
+        );
       return gone;
     })
     .catch((err) => {
@@ -421,9 +445,11 @@ function stopOrphanIfAlive(chatId: string, rec: ProviderProcessRecord): void {
     .then((gone) => {
       // Unresumable only while something is alive; re-checked, never assumed.
       if (gone || !deps.isProcessAlive(rec)) orphanedRuns.delete(chatId);
+      else survivedOrphans.add(chatId);
       sessionRegistry.bumpVersion();
     });
-  orphanKills.set(chatId, kill);
+  orphanKillPromises.set(chatId, kill);
+  if (chat.session_id && chat.session_id !== chatId) orphanKillPromises.set(chat.session_id, kill);
 }
 
 // ── Review list ─────────────────────────────────────────────────────
@@ -571,7 +597,7 @@ async function startOne(chatId: string, origin: "user" | "auto"): Promise<void> 
     // The user may have sent a message (or dismissed it) while it was queued.
     if (!flagged.has(chatId) || sessionRegistry.has(chatId) || sessionRegistry.isStarting(chatId)) return;
     if (orphanedRuns.has(chatId)) {
-      continueErrors.set(chatId, "The run from before the restart is still being stopped. Try again in a few seconds.");
+      continueErrors.set(chatId, previousRunAliveMessage(chatId));
       if (origin === "auto") autoSkipReasons.set(chatId, "previous_run_alive");
       return;
     }
@@ -780,7 +806,7 @@ export async function runStartupRecovery(): Promise<void> {
 
   // Never before the previous daemon's processes are gone (bounded: a
   // process that won't die keeps its chat out, below).
-  const kills = [...orphanKills.values()];
+  const kills = [...new Set(orphanKillPromises.values())];
   await Promise.all([deps.sleep(deps.autoContinueDelayMs), Promise.race([Promise.allSettled(kills), deps.sleep(deps.orphanWaitMs)])]);
   // A transcript the previous process's CLI was still writing (even its last
   // words on SIGTERM) makes the CLI watcher register the chat as a running
@@ -799,12 +825,17 @@ export async function runStartupRecovery(): Promise<void> {
 }
 
 /**
- * Whether the previous run's process might still be going, for a chat with no
- * process record: after an unclean exit, or when its transcript has been
- * written since this boot (only a process from before can have written it).
+ * Whether the previous run's process might still be going: for a chat with no
+ * process record, after an unclean exit or when its transcript has been
+ * written since this boot (only a process from before can have written it);
+ * for any flagged chat, while the CLI watcher reports its transcript active.
  */
 function mayStillBeRunning(chatId: string): boolean {
   if (uncertainRuns.has(chatId)) return true;
+  // The CLI watcher holds a `cli` session on the chat: the old transcript was
+  // written recently (often a stopped CLI's last words). Continue says
+  // `running` until that lapses (~30 s); this says why.
+  if (flagged.has(chatId) && sessionRegistry.get(chatId)?.type === "cli") return true;
   if (!bootInterrupted.has(chatId) || recordedRuns.has(chatId)) return false;
   const mtime = deps.transcriptMtimeMs(chatId);
   return mtime !== undefined && mtime >= deps.bootAt && !sessionRegistry.has(chatId);
@@ -830,14 +861,14 @@ function autoContinueCandidates(maxAgeHours: number): string[] {
 
 /** Tests only: resolves once every orphan kill the sweep started has finished. */
 export async function waitForOrphanKillsForTesting(): Promise<void> {
-  await Promise.allSettled([...orphanKills.values()]);
+  await Promise.allSettled([...orphanKillPromises.values()]);
 }
 
 /** Tests only. */
 export function resetInterruptedRunsForTesting(): void {
   recoveryStarted = false;
   lastToolMemo.clear();
-  orphanKills.clear();
+  orphanKillPromises.clear();
   startupDeliveries.clear();
   recordedRuns.clear();
   forgetRunsForTesting();

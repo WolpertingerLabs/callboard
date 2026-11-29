@@ -75,3 +75,22 @@ describe("rows written in the user's seat", () => {
     expect(isRerunPrompt({ ...at, content: "a real question" })).toBe(true);
   });
 });
+
+describe("provider error rows", () => {
+  // pi and Codex transcripts end a failed turn with a `session_error` system
+  // row. It must not move which prompt a later reply reruns from.
+  const failedThenRetried: ParsedMessage[] = [
+    m({ role: "user", type: "text", content: "q1" }),
+    m({ role: "system", type: "system", subtype: "session_error", content: "403 Key limit exceeded" }),
+    m({ role: "user", type: "text", content: "q2" }),
+    m({ role: "assistant", type: "text", content: "a2" }),
+    m({ role: "system", type: "system", subtype: "session_error", content: "500 stream broke" }),
+    m({ role: "assistant", type: "text", content: "a2b" }),
+  ];
+
+  it("are not replies and do not change any reply's prompt", () => {
+    expect(rerunnableReplies(failedThenRetried)).toEqual([false, true, true, true, true, true]);
+    expect(findReplyPrompt(failedThenRetried, 3)).toEqual({ index: 2 });
+    expect(findReplyPrompt(failedThenRetried, 5)).toEqual({ index: 2 });
+  });
+});
