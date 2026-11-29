@@ -82,10 +82,18 @@ Listeners start when the daemon starts, for every caller connection that has an 
 | --- | --- |
 | `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running returns its status. |
 | `list_listener_configs` | The configurable fields for each connection, and whether it supports multiple instances. |
-| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. A running listener is restarted to apply the change. A newly created instance is not started; use `control_listener`. |
+| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. A running listener is restarted to apply the change. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
 | `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. |
 | `resolve_listener_options` | Live choices for fields with dynamic options: Discord `guildIds` and Trello `boardId`. |
 | `test_ingestor` | GitHub and Stripe: checks that the signing secret is set. The others, Trello included, make a test request to the service. (Slack's test currently always fails with a header conflict.) |
+
+### Secret-typed params are write-only
+
+A field with `type: "secret"` can be written but never read back. Every listener tool, and the dashboard, returns a stored value as `"[redacted]"`; an unset one (`null`, `""`, absent) comes back as it is, so you can tell whether it is set. A key the connection's schema doesn't declare, or any key of a connection whose schema can't be found, is treated the same way. A secret field's schema `default` is masked in `list_listener_configs` and `get_listener_params`.
+
+`set_listener_params` merges: a key you leave out keeps its stored value, and so does one you send back as `"[redacted]"`. To clear a value, send `null` or `""`.
+
+The results and errors of the listener tools (`get_listener_params`, `set_listener_params`, `list_listener_instances`, `delete_listener_instance`, `list_listener_configs`, `resolve_listener_options`, `control_listener`, `test_ingestor`, `ingestor_status`, `poll_events`, `wait_for_events`) also have every stored write-only value of four or more characters replaced with `"[redacted]"` wherever it appears, for example in an ingestor's error text or an event an upstream echoed.
 
 ## Per-caller listener settings
 

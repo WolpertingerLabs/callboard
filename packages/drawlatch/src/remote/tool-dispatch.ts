@@ -72,6 +72,13 @@ import { safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
 import { waitForEvents } from './wait-for-events.js';
 import {
+  projectListenerDefaults,
+  projectListenerFields,
+  projectListenerParams,
+  withListenerSecretScrub,
+  withoutRedactedMarkers,
+} from './listener-redaction.js';
+import {
   cancelRequest,
   createItem,
   deleteItem,
@@ -1572,7 +1579,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
         connection: r.alias,
         name: r.listenerConfig!.name,
         description: r.listenerConfig!.description,
-        fields: r.listenerConfig!.fields,
+        fields: projectListenerFields(r.listenerConfig!.fields),
         ingestorType: r.ingestorConfig?.type,
         supportsMultiInstance: r.listenerConfig!.supportsMultiInstance ?? false,
         instanceKeyField: r.listenerConfig!.fields.find((f) => f.instanceKey)?.key,
@@ -1714,13 +1721,9 @@ export const toolHandlers: Record<string, ToolHandler> = {
       });
     }
 
-    // Build defaults from schema fields
-    const defaults: Record<string, unknown> = {};
-    for (const field of route.listenerConfig.fields) {
-      if (field.default !== undefined) {
-        defaults[field.key] = field.default;
-      }
-    }
+    // Defaults from schema fields. Secret-typed defaults and params are
+    // write-only: see listener-redaction.ts.
+    const defaults = projectListenerDefaults(route.listenerConfig.fields);
 
     // Load config to read current overrides
     const config = loadRemoteConfig();
@@ -1769,7 +1772,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
       success: true,
       connection,
       ...(instance_id && { instance_id }),
-      params,
+      params: projectListenerParams(params, route.listenerConfig.fields),
       defaults,
       ...(instances !== undefined && { instances }),
     });
@@ -1824,6 +1827,11 @@ export const toolHandlers: Record<string, ToolHandler> = {
       };
     }
 
+    // A secret read back as the redaction marker and written back unchanged
+    // keeps the stored value rather than becoming the marker. Omitted keys
+    // keep theirs too (the merge below); clearing takes an explicit null or ''.
+    const incoming = withoutRedactedMarkers(params);
+
     // Load config, modify, save
     const config = loadRemoteConfig();
     const callerConfig = config.callers[context.callerAlias] as CallerConfig | undefined;
@@ -1857,11 +1865,11 @@ export const toolHandlers: Record<string, ToolHandler> = {
       }
 
       if (existing) {
-        existing.params = { ...(existing.params ?? {}), ...params };
+        existing.params = { ...(existing.params ?? {}), ...incoming };
         mergedParams = existing.params;
       } else {
-        connInstances[instance_id] = { params };
-        mergedParams = params;
+        connInstances[instance_id] = { params: incoming };
+        mergedParams = incoming;
       }
     } else {
       // Single-instance: write to ingestorOverrides
@@ -1869,7 +1877,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
       const overrides =
         ownEntry(callerConfig.ingestorOverrides, connection) ??
         (callerConfig.ingestorOverrides[connection] = {});
-      overrides.params = { ...(overrides.params ?? {}), ...params };
+      overrides.params = { ...(overrides.params ?? {}), ...incoming };
       mergedParams = overrides.params;
     }
 
@@ -1891,7 +1899,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
           success: true,
           connection,
           ...(instance_id && { instance_id }),
-          params: mergedParams,
+          params: projectListenerParams(mergedParams, route.listenerConfig.fields),
           warning:
             'Params saved but ingestor restart failed. Use control_listener to restart manually.',
         };
@@ -1902,7 +1910,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
       success: true,
       connection,
       ...(instance_id && { instance_id }),
-      params: mergedParams,
+      params: projectListenerParams(mergedParams, route.listenerConfig.fields),
     };
   },
 
@@ -1949,7 +1957,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
     const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => ({
       instanceId,
       disabled: overrides.disabled ?? false,
-      params: overrides.params ?? {},
+      params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
     }));
 
     return Promise.resolve({
@@ -2306,6 +2314,30 @@ export const toolHandlers: Record<string, ToolHandler> = {
     };
   },
 };
+
+/**
+ * Tools whose output (results and errors) can carry listener state: stored
+ * params, ingestor errors, upstream events. Each is wrapped so no stored
+ * write-only listener value leaves in it, whichever door the call came
+ * through (both the encrypted path and dispatchTool index toolHandlers).
+ */
+export const LISTENER_SCRUBBED_TOOLS = [
+  'poll_events',
+  'wait_for_events',
+  'ingestor_status',
+  'test_ingestor',
+  'list_listener_configs',
+  'resolve_listener_options',
+  'control_listener',
+  'get_listener_params',
+  'set_listener_params',
+  'list_listener_instances',
+  'delete_listener_instance',
+] as const;
+
+for (const name of LISTENER_SCRUBBED_TOOLS) {
+  toolHandlers[name] = withListenerSecretScrub(toolHandlers[name]);
+}
 
 /**
  * Dispatch a single tool call by name. Throws on unknown tool.

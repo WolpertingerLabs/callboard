@@ -70,6 +70,8 @@ type Action = "start" | "stop" | "restart";
 
 const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 const DEFAULT_GROUP = "__default__";
+/** What the daemon returns for a stored secret-typed param (listener-redaction.ts). */
+const REDACTED = "[redacted]";
 
 const STATE_LABELS: Record<IngestorState, string> = {
   connected: "Connected",
@@ -1377,8 +1379,14 @@ function FieldControl({
             className="input mono"
             type="password"
             autoComplete="off"
-            value={typeof value === "string" ? value : ""}
-            placeholder={field.placeholder ?? "Enter secret value"}
+            // A stored secret reads back as the redaction marker: show it as
+            // empty with a placeholder. Left untouched, it isn't resent.
+            value={typeof value === "string" && value !== REDACTED ? value : ""}
+            placeholder={
+              value === REDACTED
+                ? "Stored. Type a new value to replace it."
+                : (field.placeholder ?? "Enter secret value")
+            }
             aria-describedby={descId}
             aria-required={field.required || undefined}
             onChange={(e) => onChange(e.target.value)}

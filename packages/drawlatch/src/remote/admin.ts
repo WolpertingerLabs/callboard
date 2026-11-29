@@ -38,10 +38,10 @@ import {
   loadConnection,
 } from '../shared/connections.js';
 import { validateGoogleSelection } from '../shared/google.js';
-import type { ListenerConfigSchema } from '../shared/listener-config.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
 import { callerFingerprint } from '../shared/crypto/key-manager.js';
 import { getTunnelUrl } from './tunnel-state.js';
+import { listenerFieldsFor, projectListenerParams } from './listener-redaction.js';
 import { mountAdminMutations, type AdminMutationDeps } from './admin-mutations.js';
 import { mountAdminGoogle } from './admin-google.js';
 import { mountAdminVault } from './admin-vault.js';
@@ -321,23 +321,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         present: isSecretSetForCaller(name, req.params.alias, caller.env),
       }));
 
-      // Resolve listenerConfig so we can identify ListenerConfigField.type === 'secret'
-      // fields and strip them from the params projection. Without this, a future
-      // template that declares a 'secret' field would silently leak the value via
-      // the ...ov.params spread below.
-      let listenerConfig: ListenerConfigSchema | undefined;
-      if (customRoute) {
-        listenerConfig = customRoute.listenerConfig;
-      } else if (tpl) {
-        try {
-          listenerConfig = loadConnection(connectionAlias).listenerConfig;
-        } catch {
-          listenerConfig = undefined;
-        }
-      }
-      const secretFieldKeys = new Set(
-        (listenerConfig?.fields ?? []).filter((f) => f.type === 'secret').map((f) => f.key),
-      );
+      // Listener params go through the same projection as the listener
+      // tools (listener-redaction.ts): only keys the schema declares as
+      // non-secret are listed; secret-typed and undeclared keys are dropped.
+      const listenerFields = listenerFieldsFor(connectionAlias, [], config);
 
       // Multi-instance projection — drop anything that could carry secrets.
       const instancesMap = caller.listenerInstances?.[connectionAlias] ?? {};
@@ -345,9 +332,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         ([instanceId, ov]) => {
           const safeParams =
             ov.params !== undefined
-              ? Object.fromEntries(
-                  Object.entries(ov.params).filter(([k]) => !secretFieldKeys.has(k)),
-                )
+              ? projectListenerParams(ov.params, listenerFields, 'omit')
               : undefined;
           return {
             instanceId,
@@ -361,9 +346,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
               ...(ov.bufferSize !== undefined && { bufferSize: ov.bufferSize }),
               ...(ov.intervalMs !== undefined && { intervalMs: ov.intervalMs }),
               ...(ov.disabled !== undefined && { disabled: ov.disabled }),
-              // Listener params (board IDs, subreddit names, etc.) are user-set
-              // configuration, not secrets. Pass through verbatim — except for any
-              // field whose schema marks it as type: 'secret', which is filtered above.
+              // Listener params (board IDs, subreddit names, etc.), projected above.
               ...(safeParams !== undefined && safeParams),
             },
           };
