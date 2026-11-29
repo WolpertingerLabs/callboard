@@ -21,7 +21,8 @@ process.env.CALLBOARD_DATA_DIR = dataDir;
 const workDir = realpathSync(mkdtempSync(join(tmpdir(), "callboard-permgate-work-")));
 const pluginRoot = mkdtempSync(join(tmpdir(), "callboard-permgate-plugins-"));
 
-const { buildPermissionRequestGate, buildHookOptions, hookMatcherSelects, effectiveOnFailure } = await import("./claude-session-options.js");
+const { buildPermissionRequestGate, buildHookOptions, hookMatcherSelects, effectiveOnFailure, hookTimeoutSeconds } =
+  await import("./claude-session-options.js");
 
 type Matcher = { matcher?: unknown; hooks: { type: string; command?: string; timeout?: number }[]; timeout?: number; onFailure?: unknown };
 
@@ -101,6 +102,16 @@ describe("a failing hook denies by default", () => {
     expect(r).toMatchObject({ behavior: "deny" });
     expect(r!.message).toMatch(/timed out/);
   }, 15_000);
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, "5", null])(
+    'a hook timeout of %j is unset, not "never"',
+    async (bad) => {
+      // The entry's bad value falls back to the matcher's 0.3 s, which then kills the hook.
+      const r = await gateFor([{ matcher: "Bash", timeout: 0.3, hooks: [{ type: "command", command: "sleep 5", timeout: bad as never }] }]);
+      expect(r!.message).toMatch(/timed out/);
+    },
+    15_000,
+  );
 
   it("an abort, already signalled or during the run", async () => {
     const already = new AbortController();
@@ -266,4 +277,20 @@ describe("matchers and several hooks", () => {
     for (const r of await Promise.all(pending)) expect(r).toEqual({ behavior: "deny", message: "second says no", interrupt: false });
     expect(Date.now() - started).toBeLessThan(2_500);
   }, 15_000);
+});
+
+describe("hook timeouts", () => {
+  it.each([
+    [10, 20, 10],
+    [undefined, 20, 20],
+    [0, 20, 20],
+    [-5, undefined, 60],
+    [Number.NaN, Number.NaN, 60],
+    [Number.POSITIVE_INFINITY, 0, 60],
+    ["10", undefined, 60],
+    [undefined, undefined, 60],
+    [0.5, undefined, 0.5],
+  ])("entry %j, matcher %j → %j s", (entry, matcher, expected) => {
+    expect(hookTimeoutSeconds(entry, matcher)).toBe(expected);
+  });
 });

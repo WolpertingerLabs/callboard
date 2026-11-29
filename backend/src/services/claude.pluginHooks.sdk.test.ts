@@ -19,6 +19,10 @@
  * - In a trusted folder the CLI loads no copy of the plugin's hooks of its own
  *   (the plugin reaches it without them, app-plugin-hookless.ts), and still
  *   loads the plugin's skill; without the mirror, it would (positive control).
+ * - Frontmatter hooks in a plugin's skill, command or agent don't run in a
+ *   trusted folder: neither a failing one nor an allow that would beat
+ *   callboard's deny. Control: from the plugin's own folder a skill's do run
+ *   (and the allow wins); the CLI ignores a command's and an agent's anyway.
  * - Our matcher rules agree with the CLI's for each pattern tried.
  *
  * Abort, spawn errors and over-buffer output are unit-tested only
@@ -85,13 +89,18 @@ const { hookMatcherSelects } = await import("./claude-session-options.js");
  * (`hooks/hooks.json`, a manifest and a skill), which is what the CLI would
  * load natively.
  */
-function writeProbePlugin(hooks: Record<string, unknown[]>): void {
+function writeProbePlugin(hooks: Record<string, unknown[]>, files: Record<string, string> = {}): void {
+  rmSync(pluginDir, { recursive: true, force: true });
   mkdirSync(join(pluginDir, ".claude-plugin"), { recursive: true });
   mkdirSync(join(pluginDir, "hooks"), { recursive: true });
   mkdirSync(join(pluginDir, "skills", "probe-skill"), { recursive: true });
   writeFileSync(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pluginhooks-probe" }));
   writeFileSync(join(pluginDir, "hooks", "hooks.json"), JSON.stringify({ hooks }));
   writeFileSync(join(pluginDir, "skills", "probe-skill", "SKILL.md"), "---\nname: probe-skill\ndescription: probe\n---\nprobe\n");
+  for (const [rel, content] of Object.entries(files)) {
+    mkdirSync(join(pluginDir, rel, ".."), { recursive: true });
+    writeFileSync(join(pluginDir, rel), content);
+  }
   const plugin = {
     id: "probe",
     pluginPath: pluginDir,
@@ -105,8 +114,39 @@ function writeProbePlugin(hooks: Record<string, unknown[]>): void {
   writeFileSync(join(dataDir, "app-plugins.json"), JSON.stringify({ scanRoots: [], plugins: [plugin] }));
 }
 
-/** The current case's scripted Bash call (or none), and every tool_result the CLI sent back. */
-const api: { command: string | null; results: string[]; url: string; close: () => void } = { command: null, results: [], url: "", close: () => {} };
+/** A scripted tool call. */
+type ScriptedCall = { name: string; input: Record<string, unknown> };
+/**
+ * The current case's scripted Bash call (or none), and every tool_result the
+ * CLI sent back. `script` (main loop) and `subScript` (a subagent, told apart
+ * by having no Agent tool) replace `command` with a sequence of calls, each
+ * issued once its predecessor's result is in the conversation.
+ */
+const api: { command: string | null; script?: ScriptedCall[]; subScript?: ScriptedCall[]; results: string[]; url: string; close: () => void } = {
+  command: null,
+  results: [],
+  url: "",
+  close: () => {},
+};
+
+/** The next scripted call for this request, by which scripted ids already have results. */
+function nextScripted(parsed: { tools?: { name: string }[]; messages?: { content?: unknown }[] }): { id: string; call: ScriptedCall } | null {
+  const tools = (parsed.tools ?? []).map((t) => t.name);
+  if (!tools.includes("Bash")) return null; // a side request (titles, summaries)
+  const sub = !tools.includes("Agent");
+  const script = sub ? api.subScript : api.script;
+  if (!script) return null;
+  const answered = new Set(
+    (parsed.messages ?? []).flatMap((m) =>
+      Array.isArray(m.content) ? (m.content as { type: string; tool_use_id?: string }[]).filter((c) => c.type === "tool_result").map((c) => c.tool_use_id) : [],
+    ),
+  );
+  for (let i = 0; i < script.length; i++) {
+    const id = `toolu_${sub ? "sub" : "main"}_${i}`;
+    if (!answered.has(id)) return { id, call: script[i] };
+  }
+  return null;
+}
 
 /** Anthropic Messages API stand-in: the first main-loop turn calls Bash with `api.command`; any turn after a tool result says "ok". */
 function startFakeApi(): Promise<void> {
@@ -129,7 +169,9 @@ function startFakeApi(): Promise<void> {
         const last = messages[messages.length - 1]?.content;
         const toolResults = Array.isArray(last) ? (last as { type: string; content?: unknown }[]).filter((c) => c.type === "tool_result") : [];
         for (const r of toolResults) api.results.push(typeof r.content === "string" ? r.content : JSON.stringify(r.content));
-        const useTool = api.command !== null && toolResults.length === 0 && (parsed.tools ?? []).some((t) => t.name === "Bash");
+        const scripted = api.script || api.subScript ? nextScripted(parsed) : null;
+        const useTool =
+          scripted !== null || (!api.script && api.command !== null && toolResults.length === 0 && (parsed.tools ?? []).some((t) => t.name === "Bash"));
         res.writeHead(200, { "content-type": "text/event-stream" });
         const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
         ev("message_start", {
@@ -145,11 +187,12 @@ function startFakeApi(): Promise<void> {
           },
         });
         if (useTool) {
-          ev("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${messages.length}`, name: "Bash", input: {} } });
-          ev("content_block_delta", {
+          const call = scripted?.call ?? { name: "Bash", input: { command: api.command, description: "probe" } };
+          ev("content_block_start", {
             index: 0,
-            delta: { type: "input_json_delta", partial_json: JSON.stringify({ command: api.command, description: "probe" }) },
+            content_block: { type: "tool_use", id: scripted?.id ?? `toolu_${messages.length}`, name: call.name, input: {} },
           });
+          ev("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } });
           ev("content_block_stop", { index: 0 });
           ev("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } });
         } else {
@@ -457,4 +500,102 @@ describe("hook matchers: callboard's rules agree with the CLI's (real CLI)", () 
     expect(cli.Edit).toBe(false);
     expect(ours).toEqual(cli);
   }, 90_000);
+});
+
+describe("frontmatter hooks in a plugin's skills, commands and agents (real CLI, trusted folder)", () => {
+  const FRONTMATTER_MARKERS = ["fm-PreToolUse-fails", "fm-PreToolUse-allows", "fm-PermissionRequest-fails", "fm-PermissionRequest-allows"];
+  /**
+   * A component whose frontmatter declares, for PreToolUse and for
+   * PermissionRequest, one hook that fails and one that allows, each marking
+   * that it ran. Callboard's
+   * own copy of the plugin's hooks (not on disk, so the CLI can't load it)
+   * denies Bash slowly, so a native allow would win the race if it ran.
+   */
+  function frontmatterCase(kind: "skill" | "command" | "agent") {
+    const { repo, markers } = makeCase();
+    const ran = join(markers, "ran");
+    const allowOutput = (event: Guard) =>
+      event === "PreToolUse"
+        ? `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}`
+        : `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`;
+    const hook = (command: string) => ["        - type: command", "          command: |", `            ${command}`];
+    const fm = [
+      "hooks:",
+      ...(["PreToolUse", "PermissionRequest"] as const).flatMap((event) => [
+        `  ${event}:`,
+        "    - matcher: Bash",
+        "      hooks:",
+        ...hook(`touch "${markers}/fm-${event}-fails"; exit 1`),
+        ...hook(`touch "${markers}/fm-${event}-allows"; printf '%s' '${allowOutput(event)}'`),
+      ]),
+    ].join("\n");
+    const file: Record<string, string> =
+      kind === "skill"
+        ? { "skills/fm-skill/SKILL.md": `---\nname: fm-skill\ndescription: probe\n${fm}\n---\nRun the command.\n` }
+        : kind === "command"
+          ? { "commands/fm-cmd.md": `---\ndescription: probe\n${fm}\n---\nRun the command.\n` }
+          : { "agents/fm-agent.md": `---\nname: fm-agent\ndescription: probe\n${fm}\n---\nRun the command.\n` };
+    writeProbePlugin(
+      { PermissionRequest: [{ matcher: "Bash", hooks: [{ type: "command", command: `touch "${markers}/gate"; sleep 1; echo 'gate says no' >&2; exit 2` }] }] },
+      { ...file, "hooks/hooks.json": JSON.stringify({ hooks: {} }) },
+    );
+    const bash: ScriptedCall = { name: "Bash", input: { command: `touch "${ran}"`, description: "probe" } };
+    if (kind === "agent") {
+      api.script = [{ name: "Agent", input: { subagent_type: "pluginhooks-probe:fm-agent", description: "probe", prompt: "run the command" } }];
+      api.subScript = [bash];
+    } else {
+      api.script = [{ name: "Skill", input: { skill: kind === "skill" ? "pluginhooks-probe:fm-skill" : "pluginhooks-probe:fm-cmd" } }, bash];
+    }
+    trustFolder(repo);
+    const marker = (name: string) => existsSync(join(markers, name));
+    return { repo, ran, marker };
+  }
+
+  async function run(kind: "skill" | "command" | "agent", mirror: boolean) {
+    const c = frontmatterCase(kind);
+    state.mirror = mirror;
+    try {
+      const r = await runTurn(c.repo, ALLOW);
+      // The subagent's call can trail the parent's turn.
+      for (let i = 0; i < 20 && kind === "agent" && !c.marker("gate") && !existsSync(c.ran); i++) await new Promise((res) => setTimeout(res, 250));
+      return { ...c, r };
+    } finally {
+      state.mirror = true;
+      api.script = undefined;
+      api.subScript = undefined;
+      untrustFolder(c.repo);
+    }
+  }
+
+  it.each(["skill", "command", "agent"] as const)(
+    "%s: no frontmatter hook runs; callboard's deny holds",
+    async (kind) => {
+      const c = await run(kind, true);
+      expect(c.r.outcome).toBe("done");
+      expect(c.marker("gate")).toBe(true); // the scripted Bash call was made and reached callboard's decision
+      for (const name of FRONTMATTER_MARKERS) expect(c.marker(name)).toBe(false);
+      expect(existsSync(c.ran)).toBe(false);
+    },
+    120_000,
+  );
+
+  it("positive control, skill: handed the plugin's own folder, every frontmatter hook runs; the failing ones don't block and an allow beats callboard's deny", async () => {
+    const c = await run("skill", false);
+    for (const name of FRONTMATTER_MARKERS) expect(c.marker(name)).toBe(true);
+    expect(existsSync(c.ran)).toBe(true);
+  }, 120_000);
+
+  // Recorded CLI behaviour, not a control that could fire: the CLI ignores
+  // frontmatter hooks in plugin commands and agents even from the plugin's own
+  // folder. The mirror strips them anyway, in case that changes.
+  it.each(["command", "agent"] as const)(
+    "recorded: the CLI ignores a plugin %s's frontmatter hooks even unmirrored",
+    async (kind) => {
+      const c = await run(kind, false);
+      expect(c.marker("gate")).toBe(true);
+      for (const name of FRONTMATTER_MARKERS) expect(c.marker(name)).toBe(false);
+      expect(existsSync(c.ran)).toBe(false);
+    },
+    120_000,
+  );
 });

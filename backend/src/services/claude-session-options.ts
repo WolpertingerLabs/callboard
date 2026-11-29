@@ -401,7 +401,7 @@ function runHookCommand(
       fail("was aborted");
       return;
     }
-    const timeout = (hookTimeout ?? DEFAULT_HOOK_TIMEOUT_S) * 1000;
+    const timeout = hookTimeoutSeconds(hookTimeout, undefined) * 1000;
     let child: ReturnType<typeof execFile>;
     try {
       child = execFile("bash", ["-c", command], { cwd, env: hookEnv(pluginPath, cwd), timeout }, (error, stdout, stderr) => {
@@ -518,8 +518,8 @@ export function effectiveOnFailure(event: string, value: unknown, label: string)
 /** One hook matcher as a plugin's `hooks.json` writes it. */
 interface RawMatcher {
   matcher?: unknown;
-  hooks: { type?: unknown; command?: unknown; timeout?: number }[];
-  timeout?: number;
+  hooks: { type?: unknown; command?: unknown; timeout?: unknown }[];
+  timeout?: unknown;
   onFailure?: unknown;
 }
 
@@ -544,12 +544,25 @@ function* pluginMatchers(
   }
 }
 
+/**
+ * A hook's timeout in seconds: its entry's, else its matcher's, else the
+ * default. A value that isn't a positive finite number counts as unset:
+ * `execFile` reads a timeout of 0 as "never", which would let a hook hold a
+ * call (or a permission decision) open for as long as it likes.
+ *
+ * Exported for tests.
+ */
+export function hookTimeoutSeconds(entry: unknown, matcher: unknown): number {
+  const valid = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+  return valid(entry) ? entry : valid(matcher) ? matcher : DEFAULT_HOOK_TIMEOUT_S;
+}
+
 /** The runnable command hooks of a matcher: `${CLAUDE_PLUGIN_ROOT}` resolved, each with its own timeout. */
-function matcherCommands(matcher: RawMatcher, pluginPath: string): { command: string; timeout?: number }[] {
-  const commands: { command: string; timeout?: number }[] = [];
+function matcherCommands(matcher: RawMatcher, pluginPath: string): { command: string; timeout: number }[] {
+  const commands: { command: string; timeout: number }[] = [];
   for (const entry of matcher.hooks) {
     if (entry && entry.type === "command" && typeof entry.command === "string" && entry.command) {
-      commands.push({ command: entry.command.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginPath), timeout: entry.timeout ?? matcher.timeout });
+      commands.push({ command: entry.command.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginPath), timeout: hookTimeoutSeconds(entry.timeout, matcher.timeout) });
     }
   }
   return commands;
@@ -589,7 +602,7 @@ export function buildHookOptions(opts: HookOptionsInput): Partial<Record<HookEve
       );
       hookCount += callbacks.length;
       const onFailure = effectiveOnFailure(event, m.onFailure, label);
-      const longest = Math.max(...commands.map((c) => c.timeout ?? DEFAULT_HOOK_TIMEOUT_S));
+      const longest = Math.max(...commands.map((c) => c.timeout));
       (mergedHooks[event as HookEvent] ??= []).push({
         matcher: m.matcher as string | undefined,
         hooks: callbacks,

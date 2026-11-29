@@ -279,6 +279,10 @@ describe("hook results and failures (M-08)", () => {
       ],
     };
     expect(firstHook(mixed).matcher.timeout).toBe(35);
+    // 0 is not "no timeout": it counts as unset (default 60 s), so the SDK's timer is 65 s, not 5 s.
+    expect(firstHook(preToolUse("true", { timeout: 0 })).matcher.timeout).toBe(65);
+    const zeroEntry = { PreToolUse: [{ matcher: "Bash", timeout: 7, hooks: [{ type: "command", command: "true", timeout: 0 }] }] };
+    expect(firstHook(zeroEntry).matcher.timeout).toBe(12);
   });
 
   it("a malformed matcher is skipped without dropping the plugin's other hooks", () => {

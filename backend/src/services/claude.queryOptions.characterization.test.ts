@@ -199,7 +199,9 @@ const replacements: [string, string][] = [];
 function scrub(s: string): string {
   let out = s;
   for (const [from, to] of replacements) out = out.split(from).join(to);
-  return out.split(dataDir).join("<data>").split(workDir).join("<work>");
+  out = out.split(dataDir).join("<data>").split(workDir).join("<work>");
+  // A hookless plugin mirror is keyed by a hash that includes the temp path (app-plugin-hookless.ts).
+  return out.replace(/<data>\/plugin-hookless\/[0-9a-f]{32}\//g, "<data>/plugin-hookless/<key>/");
 }
 
 function normalize(value: unknown, path: string[] = []): unknown {

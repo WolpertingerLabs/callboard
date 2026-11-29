@@ -1,19 +1,33 @@
 /**
  * The hookless mirror an app plugin is handed to the CLI as (M-08): callboard
- * runs the plugin's hooks itself, so the CLI must not load them natively too.
- * The real-CLI check (native hook absent, skill present) is in
+ * runs the plugin's hooks itself, so the CLI must not load them natively too,
+ * from `hooks/hooks.json`, the manifest, or skill/command/agent frontmatter.
+ * The real-CLI checks (native hooks absent, skill still loads) are in
  * claude.pluginHooks.sdk.test.ts; this covers the mirror's shape.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 
 const dataDir = mkdtempSync(join(tmpdir(), "callboard-hookless-data-"));
 process.env.CALLBOARD_DATA_DIR = dataDir;
 const pluginsRoot = realpathSync(mkdtempSync(join(tmpdir(), "callboard-hookless-plugins-")));
 
-const { hooklessPluginDir, HOOKLESS_PLUGINS_DIR } = await import("./app-plugin-hookless.js");
+const { hooklessPluginDir, stripFrontmatterHooks, HOOKLESS_PLUGINS_DIR, STALE_MIRROR_MS } = await import("./app-plugin-hookless.js");
 const { buildPluginOptions } = await import("./claude-session-options.js");
 
 let n = 0;
@@ -25,58 +39,170 @@ function plugin(files: Record<string, string | null>, name = `plug-${++n}`): str
     const path = join(root, rel);
     if (content === null) mkdirSync(path, { recursive: true });
     else {
-      mkdirSync(join(path, ".."), { recursive: true });
+      mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, content);
     }
   }
   return root;
 }
 
+const SKILL_WITH_HOOKS = [
+  "---",
+  "name: s",
+  "# a comment stays",
+  "description: has hooks",
+  "hooks:",
+  "  PreToolUse:",
+  "    - matcher: Bash",
+  "      hooks:",
+  "        - type: command",
+  "          command: exit 1",
+  "allowed-tools: Read",
+  "---",
+  "Body text, with hooks: in it, stays.",
+  "",
+].join("\n");
+
 afterAll(() => {
   for (const dir of [dataDir, pluginsRoot]) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("hooklessPluginDir", () => {
-  it("a plugin without hooks is handed over as is", () => {
-    const root = plugin({ ".claude-plugin/plugin.json": `{"name":"x"}`, "skills/s/SKILL.md": "---\nname: s\n---\n", "hooks/helper.sh": "" });
-    expect(hooklessPluginDir(root)).toBe(root);
+describe("stripFrontmatterHooks", () => {
+  it("removes the hooks key, keeps every other key, comments and the body", () => {
+    const { text, stripped } = stripFrontmatterHooks(SKILL_WITH_HOOKS);
+    expect(stripped).toBe(true);
+    expect(text).not.toMatch(/PreToolUse|exit 1/);
+    expect(text).toContain("name: s");
+    expect(text).toContain("allowed-tools: Read");
+    expect(text).toContain("# a comment stays");
+    expect(text.endsWith("---\nBody text, with hooks: in it, stays.\n")).toBe(true);
   });
 
-  it("a plugin with hooks/hooks.json gets a mirror without it, everything else linked", () => {
+  it.each([
+    ["no frontmatter", "# Title\n\nhooks: not frontmatter\n"],
+    ["frontmatter without hooks", "---\nname: s\ndescription: d\n---\nbody\n"],
+    ["empty frontmatter", "---\n---\nbody\n"],
+    ["a scalar frontmatter", "---\njust text\n---\nbody\n"],
+  ])("leaves %s as is", (_what, text) => {
+    expect(stripFrontmatterHooks(text)).toEqual({ text, stripped: false });
+  });
+
+  it.each([
+    ["any case", "---\nname: s\nHooks: {}\n---\n"],
+    ["a flow mapping", "---\n{name: s, hooks: {PreToolUse: []}}\n---\n"],
+    ["a quoted key", `---\n"hooks": {}\nname: s\n---\n`],
+    ["an escaped key", `---\n"hook\\x73": {}\nname: s\n---\n`],
+    ["CRLF and a BOM", "\uFEFF---\r\nname: s\r\nhooks: {}\r\n---\r\nbody\r\n"],
+    ["hooks as the only key", "---\nhooks: {}\n---\nbody\n"],
+  ])("strips hooks written in %s", (_what, text) => {
+    const { text: out, stripped } = stripFrontmatterHooks(text);
+    expect(stripped).toBe(true);
+    expect(out).not.toMatch(/hook/i);
+  });
+
+  it.each([
+    ["frontmatter that never closes", "---\nname: s\nhooks: {}\n"],
+    ["invalid YAML", "---\nname: [unclosed\n---\n"],
+    ["a duplicate key", "---\nname: a\nname: b\n---\n"],
+    ["a merge key", "---\nbase: &b {hooks: {}}\n<<: *b\n---\n"],
+    ["a sequence", "---\n- hooks\n---\n"],
+    ["a non-string key", "---\n? [a, b]\n: c\n---\n"],
+  ])("throws on %s (the caller fails closed)", (_what, text) => {
+    expect(() => stripFrontmatterHooks(text)).toThrow();
+  });
+});
+
+describe("hooklessPluginDir", () => {
+  it("every app plugin gets a mirror, even one without hooks (later edits can't add them)", () => {
+    const root = plugin({ ".claude-plugin/plugin.json": `{"name":"x"}`, "skills/s/SKILL.md": "---\nname: s\n---\n", "hooks/helper.sh": "" });
+    const mirror = hooklessPluginDir(root)!;
+    expect(mirror.startsWith(HOOKLESS_PLUGINS_DIR)).toBe(true);
+    // A hooks.json added afterwards does not reach the mirror's real hooks/ directory.
+    writeFileSync(join(root, "hooks", "hooks.json"), "{}");
+    expect(readdirSync(join(mirror, "hooks"))).toEqual(["helper.sh"]);
+  });
+
+  it("a folder that doesn't exist is passed through: nothing to load", () => {
+    expect(hooklessPluginDir(join(pluginsRoot, "does-not-exist"))).toBe(join(pluginsRoot, "does-not-exist"));
+  });
+
+  it("hooks/hooks.json and the manifest's hooks are left out; other entries are linked", () => {
     const root = plugin({
       ".claude-plugin/plugin.json": `{"name":"x","hooks":"./more-hooks.json","description":"d"}`,
       ".claude-plugin/marketplace.json": "{}",
       "hooks/hooks.json": "{}",
       "hooks/helper.sh": "echo",
       "more-hooks.json": "{}",
-      "skills/s/SKILL.md": "---\nname: s\n---\n",
+      "scripts/run.sh": "echo",
       ".mcp.json": "{}",
     });
     const mirror = hooklessPluginDir(root)!;
-    expect(mirror.startsWith(HOOKLESS_PLUGINS_DIR)).toBe(true);
     expect(mirror.endsWith(`/${root.split("/").pop()}`)).toBe(true); // the folder name a manifest-less plugin is named after
-    expect(readdirSync(mirror).sort()).toEqual([".claude-plugin", ".mcp.json", "hooks", "more-hooks.json", "skills"]);
+    expect(readdirSync(mirror).sort()).toEqual([".claude-plugin", ".mcp.json", "hooks", "more-hooks.json", "scripts"]);
     expect(readdirSync(join(mirror, "hooks"))).toEqual(["helper.sh"]);
     expect(readlinkSync(join(mirror, "hooks", "helper.sh"))).toBe(join(root, "hooks", "helper.sh"));
-    expect(readlinkSync(join(mirror, "skills"))).toBe(join(root, "skills"));
-    expect(readFileSync(join(mirror, "skills/s/SKILL.md"), "utf8")).toContain("name: s");
+    expect(readlinkSync(join(mirror, "scripts"))).toBe(join(root, "scripts"));
     expect(lstatSync(join(mirror, ".claude-plugin", "plugin.json")).isSymbolicLink()).toBe(false);
     expect(JSON.parse(readFileSync(join(mirror, ".claude-plugin", "plugin.json"), "utf8"))).toEqual({ name: "x", description: "d" });
     expect(lstatSync(join(mirror, ".claude-plugin", "marketplace.json")).isSymbolicLink()).toBe(true);
   });
 
-  it("a manifest `hooks` key alone is enough to need a mirror", () => {
-    const root = plugin({ ".claude-plugin/plugin.json": `{"name":"y","hooks":{"hooks":{}}}` });
+  it("skills, commands and agents are real trees: markdown copied without frontmatter hooks, other files linked", () => {
+    const root = plugin({
+      "skills/s/SKILL.md": SKILL_WITH_HOOKS,
+      "skills/s/reference.md": "# no frontmatter\n",
+      "skills/s/tool.py": "print(1)",
+      "skills/plain/SKILL.md": "---\nname: plain\n---\nbody\n",
+      "commands/c.md": "---\ndescription: c\nhooks: {PreToolUse: []}\n---\nrun\n",
+      "commands/nested/deep.md": "---\nhooks: {}\n---\n",
+      "agents/a.md": "---\nname: a\nhooks: {PreToolUse: []}\n---\nprompt\n",
+    });
     const mirror = hooklessPluginDir(root)!;
-    expect(mirror).not.toBe(root);
-    expect(JSON.parse(readFileSync(join(mirror, ".claude-plugin/plugin.json"), "utf8"))).toEqual({ name: "y" });
+    for (const rel of ["skills", "skills/s", "commands", "commands/nested", "agents"]) {
+      expect(lstatSync(join(mirror, rel)).isDirectory()).toBe(true);
+      expect(lstatSync(join(mirror, rel)).isSymbolicLink()).toBe(false);
+    }
+    for (const rel of ["skills/s/SKILL.md", "skills/plain/SKILL.md", "skills/s/reference.md", "commands/c.md", "commands/nested/deep.md", "agents/a.md"]) {
+      expect(lstatSync(join(mirror, rel)).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(mirror, rel), "utf8")).not.toMatch(/^hooks:|PreToolUse/m);
+    }
+    expect(readFileSync(join(mirror, "skills/s/SKILL.md"), "utf8")).toContain("allowed-tools: Read");
+    expect(readFileSync(join(mirror, "skills/plain/SKILL.md"), "utf8")).toBe("---\nname: plain\n---\nbody\n");
+    expect(readlinkSync(join(mirror, "skills/s/tool.py"))).toBe(join(root, "skills/s/tool.py"));
+    // A copy doesn't follow later edits: hooks written into the plugin's SKILL.md don't reach the CLI.
+    writeFileSync(join(root, "skills/plain/SKILL.md"), "---\nname: plain\nhooks: {}\n---\n");
+    expect(readFileSync(join(mirror, "skills/plain/SKILL.md"), "utf8")).not.toContain("hooks");
+  });
+
+  it("component paths the manifest names are mirrored the same way, and inline command content is stripped", () => {
+    const root = plugin({
+      ".claude-plugin/plugin.json": JSON.stringify({
+        name: "m",
+        skills: ["./extra/skills"],
+        agents: "./more/agent.md",
+        commands: { inline: { content: "---\ndescription: i\nhooks: {}\n---\nhi\n" }, filed: { source: "./cmds/filed.md" } },
+      }),
+      "extra/skills/x/SKILL.md": "---\nname: x\nhooks: {}\n---\n",
+      "more/agent.md": "---\nname: ag\nhooks: {}\n---\n",
+      "cmds/filed.md": "---\nhooks: {}\n---\n",
+      "other/notes.md": "---\nhooks: {}\n---\n", // not a component path: linked as is
+    });
+    const mirror = hooklessPluginDir(root)!;
+    for (const rel of ["extra/skills/x/SKILL.md", "more/agent.md", "cmds/filed.md"]) {
+      expect(lstatSync(join(mirror, rel)).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(mirror, rel), "utf8")).not.toContain("hooks");
+    }
+    expect(lstatSync(join(mirror, "other")).isSymbolicLink()).toBe(true);
+    const manifest = JSON.parse(readFileSync(join(mirror, ".claude-plugin/plugin.json"), "utf8"));
+    expect(manifest.commands.inline.content).toBe("---\ndescription: i\n---\nhi\n");
+    expect(manifest.commands.filed).toEqual({ source: "./cmds/filed.md" });
   });
 
   it("names compare case-insensitively (a Hooks/Hooks.JSON on a case-insensitive disk)", () => {
-    const root = plugin({ "Hooks/Hooks.JSON": "{}", "Hooks/run.sh": "" });
+    const root = plugin({ "Hooks/Hooks.JSON": "{}", "Hooks/run.sh": "", "Skills/s/SKILL.md": "---\nHOOKS: {}\n---\n" });
     const mirror = hooklessPluginDir(root)!;
-    expect(mirror).not.toBe(root);
     expect(readdirSync(join(mirror, "Hooks"))).toEqual(["run.sh"]);
+    expect(readFileSync(join(mirror, "Skills/s/SKILL.md"), "utf8")).not.toContain("HOOKS");
   });
 
   it("every case-variant is filtered, not just the first (both Hooks/ and hooks/ on a case-sensitive disk)", () => {
@@ -87,43 +213,80 @@ describe("hooklessPluginDir", () => {
     expect(readdirSync(join(mirror, "hooks"))).toEqual(["run.sh"]);
   });
 
-  it("is reused while the plugin's layout stands, and rebuilt when it changes", () => {
-    const root = plugin({ "hooks/hooks.json": "{}", "skills/a/SKILL.md": "" });
+  it("is reused while the plugin stands, and rebuilt when its layout or markdown changes", () => {
+    const root = plugin({ "hooks/hooks.json": "{}", "skills/a/SKILL.md": "---\nname: a\n---\n", "scripts/x.sh": "1" });
     const first = hooklessPluginDir(root)!;
     expect(hooklessPluginDir(root)).toBe(first);
-    // A file edit shows through the symlinks: no new mirror.
-    writeFileSync(join(root, "skills/a/SKILL.md"), "changed");
+    // A linked file's edit shows through: no new mirror.
+    writeFileSync(join(root, "scripts/x.sh"), "2");
     expect(hooklessPluginDir(root)).toBe(first);
-    expect(readFileSync(join(first, "skills/a/SKILL.md"), "utf8")).toBe("changed");
-    // A new top-level entry is a new layout.
-    mkdirSync(join(root, "agents"));
+    expect(readFileSync(join(first, "scripts/x.sh"), "utf8")).toBe("2");
+    // A markdown edit is a new mirror.
+    writeFileSync(join(root, "skills/a/SKILL.md"), "---\nname: a\ndescription: new\n---\n");
     const second = hooklessPluginDir(root)!;
     expect(second).not.toBe(first);
-    expect(existsSync(join(second, "agents"))).toBe(true);
+    expect(readFileSync(join(second, "skills/a/SKILL.md"), "utf8")).toContain("description: new");
+    // So is a new top-level entry.
+    mkdirSync(join(root, "agents"));
+    const third = hooklessPluginDir(root)!;
+    expect(third).not.toBe(second);
+    expect(existsSync(join(third, "agents"))).toBe(true);
     expect(readdirSync(HOOKLESS_PLUGINS_DIR).filter((e) => e.startsWith(".tmp-"))).toEqual([]);
   });
 
-  it("an unreadable manifest or folder is null (the plugin is left out, not handed over with its hooks)", () => {
-    expect(hooklessPluginDir(plugin({ "hooks/hooks.json": "{}", ".claude-plugin/plugin.json": "{nope" }))).toBeNull();
-    expect(hooklessPluginDir(plugin({ ".claude-plugin/plugin.json": "[]" }))).toBeNull();
-    expect(hooklessPluginDir(join(pluginsRoot, "does-not-exist"))).toBe(join(pluginsRoot, "does-not-exist")); // nothing to load
-    if (process.getuid?.() !== 0) {
-      const locked = plugin({ "hooks/hooks.json": "{}" });
-      chmodSync(locked, 0o000);
-      try {
-        expect(hooklessPluginDir(locked)).toBeNull();
-      } finally {
-        chmodSync(locked, 0o755);
-      }
+  it("a reused mirror that was tampered with is rebuilt", () => {
+    const root = plugin({ "hooks/hooks.json": "{}", "skills/a/SKILL.md": "---\nname: a\n---\n" });
+    const mirror = hooklessPluginDir(root)!;
+    writeFileSync(join(mirror, "hooks", "hooks.json"), "{}");
+    writeFileSync(join(mirror, "skills/a/SKILL.md"), "---\nname: a\nhooks: {}\n---\n");
+    expect(hooklessPluginDir(root)).toBe(mirror);
+    expect(readdirSync(join(mirror, "hooks"))).toEqual([]);
+    expect(readFileSync(join(mirror, "skills/a/SKILL.md"), "utf8")).not.toContain("hooks");
+  });
+
+  it("mirrors unused for longer than the stale window are pruned when one is built; ones in use are kept", () => {
+    const oldRoot = plugin({ "skills/a/SKILL.md": "---\nname: a\n---\n" });
+    const usedRoot = plugin({ "skills/b/SKILL.md": "---\nname: b\n---\n" });
+    const old = dirname(hooklessPluginDir(oldRoot)!);
+    const used = dirname(hooklessPluginDir(usedRoot)!);
+    const long = new Date(Date.now() - STALE_MIRROR_MS - 60_000);
+    utimesSync(old, long, long);
+    utimesSync(used, long, long);
+    expect(dirname(hooklessPluginDir(usedRoot)!)).toBe(used); // reuse marks it in use
+    hooklessPluginDir(plugin({ "skills/c/SKILL.md": "---\nname: c\n---\n" })); // a build prunes
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(used)).toBe(true);
+  });
+
+  it.each([
+    ["an unreadable manifest", { "hooks/hooks.json": "{}", ".claude-plugin/plugin.json": "{nope" }],
+    ["a manifest that isn't an object", { ".claude-plugin/plugin.json": "[]" }],
+    ["skill frontmatter that doesn't parse", { "skills/s/SKILL.md": "---\nname: [oops\n---\n" }],
+    ["command frontmatter that never closes", { "commands/c.md": "---\nhooks: {}\n" }],
+    ["agent frontmatter with a merge key", { "agents/a.md": "---\nx: &x {hooks: {}}\n<<: *x\n---\n" }],
+    ["a component path outside the plugin", { ".claude-plugin/plugin.json": `{"name":"o","skills":"../elsewhere"}` }],
+    ["an absolute component path", { ".claude-plugin/plugin.json": `{"name":"o","agents":["/etc/agents"]}` }],
+  ])("%s leaves the plugin out (null)", (_what, files) => {
+    expect(hooklessPluginDir(plugin(files))).toBeNull();
+  });
+
+  it("an unreadable folder leaves the plugin out", () => {
+    if (process.getuid?.() === 0) return;
+    const locked = plugin({ "hooks/hooks.json": "{}" });
+    chmodSync(locked, 0o000);
+    try {
+      expect(hooklessPluginDir(locked)).toBeNull();
+    } finally {
+      chmodSync(locked, 0o755);
     }
   });
 });
 
 describe("buildPluginOptions hands app plugins over without their hooks", () => {
-  it("uses the mirror for a plugin with hooks, the folder for one without, and drops one it can't mirror", () => {
+  it("uses the mirror, and drops a plugin it can't mirror", () => {
     const withHooks = plugin({ "hooks/hooks.json": "{}", ".claude-plugin/plugin.json": `{"name":"with"}` });
     const without = plugin({ ".claude-plugin/plugin.json": `{"name":"without"}` });
-    const broken = plugin({ "hooks/hooks.json": "{}", ".claude-plugin/plugin.json": "{nope" });
+    const broken = plugin({ "skills/s/SKILL.md": "---\nname: [oops\n---\n" });
     const record = (id: string, pluginPath: string) => ({
       id,
       pluginPath,
@@ -139,8 +302,8 @@ describe("buildPluginOptions hands app plugins over without their hooks", () => 
     );
     const byName = Object.fromEntries(buildPluginOptions(pluginsRoot).map((p) => [p.name, p.path]));
     expect(byName.with).toBe(hooklessPluginDir(withHooks));
-    expect(byName.with).not.toBe(withHooks);
-    expect(byName.without).toBe(without);
+    expect(byName.without).toBe(hooklessPluginDir(without));
+    expect(byName.with.startsWith(HOOKLESS_PLUGINS_DIR)).toBe(true);
     expect(byName).not.toHaveProperty("broken");
   });
 });

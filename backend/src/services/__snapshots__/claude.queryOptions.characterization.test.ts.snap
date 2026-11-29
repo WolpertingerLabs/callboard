@@ -123,7 +123,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       "plugins": [
         {
           "name": "fake-plugin",
-          "path": "<data>/fake-plugin",
+          "path": "<data>/plugin-hookless/<key>/fake-plugin",
           "type": "local",
         },
       ],
@@ -849,7 +849,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
       "plugins": [
         {
           "name": "fake-plugin",
-          "path": "<data>/fake-plugin",
+          "path": "<data>/plugin-hookless/<key>/fake-plugin",
           "type": "local",
         },
       ],
