@@ -39,10 +39,10 @@ vi.mock("./agent-triggers.js", async (importOriginal) => ({
 vi.mock("./cron-scheduler.js", () => ({ scheduleJob: vi.fn(), cancelJob: vi.fn() }));
 
 // Approving a waiting gate resumes the run; the recorder stands in for it.
-const respondToApproval = vi.fn((runId: string) => ({ runId, status: "running", currentStepId: "next" }));
+const respondToApproval = vi.fn((runId: string, ..._rest: unknown[]) => ({ runId, status: "running", currentStepId: "next" }));
 vi.mock("./job-runner.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./job-runner.js")>()),
-  respondToApproval: (...args: unknown[]) => respondToApproval(...(args as [string])),
+  respondToApproval: (...args: unknown[]) => respondToApproval(...(args as [string, ...unknown[]])),
 }));
 
 const { buildAgentToolsSpec, AGENT_UNATTENDED_TOOLS } = await import("./agent-tools.js");
@@ -153,30 +153,23 @@ describe("guard surface", () => {
 });
 
 /**
- * Approving a gate starts the run's next step, which runs allow-all — the same
- * reach as spawn_job. Rejecting starts nothing, so it stays open to anyone.
+ * No tool caller can approve a gate, allow-all or not: the tool hands every
+ * decision to the runner as an agent's, and the runner refuses an approve
+ * (job-runner.approval-proof.test.ts covers the runner side). The permission
+ * ceiling no longer has a say, since nothing the tool can do starts work.
  */
 describe.each(SERVERS)("$label — respond_job_approval", ({ build }) => {
   const respond = async (getPermissions: Getter, decision: "approve" | "reject") =>
     textOf(await tool(build(getPermissions), "respond_job_approval").handler({ runId: "run-1", decision }));
 
-  it("refuses approve for a caller that asks, without touching the run", async () => {
-    expect(JSON.parse(await respond(ASK_EXEC, "approve"))).toMatchObject({ error: "permission_ceiling", tool: "respond_job_approval" });
-    expect(respondToApproval).not.toHaveBeenCalled();
-  });
-
-  it("fails closed on approve when the server was built without a permission getter", async () => {
-    expect(JSON.parse(await respond(undefined, "approve"))).toMatchObject({ error: "permission_ceiling" });
-    expect(respondToApproval).not.toHaveBeenCalled();
-  });
-
-  it("lets a caller that asks reject", async () => {
-    expect(JSON.parse(await respond(ASK_EXEC, "reject"))).toMatchObject({ runId: "run-1" });
-    expect(respondToApproval).toHaveBeenCalledWith("run-1", "reject", undefined, expect.anything());
-  });
-
-  it("leaves approve unchanged for an allow-all caller", async () => {
-    expect(JSON.parse(await respond(ALLOW_ALL, "approve"))).toMatchObject({ runId: "run-1", status: "running" });
-    expect(respondToApproval).toHaveBeenCalledWith("run-1", "approve", undefined, expect.anything());
+  it.each([
+    ["an allow-all caller", ALLOW_ALL],
+    ["a caller that asks", ASK_EXEC],
+    ["a server built without a permission getter", undefined],
+  ] as const)("relays %s's decision as an agent's, never as the operator's", async (_label, getter) => {
+    await respond(getter as Getter, "approve");
+    await respond(getter as Getter, "reject");
+    expect(respondToApproval).toHaveBeenCalledTimes(2);
+    for (const call of respondToApproval.mock.calls) expect(call[4]).toBe("agent");
   });
 });
