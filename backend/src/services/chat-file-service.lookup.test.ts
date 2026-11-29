@@ -181,7 +181,7 @@ describe("insertChat", () => {
 
     expect(created).toBe(false);
     expect(chat.id).toBe(existing.id);
-    expect(JSON.parse(chatFileService.getChatBySessionId(sessionId)!.metadata)).toEqual({ title: "real", triggered: true });
+    expect(JSON.parse(chatFileService.getChatBySessionId(sessionId)!.metadata)).toEqual({ title: "real", triggered: true, callerPinned: true });
   });
 
   it("refuses to overwrite a record that exists but cannot be read", () => {
@@ -193,4 +193,3 @@ describe("insertChat", () => {
     expect(readFileSync(path, "utf8")).toBe("{ not json");
   });
 });
-

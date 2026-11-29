@@ -9,6 +9,7 @@ import { sessionRegistry } from "./session-registry.js";
 import { spaceOfChat } from "./space-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { createLogger } from "../utils/logger.js";
+import { stampLegacyIdentity } from "./session-caller.js";
 
 const log = createLogger("chat-detach");
 
@@ -109,6 +110,11 @@ export function detachChatFromParent(chat: { id: string; session_id?: string; me
   // Only native children carry a parent without a stored record, and those
   // were refused above; anything else here has nothing to rewrite.
   if (chat._from_filesystem) return { ok: false, status: 400, error: "This chat has no stored record to update" };
+
+  // A legacy chat's caller comes from its lineage: fix it on the record
+  // before the lineage goes, so splitting a chat off never changes who it
+  // runs as (session-caller.ts).
+  stampLegacyIdentity(chat.id, meta as Record<string, unknown>, "before it was split off");
 
   // Resolved BEFORE the write, while the chat still resolves to its old root.
   const previousRootChatId = walkToRootId(chat.id);

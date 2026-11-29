@@ -153,7 +153,8 @@ describe("getAllChats record cache", () => {
     // inode with a fresh mtime — the cache must treat it as the change it is.
     chatFileService.createChat("/tmp/project", "a");
     settle("a");
-    expect(JSON.parse(chatFileService.getAllChats()[0].metadata!)).toEqual({});
+    // The one field every new record gets: its identity stamp (session-caller.ts).
+    expect(JSON.parse(chatFileService.getAllChats()[0].metadata!)).toEqual({ callerPinned: true });
     const before = statSync(join(chatsDir, "a.json")).ino;
 
     chatFileService.updateChat("a", { metadata: JSON.stringify({ n: 1 }) });

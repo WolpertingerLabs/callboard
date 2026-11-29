@@ -169,7 +169,7 @@ describe("supersedeChat — child", () => {
     expect(metaOf(n.id)).toMatchObject({ parentChatId: root.id, forkedFrom: root.id, rootChatId: root.id, chatRole: "fork", forkedAt: before, title: "Child" });
     expect(metaOf(child.id)).toMatchObject({ parentChatId: n.id, rootChatId: root.id, chatRole: "superseded", forkedAt: T });
     // The root keeps its own record untouched.
-    expect(metaOf(root.id)).toEqual({ title: "Root" });
+    expect(metaOf(root.id)).toEqual({ title: "Root", callerPinned: true });
 
     const tree = buildChatTree(root.id)!;
     expect(tree.tree.children.map((c) => c.chatId)).toEqual([n.id]);
@@ -307,7 +307,7 @@ describe("supersedeChat — live linkage", () => {
     running.add(chat.session_id);
     expect(() => supersede(chat)).toThrow(SupersedeRefusedError);
     expect(chatFileService.getAllChats().filter((c) => c.folder === "/repos/supersede")).toHaveLength(1);
-    expect(metaOf(chat.id)).toEqual({ title: "Busy" });
+    expect(metaOf(chat.id)).toEqual({ title: "Busy", callerPinned: true });
   });
 });
 

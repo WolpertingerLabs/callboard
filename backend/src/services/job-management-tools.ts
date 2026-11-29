@@ -44,6 +44,15 @@ export interface JobToolsContext {
 }
 
 /**
+ * Who may drive a run with resume, retry and approve/reject. The owner is the
+ * identity frozen on the run at spawn; an agent and a chat pinned to that
+ * agent's caller are different owners.
+ */
+const RUN_OWNER_NOTE =
+  "From a session running as an agent, or a chat started from an agent's context, this only works on runs that session's identity started or wrote: " +
+  "an agent and the chats it started are different owners, so neither can drive the other's runs. Anything else must be done by the user in Callboard.";
+
+/**
  * The job tools that create, change or (re)start allow-all step sessions.
  * `respond_job_approval` is guarded inline instead — only its `approve`.
  */
@@ -367,7 +376,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       "respond_job_approval",
       "Approve or reject a job run that is waiting at an approval step. ONLY call this to relay an explicit decision from the user — never decide on their behalf. " +
         `Approving starts the next step: ${UNATTENDED_REQUIREMENT_NOTE} Rejecting fails the run, or starts the step's onReject step when it names one. ` +
-        "A session running as an agent (or pinned to an agent's caller) may only answer runs that run under that same identity.",
+        `${RUN_OWNER_NOTE}`,
       {
         runId: z.string().describe("The run id waiting for approval"),
         decision: z.enum(["approve", "reject"]).describe("The user's decision"),
@@ -425,7 +434,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
 
     defineTool(
       "resume_job_run",
-      "Resume a paused job run from where it left off.",
+      `Resume a paused job run from where it left off. ${RUN_OWNER_NOTE}`,
       {
         runId: z.string().describe("The run id to resume"),
       },
@@ -442,7 +451,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
 
     defineTool(
       "retry_job_step",
-      "Retry the current step of a FAILED job run with a fresh attempt (e.g. after fixing the underlying problem).",
+      `Retry the current step of a FAILED job run with a fresh attempt (e.g. after fixing the underlying problem). ${RUN_OWNER_NOTE}`,
       {
         runId: z.string().describe("The failed run id to retry"),
       },
