@@ -207,8 +207,11 @@ export function buildProxyToolsSpec(keyAlias: string): ToolServerSpec {
           bodyFieldName: z.string().optional().describe("Form field name for the JSON body (defaults to 'payload_json')"),
         },
         async (input) => {
-          // Before anything is forwarded: drawlatch's stdio server reads these
-          // paths from disk, so Callboard's control files are refused here too.
+          // Before anything is forwarded. Callboard sends `files[].path` on to
+          // drawlatch unread (the remote expects base64 `data`, so uploads
+          // through this path don't work today, a separate issue); drawlatch's
+          // own stdio MCP server, a different entry point, reads such paths
+          // from disk. Refused here so neither can carry a protected file.
           const refusedPath = protectedArgumentRefusal((input.files ?? []).map((f) => f.path));
           if (refusedPath) return { content: [{ type: "text" as const, text: `Error: ${refusedPath}` }] };
           const proxy = getProxy(keyAlias);

@@ -53,7 +53,7 @@
  * all of it off ({@link CONTROL_PATHS_UNPROTECTED}): for developers who inspect
  * the data directory from chats. Never read from a file or a setting.
  */
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -183,6 +183,8 @@ export interface ProtectedEntryOptions {
   /** Agent settings (the MCP config dirs). Default: read live. */
   settings?: Pick<AgentSettings, "localMcpConfigDir" | "remoteMcpConfigDir" | "mcpConfigDir"> | null;
   env?: Record<string, string | undefined>;
+  /** The package root's `.env` (default {@link PACKAGE_ROOT_ENV}). */
+  packageRootEnv?: string;
 }
 
 function liveSettings(): ProtectedEntryOptions["settings"] {
@@ -194,20 +196,32 @@ function liveSettings(): ProtectedEntryOptions["settings"] {
 }
 
 /**
+ * The package root's `.env`: `index.ts` applies it over the data dir's, so for
+ * a global install it is a second config file outside the data directory
+ * (it can set `MCP_CONFIG_DIR` and the like). Three levels up from this file
+ * in `backend/src/services` and in `backend/dist/services` alike.
+ */
+export const PACKAGE_ROOT_ENV = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".env");
+
+/**
  * Every protected root for this daemon, rebuilt per call. The daemon's own
- * data directory, plus `~/.callboard` when that isn't it (so a dev daemon's
- * agents can't read production's seal key), the configured MCP config dirs,
- * `MCP_CONFIG_DIR` and `~/.drawlatch`.
+ * data directory, plus `~/.callboard` and `~/.callboard-dev` when they aren't
+ * it (so a dev daemon's agents can't read production's seal key, nor
+ * production's the dev one's), the package root's `.env`, the configured MCP
+ * config dirs, `MCP_CONFIG_DIR` and `~/.drawlatch`.
  */
 export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
   const home = opts.home ?? homedir();
   const dataDirs = [resolve(opts.dataDir ?? DATA_DIR)];
-  const production = resolve(join(home, ".callboard"));
-  if (!dataDirs.includes(production)) dataDirs.push(production);
+  for (const other of [".callboard", ".callboard-dev"]) {
+    const d = resolve(join(home, other));
+    if (!dataDirs.includes(d)) dataDirs.push(d);
+  }
   const out: ProtectedEntry[] = [];
   for (const d of dataDirs)
     for (const e of PROTECTED_DATA_DIR_ENTRIES)
       out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
+  out.push({ path: opts.packageRootEnv ?? PACKAGE_ROOT_ENV, kind: "file", class: "secrets" });
   const settings = opts.settings === undefined ? liveSettings() : opts.settings;
   const env = opts.env ?? process.env;
   const extraDirs = [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")];
@@ -268,16 +282,20 @@ function realOfPrefix(abs: string): string {
   }
 }
 
+/** Path separators: `/` on POSIX, where a backslash is an ordinary filename character; both on win32. */
+const SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
 /**
  * Where the kernel would land: each component resolved in turn, so `..` after
- * a symlink climbs from the link's target, as `open()` does. Components past
- * the first one that doesn't exist are applied lexically.
+ * a symlink climbs from the link's target, as `open()` does. A component that
+ * doesn't exist is joined lexically, and resolution carries on from there: a
+ * later `..` can climb back into directories that do exist (and their
+ * symlinks), which is what a tool that normalises `..` first then opens.
  */
 function physicalPath(raw: string, base: string): string {
   const root = isAbsolute(raw) ? parse(raw).root : "";
-  const parts = raw.slice(root.length).split(/[\\/]+/);
+  const parts = raw.slice(root.length).split(SEPARATORS);
   let cur = root ? resolve(root) : realOfPrefix(resolve(base));
-  let exists = true;
   for (const part of parts) {
     if (!part || part === ".") continue;
     if (part === "..") {
@@ -285,12 +303,11 @@ function physicalPath(raw: string, base: string): string {
       continue;
     }
     cur = join(cur, part);
-    if (!exists) continue;
     try {
       lstatSync(cur);
       cur = realpathSync.native(cur);
     } catch {
-      exists = false;
+      /* missing (or a loop): keep the lexical join and go on */
     }
   }
   return cur;
@@ -314,8 +331,12 @@ export interface ProtectedHit {
   /** The protected root it falls in (or, for an ancestor search root, one it contains). */
   entry: string;
   class: ProtectedClass | "invalid";
-  /** `inside`: the path is in a protected entry. `ancestor`: a search root that contains one. */
-  relation: "inside" | "ancestor" | "invalid";
+  /**
+   * `inside`: the path is in a protected entry. `ancestor`: a search root that
+   * contains one. `invalid`: not a path at all. `unscannable`: a tool input
+   * too large to search for paths, refused rather than admitted.
+   */
+  relation: "inside" | "ancestor" | "invalid" | "unscannable";
   /** The entry may be read (only a write was refused). */
   readable?: true;
 }
@@ -331,6 +352,38 @@ export interface CheckOptions extends ProtectedEntryOptions {
    * checks every entry.
    */
   access?: "read" | "write";
+}
+
+/**
+ * The live entries' forms, reused for {@link FORMS_TTL_MS}: rebuilding them
+ * reads the agent settings and realpaths every entry, which was most of the
+ * ~2 ms a check cost on the daemon's event loop. Only for the default options
+ * (the live list); a test or caller passing its own gets a fresh build.
+ */
+const FORMS_TTL_MS = 2_000;
+let formsCache: { at: number; forms: { entry: ProtectedEntry; forms: string[] }[] } | undefined;
+
+/** Forget the cached forms (tests; a settings change otherwise applies within the TTL). */
+export function resetProtectedPathCache(): void {
+  formsCache = undefined;
+}
+
+function formsFor(opts: CheckOptions, access: "read" | "write" = "write"): { entry: ProtectedEntry; forms: string[] }[] {
+  const custom =
+    opts.entries ||
+    opts.dataDir !== undefined ||
+    opts.home !== undefined ||
+    opts.settings !== undefined ||
+    opts.env !== undefined ||
+    opts.packageRootEnv !== undefined;
+  let all: { entry: ProtectedEntry; forms: string[] }[];
+  if (custom) all = entryForms(opts.entries ?? protectedEntries(opts));
+  else {
+    const now = Date.now();
+    if (!formsCache || now - formsCache.at > FORMS_TTL_MS) formsCache = { at: now, forms: entryForms(protectedEntries()) };
+    all = formsCache.forms;
+  }
+  return access === "write" ? all : all.filter((f) => !f.entry.readable);
 }
 
 /** Lexical and physical forms of each entry that applies to `access`. */
@@ -349,8 +402,11 @@ function candidateForms(p: string, opts: CheckOptions): string[] | null {
   if (norm === undefined) return null;
   const base = opts.cwd ?? process.cwd();
   const lexical = resolve(base, norm);
-  const physical = physicalPath(norm, base);
-  return lexical === physical ? [lexical] : [lexical, physical];
+  // Three readings of one argument: as written (normalised), as the kernel
+  // walks it, and the realpath of the normalised path (or of its deepest
+  // existing ancestor). Any one inside an entry is a hit, so whatever a tool
+  // does with `..` and symlinks, a real target inside one is refused.
+  return [...new Set([lexical, physicalPath(norm, base), realOfPrefix(lexical)])];
 }
 
 /**
@@ -369,7 +425,7 @@ export function checkProtectedPathUnconditionally(p: string, opts: CheckOptions 
   if (p.includes("\0")) return { path: p, entry: "", class: "invalid", relation: "invalid" };
   const cands = candidateForms(p, opts);
   if (!cands) return { path: p, entry: "", class: "invalid", relation: "invalid" };
-  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts), opts.access)) {
+  for (const { entry, forms } of formsFor(opts, opts.access)) {
     for (const c of cands)
       for (const f of forms)
         if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside", ...(entry.readable && { readable: true as const }) };
@@ -398,7 +454,7 @@ export function checkProtectedSearchRoot(root: string, opts: SearchRootOptions):
   if (inside || !opts.refuseAncestors) return inside;
   const cands = candidateForms(root, opts);
   if (!cands) return null;
-  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts), "read")) {
+  for (const { entry, forms } of formsFor(opts, "read")) {
     for (const c of cands) for (const f of forms) if (isWithin(c, f)) return { path: root, entry: entry.path, class: entry.class, relation: "ancestor" };
   }
   return null;
@@ -428,6 +484,8 @@ export function globStaticPrefix(pattern: string): string {
 
 /** The refusal an agent reads. */
 export function protectedPathMessage(hit: ProtectedHit): string {
+  if (hit.relation === "unscannable")
+    return `Refused: this call's input is too large or too deeply nested for Callboard to check it for protected control files. Send a smaller input.`;
   if (hit.relation === "invalid") return `Refused: that path is not a valid file path (a NUL byte, or a file: URL that names no file).`;
   const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
   if (hit.relation === "ancestor")
@@ -458,6 +516,18 @@ export function protectedArgumentRefusal(paths: readonly (string | undefined | n
     const hit = checkProtectedPath(p, { access: "read" });
     // A malformed path is the tool's own validation's to report.
     if (hit && hit.relation !== "invalid") return protectedPathMessage(hit);
+    // A hard link is a second name for a file, which no path check can see
+    // through: these tools copy the file's bytes out (into storage, an
+    // artifact, a canvas, the chat, an upload), so a file with more than one
+    // link is refused outright. (pnpm-style hard-linked trees can't be copied
+    // through them either; read them with the engine's own file tools.)
+    try {
+      const st = statSync(p);
+      if (st.isFile() && st.nlink > 1)
+        return `Refused: ${p} has ${st.nlink} hard links, and Callboard's tools won't copy a hard-linked file, since a hard link can be a second name for one of Callboard's protected control files. Copy the file to a new one first.`;
+    } catch {
+      /* missing: the tool's own check reports it */
+    }
   }
   return null;
 }

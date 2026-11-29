@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,6 +127,24 @@ describe("the canUseTool gate", () => {
     expect(hit("Write", { file_path: skill, content: "" })).not.toBeNull();
     expect(hit("Edit", { file_path: skill, old_string: "a", new_string: "b" })).not.toBeNull();
     expect(hit("mcp__thing__write_file", { path: skill })).not.toBeNull();
+  });
+
+  it("a plugin or MCP input too large to scan is refused, not admitted", () => {
+    const wide = { items: Array.from({ length: 2_500 }, (_, i) => `s${i}`) };
+    expect(hit("mcp__thing__bulk", wide)).toMatchObject({ relation: "unscannable" });
+    let deep: Record<string, unknown> = { leaf: "x" };
+    for (let i = 0; i < 20; i++) deep = { d: deep };
+    expect(hit("mcp__thing__nested", deep)).toMatchObject({ relation: "unscannable" });
+    // Positive control: an ordinary input is scanned and admitted.
+    expect(hit("mcp__thing__bulk", { items: ["a", "b"] })).toBeNull();
+  });
+
+  it("B1 forms through the gate (no deny rules involved): a backslash-named symlink, and missing-then-..", () => {
+    symlinkSync(join(dataDir, "operator"), join(repo, "a\\b"));
+    symlinkSync(join(dataDir, "operator"), join(repo, "op"));
+    expect(hit("Read", { file_path: join(repo, "a\\b", "seal.key") })).not.toBeNull();
+    expect(hit("Read", { file_path: `${repo}/missing/../op/seal.key` })).not.toBeNull();
+    expect(hit("Read", { file_path: `${repo}/missing/../ok.txt` })).toBeNull();
   });
 
   it("Bash is out of scope", () => {

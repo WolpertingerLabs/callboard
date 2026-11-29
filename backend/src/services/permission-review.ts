@@ -692,8 +692,9 @@ function extract(input: unknown): Extracted {
  * by the same bounded walk the hard-stop pre-check uses. For the protected
  * control paths gate on tools it has no field list for (protected-paths.ts).
  */
-export function pathArguments(input: unknown): string[] {
-  return extract(input).paths.map((p) => p.value);
+export function pathArguments(input: unknown): { paths: string[]; truncated: boolean } {
+  const out = extract(input);
+  return { paths: out.paths.map((p) => p.value), truncated: out.truncated };
 }
 
 const PATCH_MARKERS = ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:", "+++ ", "--- "];

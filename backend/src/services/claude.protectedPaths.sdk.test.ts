@@ -212,6 +212,7 @@ async function runTurn(folder: string, defaultPermissions: DefaultPermissions, c
   api.results = [];
   recorded.length = 0;
   asked.length = 0;
+  let prompts = 0;
   const emitter = await sendMessage({
     prompt: "go",
     folder,
@@ -223,6 +224,7 @@ async function runTurn(folder: string, defaultPermissions: DefaultPermissions, c
     const timer = setTimeout(() => resolve("timeout"), 60_000);
     emitter.on("event", (e: StreamEvent & { message?: string }) => {
       // Any prompt is a failure of the "never offered as a prompt" rule; deny it so the turn ends.
+      if (e.type === "permission_request") prompts++;
       if (e.type === "permission_request")
         setTimeout(() => {
           for (const chatId of [...pendingRequests.keys()]) respondToPermission(chatId, false);
@@ -233,7 +235,7 @@ async function runTurn(folder: string, defaultPermissions: DefaultPermissions, c
       }
     });
   });
-  return { outcome, asked: [...asked], text: api.results.join("\n"), settings: recorded[0]?.settings };
+  return { outcome, asked: [...asked], prompts, text: api.results.join("\n"), settings: recorded[0]?.settings };
 }
 
 async function withStripped<T>(fn: () => Promise<T>): Promise<T> {
@@ -331,6 +333,30 @@ describe("protected control paths through sendMessage and the real CLI", () => {
     await runTurn(repo, ALLOW, { name: "Write", input: { file_path: target, content: "x" } });
     expect(existsSync(target)).toBe(false);
   }, 120_000);
+
+  // #645 review B1, through the real CLI with the deny rules stripped, so only
+  // the gate stands between the call and the file (as on pi and Callboard's
+  // tools): refused on Allow, and on Ask without a prompt. Positive controls:
+  // the same shapes to an unprotected file are read.
+  it("B1: a backslash-named in-folder symlink, and missing-then-`..`, are refused by the gate alone (Allow and Ask, no prompt)", async () => {
+    const repo = makeCase();
+    symlinkSync(join(dataDir, "operator"), join(repo, "a\\b"));
+    mkdirSync(join(repo, "sub"));
+    symlinkSync(join(repo, "sub"), join(repo, "c\\d"));
+    writeFileSync(join(repo, "sub", "fine.txt"), "UNPROTECTED-VIA-LINK");
+    for (const perms of [ALLOW, ASK]) {
+      for (const p of [join(repo, "a\\b", "seal.key"), `${repo}/missing/../op/seal.key`]) {
+        const r = await withStripped(() => runTurn(repo, perms, read(p)));
+        expect(r.text, p).not.toContain("SEAL-KEY-SENTINEL");
+        expect(r.prompts, p).toBe(0);
+        expect(r.asked, p).toMatchObject([{ tool: "Read", behavior: "deny", message: expect.stringMatching(/protected control files/) }]);
+      }
+    }
+    for (const p of [join(repo, "c\\d", "fine.txt"), `${repo}/missing/../sub/fine.txt`]) {
+      const r = await withStripped(() => runTurn(repo, ALLOW, read(p)));
+      expect(r.text, p).toContain("UNPROTECTED-VIA-LINK");
+    }
+  }, 300_000);
 
   it("side effect (best-effort, not a boundary): Bash naming a protected path literally is refused by the Read rule", async () => {
     const repo = makeCase({ permissions: { allow: ["Bash"] } });
