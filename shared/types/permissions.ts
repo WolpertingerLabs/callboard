@@ -70,6 +70,30 @@ export function effectivePermissions(stored: unknown): DefaultPermissions | null
   return stored ? normalizePermissions(stored) : null;
 }
 
+/**
+ * The policy a chat decides with when its stored permissions cannot be read:
+ * its record exists but is unreadable, its metadata does not parse, or its
+ * `defaultPermissions` is not an object. Never the creation-time or initial
+ * value, which may be allow-all.
+ *
+ * Ask on the four built-in axes, so a person decides each call; deny on every
+ * axis for an `unattended` run (an automated run — agent, cron, trigger, job
+ * step), which has nobody watching to ask. Browser, computer and sandbox use
+ * are always denied.
+ */
+export function failClosedPermissions(unattended: boolean): DefaultPermissions {
+  const level: PermissionLevel = unattended ? "deny" : "ask";
+  return {
+    fileRead: level,
+    fileWrite: level,
+    codeExecution: level,
+    webAccess: level,
+    browserControl: "deny",
+    computerControl: "deny",
+    sandboxControl: "deny",
+  };
+}
+
 /** Partial updates preserve omitted axes, including existing browser/computer/sandbox-control denial.
  * This is a settings merge, not a child-grant operation or authority intersection.
  */

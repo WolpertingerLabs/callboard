@@ -231,6 +231,16 @@ describe("continue_chat permission ceiling", () => {
     expect(countPending()).toBe(0);
   });
 
+  it("refuses a chat whose stored permissions cannot be read, even from an allow-all caller", async () => {
+    existingChatMeta = { defaultPermissions: "allow" };
+    const sender = stubSender();
+
+    const result = payload(await continueChat(() => UNATTENDED).handler({ chatId: CHILD_CHAT_ID, prompt: "go" }));
+
+    expect(result).toMatchObject({ ok: false, error: "permissions_unreadable", chatId: CHILD_CHAT_ID });
+    expect(sender.calls).toHaveLength(0);
+  });
+
   it("continues a chat that is no looser than the caller (an ask parent and its capped child)", async () => {
     existingChatMeta = { defaultPermissions: ASK_EXEC };
     const sender = stubSender();

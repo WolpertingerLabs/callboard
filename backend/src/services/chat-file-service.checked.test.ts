@@ -42,3 +42,30 @@ describe("getAllChatsChecked", () => {
     expect(chatFileService.getAllChatsChecked("broken.json").complete).toBe(true);
   });
 });
+
+describe("getChatBySessionIdChecked / getChatChecked", () => {
+  it("throw on a record file that exists but does not parse, where getChat reads it as absent", async () => {
+    const { ChatRecordUnreadableError } = await import("./chat-file-service.js");
+    expect(chatFileService.getChat("broken")).toBeNull();
+    expect(() => chatFileService.getChatBySessionIdChecked("broken")).toThrow(ChatRecordUnreadableError);
+    expect(() => chatFileService.getChatChecked("broken")).toThrow(ChatRecordUnreadableError);
+  });
+
+  it("throw on a by-id miss while any record is unreadable — it may have been the one", () => {
+    expect(() => chatFileService.getChatChecked("no-such-chat")).toThrow(/could not be read/);
+  });
+
+  it("answer as getChat when every record reads", () => {
+    rmSync(join(tmpRoot, "chats", "broken.json"));
+    expect(chatFileService.getChatChecked("a")?.id).toBe("a");
+    expect(chatFileService.getChatChecked("no-such-chat")).toBeNull();
+    expect(chatFileService.getChatBySessionIdChecked("no-such-chat")).toBeNull();
+  });
+
+  it("a renamed record stays findable by id under its new session id", () => {
+    chatFileService.upsertChat("r", "/srv/project", "r-1", {});
+    chatFileService.upsertChat("r", "/srv/project", "r-2", {});
+    expect(chatFileService.getChatBySessionIdChecked("r-1")).toBeNull();
+    expect(chatFileService.getChatChecked("r")?.session_id).toBe("r-2");
+  });
+});

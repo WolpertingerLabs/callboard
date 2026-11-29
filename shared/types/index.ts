@@ -1,5 +1,12 @@
 export type { PermissionLevel, DefaultPermissions, PermissionReviewSettings } from "./permissions.js";
-export { normalizePermissions, mergePermissions, normalizeReviewSettings, mostPermissiveLevel, effectivePermissions } from "./permissions.js";
+export {
+  normalizePermissions,
+  mergePermissions,
+  normalizeReviewSettings,
+  mostPermissiveLevel,
+  effectivePermissions,
+  failClosedPermissions,
+} from "./permissions.js";
 
 export type { PluginCommand, PluginManifest, Plugin } from "./plugins.js";
 

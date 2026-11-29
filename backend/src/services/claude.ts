@@ -28,12 +28,13 @@ import { artifactStorageAccessOf } from "./storage-artifact-tools.js";
 import { policyAskContributor } from "./claude-permission-rules.js";
 import { CODEX_ASK_DEADLINE_MS } from "../agents/adapters/codex/toolAdapter.js";
 import { EventEmitter } from "events";
-import { chatFileService } from "./chat-file-service.js";
+import { chatFileService, ChatRecordUnreadableError } from "./chat-file-service.js";
+import { failClosedNote, livePermissionsReader } from "./live-permissions.js";
 import { findChat } from "../utils/chat-lookup.js";
 import { setSlashCommandsForDirectory } from "./slashCommands.js";
-import type { DefaultPermissions, PermissionReviewSettings } from "shared/types/index.js";
+import type { Chat, DefaultPermissions, PermissionReviewSettings } from "shared/types/index.js";
 import type { StreamEvent, TaskListItem } from "shared/types/index.js";
-import { TASK_LIST_TOOLS, effectivePermissions, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
+import { TASK_LIST_TOOLS, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermissionRequestGate, type PluginDescriptor } from "./claude-session-options.js";
 import type { PermissionRequestGate } from "./claude-session-options.js";
@@ -631,6 +632,19 @@ function buildPermissionDecider(
           return { behavior: "allow", updatedInput: input };
         }
         if (decision === "deny") {
+          // The stored policy could not be read and this is the fail-closed
+          // stand-in (live-permissions.ts): say so, so the chat shows why
+          // rather than naming a policy nobody set. Ends the turn like a
+          // policy deny, except where those don't (below).
+          if (decided.failClosed) {
+            const softDeny =
+              category === "computerControl" ||
+              category === "browserControl" ||
+              category === "sandboxControl" ||
+              decided.callboardTool ||
+              toolName.startsWith("mcp__");
+            return { behavior: "deny", message: `Auto-denied: ${decided.failClosed}`, interrupt: !softDeny };
+          }
           // A denied computer-control call is a harmless service lookup the
           // model should read and relay ("enable it in the panel"), not a
           // reason to abort the turn the way a denied write or shell is.
@@ -938,7 +952,9 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
  * chain). A new chat reads its creation metadata while still on a temp
  * tracking id (`new-…`, no record — nothing can have toggled it), then its own
  * record by session id once one exists. An existing chat reads its record.
- * Falls back to the creation/initial metadata when a read fails.
+ * Falls back to the creation/initial metadata when a read fails — so it is
+ * for display-grade fields (title, parent). The permission policy has its own
+ * reader, which fails closed instead (live-permissions.ts).
  */
 export function liveChatMetadataReader(ctx: {
   isNewChat: boolean;
@@ -1245,10 +1261,15 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     const expectedContext = chatContextFingerprint(storedChat);
     let chat = storedChat;
     if (!chat) {
+      // A record that exists but cannot be read is not "no record": resuming
+      // from the session logs would adopt the session as a new record over it,
+      // with none of its permissions. Refused until it is repaired; throws.
+      chatFileService.getChatBySessionIdChecked(opts.chatId);
       // Discovery is read-only until all awaited validation and freshness
       // checks succeed; concurrent adoption must still be detected.
       const fsChat = findChat(opts.chatId, false);
       if (!fsChat) throw new Error("Chat not found");
+      if (fsChat.session_id && fsChat.session_id !== opts.chatId) chatFileService.getChatBySessionIdChecked(fsChat.session_id);
       if (fsChat._provider_resolution_error) throw new Error(fsChat._provider_resolution_error);
       chat = fsChat;
     }
@@ -1545,6 +1566,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // evict a live session's registry entry.
   const clientTrackingId = opts.clientTrackingId && !sessionRegistry.has(opts.clientTrackingId) ? opts.clientTrackingId : undefined;
   let trackingId = opts.chatId || clientTrackingId || `new-${Date.now()}`;
+  // Set once a new chat's record is written (on its first session id), from
+  // when its permissions are read from that record rather than its creation
+  // options. Not inferred from `trackingId`: a client-supplied tracking id has
+  // no `new-` prefix.
+  let newChatRecorded = false;
   // The query currently backing this session. Reassigned on every iteration of
   // the query loop below (nudge / stream-recovery / model-switch continuations
   // each build a fresh one), so stopSession always closes the live one rather
@@ -1660,17 +1686,33 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
 
   // Stored records are normalized on read: a legacy record may lack
   // `browserControl`/`computerControl`/`sandboxControl`, and absence must read as deny, never as "not set".
-  // `null` (no permissions at all) stays null — the Codex/pi option builders
-  // treat it as "use the SDK default", and decidePermission already denies
-  // computer control for a missing axis.
+  // `null` (no permissions at all) reads as ask on every axis, here and in
+  // the Codex/pi option builders, which normalize it.
   //
-  // Live for new chats too: a permission change made during a new chat's
-  // first session applies from the next call, not the next session.
+  // Live once the record exists, new chats included: a permission change made
+  // during a run applies from the next call. A record that cannot be read
+  // fails closed (live-permissions.ts) — never the creation-time or
+  // session-start value. An automated run (agent, cron, trigger, job step)
+  // has nobody to ask, so for it that means deny.
+  const unattended = opts.triggered === true || initialMetadata.triggered === true;
+  const readLivePermissions = livePermissionsReader({
+    isNewChat,
+    getTrackingId: () => trackingId,
+    hasRecord: () => newChatRecorded,
+    chatId: opts.chatId,
+    creationPermissions: defaultPermissions,
+    unattended,
+  });
   const getDefaultPermissions = (): DefaultPermissions | null => {
-    const live = readLiveMetadata().defaultPermissions as DefaultPermissions | undefined;
-    const raw = live ?? (isNewChat ? defaultPermissions : (initialMetadata.defaultPermissions as DefaultPermissions | undefined));
-    log.info(`[PERM-DIAG] getDefaultPermissions: isNewChat=${isNewChat}, ${live ? "live" : "fallback"}=${JSON.stringify(raw ?? null)}`);
-    return effectivePermissions(raw);
+    const permissions = readLivePermissions();
+    log.info(
+      `[PERM-DIAG] getDefaultPermissions: isNewChat=${isNewChat}, ${readLivePermissions.failure() ? "fail-closed" : "live"}=${JSON.stringify(permissions)}`,
+    );
+    return permissions;
+  };
+  const permissionFailureNote = (): string | undefined => {
+    const reason = readLivePermissions.failure();
+    return reason === undefined ? undefined : failClosedNote(reason, unattended);
   };
 
   // Policy: provider-specific tool-name → category map, neutral allow/deny/ask
@@ -1725,6 +1767,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     getToolCategorizer(providerKind),
     getDefaultPermissions,
     getCallboardGateResolver(providerKind, { injected: injectedCallboardKeys, ctx: gateContext }),
+    permissionFailureNote,
   );
 
   // The review-chain settings and parent are read live from the stored record
@@ -2280,6 +2323,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     chatModel,
     chatEffort,
     getDefaultPermissions,
+    getPermissionFailure: permissionFailureNote,
     gateContext,
     trackingId,
     ...(asideInstruction && { additionalInstructions: asideInstruction }),
@@ -2684,6 +2728,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
 
                 const oldTrackingId = trackingId;
                 trackingId = sessionId;
+                newChatRecorded = true;
                 log.debug(`Migrated tracking ID: ${oldTrackingId} → ${trackingId}`);
 
                 sessionRegistry.migrate(oldTrackingId, trackingId);
@@ -2754,17 +2799,35 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                 // by then the snapshot can be minutes stale, and overwriting
                 // with it would silently drop anything written concurrently
                 // (card membership, generated title, read state, ...).
-                const stored = chatFileService.getChat(trackingId);
+                // A record that exists but cannot be read (or whose metadata
+                // does not parse) is left alone: rewriting it from the
+                // snapshot would replace what it holds — a permission change
+                // made since this message started, among others — with the
+                // session-start policy, which the live permission read would
+                // then trust. Until it is repaired, that read fails closed.
+                let stored: Chat | null = null;
+                let unreadable: string | undefined;
+                try {
+                  stored = chatFileService.getChatChecked(trackingId);
+                } catch (err) {
+                  if (!(err instanceof ChatRecordUnreadableError)) throw err;
+                  unreadable = err.message;
+                }
                 let meta: Record<string, any> | null = null;
                 if (stored) {
                   try {
                     const parsed = JSON.parse(stored.metadata || "{}");
                     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) meta = parsed;
                   } catch {}
+                  if (!meta) unreadable = `the metadata of chat ${trackingId} does not parse`;
                 }
-                // Record missing or unreadable mid-run — fall back to the
-                // snapshot so a deleted record is recreated and the live
-                // session stays reachable from the UI.
+                if (unreadable) {
+                  log.error(`Not recording session ${sessionId} on chat ${trackingId}: ${unreadable}`);
+                  break;
+                }
+                // Record missing mid-run — fall back to the snapshot so a
+                // deleted record is recreated and the live session stays
+                // reachable from the UI.
                 if (!meta) meta = initialMetadata;
                 const ids: string[] = Array.isArray(meta.session_ids) ? meta.session_ids : initialMetadata.session_ids || [];
                 if (!ids.includes(sessionId)) ids.push(sessionId);

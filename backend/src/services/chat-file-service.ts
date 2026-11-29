@@ -170,6 +170,17 @@ function loadRecord(file: string, stats: BigIntStats): { chat: Chat | null; read
   }
 }
 
+/** A chat record exists (or may exist) but could not be read or parsed. */
+export class ChatRecordUnreadableError extends Error {
+  constructor(
+    readonly chatId: string,
+    readonly detail: string,
+  ) {
+    super(`The record of chat ${chatId} could not be read (${detail})`);
+    this.name = "ChatRecordUnreadableError";
+  }
+}
+
 class ChatFileService {
   /**
    * Every record (unordered), and whether the listing is complete: `complete`
@@ -313,6 +324,42 @@ class ChatFileService {
       log.error(`Error reading chat file for session ${sessionId}: ${error}`);
       return null;
     }
+  }
+
+  /**
+   * {@link getChatBySessionId}, except that a record file which exists but
+   * cannot be read or parsed throws {@link ChatRecordUnreadableError} instead
+   * of reading as "no such chat". For decisions that must not treat a corrupt
+   * record as absent: replacing it, or deciding with what it no longer says.
+   */
+  getChatBySessionIdChecked(sessionId: string): Chat | null {
+    const filepath = join(chatsDir, `${sessionId}.json`);
+    if (!existsSync(filepath)) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(filepath, "utf8"));
+    } catch (error) {
+      throw new ChatRecordUnreadableError(sessionId, error instanceof Error ? error.message : String(error));
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new ChatRecordUnreadableError(sessionId, "not a chat record object");
+    return parsed as Chat;
+  }
+
+  /**
+   * {@link getChat}, failing closed: throws {@link ChatRecordUnreadableError}
+   * when the answer cannot be trusted — the record file named `id` exists but
+   * cannot be read, or no record matched while some record in the directory
+   * (which might have been it) could not be read, or the directory itself
+   * could not be listed. `null` only when every record was read and none is it.
+   */
+  getChatChecked(id: string): Chat | null {
+    const bySession = this.getChatBySessionIdChecked(id);
+    if (bySession) return bySession;
+    const { chats, complete } = this.getAllChatsChecked();
+    const match = chats.find((chat) => chat.id === id);
+    if (match) return match;
+    if (!complete) throw new ChatRecordUnreadableError(id, "a chat record that could be this chat's could not be read");
+    return null;
   }
 
   // Get a specific chat by ID
@@ -482,12 +529,14 @@ class ChatFileService {
         updated_at: new Date().toISOString(),
       };
 
-      // If session_id changed, we need to rename the file
+      // If session_id changed, the file is renamed: written under the new
+      // name first, then the old one removed, so the record is never missing
+      // in between — a live session's permission read (live-permissions.ts)
+      // would fail closed on a missing record.
+      this.saveChat(updatedChat);
       if (sessionId && sessionId !== oldSessionId) {
         this.deleteChat(oldSessionId);
       }
-
-      this.saveChat(updatedChat);
       return updatedChat;
     } else {
       // Create new. Honor caller-supplied timestamps when present so a

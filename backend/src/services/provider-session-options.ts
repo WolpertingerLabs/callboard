@@ -45,6 +45,8 @@ export interface ProviderOptionsContext {
   chatEffort: EffortLevel | undefined;
   /** Live permission accessor — handed through as a function, never snapshotted (see buildPiExtras). */
   getDefaultPermissions: () => DefaultPermissions | null;
+  /** Why `getDefaultPermissions` is failing closed (the note a deny shows), or `undefined`. */
+  getPermissionFailure?: () => string | undefined;
   /** Session registry key at option-build time; used only in log lines. */
   trackingId: string;
   /**
@@ -413,6 +415,7 @@ export async function buildPiExtras(
     // is only reached when pass 1 says "ask". Two passes, one input, one
     // moment of reading it.
     getPermissions: getDefaultPermissions,
+    ...(ctx.getPermissionFailure && { getPermissionFailure: ctx.getPermissionFailure }),
     ...(ctx.gateContext && { gateContext: ctx.gateContext }),
     ...(ctx.additionalInstructions && { appendSystemPrompt: [ctx.additionalInstructions] }),
   };
