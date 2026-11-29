@@ -923,12 +923,17 @@ describe('TokenManager', () => {
       });
     }
 
-    it('serializes concurrent refreshes that share a refresh token', async () => {
+    it("serializes one caller's concurrent refreshes that share a refresh token", async () => {
       rotatingProvider();
       const tm = makeManager();
       const results = await Promise.all([
         accessToken(tm, { connection: 'spotify', caller: 'alice' }, refreshConfig(), resolveSecret),
-        accessToken(tm, { connection: 'spotify', caller: 'bob' }, refreshConfig(), resolveSecret),
+        accessToken(
+          tm,
+          { connection: 'spotify-2', caller: 'alice' },
+          refreshConfig({ clientAuth: 'body' }),
+          resolveSecret,
+        ),
         accessToken(
           tm,
           { connection: 'spotify-other', caller: 'alice' },
