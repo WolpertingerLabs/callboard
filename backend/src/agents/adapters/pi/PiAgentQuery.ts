@@ -177,7 +177,7 @@ export class PiAgentQuery implements AgentQuery {
     // `close()` would return early on the flag it already set.
     if (this.closed) return;
 
-    const permissionCtx: PiPermissionContext = { ...this.opts.permissions, signal: this.abort.signal };
+    const permissionCtx: PiPermissionContext = { ...this.opts.permissions, cwd, signal: this.abort.signal };
 
     // Every callboard tool, and the allowlist that keeps them visible, are
     // derived from ONE list. Splitting them is how a tool ends up registered but

@@ -10,6 +10,7 @@
  */
 import { z } from "zod";
 import { getProxy } from "./proxy-singleton.js";
+import { protectedArgumentRefusal } from "./protected-paths.js";
 import { createLogger } from "../utils/logger.js";
 import { defineTool } from "../agents/ports/tools.js";
 import type { ToolCallResult, ToolServerSpec } from "../agents/ports/tools.js";
@@ -117,7 +118,9 @@ function buildVaultTools(keyAlias: string) {
         purpose: z
           .string()
           .optional()
-          .describe('Optional label for what the value is for, recorded in the audit log as "via" and marked as your claim (1-32 lowercase letters, digits or "-")'),
+          .describe(
+            'Optional label for what the value is for, recorded in the audit log as "via" and marked as your claim (1-32 lowercase letters, digits or "-")',
+          ),
       },
       async (input) => forwardVaultTool(keyAlias, "vault_get", input),
     ),
@@ -136,7 +139,7 @@ function buildVaultTools(keyAlias: string) {
 
     defineTool(
       "vault_list_requests",
-      'List your own vault access requests: id, owner, item name, mode, status (pending, granted, denied, cancelled, withdrawn), and the operator\'s note when one was given. status is the operator\'s decision on the request and stays "granted" even after the grant is revoked: what you can use now is the shared section of vault_list.',
+      "List your own vault access requests: id, owner, item name, mode, status (pending, granted, denied, cancelled, withdrawn), and the operator's note when one was given. status is the operator's decision on the request and stays \"granted\" even after the grant is revoked: what you can use now is the shared section of vault_list.",
       {},
       async () => forwardVaultTool(keyAlias, "vault_list_requests", {}),
     ),
@@ -204,6 +207,10 @@ export function buildProxyToolsSpec(keyAlias: string): ToolServerSpec {
           bodyFieldName: z.string().optional().describe("Form field name for the JSON body (defaults to 'payload_json')"),
         },
         async (input) => {
+          // Before anything is forwarded: drawlatch's stdio server reads these
+          // paths from disk, so Callboard's control files are refused here too.
+          const refusedPath = protectedArgumentRefusal((input.files ?? []).map((f) => f.path));
+          if (refusedPath) return { content: [{ type: "text" as const, text: `Error: ${refusedPath}` }] };
           const proxy = getProxy(keyAlias);
           if (!proxy) {
             return {

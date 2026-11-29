@@ -259,6 +259,19 @@ export const ENV_FILE = join(DATA_DIR, ".env");
  */
 export const WORKSPACES_DIR = process.env.CALLBOARD_WORKSPACES_DIR || join(DATA_DIR, "agent-workspaces");
 
+/**
+ * Operator opt-out of the protected control paths guard
+ * (`services/protected-paths.ts`): `CALLBOARD_UNPROTECTED_CONTROL_PATHS=1` in
+ * the daemon's own environment.
+ *
+ * Read **once, here, at module load**: this module is evaluated before
+ * `index.ts` applies the data directory's `.env` and the package root's
+ * `.env`, so a value an agent writes into either file (both are files an
+ * agent in the right folder could reach) is never seen. Nothing else reads it:
+ * no setting, no file, no API.
+ */
+export const CONTROL_PATHS_UNPROTECTED = process.env.CALLBOARD_UNPROTECTED_CONTROL_PATHS === "1";
+
 /** Default MCP config directory for local proxy mode. */
 export const DEFAULT_MCP_LOCAL_DIR = join(DATA_DIR, ".drawlatch.local");
 

@@ -38,6 +38,7 @@ import { axesAboveCeiling, capPermissions } from "./permission-ceiling.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { buildModelAliasTools } from "./model-alias-tools.js";
 import { buildWorkspaceTools } from "./workspace-tools.js";
+import { protectedArgumentRefusal, protectedFolderRefusal } from "./protected-paths.js";
 import { buildStorageArtifactTools } from "./storage-artifact-tools.js";
 import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
@@ -318,6 +319,8 @@ export function buildCallboardToolsSpec(
           if (args.file_path!.includes("\0")) {
             return error("Invalid file path");
           }
+          const refusedPath = protectedArgumentRefusal([args.file_path]);
+          if (refusedPath) return error(refusedPath);
 
           const resolved = path.resolve(args.file_path!);
           if (!existsSync(resolved)) {
@@ -363,6 +366,8 @@ export function buildCallboardToolsSpec(
           caption: z.string().optional().describe("Optional caption shown below the rendered content"),
         },
         async (args) => {
+          const refusedPath = protectedArgumentRefusal([args.file_path]);
+          if (refusedPath) return error(refusedPath);
           const ownerChatId = opts?.canvasOwnership?.getOwnerChatId();
           const result = createCanvas({
             name: args.name,
@@ -397,6 +402,8 @@ export function buildCallboardToolsSpec(
           caption: z.string().optional().describe("Optional updated caption"),
         },
         async (args) => {
+          const refusedPath = protectedArgumentRefusal([args.file_path]);
+          if (refusedPath) return error(refusedPath);
           const result = updateCanvas({
             canvas_id: args.canvas_id,
             content: args.content,
@@ -678,6 +685,10 @@ export function buildCallboardToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
+            // Before any worktree is made: a folder inside Callboard's
+            // control files can't be a session's folder (protected-paths.ts).
+            const refusedFolder = protectedFolderRefusal([args.folder]);
+            if (refusedFolder) return jsonResult({ ok: false, error: "protected_folder", message: refusedFolder });
             await assertReasoningEffort({ ...providerModel, effort: args.effort, cwd: args.folder });
 
             // Never looser than the caller (permission-ceiling.ts). An

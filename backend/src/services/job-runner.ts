@@ -1,4 +1,5 @@
 import { resolveJobSessionFolder } from "./job-session-folder.js";
+import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
 /**
  * Job runner — the deterministic state machine behind job runs.
@@ -1181,6 +1182,8 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   if (!existsSync(folder)) {
     throw new Error(`session folder does not exist: ${folder}`);
   }
+  const refusedFolder = protectedFolderRefusal([folder]);
+  if (refusedFolder) throw new Error(refusedFolder);
 
   const provider = sessionFields?.provider ?? defaults.provider ?? "claude-code";
   // The job-level default model belongs to the job-level default harness; a

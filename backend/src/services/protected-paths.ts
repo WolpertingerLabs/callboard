@@ -1,0 +1,449 @@
+/**
+ * Protected control paths: the files and directories under Callboard's data
+ * directory that steer Callboard itself, which no agent file tool may read or
+ * write on any permission level.
+ *
+ * ## Why
+ *
+ * The data directory holds the seal key and the sealed caller grants
+ * (`operator/`), drawlatch's caller keys and vault, API keys, every chat, job
+ * and agent record (which say who a chat or job runs as), folder trust, the
+ * flag-tier settings files Claude Code is started with, and the queues that
+ * inject prompts into other chats. An agent that can Read `operator/seal.key`
+ * can forge a grant; one that can Write `chats/<id>.json` or `jobs/` can change
+ * who another chat runs as; one that can Write `trusted-folders.json` can turn
+ * on repository hooks for itself. Folder permissions don't help: a chat whose
+ * folder is the data directory (or a repo holding a symlink into it) gets the
+ * CLI's own in-folder read approval.
+ *
+ * ## What
+ *
+ * {@link protectedEntries} is the one list, rebuilt on every call (some
+ * entries come from settings and the environment). Everything Callboard writes
+ * under the data directory is either in it or in {@link OPEN_DATA_DIR_ENTRIES}
+ * (where agents legitimately work or are handed paths); the source scan in
+ * `protected-paths.test.ts` fails on a new data-dir name that is in neither.
+ *
+ * ## Where it is enforced
+ *
+ * - Claude Code: flag-tier `permissions.deny` rules ({@link protectedPathsContributor},
+ *   per spawn) and the `canUseTool` gate ({@link withProtectedPathGate}), which
+ *   answers deny before the policy, the reviewer, the parent or the user.
+ * - pi: `decidePiToolCall`, before the axis decision.
+ * - Callboard's own tools: every path or folder argument, server side, so every
+ *   engine is covered ({@link assertNotProtected}, {@link checkProtectedWorkingDir}).
+ * - A session whose folder is inside a protected entry is refused at spawn.
+ *
+ * Shell commands are out of scope: code running as the daemon's user can read
+ * anything it can, and only OS isolation helps. On Claude Code a Read deny rule
+ * also refuses a shell command that names a protected path literally; that is
+ * best-effort, not a boundary.
+ *
+ * ## Matching
+ *
+ * A path is resolved against the session folder (`~` and `file://` expanded),
+ * and compared on path boundaries, both lexically and physically (symlinks
+ * resolved one component at a time, so a not-yet-created write target under a
+ * symlinked parent is caught), against each entry's lexical and real form.
+ * Case-folded on darwin and win32. NUL bytes are refused outright.
+ *
+ * ## Opt-out
+ *
+ * `CALLBOARD_UNPROTECTED_CONTROL_PATHS=1` in the daemon's own environment turns
+ * all of it off ({@link CONTROL_PATHS_UNPROTECTED}): for developers who inspect
+ * the data directory from chats. Never read from a file or a setting.
+ */
+import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AgentSettings } from "shared/types/index.js";
+import { CONTROL_PATHS_UNPROTECTED, DATA_DIR } from "../utils/paths.js";
+import { createLogger } from "../utils/logger.js";
+import { getAgentSettings } from "./agent-settings.js";
+
+const log = createLogger("protected-paths");
+
+export { CONTROL_PATHS_UNPROTECTED };
+
+export type ProtectedClass = "seal" | "drawlatch" | "secrets" | "identity" | "agents" | "injection" | "trust" | "tool-store" | "daemon-state";
+
+/** What each class is, as the agent reads it in a refusal. */
+export const PROTECTED_CLASS_LABELS: Readonly<Record<ProtectedClass, string>> = {
+  seal: "the seal key and caller grants",
+  drawlatch: "drawlatch caller keys, vault and config",
+  secrets: "API keys and credentials",
+  identity: "chat, session and workspace records",
+  agents: "agent and job definitions",
+  injection: "messages queued for other chats",
+  trust: "folder trust, plugins, skills and launch settings",
+  "tool-store": "a store Callboard's own tools manage",
+  "daemon-state": "Callboard's own state and logs",
+};
+
+/** One protected entry, relative to a data directory. `dir` entries cover everything under them. */
+interface DataDirEntry {
+  name: string;
+  kind: "dir" | "file";
+  class: ProtectedClass;
+}
+
+/**
+ * Every protected name directly under a data directory. See the module
+ * comment; a new data-dir file must be added here or to
+ * {@link OPEN_DATA_DIR_ENTRIES} (the completeness test enforces it).
+ */
+export const PROTECTED_DATA_DIR_ENTRIES: readonly DataDirEntry[] = [
+  // Seal and grants. Deleting the marker would re-run the agent.json migration.
+  { name: "operator", kind: "dir", class: "seal" },
+  { name: "caller-grants-migrated", kind: "file", class: "seal" },
+  // Drawlatch: keys, vault, .env, configs, logs (current and legacy names).
+  { name: ".drawlatch.local", kind: "dir", class: "drawlatch" },
+  { name: ".drawlatch.remote", kind: "dir", class: "drawlatch" },
+  { name: ".drawlatch", kind: "dir", class: "drawlatch" },
+  { name: ".drawlatch-remote", kind: "dir", class: "drawlatch" },
+  // Secrets.
+  { name: ".env", kind: "file", class: "secrets" },
+  { name: "api-keys.json", kind: "file", class: "secrets" },
+  { name: "pi-agent", kind: "dir", class: "secrets" },
+  // Identity and lineage.
+  { name: "chats", kind: "dir", class: "identity" },
+  { name: "sessions.json", kind: "file", class: "identity" },
+  { name: "session-callbacks.json", kind: "file", class: "identity" },
+  { name: "workspaces", kind: "dir", class: "identity" },
+  { name: "trash", kind: "dir", class: "identity" },
+  // Agents and jobs.
+  { name: "agents", kind: "dir", class: "agents" },
+  { name: "agent-settings.json", kind: "file", class: "agents" },
+  { name: "jobs", kind: "dir", class: "agents" },
+  // Prompt injection into other chats.
+  { name: "held", kind: "dir", class: "injection" },
+  { name: "queue", kind: "dir", class: "injection" },
+  { name: "events", kind: "dir", class: "injection" },
+  // Trust and execution.
+  { name: "trusted-folders.json", kind: "file", class: "trust" },
+  { name: "run", kind: "dir", class: "trust" },
+  { name: "app-plugins.json", kind: "file", class: "trust" },
+  { name: "custom-skills", kind: "dir", class: "trust" },
+  { name: "custom-skills-scoped", kind: "dir", class: "trust" },
+  { name: "sandbox-desktop", kind: "dir", class: "trust" },
+  { name: "sandbox-desktop.json", kind: "file", class: "trust" },
+  { name: "slash-commands.json", kind: "file", class: "trust" },
+  // Stores Callboard's own tools manage, with their own ownership checks.
+  { name: "storage", kind: "dir", class: "tool-store" },
+  { name: "artifacts", kind: "dir", class: "tool-store" },
+  { name: "canvas", kind: "dir", class: "tool-store" },
+  { name: "cards", kind: "dir", class: "tool-store" },
+  { name: "cards-archive", kind: "dir", class: "tool-store" },
+  { name: "spaces", kind: "dir", class: "tool-store" },
+  // Misc daemon state.
+  { name: "logs", kind: "dir", class: "daemon-state" },
+  { name: "callboard.pid", kind: "file", class: "daemon-state" },
+  { name: "engine-versions.json", kind: "file", class: "daemon-state" },
+  { name: "version-check.json", kind: "file", class: "daemon-state" },
+  { name: "keywords.json", kind: "file", class: "daemon-state" },
+  { name: "ignored-project-dirs.json", kind: "file", class: "daemon-state" },
+  { name: "user-contact.json", kind: "file", class: "daemon-state" },
+  { name: ".cards-as-metadata-migrated", kind: "file", class: "daemon-state" },
+];
+
+/**
+ * Data-dir names left open on purpose: where agents work, or what chats are
+ * handed by path.
+ */
+export const OPEN_DATA_DIR_ENTRIES: readonly string[] = [
+  "agent-workspaces", // where agents work (or CALLBOARD_WORKSPACES_DIR)
+  "images", // attachments are handed to the agent as paths
+  "sandbox-deliverables", // delivered to chats by path
+  "themes", // theme writes are checked by theme-write.ts
+  "pi-sessions", // transcripts only
+  "cline-sessions", // removed engine's transcripts, left on disk
+  "acp-sessions", // removed engine's transcripts, left on disk
+];
+
+/** A protected root, absolute. */
+export interface ProtectedEntry {
+  path: string;
+  kind: "dir" | "file";
+  class: ProtectedClass;
+}
+
+export interface ProtectedEntryOptions {
+  dataDir?: string;
+  home?: string;
+  /** Agent settings (the MCP config dirs). Default: read live. */
+  settings?: Pick<AgentSettings, "localMcpConfigDir" | "remoteMcpConfigDir" | "mcpConfigDir"> | null;
+  env?: Record<string, string | undefined>;
+}
+
+function liveSettings(): ProtectedEntryOptions["settings"] {
+  try {
+    return getAgentSettings();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every protected root for this daemon, rebuilt per call. The daemon's own
+ * data directory, plus `~/.callboard` when that isn't it (so a dev daemon's
+ * agents can't read production's seal key), the configured MCP config dirs,
+ * `MCP_CONFIG_DIR` and `~/.drawlatch`.
+ */
+export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEntry[] {
+  const home = opts.home ?? homedir();
+  const dataDirs = [resolve(opts.dataDir ?? DATA_DIR)];
+  const production = resolve(join(home, ".callboard"));
+  if (!dataDirs.includes(production)) dataDirs.push(production);
+  const out: ProtectedEntry[] = [];
+  for (const d of dataDirs) for (const e of PROTECTED_DATA_DIR_ENTRIES) out.push({ path: join(d, e.name), kind: e.kind, class: e.class });
+  const settings = opts.settings === undefined ? liveSettings() : opts.settings;
+  const env = opts.env ?? process.env;
+  const extraDirs = [settings?.localMcpConfigDir, settings?.remoteMcpConfigDir, settings?.mcpConfigDir, env.MCP_CONFIG_DIR, join(home, ".drawlatch")];
+  for (const p of extraDirs) {
+    if (typeof p !== "string" || !p || p.includes("\0")) continue;
+    out.push({ path: resolve(expandHome(p, home)), kind: "dir", class: "drawlatch" });
+  }
+  return out;
+}
+
+function expandHome(p: string, home: string): string {
+  if (p === "~") return home;
+  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return join(home, p.slice(2));
+  return p;
+}
+
+const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";
+const key = (p: string) => (CASE_INSENSITIVE ? p.toLowerCase() : p);
+
+/** `child` is `parent` or below it, on path boundaries. */
+export function isWithin(parent: string, child: string): boolean {
+  const p = key(parent);
+  const c = key(child);
+  if (c === p) return true;
+  return c.startsWith(p.endsWith(sep) ? p : p + sep);
+}
+
+/** `realpath` of the longest existing prefix, with the rest appended. */
+function realOfPrefix(abs: string): string {
+  let cur = abs;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync.native(cur);
+      return rest.length ? join(real, ...rest.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      rest.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Where the kernel would land: each component resolved in turn, so `..` after
+ * a symlink climbs from the link's target, as `open()` does. Components past
+ * the first one that doesn't exist are applied lexically.
+ */
+function physicalPath(raw: string, base: string): string {
+  const root = isAbsolute(raw) ? parse(raw).root : "";
+  const parts = raw.slice(root.length).split(/[\\/]+/);
+  let cur = root ? resolve(root) : realOfPrefix(resolve(base));
+  let exists = true;
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    cur = join(cur, part);
+    if (!exists) continue;
+    try {
+      lstatSync(cur);
+      cur = realpathSync.native(cur);
+    } catch {
+      exists = false;
+    }
+  }
+  return cur;
+}
+
+/** The raw argument as a path string: `~` and `file://` expanded. Undefined when it can't be one. */
+function normalizeArg(p: string, home: string): string | undefined {
+  if (/^file:\/\//i.test(p)) {
+    try {
+      return fileURLToPath(p);
+    } catch {
+      return undefined;
+    }
+  }
+  return expandHome(p, home);
+}
+
+export interface ProtectedHit {
+  /** The path as the caller gave it. */
+  path: string;
+  /** The protected root it falls in (or, for an ancestor search root, one it contains). */
+  entry: string;
+  class: ProtectedClass | "invalid";
+  /** `inside`: the path is in a protected entry. `ancestor`: a search root that contains one. */
+  relation: "inside" | "ancestor" | "invalid";
+}
+
+export interface CheckOptions extends ProtectedEntryOptions {
+  /** What relative paths resolve against (the session folder). Default: the daemon's cwd. */
+  cwd?: string;
+  /** Precomputed entries (tests, or a caller checking many paths at once). */
+  entries?: readonly ProtectedEntry[];
+}
+
+/** Lexical and physical forms of each entry. */
+function entryForms(entries: readonly ProtectedEntry[]): { entry: ProtectedEntry; forms: string[] }[] {
+  return entries.map((entry) => {
+    const real = realOfPrefix(entry.path);
+    return { entry, forms: real === entry.path ? [entry.path] : [entry.path, real] };
+  });
+}
+
+function candidateForms(p: string, opts: CheckOptions): string[] | null {
+  const home = opts.home ?? homedir();
+  const norm = normalizeArg(p, home);
+  if (norm === undefined) return null;
+  const base = opts.cwd ?? process.cwd();
+  const lexical = resolve(base, norm);
+  const physical = physicalPath(norm, base);
+  return lexical === physical ? [lexical] : [lexical, physical];
+}
+
+/**
+ * The protected entry `p` falls in, or null. A NUL byte, or a `file:` URL that
+ * isn't a path, is a hit (`invalid`): no file tool should be handed one.
+ * Always null under the operator opt-out.
+ */
+export function checkProtectedPath(p: string, opts: CheckOptions = {}): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  return checkProtectedPathUnconditionally(p, opts);
+}
+
+/** {@link checkProtectedPath} without the opt-out (tests, and the opt-out's own test). */
+export function checkProtectedPathUnconditionally(p: string, opts: CheckOptions = {}): ProtectedHit | null {
+  if (typeof p !== "string") return null;
+  if (p.includes("\0")) return { path: p, entry: "", class: "invalid", relation: "invalid" };
+  const cands = candidateForms(p, opts);
+  if (!cands) return { path: p, entry: "", class: "invalid", relation: "invalid" };
+  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts))) {
+    for (const c of cands) for (const f of forms) if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside" };
+  }
+  return null;
+}
+
+export interface SearchRootOptions extends CheckOptions {
+  /**
+   * Also refuse a root that CONTAINS a protected entry (the data dir, `$HOME`,
+   * `/`): for tools that read file contents or list recursively (Grep, Glob,
+   * pi's grep/find). Not for a one-level listing (pi's `ls`), which shows only
+   * names.
+   */
+  refuseAncestors: boolean;
+}
+
+/**
+ * For a search or listing tool's root directory: refused when it is inside a
+ * protected entry, and (with `refuseAncestors`) when it contains one.
+ */
+export function checkProtectedSearchRoot(root: string, opts: SearchRootOptions): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  const inside = checkProtectedPathUnconditionally(root, opts);
+  if (inside || !opts.refuseAncestors) return inside;
+  const cands = candidateForms(root, opts);
+  if (!cands) return null;
+  for (const { entry, forms } of entryForms(opts.entries ?? protectedEntries(opts))) {
+    for (const c of cands) for (const f of forms) if (isWithin(c, f)) return { path: root, entry: entry.path, class: entry.class, relation: "ancestor" };
+  }
+  return null;
+}
+
+/**
+ * For a session folder or workspace directory: refused when it is inside a
+ * protected entry. The data directory itself is allowed; the agent works in it
+ * normally and only the protected entries are refused.
+ */
+export function checkProtectedWorkingDir(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  return checkProtectedPath(dir, { ...opts, cwd: "/" });
+}
+
+/** The static (glob-free) leading directory of a glob pattern: `a/b/*.ts` → `a/b`, `**` → ``. */
+export function globStaticPrefix(pattern: string): string {
+  const parts = pattern.split(/[\\/]/);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (/[*?[\]{}!]/.test(parts[i])) break;
+    out.push(parts[i]);
+  }
+  // A pattern with no glob characters at all names a file: its directory is the root.
+  const joined = out.join("/");
+  return pattern.startsWith("/") && !joined ? "/" : joined;
+}
+
+/** The refusal an agent reads. */
+export function protectedPathMessage(hit: ProtectedHit): string {
+  if (hit.relation === "invalid") return `Refused: that path is not a valid file path (a NUL byte, or a file: URL that names no file).`;
+  const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
+  if (hit.relation === "ancestor")
+    return (
+      `Refused: ${hit.path} contains Callboard's protected control files (${label}, at ${hit.entry}), and this tool would search inside them. ` +
+      `Search a narrower folder that doesn't contain the Callboard data directory.`
+    );
+  return (
+    `Refused: ${hit.path} is one of Callboard's protected control files (${label}). ` +
+    `Agents can't read or change it with file tools; use Callboard's tools or the Settings UI instead.`
+  );
+}
+
+/**
+ * For Callboard's own tools: the refusal for the first protected path among
+ * `paths` (absent ones skipped), or null. Relative paths resolve against the
+ * daemon's cwd, as the tools' own file reads do.
+ */
+export function protectedArgumentRefusal(paths: readonly (string | undefined | null)[]): string | null {
+  for (const p of paths) {
+    if (typeof p !== "string") continue;
+    const hit = checkProtectedPath(p);
+    // A malformed path is the tool's own validation's to report.
+    if (hit && hit.relation !== "invalid") return protectedPathMessage(hit);
+  }
+  return null;
+}
+
+/** For a folder argument (a session folder, a workspace or worktree directory): the refusal, or null. */
+export function protectedFolderRefusal(dirs: readonly (string | undefined | null)[]): string | null {
+  for (const d of dirs) {
+    if (typeof d !== "string") continue;
+    const hit = checkProtectedWorkingDir(d);
+    if (hit)
+      return `Refused: ${d} is inside Callboard's protected control files (${hit.relation === "invalid" ? "not a valid path" : PROTECTED_CLASS_LABELS[hit.class as ProtectedClass]}), so no session or workspace can use it as its folder.`;
+  }
+  return null;
+}
+
+/** Throw (with {@link protectedPathMessage}) when `p` is protected. For Callboard's own path arguments. */
+export function assertNotProtected(p: string, opts: CheckOptions = {}): void {
+  const hit = checkProtectedPath(p, opts);
+  if (hit) throw new ProtectedPathError(hit);
+}
+
+export class ProtectedPathError extends Error {
+  constructor(readonly hit: ProtectedHit) {
+    super(protectedPathMessage(hit));
+    this.name = "ProtectedPathError";
+  }
+}
+
+/** Log once, at daemon start, when the operator has turned the guard off. */
+export function warnIfControlPathsUnprotected(): void {
+  if (CONTROL_PATHS_UNPROTECTED)
+    log.warn(
+      "CALLBOARD_UNPROTECTED_CONTROL_PATHS=1: agent file tools may read and write Callboard's control files (seal key, caller keys, chat and job records, trust). Unset it unless you are inspecting the data directory from chats.",
+    );
+}

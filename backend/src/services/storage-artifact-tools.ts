@@ -14,11 +14,13 @@
  * `source_path` arguments read any file the callboard process can read — the
  * same authority `render_file` and the agent's own Read tool already have —
  * with render_file's checks (absolute, no NUL, realpath'd, regular file,
- * size-limited).
+ * size-limited), except Callboard's protected control files
+ * (protected-paths.ts), which are refused on every permission level.
  */
 import { closeSync, readFileSync } from "fs";
 import { z } from "zod";
 import { defineTool, jsonError, jsonResult } from "../agents/ports/tools.js";
+import { protectedArgumentRefusal } from "./protected-paths.js";
 import type { AnyToolDefinition, ToolCallResult } from "../agents/ports/tools.js";
 import { ARTIFACT_CONTENT_TYPES, ARTIFACT_STORAGE_ACCESS, minArtifactStorageAccess } from "shared/types/index.js";
 import type { ArtifactStorageAccess, RenderArtifactToolResult } from "shared/types/index.js";
@@ -211,6 +213,8 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
         guard("save_storage_item", async () => {
           const sources = [args.content, args.content_base64, args.source_path].filter((v) => v !== undefined).length;
           if (sources !== 1) return jsonError("Provide exactly one of content, content_base64 or source_path");
+          const refusedPath = protectedArgumentRefusal([args.source_path]);
+          if (refusedPath) return jsonError(refusedPath);
           if (!args.create_key && !storageKeyExists(args.key)) {
             return jsonError(`Storage key not found: ${args.key} — create it with create_storage_key, or pass create_key: true`);
           }
@@ -312,6 +316,8 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
       async (args) =>
         guard("save_artifact", async () => {
           if ((args.content === undefined) === (args.source_path === undefined)) return jsonError("Provide exactly one of content or source_path");
+          const refusedPath = protectedArgumentRefusal([args.source_path]);
+          if (refusedPath) return jsonError(refusedPath);
           const input = {
             id: args.id,
             name: args.name,

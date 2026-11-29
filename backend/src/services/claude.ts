@@ -38,6 +38,7 @@ import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./fi
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, type PluginDescriptor } from "./claude-session-options.js";
 import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
+import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
 import { buildCallboardToolsSpec, setCallboardMessageSender } from "./callboard-tools.js";
@@ -2190,15 +2191,20 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         // when the backend was started from within a Claude Code session
         CLAUDECODE: undefined,
       },
-      canUseTool: buildCanUseTool(
-        emitter,
-        toolPermissionPolicy,
-        () => trackingId,
-        hookAskOverride,
-        reviewHooks,
-        (deny) => {
-          lastInterruptingDeny = deny;
-        },
+      // Protected control paths (protected-paths.ts) are refused before the
+      // policy, the reviewer, the parent or the user can decide.
+      canUseTool: withProtectedPathGate(
+        buildCanUseTool(
+          emitter,
+          toolPermissionPolicy,
+          () => trackingId,
+          hookAskOverride,
+          reviewHooks,
+          (deny) => {
+            lastInterruptingDeny = deny;
+          },
+        ),
+        { cwd: folder, onRefuse: () => (hookAskOverride.reason = "") },
       ),
       stderr: (data: string) => {
         log.warn(`[SDK stderr] ${data.trimEnd()}`);
@@ -2232,6 +2238,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     },
     [
       repoConfigContributor,
+      // Deny rules for Callboard's control files, and the refusal of a folder inside one.
+      protectedPathsContributor,
       policyAskContributor({
         permissions: getDefaultPermissions,
         pluginPaths: () => plugins.map((p) => p.path),

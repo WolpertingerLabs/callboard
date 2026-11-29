@@ -30,8 +30,10 @@
  *   fails open — so only plain string arrays are ever added here, and the
  *   real-CLI test proves the layer took effect.
  *
- * So the rules are `ask`, never `deny`: one decision point, `canUseTool`, whose
- * answers (and messages) are the policy's.
+ * So the policy's rules are `ask`, never `deny`: one decision point,
+ * `canUseTool`, whose answers (and messages) are the policy's. The one use of
+ * `deny` is for paths nobody may approve on any level: Callboard's protected
+ * control files (claude-protected-paths.ts), a separate contributor.
  *
  * Which tools get one: **all of them** — every MCP tool (`mcp__*`, and each
  * known server by name) and every gated built-in, on every axis, allow

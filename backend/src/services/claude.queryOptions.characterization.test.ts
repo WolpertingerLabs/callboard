@@ -228,7 +228,13 @@ function normalize(value: unknown, path: string[] = []): unknown {
       const mode = statSync(v).mode & 0o777;
       const dirMode = statSync(dirname(v)).mode & 0o777;
       out.settingsFile = `<data>/run/claude-settings/<file> mode=${mode.toString(8)} dir=${dirMode.toString(8)}`;
-      out.settings = normalize(JSON.parse(readFileSync(v, "utf-8")), [...path, k]);
+      const settings = JSON.parse(readFileSync(v, "utf-8")) as { permissions?: { deny?: string[] } };
+      // The protected-path deny rules are one fixed list (every entry, in
+      // Read and Edit form; claude-protected-paths.test.ts pins it): only
+      // their presence and size are pinned here.
+      const deny = settings.permissions?.deny;
+      if (deny) settings.permissions!.deny = [`<${deny.length} protected-path deny rules>`];
+      out.settings = normalize(settings, [...path, k]);
     } else {
       out[k] = normalize(v, [...path, k]);
     }

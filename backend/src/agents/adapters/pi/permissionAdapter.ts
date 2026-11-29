@@ -58,6 +58,7 @@
 import type { ExtensionAPI, ExtensionFactory, ToolCallEvent, ToolCallEventResult, CreateAgentSessionServicesOptions } from "@earendil-works/pi-coding-agent";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { decidePermission, type PermissionCategory, type PermissionDecision } from "../../permissions/ToolPermissionPolicy.js";
+import { checkProtectedPath, checkProtectedSearchRoot, protectedPathMessage, type ProtectedHit } from "../../../services/protected-paths.js";
 import { callboardRefusalHint, callboardToolGateByBareName, decideGate, type GateContext } from "../../permissions/callboardToolPolicy.js";
 import { isToolIdentifier, makeNameCategorizer, MOST_RESTRICTIVE_CATEGORY } from "../../permissions/nameCategorizer.js";
 import { createLogger } from "../../../utils/logger.js";
@@ -238,6 +239,58 @@ export interface PiPermissionContext {
   canUseTool?: CanUseToolFn;
   /** Aborted when the run is cancelled, so a pending prompt resolves. */
   signal: AbortSignal;
+  /**
+   * The session folder: what pi resolves relative tool paths against, and so
+   * what the protected control paths gate resolves them against too. Absent ⇒
+   * the daemon's cwd.
+   */
+  cwd?: string;
+}
+
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * Every spelling pi may turn a `path` argument into before it opens it
+ * (pi's `resolveToCwd` / `resolveReadPath`: unicode spaces folded, a leading
+ * `@` stripped, then macOS screenshot, NFD and curly-quote variants tried when
+ * the plain path doesn't exist). All of them are checked.
+ */
+function piPathSpellings(raw: string): string[] {
+  let p = raw.replace(UNICODE_SPACES, " ");
+  if (p.startsWith("@")) p = p.slice(1);
+  const amPm = p.replace(/ (AM|PM)\./gi, "\u202F$1.");
+  const nfd = p.normalize("NFD");
+  const curly = p.replace(/'/g, "\u2019");
+  return [...new Set([raw, p, amPm, nfd, curly, nfd.replace(/'/g, "\u2019")])];
+}
+
+/** pi's file tools: the path argument, and whether it is a search root (and whether ancestors count). */
+const PI_PATH_TOOLS: Readonly<Record<string, { search: false } | { search: true; refuseAncestors: boolean }>> = {
+  read: { search: false },
+  edit: { search: false },
+  write: { search: false },
+  grep: { search: true, refuseAncestors: true },
+  find: { search: true, refuseAncestors: true },
+  ls: { search: true, refuseAncestors: false },
+};
+
+/**
+ * The protected control path (services/protected-paths.ts) a pi built-in
+ * touches, or null. `read`/`edit`/`write` on a protected path; `grep`/`find`
+ * rooted inside one or above one; `ls` inside one (a listing above one shows
+ * names only). `bash` is out of scope, as on Claude Code.
+ */
+export function piProtectedPathHit(toolName: string, input: Record<string, unknown>, cwd: string | undefined): ProtectedHit | null {
+  const spec = Object.hasOwn(PI_PATH_TOOLS, toolName) ? PI_PATH_TOOLS[toolName] : undefined;
+  if (!spec) return null;
+  const raw = typeof input.path === "string" && input.path ? input.path : spec.search ? "." : undefined;
+  if (raw === undefined) return null;
+  const opts = { ...(cwd && { cwd }) };
+  for (const p of piPathSpellings(raw)) {
+    const hit = spec.search ? checkProtectedSearchRoot(p, { ...opts, refuseAncestors: spec.refuseAncestors }) : checkProtectedPath(p, opts);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 /**
@@ -273,6 +326,14 @@ export async function decidePiToolCall(ctx: PiPermissionContext, event: ToolCall
   }
 
   const input = event.input && typeof event.input === "object" ? (event.input as Record<string, unknown>) : {};
+
+  // Callboard's protected control paths: refused on every axis, Allow
+  // included, before anything else decides, and never offered as a prompt.
+  const protectedHit = piProtectedPathHit(toolName, input, ctx.cwd);
+  if (protectedHit) {
+    log.info(`[PERM-DIAG] pi protected path refused: tool=${toolName}, path=${protectedHit.path}, entry=${protectedHit.entry}`);
+    return { block: true, reason: protectedPathMessage(protectedHit) };
+  }
 
   // One resolver, one input — and the same `toolName` and `input` go to
   // `canUseTool` below, so pass 2 cannot reach a different answer.
