@@ -36,7 +36,7 @@
  * the project tree.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { OUTBOX_NAME } from "@wolpertingerlabs/computer-use";
+import { MAX_OUTBOX_ENTRIES, OUTBOX_NAME } from "@wolpertingerlabs/computer-use";
 import { constants, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -58,6 +58,18 @@ const PLAIN_ID = /^[A-Za-z0-9_-]{1,160}$/;
 const OWNER_KEY = /^(?:[wf]-[0-9a-f]{32}|none)$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_VERSIONS = 1000;
+/**
+ * The most refusals a session's manifest keeps; past it the oldest go. One
+ * listing holds at most {@link MAX_OUTBOX_ENTRIES} names, so the latest
+ * listing's refusals always fit, while names rotated on every poll cannot
+ * grow the manifest without bound.
+ */
+const MAX_REFUSALS = MAX_OUTBOX_ENTRIES;
+/** Endpoint mode, no complete baseline: why nothing was copied (the session's `problem`). */
+const NO_BASELINE = "the shared outbox could not be listed in full when the session opened, so nothing in it was copied";
+/** Endpoint mode, a baseline taken only after the session opened: what it may have held back. */
+const LATE_BASELINE =
+  "the shared outbox could not be listed when the session opened; files already in it when it first could be were not copied, and this session's own may be among them";
 /** In a deleted chat's directory whose files were kept for a surviving reader. */
 const TOMBSTONE = ".deleted";
 
@@ -246,8 +258,18 @@ interface Live {
   manifest: Manifest;
   /** A manifest exists on disk (one was read, or written). */
   persisted: boolean;
-  /** Endpoint mode: what the outbox held when the session opened, never delivered to it. */
-  baseline: Map<string, string | null>;
+  /**
+   * The names never delivered to this session: in endpoint mode, every name
+   * the shared outbox listed when the session opened, whatever happens to it
+   * afterwards (still being written, finished, changed, removed and
+   * recreated). Undefined until a complete listing has been taken: until
+   * then nothing at all is delivered. Managed mode: empty (a fresh container).
+   */
+  baseline?: Set<string>;
+  /** Endpoint mode: the baseline was taken by a later pass, not at the start, and held something back. */
+  lateBaseline: boolean;
+  /** Endpoint mode: why the baseline is still missing, as last logged. */
+  baselineProblem?: string;
   timer?: ReturnType<typeof setTimeout>;
   interval: number;
   running?: Promise<PassResult>;
@@ -294,23 +316,52 @@ export class SandboxDeliveries {
   }
 
   /**
-   * Begin syncing a live session. Endpoint mode first records what the
+   * Begin syncing a live session. Endpoint mode first records every name the
    * shared outbox already holds, so files of earlier sessions or other chats
    * are never delivered to this one. Resolves once that baseline is taken
    * (bounded by `signal`); polling then runs in the background.
+   *
+   * Fails closed: if the listing fails or may be cut short (the host lists
+   * at most {@link MAX_OUTBOX_ENTRIES} names), nothing is delivered and each
+   * pass tries the baseline again. A baseline taken by a later pass holds
+   * back whatever is there by then, and the session ends incomplete.
    */
   async start(context: DeliveryContext, signal?: AbortSignal): Promise<void> {
     if (this.live.has(context.sessionId)) return;
     const live = await this.attach(context, "live");
     if (context.mode === "endpoint") {
       try {
-        for (const entry of await context.source.listOutbox(signal ?? AbortSignal.timeout(5_000))) live.baseline.set(entry.name, entry.sha256);
+        this.takeBaseline(live, await context.source.listOutbox(signal ?? AbortSignal.timeout(5_000)), false);
       } catch (error) {
         live.unsupported = isUnsupported(error);
-        log.debug(`Session ${context.sessionId}: could not list the outbox at start (${message(error)})`);
+        if (live.unsupported) log.debug(`Session ${context.sessionId}: the driver host has no outbox; not syncing`);
+        else this.baselineMissing(live, `the outbox could not be listed (${message(error)})`);
       }
     }
     if (!live.unsupported) this.schedule(live, this.pollMin());
+  }
+
+  /** Record a complete listing as the baseline. False (none recorded) if the listing may be cut short. */
+  private takeBaseline(live: Live, entries: OutboxListing[], late: boolean): boolean {
+    if (entries.length >= MAX_OUTBOX_ENTRIES) {
+      this.baselineMissing(live, `the outbox lists ${entries.length} files, the most a driver host lists at once, so there may be more`);
+      return false;
+    }
+    // Every listed name, valid or not, finished or not: none of them is this session's.
+    live.baseline = new Set(entries.map((entry) => entry.name));
+    live.lateBaseline = late && live.baseline.size > 0;
+    if (live.baselineProblem) log.info(`Session ${live.context.sessionId}: the shared outbox was listed; syncing from now on`);
+    delete live.baselineProblem;
+    if (live.baseline.size)
+      log.debug(`Session ${live.context.sessionId}: ${live.baseline.size} name(s) already in the shared outbox are never delivered to this session`);
+    return true;
+  }
+
+  /** No baseline yet: say why (once per reason), and deliver nothing. */
+  private baselineMissing(live: Live, why: string) {
+    if (live.baselineProblem !== why)
+      log.warn(`Session ${live.context.sessionId}: not syncing the shared outbox until it can be listed in full: ${why}; retrying`);
+    live.baselineProblem = why;
   }
 
   private pollMin() {
@@ -337,7 +388,18 @@ export class SandboxDeliveries {
     };
     manifest.state = "live";
     delete manifest.endedAt;
-    const live: Live = { context, dir, manifest, persisted: !!stored, baseline: new Map(), interval: this.pollMin(), stopped: false, unsupported: false };
+    const live: Live = {
+      context,
+      dir,
+      manifest,
+      persisted: !!stored,
+      // Endpoint: none until a complete listing (start, or a later pass) — nothing is delivered before it.
+      baseline: context.mode === "endpoint" ? undefined : new Set(),
+      lateBaseline: false,
+      interval: this.pollMin(),
+      stopped: false,
+      unsupported: false,
+    };
     this.live.set(context.sessionId, live);
     return live;
   }
@@ -379,10 +441,19 @@ export class SandboxDeliveries {
     });
   }
 
-  /** List, and fetch every finished file that is new or changed, within the limits. */
+  /** List, and fetch every finished file that is new or changed (and not in the baseline), within the limits. */
   private async pass(live: Live, signal: AbortSignal): Promise<PassResult> {
     if (this.deletedChats.has(live.context.chatId)) throw new ChatDeletedError();
-    const entries = await live.context.source.listOutbox(signal);
+    let entries: OutboxListing[];
+    try {
+      entries = await live.context.source.listOutbox(signal);
+    } catch (error) {
+      if (!live.baseline && !isUnsupported(error) && !signal.aborted) this.baselineMissing(live, `the outbox could not be listed (${message(error)})`);
+      throw error;
+    }
+    // Fail closed: no complete baseline, nothing delivered (the caller retries).
+    if (!live.baseline && !this.takeBaseline(live, entries, true)) throw new DeliveryIncompleteError(NO_BASELINE);
+    const baseline = live.baseline!;
     const { manifest } = live;
     const missing = new Map<string, string>();
     let changed = false;
@@ -392,20 +463,22 @@ export class SandboxDeliveries {
       if (previous && previous.size === entry.size) return;
       manifest.refused = manifest.refused.filter((r) => r.name !== entry.name);
       manifest.refused.push({ name: entry.name, size: entry.size, reason });
+      // Bounded: the oldest go first (DS-04 / M-22).
+      if (manifest.refused.length > MAX_REFUSALS) manifest.refused.splice(0, manifest.refused.length - MAX_REFUSALS);
       changed = true;
       log.info(`Session ${manifest.sessionId}: not delivering ${JSON.stringify(entry.name)} (${entry.size} bytes): ${reason}`);
     };
     for (const entry of entries) {
       signal.throwIfAborted();
       if (!OUTBOX_NAME.test(entry.name) || !Number.isSafeInteger(entry.size) || entry.size < 0) continue;
-      if (live.baseline.has(entry.name) && live.baseline.get(entry.name) === entry.sha256 && entry.sha256 !== null) continue;
+      // Endpoint: a name the shared outbox already held when the session opened is never this session's,
+      // even once it settles, changes, or is replaced: the listing cannot prove who wrote it.
+      if (baseline.has(entry.name)) continue;
       if (entry.size > this.limits.fileBytes) {
         refuse(entry, "too-large");
         continue;
       }
       if (entry.sha256 === null || !SHA256.test(entry.sha256)) {
-        // Endpoint: a file that was already there and is still unhashed is not this session's either.
-        if (live.baseline.has(entry.name) && live.baseline.get(entry.name) === null) continue;
         missing.set(entry.name, "still being written");
         continue;
       }
@@ -518,7 +591,8 @@ export class SandboxDeliveries {
         if (!result.missing.size || !onlyWriting || Date.now() >= settleUntil) break;
         await delay(this.options.settleIntervalMs ?? 500, undefined, { signal });
       }
-      if (result.missing.size) failure = new DeliveryIncompleteError(describeMissing(result.missing));
+      const problems = [...(live.lateBaseline ? [LATE_BASELINE] : []), ...(result.missing.size ? [describeMissing(result.missing)] : [])];
+      if (problems.length) failure = new DeliveryIncompleteError(problems.join("; "));
     } catch (error) {
       if (error instanceof ChatDeletedError) {
         this.live.delete(context.sessionId);
@@ -535,7 +609,9 @@ export class SandboxDeliveries {
                 ? "the final copy timed out"
                 : isUnsupported(error)
                   ? "the driver host does not serve an outbox"
-                  : `the outbox could not be read (${message(error)})`,
+                  : !live.baseline
+                    ? NO_BASELINE
+                    : `the outbox could not be read (${message(error)})`,
             );
       // A host with no outbox at all has nothing to lose.
       if (isUnsupported(error) && !signal.aborted) failure = undefined;
@@ -1000,14 +1076,17 @@ function parseManifest(raw: string, expected: { sessionId: string; chatId: strin
       typeof f.sha256 === "string" &&
       SHA256.test(f.sha256),
   );
-  const refused = (Array.isArray(value.refused) ? value.refused : []).filter(
-    (r): r is SandboxDeliveryRefusal =>
-      !!r &&
-      typeof r.name === "string" &&
-      OUTBOX_NAME.test(r.name) &&
-      Number.isSafeInteger(r.size) &&
-      ["too-large", "session-total", "file-count", "storage-full"].includes(r.reason),
-  );
+  const refused = (Array.isArray(value.refused) ? value.refused : [])
+    .filter(
+      (r): r is SandboxDeliveryRefusal =>
+        !!r &&
+        typeof r.name === "string" &&
+        OUTBOX_NAME.test(r.name) &&
+        Number.isSafeInteger(r.size) &&
+        ["too-large", "session-total", "file-count", "storage-full"].includes(r.reason),
+    )
+    // A manifest written before refusals were bounded keeps only its newest.
+    .slice(-MAX_REFUSALS);
   return {
     version: 1,
     sessionId: expected.sessionId,
