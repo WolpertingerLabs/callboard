@@ -67,7 +67,8 @@ export function protectedPathDenyRules(entries: readonly ProtectedEntry[] = prot
         skipped.push(p);
         continue;
       }
-      for (const tool of ["Read", "Edit"]) {
+      // Readable entries (custom skills) get only the Edit rule.
+      for (const tool of e.readable ? ["Edit"] : ["Read", "Edit"]) {
         rules.push(`${tool}(/${p})`);
         if (e.kind === "dir") rules.push(`${tool}(/${p}/**)`);
       }
@@ -104,6 +105,10 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
 };
 
 const SEARCH_TOOLS = new Set(["Glob", "Grep"]);
+/** Built-ins that only read the path they name. */
+const READ_TOOLS = new Set(["Read", "NotebookRead", "LS", "Glob", "Grep"]);
+/** A plugin or MCP tool whose name says it writes (as permission-review.ts reads names). */
+const WRITE_LIKE_TOOL = /write|edit|patch|editor|create|replace|insert|notebook|move|rename|delete|remove|save|upload|put|append/i;
 
 /**
  * The protected path a Claude Code tool call touches, or null. Every path-like
@@ -113,8 +118,11 @@ const SEARCH_TOOLS = new Set(["Glob", "Grep"]);
  */
 export function protectedToolCallHit(toolName: string, input: Record<string, unknown>, cwd: string): ProtectedHit | null {
   if (CONTROL_PATHS_UNPROTECTED) return null;
+  // Reads are allowed on readable entries (custom skills). An unknown tool is
+  // a read only when its name says nothing of writing.
+  const access = READ_TOOLS.has(toolName) || (!/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(toolName) && !WRITE_LIKE_TOOL.test(toolName)) ? "read" : "write";
   for (const p of pathArguments(input)) {
-    const hit = checkProtectedPath(p, { cwd });
+    const hit = checkProtectedPath(p, { cwd, access });
     if (hit) return hit;
   }
   if (SEARCH_TOOLS.has(toolName)) {

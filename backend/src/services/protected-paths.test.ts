@@ -75,6 +75,9 @@ describe("checkProtectedPath", () => {
     for (const e of PROTECTED_DATA_DIR_ENTRIES) {
       const p = e.kind === "dir" ? join(dataDir, e.name, "x") : join(dataDir, e.name);
       expect(check(p), e.name).toMatchObject({ class: e.class, relation: "inside" });
+      // Reads too, except the readable entries.
+      if (e.readable) expect(check(p, { access: "read" }), e.name).toBeNull();
+      else expect(check(p, { access: "read" }), e.name).not.toBeNull();
     }
   });
 
@@ -95,6 +98,15 @@ describe("checkProtectedPath", () => {
     expect(check("~/.callboard-dev/operator/seal.key")).not.toBeNull();
     expect(check(join(repo, "..", "home", ".callboard-dev", "chats", "a.json"))).not.toBeNull();
     expect(check(pathToFileURL(join(dataDir, "operator", "seal.key")).href)).not.toBeNull();
+  });
+
+  it("custom skills: readable, not writable; searching them is fine", () => {
+    const skill = join(dataDir, "custom-skills", "skills", "x", "SKILL.md");
+    expect(check(skill, { access: "read" })).toBeNull();
+    expect(check(skill)).toMatchObject({ class: "trust", readable: true });
+    expect(protectedPathMessage(check(skill)!)).toMatch(/can read it but can't change it/);
+    expect(checkProtectedSearchRoot(join(dataDir, "custom-skills"), { ...base, cwd: repo, refuseAncestors: true })).toBeNull();
+    expect(checkProtectedWorkingDir(join(dataDir, "custom-skills-scoped", "a"), base)).not.toBeNull();
   });
 
   it("NUL bytes are refused as invalid", () => {

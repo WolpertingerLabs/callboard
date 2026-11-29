@@ -48,6 +48,13 @@ describe("Callboard tools: protected path arguments", () => {
     expect(text(await cbTool("render_file").handler({ file_path: OK }))).toMatch(/"type":"render_file"/);
   });
 
+  it("a custom skill file is readable for render_file (arguments are reads)", async () => {
+    const skill = join(DATA, "custom-skills", "skills", "x", "SKILL.md");
+    mkdirSync(join(DATA, "custom-skills", "skills", "x"), { recursive: true });
+    writeFileSync(skill, "---\nname: x\n---\n");
+    expect(text(await cbTool("render_file").handler({ file_path: skill }))).not.toMatch(REFUSED);
+  });
+
   it("create_canvas / update_canvas", async () => {
     expect(text(await cbTool("create_canvas").handler({ name: "x", file_path: SEAL, content_type: "image" }))).toMatch(REFUSED);
     expect(text(await cbTool("update_canvas").handler({ canvas_id: "c", file_path: SEAL }))).toMatch(REFUSED);

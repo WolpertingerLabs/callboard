@@ -80,6 +80,14 @@ describe("pi protected control paths", () => {
     expect(await decidePiToolCall(base, call("bash", { command: `cat ${seal}` }))).toBeUndefined();
   });
 
+  it("custom skills: pi may read them (that is how it uses skills), not write them", () => {
+    const skill = join(dataDir, "custom-skills", "skills", "x", "SKILL.md");
+    expect(piProtectedPathHit("read", { path: skill }, repo)).toBeNull();
+    expect(piProtectedPathHit("ls", { path: join(dataDir, "custom-skills") }, repo)).toBeNull();
+    expect(piProtectedPathHit("write", { path: skill, content: "" }, repo)).not.toBeNull();
+    expect(piProtectedPathHit("edit", { path: skill, edits: [] }, repo)).not.toBeNull();
+  });
+
   it("piProtectedPathHit ignores non-file tools", () => {
     expect(piProtectedPathHit("bash", { path: seal }, repo)).toBeNull();
   });
