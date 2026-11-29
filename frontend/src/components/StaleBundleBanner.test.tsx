@@ -49,6 +49,7 @@ function renderBanner(staleBuildId: string | null) {
         awaitingChatIds: new Set<string>(),
         awaitingBelowChatIds: new Set<string>(),
         staleBuildId,
+        interruptedCount: null,
       }}
     >
       <StaleBundleBanner />

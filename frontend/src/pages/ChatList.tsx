@@ -24,6 +24,7 @@ import {
 } from "../api";
 import { useSessionContext } from "../contexts/SessionContext";
 import SidebarHeader from "../components/SidebarHeader";
+import InterruptedRunsBanner from "../components/InterruptedRunsBanner";
 import SidebarControls from "../components/SidebarControls";
 import SpaceSwitcher, { SpaceNotice } from "../components/SpaceSwitcher";
 import MoveToSpaceModal from "../components/MoveToSpaceModal";
@@ -1746,6 +1747,7 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
     // with no second branch — see SelectionBar's `position` prop.
     <div
       ref={listRootRef}
+      data-chat-list-root=""
       // Focusable programmatically only — it takes no tab stop, and it is what
       // gives the selection's shortcuts a scope. See the keydown effect.
       tabIndex={-1}
@@ -1757,6 +1759,10 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
         onShowClaudeModal={onShowClaudeModal}
         onToggleSidebar={onToggleSidebar}
       />
+      {/* Chats a Callboard restart cut off: in flow, above the space switcher
+          and filters, so it moves the list down rather than covering a row.
+          Not in the collapsed rail — there is no room to say it there. */}
+      <InterruptedRunsBanner />
       {/* Desktop: the switcher is its own full-width row. Mobile: a one-line
           trigger at the start of the filter row (see ChatFilterBar's leading
           slot), with the notice moved below the row where it has room. */}

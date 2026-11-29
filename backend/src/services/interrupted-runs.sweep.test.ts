@@ -251,6 +251,7 @@ describe("provider processes the previous daemon left running", () => {
     expect(state.orphanedRuns.has("orphaned")).toBe(false);
     expect(rec("orphaned").runProcess).toBeUndefined(); // confirmed gone: the record goes
     expect(listInterrupted().groups[0].chats[0].previousRunAlive).toBeUndefined();
+    expect(listInterrupted().groups[0].chats[0].previousRunSurvived).toBeUndefined();
   });
 
   it("stops one for a chat that is not flagged too (a job's), without flagging it", async () => {
@@ -331,7 +332,11 @@ describe("provider processes the previous daemon left running", () => {
     chat("stuck", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
     sweepInterruptedRuns();
     expect(state.previousRunAliveMessage("stuck")).toMatch(/still being stopped/);
+    // While it is being stopped: alive, not (yet) survived.
+    expect(listInterrupted().groups[0].chats[0].previousRunSurvived).toBeUndefined();
     await waitForOrphanKillsForTesting();
+    // Survived: the list says so, so a client stops re-reading and stops saying "try again".
+    expect(listInterrupted().groups[0].chats[0]).toMatchObject({ chatId: "stuck", previousRunAlive: true, previousRunSurvived: true });
     expect(state.orphanedRuns.has("stuck")).toBe(true);
     expect(state.previousRunAliveMessage("stuck")).toMatch(/still running or couldn.t be checked.*Dismiss it, or restart/);
     expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/still running or couldn.t be checked/);

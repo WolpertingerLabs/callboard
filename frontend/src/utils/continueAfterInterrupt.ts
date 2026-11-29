@@ -14,12 +14,91 @@ import { withoutRideAlongBlock } from "shared/types/rideAlong.js";
 // The prompt text lives in shared (the daemon's restart recovery sends it too);
 // re-exported so the page and its tests keep importing it from here.
 export { CONTINUE_PROMPT } from "shared/types/continuePrompt.js";
-import { CONTINUE_PROMPTS } from "shared/types/continuePrompt.js";
+import { CONTINUE_PROMPTS, RESTART_CONTINUE_HEAD, buildRestartContinuePrompt, type RestartBriefingChat } from "shared/types/continuePrompt.js";
+import type { Chat } from "shared/types/index.js";
 
-/** True when a user message is the Continue button's prompt (ride-along notices aside). */
-export function isContinuePrompt(message: Pick<ParsedMessage, "role" | "type" | "content" | "imageIds">): boolean {
-  if (message.role !== "user" || message.type !== "text" || message.imageIds?.length) return false;
-  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(message.content ?? "").trim());
+type PromptCandidate = Pick<ParsedMessage, "role" | "type" | "content" | "imageIds">;
+
+/** A plain text user message with no images: the only shape a Continue prompt is ever sent in. */
+function isPlainUserText(message: PromptCandidate): boolean {
+  return message.role === "user" && message.type === "text" && !message.imageIds?.length;
+}
+
+/**
+ * True when a user message is a Continue prompt (ride-along notices aside):
+ * the Continue button's {@link CONTINUE_PROMPT}, or a restart briefing the
+ * daemon sent a chat whose relatives were cut off too.
+ */
+export function isContinuePrompt(message: PromptCandidate): boolean {
+  if (!isPlainUserText(message)) return false;
+  const content = message.content ?? "";
+  return CONTINUE_PROMPTS.has(withoutRideAlongBlock(content).trim()) || parseRestartBriefing(content) !== null;
+}
+
+/** True when a user message is exactly a restart briefing — the "Continued after Callboard restarted" divider. */
+export function isRestartContinueMessage(message: PromptCandidate): boolean {
+  return isPlainUserText(message) && parseRestartBriefing(message.content ?? "") !== null;
+}
+
+/** The chats a restart briefing names, by section, as their titles (or ids when untitled). */
+export interface RestartBriefingSummary {
+  resumed: string[];
+  pending: string[];
+  dismissed: string[];
+}
+
+type BriefingLists = Record<keyof RestartBriefingSummary, RestartBriefingChat[]>;
+
+/**
+ * Read a restart briefing back into the chats it lists, or null when `text`
+ * (ride-along notices aside) is not exactly one.
+ *
+ * "Exactly" is checked by rebuilding: the lists read out of the sections are
+ * fed back through the daemon's own `buildRestartContinuePrompt`, and the
+ * result must equal the text. So a briefing with anything else in it — a
+ * user's words merged into the same turn, a wording this bundle doesn't know
+ * — is not hidden behind the divider; it renders as the message it is.
+ */
+export function parseRestartBriefing(text: string): BriefingLists | null {
+  const body = withoutRideAlongBlock(text).trim();
+  if (!body.startsWith(RESTART_CONTINUE_HEAD)) return null;
+  const lists: BriefingLists = { resumed: [], pending: [], dismissed: [] };
+  for (const section of body.split(/\n\n+/)) {
+    const key = section.startsWith("These chats you were working with")
+      ? "resumed"
+      : section.startsWith("Also cut off, not resumed yet")
+        ? "pending"
+        : section.startsWith("Cut off and not resumed")
+          ? "dismissed"
+          : null;
+    if (!key) continue;
+    for (const line of section.split("\n")) {
+      if (!line.startsWith("- ")) continue;
+      const item = line.slice(2);
+      // `- "Title" (id)` or `- id`; an id never holds parentheses.
+      const titled = /^"(.*)" \(([^()]*)\)$/.exec(item);
+      lists[key].push(titled ? { chatId: titled[2], title: titled[1] } : { chatId: item, title: null });
+    }
+  }
+  return buildRestartContinuePrompt(lists) === body ? lists : null;
+}
+
+/** The chats a restart briefing names, for the divider's small print; empty lists for anything that isn't one. */
+export function summarizeRestartBriefing(text: string): RestartBriefingSummary {
+  const lists = parseRestartBriefing(text);
+  const names = (chats: RestartBriefingChat[] = []) => chats.map((c) => c.title ?? c.chatId);
+  return { resumed: names(lists?.resumed), pending: names(lists?.pending), dismissed: names(lists?.dismissed) };
+}
+
+/**
+ * Whether a Callboard restart, crash or power loss cut the chat's last run
+ * off, so there is work to Continue. The record's flag alone: the daemon
+ * clears it authoritatively when the chat's next run registers (whoever
+ * starts it), and its cut-off time is only an estimate — it can be earlier
+ * than the cut-off run's own prompt — so no transcript timestamp is compared.
+ */
+export function endsWithRestartCutoff(chat: Pick<Chat, "interruptedByRestartAt"> | null | undefined): boolean {
+  return !!chat?.interruptedByRestartAt;
 }
 
 // The page's notice for a run that ended aborted. Appended whenever the run's

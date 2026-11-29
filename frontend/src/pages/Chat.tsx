@@ -99,7 +99,18 @@ import { providerKindOf, useChatMeta } from "../hooks/useChatMeta";
 import { isRetiredProviderId } from "../utils/retiredProviders";
 import { useStopController } from "../hooks/useStopController";
 import { ContinueButton, ContinuedDivider } from "../components/ContinueAfterInterrupt";
-import { CONTINUE_PROMPT, INTERRUPTED_MESSAGE, INTERRUPTED_NOTICE, endsWithUserStop, isContinuePrompt } from "../utils/continueAfterInterrupt";
+import { useRestartContinue } from "../hooks/useRestartContinue";
+import { MAY_STILL_BE_RUNNING_TEXT, PREVIOUS_RUN_ALIVE_TEXT, PREVIOUS_RUN_STUCK_TEXT } from "../utils/interruptedRuns";
+import {
+  CONTINUE_PROMPT,
+  INTERRUPTED_MESSAGE,
+  INTERRUPTED_NOTICE,
+  endsWithRestartCutoff,
+  endsWithUserStop,
+  isContinuePrompt,
+  isRestartContinueMessage,
+  summarizeRestartBriefing,
+} from "../utils/continueAfterInterrupt";
 import { useMessageNavigation } from "../hooks/useMessageNavigation";
 import { useStableStarred, useStarredMessages, useStarredNavigation } from "../hooks/useStarredMessages";
 import { resolveStarred, starKeysByIndex } from "../utils/starredMessages";
@@ -4156,14 +4167,49 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     (!pendingAction || pendingAction.nonBlocking) &&
     visibleInFlightMessages.length === 0 &&
     heldMessages.length === 0 &&
-    endsWithUserStop(messages, chat?.stoppedByUserAt);
+    (endsWithUserStop(messages, chat?.stoppedByUserAt) || endsWithRestartCutoff(chat));
+  // The restart path whenever the record carries the restart flag, even with a
+  // Stop on record too: the daemon's Continue is the one that knows about the
+  // old process and picks the right prompt.
+  const continueAfterRestart = continueOffered && endsWithRestartCutoff(chat);
+  // After a restart the daemon starts the run, through the same endpoint as
+  // the Review list (see useRestartContinue): it picks the prompt — the
+  // restart briefing for a chat whose relatives were cut off too — and applies
+  // every refusal the batch does. The page attaches to that run the way it
+  // does to any run started elsewhere, through the session poll.
+  const refreshChatRecord = useCallback(() => {
+    if (!id) return;
+    const forId = id;
+    getChat(forId)
+      .then((data) => {
+        if (currentIdRef.current === forId) setChat(data);
+      })
+      .catch(() => {});
+    // The transcript too: a run that started and finished while this page
+    // wasn't attached left messages the page has never fetched.
+    getMessages(forId)
+      .then((msgs) => {
+        if (currentIdRef.current === forId && Array.isArray(msgs)) setMessages(msgs);
+      })
+      .catch(() => {});
+  }, [id, setMessages]);
+  const restartContinue = useRestartContinue({
+    chatId: id,
+    flagged: chatIsForRoute && endsWithRestartCutoff(chat),
+    sessionActive: !!globalSessionActive,
+    refreshChat: refreshChatRecord,
+  });
   // Not the composer's contents (see handleSend): an open draft stays put.
   // The button unmounts as the send starts, which would drop focus to
   // <body>; the composer is where the user's next move is.
   const handleContinue = useCallback(() => {
     focusComposer?.();
+    if (continueAfterRestart) {
+      void restartContinue.start();
+      return;
+    }
     void handleSend(CONTINUE_PROMPT, undefined, { notFromComposer: true });
-  }, [handleSend, focusComposer]);
+  }, [handleSend, focusComposer, continueAfterRestart, restartContinue.start]);
 
   const handleReconnect = useCallback(async () => {
     setNetworkError(null);
@@ -5161,9 +5207,13 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     // interruption it answers, rather than a bubble of
                     // boilerplate the user never typed.
                     if (isContinuePrompt(item.message)) {
+                      const afterRestart = isRestartContinueMessage(item.message);
                       return (
                         <div key={item.originalIndex} data-message-index={item.originalIndex}>
-                          <ContinuedDivider />
+                          <ContinuedDivider
+                            afterRestart={afterRestart}
+                            briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined}
+                          />
                         </div>
                       );
                     }
@@ -5257,7 +5307,25 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       </span>
                     </ThinkingIndicator>
                   )}
-                  {continueOffered && <ContinueButton onContinue={handleContinue} />}
+                  {continueOffered && (
+                    <ContinueButton
+                      onContinue={handleContinue}
+                      afterRestart={continueAfterRestart}
+                      busy={continueAfterRestart && restartContinue.busy}
+                      note={
+                        !continueAfterRestart
+                          ? undefined
+                          : restartContinue.state.phase === "note"
+                            ? restartContinue.state
+                            : restartContinue.oldProcess === "stuck"
+                              ? { text: PREVIOUS_RUN_STUCK_TEXT, error: true }
+                              : restartContinue.oldProcess === "stopping"
+                                ? { text: PREVIOUS_RUN_ALIVE_TEXT, error: false }
+                                : undefined
+                      }
+                      warning={continueAfterRestart && restartContinue.mayStillBeRunning ? MAY_STILL_BE_RUNNING_TEXT : undefined}
+                    />
+                  )}
                   {/* After the turn they wait on: what goes next. */}
                   <HeldMessageList
                     items={heldMessages}

@@ -31,6 +31,13 @@ interface SessionContextValue {
    * while the two are in step. See `utils/buildIdentity.ts` for the rules.
    */
   staleBuildId: string | null;
+  /**
+   * How many chats a Callboard restart cut off that still wait for the user's
+   * Continue or Dismiss (`interruptedCount` on the poll). `null` until the
+   * daemon has sent one, and always against a daemon that predates it, which
+   * means "no information", not 0.
+   */
+  interruptedCount: number | null;
 }
 
 /** Exported for tests, which supply a value directly rather than standing up the poll. */
@@ -42,6 +49,7 @@ export const SessionContext = createContext<SessionContextValue>({
   metadataVersion: 0,
   summonedChatIds: new Set(),
   staleBuildId: null,
+  interruptedCount: null,
 });
 
 /**
@@ -114,6 +122,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // What `summonedChatIds` holds, readable from the poll without a state updater.
   const summonedRef = useRef<Set<string>>(summonedChatIds);
   const [staleBuildId, setStaleBuildId] = useState<string | null>(null);
+  const [interruptedCount, setInterruptedCount] = useState<number | null>(null);
 
   // Track server versions and connection state in refs to avoid triggering re-renders on every poll
   const lastVersionRef = useRef<number | undefined>(undefined);
@@ -161,6 +170,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           // Same version, same payload: replaced together so the two never disagree.
           setAwaitingChatIds(new Set(Array.isArray(data.awaitingInput) ? data.awaitingInput : []));
           setAwaitingBelowChatIds(new Set(Array.isArray(data.awaitingBelow) ? data.awaitingBelow : []));
+          // Sent with `sessions`, under the same version. Absent (an older
+          // daemon) reads as null — no banner — rather than as 0.
+          const nextInterrupted = typeof data.interruptedCount === "number" ? data.interruptedCount : null;
+          setInterruptedCount((prev) => (prev === nextInterrupted ? prev : nextInterrupted));
         }
         lastVersionRef.current = data.version;
 
@@ -198,6 +211,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
       } catch {
         if (!mounted) return;
+        // A failed poll is usually the daemon going down — a restart, a crash.
+        // The new process counts its versions from 0 again, so the version
+        // this tab holds can collide with the new daemon's and the reply would
+        // say "nothing changed" over a different registry (and a fresh
+        // `interruptedCount`, which matters most right after a restart). Ask
+        // without one next time: a single full payload after any failure.
+        lastVersionRef.current = undefined;
+        lastMetaVersionRef.current = undefined;
         consecutiveFailuresRef.current++;
         if (consecutiveFailuresRef.current >= FAILURE_THRESHOLD && connectedRef.current) {
           connectedRef.current = false;
@@ -247,7 +268,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   return (
     <SessionContext.Provider
-      value={{ activeSessions: sessions, awaitingChatIds, awaitingBelowChatIds, connected, metadataVersion, summonedChatIds, staleBuildId }}
+      value={{ activeSessions: sessions, awaitingChatIds, awaitingBelowChatIds, connected, metadataVersion, summonedChatIds, staleBuildId, interruptedCount }}
     >
       {children}
     </SessionContext.Provider>

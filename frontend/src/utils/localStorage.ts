@@ -130,6 +130,8 @@ interface LocalStorageData {
    * already has the banner up.
    */
   dismissedStaleBuildId?: string;
+  /** What the interrupted-runs banner showed when its ✕ was clicked; see {@link getDismissedInterruptedRuns}. */
+  dismissedInterruptedRuns?: DismissedInterruptedRuns;
   themeMode?: ThemeMode;
   customThemeName?: string | null;
   sidebarCollapsed?: boolean;
@@ -684,6 +686,28 @@ export function getDismissedStaleBuildId(): string | null {
 
 export function saveDismissedStaleBuildId(buildId: string): void {
   updateStorage({ dismissedStaleBuildId: buildId });
+}
+
+/**
+ * The cut-off chats the interrupted-runs banner was dismissed for: how many,
+ * and the newest cut-off time among them. The banner stays hidden until a
+ * chat is flagged after that time (a later restart), or — when the list
+ * could not be read — until the count grows past it.
+ */
+export interface DismissedInterruptedRuns {
+  count: number;
+  /** ISO time, or null when the list could not be read at dismissal. */
+  newestAt: string | null;
+}
+
+export function getDismissedInterruptedRuns(): DismissedInterruptedRuns | null {
+  const value = getStorageData().dismissedInterruptedRuns;
+  if (!value || typeof value !== "object" || typeof value.count !== "number") return null;
+  return { count: value.count, newestAt: typeof value.newestAt === "string" ? value.newestAt : null };
+}
+
+export function saveDismissedInterruptedRuns(value: DismissedInterruptedRuns): void {
+  updateStorage({ dismissedInterruptedRuns: value });
 }
 
 const JSON_VIEW_MODES: readonly JsonViewMode[] = ["tree", "pretty", "raw"];

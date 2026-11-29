@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { ParsedMessage } from "../api";
 import { actionWithdrawnNotice, formatRideAlongBlock } from "shared/types/rideAlong.js";
-import { CONTINUE_PROMPT, INTERRUPTED_NOTICE, endsWithUserStop, isContinuePrompt } from "./continueAfterInterrupt";
+import { buildRestartContinuePrompt } from "shared/types/continuePrompt.js";
+import {
+  CONTINUE_PROMPT,
+  INTERRUPTED_NOTICE,
+  endsWithRestartCutoff,
+  endsWithUserStop,
+  isContinuePrompt,
+  isRestartContinueMessage,
+  summarizeRestartBriefing,
+} from "./continueAfterInterrupt";
 import { endsWithInterruptMarker } from "./inFlightMessages";
 
 const T0 = "2026-11-25T10:00:00.000Z";
@@ -96,5 +105,60 @@ describe("isContinuePrompt", () => {
     expect(isContinuePrompt(user(`${CONTINUE_PROMPT} Also fix the tests.`))).toBe(false);
     expect(isContinuePrompt(assistant(CONTINUE_PROMPT))).toBe(false);
     expect(isContinuePrompt({ ...user(CONTINUE_PROMPT), imageIds: ["img"] })).toBe(false);
+  });
+});
+
+describe("restart briefings", () => {
+  const briefing = buildRestartContinuePrompt({
+    resumed: [{ chatId: "a1", title: "Build the API" }],
+    pending: [{ chatId: "b2", title: null }],
+    dismissed: [{ chatId: "c3", title: 'Odd "quoted" (title)' }],
+  });
+
+  it("is a Continue prompt, and a restart one", () => {
+    expect(isContinuePrompt(user(briefing))).toBe(true);
+    expect(isRestartContinueMessage(user(briefing))).toBe(true);
+    expect(isRestartContinueMessage(user(CONTINUE_PROMPT))).toBe(false);
+  });
+
+  it("sees past a ride-along notice", () => {
+    const withNotice = `${formatRideAlongBlock([actionWithdrawnNotice("click", "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b", "stopped")])}\n\n${briefing}`;
+    expect(isRestartContinueMessage(user(withNotice))).toBe(true);
+  });
+
+  it("is never an assistant message or one with images", () => {
+    expect(isContinuePrompt(assistant(briefing))).toBe(false);
+    expect(isRestartContinueMessage({ ...user(briefing), imageIds: ["i"] })).toBe(false);
+  });
+
+  it("reads back the chats it names, by section", () => {
+    expect(summarizeRestartBriefing(briefing)).toEqual({ resumed: ["Build the API"], pending: ["b2"], dismissed: ['Odd "quoted" (title)'] });
+  });
+
+  it("is not a briefing with anything else in it, so the user's words are never hidden", () => {
+    expect(isContinuePrompt(user(`${briefing}\n\nAlso, please rename the file.`))).toBe(false);
+    expect(isRestartContinueMessage(user(`${briefing}\nand one more thing`))).toBe(false);
+    expect(isRestartContinueMessage(user(`${briefing.split("\n\n")[0]}\n\nsomething else entirely`))).toBe(false);
+  });
+
+  it("is a briefing with no relatives listed", () => {
+    expect(isRestartContinueMessage(user(buildRestartContinuePrompt({ resumed: [], pending: [], dismissed: [] })))).toBe(true);
+  });
+
+  it("reads nothing out of a briefing with no relatives, or of other text", () => {
+    expect(summarizeRestartBriefing(buildRestartContinuePrompt({ resumed: [], pending: [], dismissed: [] }))).toEqual({
+      resumed: [],
+      pending: [],
+      dismissed: [],
+    });
+    expect(summarizeRestartBriefing('- "x" (y)')).toEqual({ resumed: [], pending: [], dismissed: [] });
+  });
+});
+
+describe("endsWithRestartCutoff", () => {
+  it("follows the record's flag alone", () => {
+    expect(endsWithRestartCutoff({ interruptedByRestartAt: T0 })).toBe(true);
+    expect(endsWithRestartCutoff({})).toBe(false);
+    expect(endsWithRestartCutoff(null)).toBe(false);
   });
 });
