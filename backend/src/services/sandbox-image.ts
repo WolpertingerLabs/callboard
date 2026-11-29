@@ -1,7 +1,8 @@
 /**
  * The Sandbox desktop image and the Docker CLI, without the rest of the
  * backend: `bin/callboard.js` imports this file for `callboard sandbox build`,
- * so it may import node builtins and the computer-use package, nothing else.
+ * so it may import node builtins, the computer-use package and
+ * sandbox-build-context.ts (builtins only), nothing else.
  *
  * Docker is always run as a fixed executable with a fixed argument vector —
  * no shell, no string commands — the same way the package's
@@ -9,10 +10,12 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import type { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tarStream } from "./sandbox-build-context.js";
 import {
   PROTOCOL,
   SANDBOX_BUILDER_IMAGE,
@@ -21,7 +24,9 @@ import {
   SANDBOX_PROTOCOL_LABEL_VALUE,
   SANDBOX_SECURITY_FLOOR,
   sandboxContentDigest as packageContentDigest,
+  sandboxContextSnapshot,
   sandboxImageBuildArgs as packageImageBuildArgs,
+  sandboxSnapshotBuildArgs,
   sandboxPackageVersion as packageVersion,
 } from "@wolpertingerlabs/computer-use";
 
@@ -245,14 +250,46 @@ export function sanitizeBuildOutput(text: string): string {
  */
 export function runDockerBuild(
   args: readonly string[],
-  options: { binary?: string; onOutput?: (chunk: string) => void; signal?: AbortSignal; stdio?: "inherit" } = {},
+  options: {
+    binary?: string;
+    onOutput?: (chunk: string) => void;
+    signal?: AbortSignal;
+    stdio?: "inherit";
+    /**
+     * The build context, on the CLI's stdin (`docker build … -`): a tar
+     * stream (sandbox-build-context.ts). If it fails partway (a download that
+     * no longer matches its digest), the CLI is killed before the archive
+     * ends, and this rejects with the stream's error, whatever Docker did.
+     */
+    input?: Readable;
+  } = {},
 ): Promise<void> {
   const binary = options.binary ?? (process.env.CALLBOARD_DOCKER_BIN?.trim() || "docker");
+  const input = options.input;
   return new Promise((resolve, reject) => {
-    if (options.signal?.aborted) return reject(new BuildCancelledError());
-    const child = spawn(binary, [...args], { stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
+    if (options.signal?.aborted) {
+      input?.destroy();
+      return reject(new BuildCancelledError());
+    }
+    const child = spawn(binary, [...args], { stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], signal: options.signal });
     let tail = "";
     let failed: Error | undefined;
+    if (input && child.stdin) {
+      const stdin = child.stdin;
+      // The CLI may exit (or be killed) before reading everything: that is its exit code's story, not an EPIPE's.
+      stdin.on("error", () => {});
+      input.on("error", (error) => {
+        failed ??= error;
+        // Killed first, its stdin left open: the CLI must never see the archive end, even a truncated one.
+        child.kill("SIGKILL");
+      });
+      input.pipe(stdin);
+      child.on("exit", () => {
+        input.unpipe(stdin);
+        input.destroy();
+        stdin.destroy();
+      });
+    }
     const emit = (text: string) => {
       if (!text) return;
       tail = (tail + text).slice(-8192);
@@ -308,6 +345,12 @@ export class BuildCancelledError extends Error {
  * streaming the output to `onOutput`. Resolves on success; rejects with the
  * tail of the output on failure. Explicit only: nothing in Callboard calls
  * this except `callboard sandbox build` and the Settings button.
+ *
+ * Both builds are sent one snapshot of the context's content files
+ * (`sandboxContextSnapshot`: read once, each through one descriptor) as a tar
+ * on stdin, labelled with the digest of exactly those bytes, so a file
+ * changed after the snapshot reaches neither build, and the builder and the
+ * base are built from the same bytes.
  */
 export async function buildSandboxImage(options: {
   binary?: string;
@@ -323,7 +366,9 @@ export async function buildSandboxImage(options: {
   if (problem) throw new Error(problem);
   const image = options.image ?? SANDBOX_IMAGE;
   const builder = options.builderImage ?? sandboxBuilderImage(image);
+  const snapshot = sandboxContextSnapshot(context);
+  const archive = () => tarStream(snapshot.files.map((file) => ({ name: file.path, data: file.data, mode: file.executable ? 0o755 : 0o644 })));
   // The builder first: the final stage's build then reuses the shared `build` stage from cache.
-  await runDockerBuild(sandboxImageBuildArgs({ context, image: builder, target: "builder" }), options);
-  await runDockerBuild(sandboxImageBuildArgs({ context, image }), options);
+  await runDockerBuild(sandboxSnapshotBuildArgs({ snapshot, image: builder, target: "builder" }), { ...options, input: archive() });
+  await runDockerBuild(sandboxSnapshotBuildArgs({ snapshot, image }), { ...options, input: archive() });
 }

@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -236,7 +237,7 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
     }
     // Every RUN is exec form, so no shell parses the Dockerfile line.
     for (const line of instructions(dockerfile).filter((l) => l.startsWith("RUN")))
-      assert.match(line, /^RUN \["\/bin\/sh", "-eu", "\/callboard-[a-z]+\/[a-z-]+\.sh"(, "[a-z]+")?\]$/);
+      assert.match(line, /^RUN \["\/bin\/sh", "-eu", "\/callboard-[a-z]+\/[a-z-]+\.sh"(, "[a-z]+"(, "\/callboard-[a-z]+(\/[a-z0-9.-]+)?")*)?\]$/);
   }
   const lines = PROFILE_DOCKERFILE.split("\n");
   const marker = lines.indexOf(PROFILE_EPILOGUE_MARKER);
@@ -620,4 +621,80 @@ test("names that would collide with another image's tag are reserved", () => {
     assert.deepEqual(issuesOf({ ...minimal, name }), [`name: ${JSON.stringify(name)} ${reserved}`]);
   // Close but not colliding: fine.
   for (const name of ["w0123456789a-x", "wxyz", "packages", "my-packages-x"]) assert.equal(validateProfileRecipe({ ...minimal, name }).name, name);
+});
+
+// ── The downloads are checked inside the build too (M-19) ──────────────
+
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const withDownloads = (...bodies) => ({
+  ...minimal,
+  downloads: bodies.map((body, i) => ({ url: `https://example.com/${i}.tgz`, sha256: sha(body), dest: `d${i}`, unpack: "file", filename: `f${i}` })),
+});
+const runVerify = (script, sums, dir) =>
+  new Promise((resolve) =>
+    execFile("/bin/sh", ["-eu", script, "verify", sums, dir], (error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr })),
+  );
+/** A compiled profile's verify inputs, as the build would see them: its sums file and a downloads directory holding `files`. */
+async function verifyInputs(recipe, files) {
+  const dir = await mkdtemp(join(tmpdir(), "cu-verify-"));
+  const compiled = compileProfile(recipe);
+  const script = join(dir, "unpack.sh");
+  const sums = join(dir, "downloads.sha256");
+  const downloads = join(dir, "downloads");
+  await writeFile(script, compiled.profileContext["callboard/unpack.sh"]);
+  await writeFile(sums, compiled.profileContext["recipe/downloads.sha256"]);
+  await mkdir(downloads);
+  await writeFile(join(downloads, ".keep"), "");
+  for (const [name, body] of Object.entries(files)) await writeFile(join(downloads, name), body);
+  return { dir, run: () => runVerify(script, sums, downloads) };
+}
+
+test("the profile context carries the recipe's SHA-256s, and the build checks them before anything reads a download", () => {
+  const compiled = compileProfile(withDownloads("one", "two"));
+  assert.equal(compiled.profileContext["recipe/downloads.sha256"], `${sha("one")}  0\n${sha("two")}  1\n`);
+  assert.equal(compileProfile(minimal).profileContext["recipe/downloads.sha256"], "");
+  const lines = instructions(PROFILE_DOCKERFILE);
+  const verify = lines.indexOf('RUN ["/bin/sh", "-eu", "/callboard-build/unpack.sh", "verify", "/callboard-recipe/downloads.sha256", "/callboard-downloads"]');
+  assert.ok(verify > 0, "the verify step");
+  assert.ok(verify > lines.indexOf("COPY downloads/ /callboard-downloads/"), "after the downloads are in");
+  assert.ok(verify > lines.indexOf("COPY recipe/downloads.sha256 /callboard-recipe/downloads.sha256"), "after the sums are in");
+  assert.ok(verify < lines.findIndex((l) => l.includes('unpack.sh", "prepare"')), "before prepare");
+  assert.ok(verify < lines.findIndex((l) => l.includes('unpack.sh", "unpack"')), "before unpack");
+  // A step that fails the build: nothing may swallow the check's exit status.
+  assert.ok(!/\|\|\s*true/.test(compiled.profileContext["callboard/unpack.sh"]), "no || true in unpack.sh");
+});
+
+test("unpack.sh verify: the approved bytes pass; tampered, missing, extra or malformed ones fail the step", async () => {
+  const recipe = withDownloads("one", "two");
+  const cases = [
+    ["approved", { 0: "one", 1: "two" }, 0, /verified 2 download/],
+    ["tampered", { 0: "one", 1: "tw0" }, 1, /does not match its approved SHA-256/],
+    ["missing", { 0: "one" }, 1, /not exactly the recipe's/],
+    ["extra", { 0: "one", 1: "two", 2: "three" }, 1, /not exactly the recipe's/],
+  ];
+  for (const [what, files, code, message] of cases) {
+    const { dir, run } = await verifyInputs(recipe, files);
+    try {
+      const result = await run();
+      assert.equal(result.code === 0 ? 0 : 1, code, `${what}: ${result.stderr}`);
+      assert.match(result.stdout + result.stderr, message, what);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  const none = await verifyInputs(minimal, {});
+  try {
+    assert.equal((await none.run()).code, 0, "no downloads");
+  } finally {
+    await rm(none.dir, { recursive: true, force: true });
+  }
+  const bad = await verifyInputs(minimal, {});
+  try {
+    await writeFile(join(bad.dir, "downloads.sha256"), "not a checksum line\n");
+    const result = await bad.run();
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /not checksum lines/);
+  } finally {
+    await rm(bad.dir, { recursive: true, force: true });
+  }
 });
