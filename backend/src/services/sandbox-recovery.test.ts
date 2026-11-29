@@ -407,11 +407,17 @@ describe("kept-container ownership: session.json is a hint, Docker's labels are 
     expect(expected).toEqual([sessionId]); // a well-formed file is listed: only Docker can prove it
 
     await ctx.recovery.sweep();
-    await ctx.recovery.sweep(Date.now() + 1_000 * 3_600_000);
     await expect(ctx.manager.release(sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
     await expect(ctx.manager.connectKept(sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
     await expect(ctx.recovery.retry("chat-k", sessionId)).rejects.toMatchObject({ code: "denied" });
     await expect(ctx.recovery.discard("chat-k", sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+    // Within its retention the record stays (and counts as kept).
+    expect((await ctx.manager.keptSandboxes()).map((k) => k.sessionId)).toEqual([sessionId]);
+
+    // Past its retention: the record is dropped, with a warning, so it stops counting against the cap; the container is not touched.
+    await ctx.recovery.sweep(Date.now() + 1_000 * 3_600_000);
+    expect(await ctx.manager.keptSandboxes()).toEqual([]);
+    expect(existsSync(join(ctx.manager.sessionsDir, sessionId))).toBe(false);
 
     expect(squatter.paused).toBeFalsy();
     expect(ctx.docker.state.containers.get(squatter.name)).toBe(squatter);
@@ -424,6 +430,7 @@ describe("kept-container ownership: session.json is a hint, Docker's labels are 
     const ctx = await setup();
     for (const patch of [
       { keptAt: "soon" },
+      { keptAt: Date.now() + 24 * 3_600_000 },
       { chatId: "chat k;$(x)" },
       { internal: "no" },
       { keptCause: "whatever" },
@@ -492,5 +499,27 @@ describe("kept-container ownership: session.json is a hint, Docker's labels are 
     expect(await ctx.manager.release(ctx.box.sessionId)).toBe(true);
     expect(ctx.docker.state.containers.has(ctx.box.name)).toBe(false);
     expect(existsSync(join(ctx.manager.sessionsDir, ctx.box.sessionId))).toBe(false);
+  });
+});
+
+describe("a genuine kept session whose session.json chat was changed (a stated limit)", () => {
+  it("the reaper distrusts the file and removes our own container without draining it, as if the file were deleted; the record is then released", async () => {
+    const ctx = await keptOne();
+    const { id } = ctx.docker.state.containers.get(ctx.box.name)!;
+    const file = join(ctx.manager.sessionsDir, ctx.box.sessionId, "session.json");
+    await writeFile(file, JSON.stringify({ ...(await ctx.readMeta(ctx.box.sessionId)), chatId: "chat-2" }));
+    // Every kept-container operation refuses: the label says chat-k.
+    await expect(ctx.recovery.retry("chat-2", ctx.box.sessionId)).rejects.toBeInstanceOf(SandboxOwnershipError);
+    expect(ctx.docker.state.containers.get(ctx.box.name)?.paused).toBe(true);
+
+    const drain = vi.fn(async () => {});
+    ctx.manager.drainBeforeDestroy = drain;
+    expect(await ctx.manager.reap()).toEqual([id]);
+    expect(drain).not.toHaveBeenCalled();
+    expect(ctx.docker.state.containers.has(ctx.box.name)).toBe(false);
+    // Its container gone, the next sweep releases the record; nothing is delivered to the chat the file named.
+    await ctx.recovery.sweep();
+    expect(await ctx.manager.keptSandboxes()).toEqual([]);
+    expect(await ctx.deliveries.forChat("chat-2", {})).toEqual([]);
   });
 });

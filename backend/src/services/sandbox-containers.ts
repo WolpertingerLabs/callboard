@@ -887,10 +887,14 @@ export class SandboxContainerManager {
     if (meta.name !== this.nameOf(sessionId)) return "container name is not this session's";
     if (!str(meta.network) || typeof meta.internal !== "boolean") return "invalid network";
     if (!time(meta.createdAt)) return "invalid createdAt";
+    // workspaceId and folder are type-checked hints only: they pick where a drain files the chat's deliverables, within the chat
+    // that Docker's label binds (the reaper and every kept-container operation check it), and are bound to nothing else.
     if (!optional("workspaceId", str) || !optional("folder", str) || !optional("profile", str) || !optional("instanceId", str)) return "invalid field";
     // The URL is informational: the endpoint always comes from Docker.
     if (!optional("url", str)) return "invalid url";
     if (!optional("drainedAt", time) || !optional("keptAt", time)) return "invalid timestamp";
+    // A keep can't be recorded in the future (a minute's leeway for clock adjustments): that would stretch its retention.
+    if (typeof meta.keptAt === "number" && meta.keptAt > Date.now() + 60_000) return "keptAt in the future";
     if (!optional("keptCause", (v) => typeof v === "string" && KEPT_CAUSES.includes(v))) return "invalid keptCause";
     return undefined;
   }
@@ -1011,6 +1015,20 @@ export class SandboxContainerManager {
    * name that is not this session's ({@link ownedContainer}) is left alone,
    * and so is the record: this rejects with {@link SandboxOwnershipError}.
    */
+  /**
+   * Drop a kept session's record (its session directory: `session.json` and
+   * token) without any Docker call. Only for a record whose container failed
+   * {@link ownedContainer}: the container is not ours to remove, but the
+   * record must not stay kept (and count against the cap) forever. False if
+   * it is not kept.
+   */
+  async forgetKept(sessionId: string): Promise<boolean> {
+    if (!SESSION_ID.test(sessionId) || this.boxes.has(sessionId)) return false;
+    if (!(await this.readMeta(sessionId))?.keptAt) return false;
+    await rm(join(this.sessionsDir, sessionId), { recursive: true, force: true });
+    return true;
+  }
+
   async release(sessionId: string): Promise<boolean> {
     if (!SESSION_ID.test(sessionId) || this.boxes.has(sessionId)) return false;
     const meta = await this.readMeta(sessionId);

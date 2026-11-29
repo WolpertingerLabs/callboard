@@ -47,7 +47,7 @@ import { createLogger } from "../utils/logger.js";
 const log = createLogger("sandbox-recovery");
 
 export interface SandboxRecoveryOptions {
-  manager: Pick<SandboxContainerManager, "keptSandboxes" | "release" | "connectKept" | "ownedContainer">;
+  manager: Pick<SandboxContainerManager, "keptSandboxes" | "release" | "connectKept" | "ownedContainer" | "forgetKept">;
   /** Docker, for pause and unpause: only ever with a container ID the manager verified ({@link SandboxContainerManager.ownedContainer}). */
   deliveries: Pick<SandboxDeliveries, "drain" | "markLost" | "forgetSession" | "forChat">;
   docker: DockerRunner;
@@ -329,6 +329,13 @@ export class SandboxRecovery {
         } else if (found.state === "running") await this.options.docker(["pause", found.id], { timeoutMs: PAUSE_TIMEOUT_MS });
       } catch (error) {
         if (error instanceof SandboxOwnershipError) {
+          // Past its retention: drop our record, never the container, so it stops counting as kept.
+          if (this.expiresAt(kept) <= now) {
+            log.warn(`Kept sandbox ${kept.sessionId}: ${error.message}. Its retention ended, so its record is dropped; the container is left alone`);
+            await this.options.manager.forgetKept(kept.sessionId).catch(() => {});
+            await this.options.deliveries.markLost(owner(kept), "expired").catch(() => {});
+            continue;
+          }
           this.notOwned(kept.sessionId, error);
           continue;
         }
