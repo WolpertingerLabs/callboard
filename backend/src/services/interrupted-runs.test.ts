@@ -221,7 +221,7 @@ describe("dismissInterrupted", () => {
   it("clears the flag, settles callbacks waiting on the chat, and wakes only their parents", async () => {
     plain("parent"); // not cut off itself
     chat("child", { parentChatId: "parent" });
-    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     ir.sweepInterruptedRuns();
     const res = ir.dismissInterrupted(["child", "parent"]);
     expect(res).toEqual({ dismissed: ["child"], skipped: [{ chatId: "parent", reason: "not_interrupted" }], settledCallbacks: 1 });
@@ -235,7 +235,7 @@ describe("dismissInterrupted", () => {
   it("never wakes the dismissed chat itself, even when it holds a ready callback", async () => {
     chat("dismissed-parent");
     plain("finished-child", { parentChatId: "dismissed-parent" });
-    callbacks.registerCompletionCallback({ childChatId: "finished-child", parentChatId: "dismissed-parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "finished-child", parentChatId: "dismissed-parent", ceiling: { permissions: null }, kind: "spawned" });
     ir.sweepInterruptedRuns();
     callbacks.markChildComplete("finished-child"); // e.g. a child continued and finished meanwhile
     ir.dismissInterrupted(["dismissed-parent"]);

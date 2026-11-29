@@ -154,7 +154,7 @@ describe("sweepInterruptedRuns", () => {
     chat("c", { parentChatId: "p" }, { runStartedAt: iso(BOOT - 1000) });
     chat("other", {}, { runStartedAt: iso(BOOT - 1000) });
     chat("followed", {}, { runStartedAt: iso(BOOT - 1000) });
-    callbacks.registerCompletionCallback({ childChatId: "followed", parentChatId: "other", kind: "continued" });
+    callbacks.registerCompletionCallback({ childChatId: "followed", parentChatId: "other", ceiling: { permissions: null }, kind: "continued" });
     sweepInterruptedRuns();
     expect(state.bootInterrupted.get("c")!.relatedParents).toEqual(["p"]);
     expect(state.bootInterrupted.get("followed")!.relatedParents).toEqual(["other"]);
@@ -168,9 +168,9 @@ describe("sweepInterruptedRuns", () => {
     chat("gone-child", { parentChatId: "parent" });
     chat("job-parent", { jobRunId: "r" });
     chat("job-child", { parentChatId: "job-parent" });
-    callbacks.registerCompletionCallback({ childChatId: "flagged-child", parentChatId: "parent", kind: "spawned" });
-    callbacks.registerCompletionCallback({ childChatId: "gone-child", parentChatId: "parent", kind: "spawned" });
-    callbacks.registerCompletionCallback({ childChatId: "job-child", parentChatId: "job-parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "flagged-child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "gone-child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "job-child", parentChatId: "job-parent", ceiling: { permissions: null }, kind: "spawned" });
     sweepInterruptedRuns();
     const ready = callbacks.getReadyForParent("parent");
     expect(ready.map((c) => [c.childChatId, c.outcome])).toEqual([["gone-child", "lost"]]);
@@ -186,7 +186,7 @@ describe("sweepInterruptedRuns", () => {
     writeFileSync(heartbeatPath, JSON.stringify({ bootedAt: iso(Date.now() + 60_000), lastAliveAt: iso(Date.now() + 120_000) }));
     chat("parent");
     chat("old-child", { parentChatId: "parent" });
-    callbacks.registerCompletionCallback({ childChatId: "old-child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "old-child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     sweepInterruptedRuns();
     expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["old-child"]);
     expect(callbacks.getReadyForParent("parent")).toEqual([]);
@@ -196,8 +196,8 @@ describe("sweepInterruptedRuns", () => {
     chat("parent");
     chat("quiet-child", { parentChatId: "parent" });
     chat("cut-child", { parentChatId: "parent", provider: "cline" }, { runStartedAt: iso(BOOT - 1000) }); // cut off, not resumable
-    callbacks.registerCompletionCallback({ childChatId: "quiet-child", parentChatId: "parent", kind: "spawned" });
-    callbacks.registerCompletionCallback({ childChatId: "cut-child", parentChatId: "parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "quiet-child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "cut-child", parentChatId: "parent", ceiling: { permissions: null }, kind: "spawned" });
     sweepInterruptedRuns();
     expect(callbacks.getReadyForParent("parent").map((c) => [c.childChatId, c.outcome])).toEqual([["cut-child", "lost"]]);
     expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId)).toEqual(["quiet-child"]);
@@ -209,8 +209,8 @@ describe("sweepInterruptedRuns", () => {
     chat("archived-parent", { parentChatId: "root", childArchived: true });
     chat("child-a");
     chat("child-b");
-    callbacks.registerCompletionCallback({ childChatId: "child-a", parentChatId: "archived-parent", kind: "spawned" });
-    callbacks.registerCompletionCallback({ childChatId: "child-b", parentChatId: "deleted-parent", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child-a", parentChatId: "archived-parent", ceiling: { permissions: null }, kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "child-b", parentChatId: "deleted-parent", ceiling: { permissions: null }, kind: "spawned" });
     sweepInterruptedRuns();
     expect(
       callbacks

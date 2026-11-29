@@ -14,7 +14,7 @@
  *
  * Delivery re-invokes the parent as a fresh turn with a lightweight notification;
  * the parent reads the child transcript itself. If the parent chat was deleted
- * and it was an agent, a brand-new agent chat is spawned to pick up instead.
+ * its callbacks are dropped, never revived as a new session ({@link refuseRevival}).
  *
  * Chat notices (chat-notices.ts) ride the same path: a notice is due as soon
  * as it is queued, so a chat with one is a delivery candidate exactly like a
@@ -26,10 +26,11 @@
 import type { EventEmitter } from "events";
 import { sessionRegistry, type SessionEvent } from "./session-registry.js";
 import { findChat } from "../utils/chat-lookup.js";
-import { executeAgent } from "./agent-executor.js";
+import { appendActivity } from "./agent-activity.js";
 import {
   type CallbackKind,
   type CallbackOutcome,
+  type PendingCallback,
   markChildComplete,
   getReadyForParent,
   removeCallbacks,
@@ -325,32 +326,14 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
     // session, its open approvals), which went with the chat.
     if (noticeIds.length) log.warn(`Chat ${parentChatId} was deleted — dropping ${dropChatNotices(parentChatId)} undelivered notice(s)`);
     if (ready.length === 0) return;
-    const prompt = callbackPrompt;
 
-    // Parent chat was deleted. If it was an agent, spawn a fresh agent chat to
-    // pick up where the deleted parent left off.
-    const agentAlias = ready.find((c) => c.parentAgentAlias)?.parentAgentAlias;
-    if (agentAlias) {
-      const result = await executeAgent({
-        agentAlias,
-        prompt,
-        triggeredBy: "tool",
-        metadata: { phoneHome: true, originalParentChatId: parentChatId, childChatIds },
-        maxTurns: 200,
-      });
-      if (result) {
-        setChatDepth(result.chatId, depth);
-        log.info(`Parent chat ${parentChatId} was deleted — spawned fresh agent chat ${result.chatId} for "${agentAlias}"`);
-      } else {
-        log.warn(`Parent chat ${parentChatId} deleted; failed to spawn replacement agent chat for "${agentAlias}"`);
-      }
-      removeCallbacks(ids);
-      clearChatDepth(parentChatId);
-      return;
-    }
-
-    // Deleted, non-agent parent — nothing to revive.
-    log.warn(`Parent chat ${parentChatId} was deleted and is not an agent — dropping ${ids.length} callback(s)`);
+    // Parent chat was deleted. Nothing is revived in its place: a replacement
+    // would be a new session started on the callback's say-so, and the only
+    // generic way to start one (an agent run) is unattended allow-all — more
+    // than a capped or pinned parent ever had. The child's transcript stays
+    // where it is; the deletion was the user's. Refused alike with or without
+    // a recorded ceiling (a record with none is unknown authority).
+    refuseRevival(parentChatId, ready);
     removeCallbacks(ids);
     clearChatDepth(parentChatId);
   } catch (err: any) {
@@ -364,6 +347,36 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
       );
   } finally {
     releaseGuard(parentChatId);
+  }
+}
+
+/**
+ * Record that a deleted parent's callbacks were dropped instead of revived.
+ *
+ * This used to start a fresh chat for an agent parent, through the generic
+ * agent run — which grants unattended allow-all whatever the registering chat
+ * was allowed, so a capped parent's callback came back uncapped. Each callback
+ * records its registering chat's ceiling (`PendingCallback.ceiling`), but a
+ * revival under it would still be a session nobody started, so none is made.
+ * The agent's activity feed says what was dropped, so its operator can see it.
+ */
+function refuseRevival(parentChatId: string, ready: PendingCallback[]): void {
+  const childChatIds = ready.map((c) => c.childChatId);
+  const legacy = ready.filter((c) => !c.ceiling).length;
+  log.warn(
+    `Parent chat ${parentChatId} was deleted — dropping ${ready.length} completion callback(s) for ${childChatIds.join(", ")} without reviving it` +
+      (legacy ? ` (${legacy} recorded no permission ceiling)` : ""),
+  );
+  for (const agentAlias of new Set(ready.map((c) => c.parentAgentAlias).filter((a): a is string => !!a))) {
+    try {
+      appendActivity(agentAlias, {
+        type: "system",
+        message: "Completion callback not delivered: the chat that registered it was deleted, so no session was started for it.",
+        metadata: { phoneHome: true, refused: "parent_deleted", originalParentChatId: parentChatId, childChatIds },
+      });
+    } catch (err: unknown) {
+      log.warn(`Could not record the dropped callback for agent "${agentAlias}": ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 

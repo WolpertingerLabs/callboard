@@ -25,7 +25,7 @@ import { getSdkInfoAsync } from "./sdk-info.js";
 import { getUserContact } from "./user-contact.js";
 import { customSkillsService, slugifySkillName } from "./custom-skills-service.js";
 import { providerModelSchema, resolveProviderModelArgs } from "./tool-provider-args.js";
-import { registerCompletionCallback, removeCallbacks } from "./session-callbacks.js";
+import { registerCompletionCallback, removeCallbacks, type CallbackCeilingInput } from "./session-callbacks.js";
 import { buildChatTree } from "./chat-lineage.js";
 import { spaceOfChat } from "./space-service.js";
 import { getSpace } from "./space-store.js";
@@ -241,6 +241,11 @@ export function buildCallboardToolsSpec(
     const proxyCaller = opts?.getProxyCaller?.();
     return { ...(agentAlias && { agentAlias }), ...(typeof proxyCaller === "string" && { proxyCaller }) };
   };
+  /**
+   * What an `onComplete` registration records about this chat: its live
+   * effective permissions (unknown reads as ask on every axis) and identity.
+   */
+  const callbackCeiling = (): CallbackCeilingInput => ({ permissions: opts?.getPermissions?.() ?? null, ...callerIdentity() });
   /**
    * The space a listing tool should scope to: the caller's explicit `space`
    * argument ("all" or an id), else the calling chat's own space. Any chat may
@@ -801,6 +806,7 @@ export function buildCallboardToolsSpec(
                 childChatId: chatId,
                 parentChatId: getChatId?.(),
                 parentAgentAlias: getAgentAlias?.(),
+                ceiling: callbackCeiling(),
                 kind: "spawned",
               });
               onComplete = { registered, ...(note && { note }) };
@@ -1149,6 +1155,7 @@ export function buildCallboardToolsSpec(
                 childChatId: args.chatId,
                 parentChatId: getChatId?.(),
                 parentAgentAlias: getAgentAlias?.(),
+                ceiling: callbackCeiling(),
                 kind: "continued",
               });
               onComplete = { registered, ...(note && { note }) };

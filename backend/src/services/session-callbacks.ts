@@ -22,6 +22,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { DATA_DIR } from "../utils/paths.js";
+import type { DefaultPermissions } from "shared/types/index.js";
+import { normalizePermissions } from "shared/types/index.js";
 import { getAgentSettings } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -40,6 +42,26 @@ const DEFAULT_MAX_PENDING_CALLBACKS = 25;
  */
 export type CallbackKind = "spawned" | "continued";
 
+/**
+ * The authority the registering chat had when it registered the callback: its
+ * effective per-axis permissions (normalized, so every axis is present) and
+ * its drawlatch identity (session-caller.ts). Recorded so that nothing done on
+ * the callback's behalf can ever claim more than the chat that asked for it.
+ *
+ * Delivery to a live parent resumes that chat under its own stored policy, so
+ * the ceiling is not consulted there. When the parent is gone, the callback is
+ * refused rather than revived (session-completion-handler.ts) — with or
+ * without a ceiling; a record with no ceiling (written before this field
+ * existed) is refused as unknown authority.
+ */
+export interface CallbackCeiling {
+  permissions: DefaultPermissions;
+  /** The registering session's agent, when it was an agent session. */
+  agentAlias?: string;
+  /** The registering session's `proxyCaller` pin (`""` = none), when it had one. */
+  proxyCaller?: string;
+}
+
 export interface PendingCallback {
   /** Stable id for this callback registration. */
   id: string;
@@ -48,10 +70,16 @@ export interface PendingCallback {
   /** The chat to re-invoke (notify) when the child completes. */
   parentChatId: string;
   /**
-   * If the parent was an agent session, its alias — used to spawn a fresh agent
-   * chat if the original parent chat has since been deleted.
+   * If the parent was an agent session, its alias. A deleted parent is not
+   * revived (session-completion-handler.ts); the alias only says whose
+   * activity feed records the dropped callback.
    */
   parentAgentAlias?: string;
+  /**
+   * The registering chat's permission ceiling and identity — see
+   * {@link CallbackCeiling}. Absent on records written before it existed.
+   */
+  ceiling?: CallbackCeiling;
   /** Callback-chain depth of this registration (parent depth + 1). */
   depth: number;
   /** Whether the parent spawned the child or sent it a follow-up. */
@@ -110,8 +138,25 @@ export interface AddCallbackInput {
   childChatId: string;
   parentChatId: string;
   parentAgentAlias?: string;
+  ceiling: CallbackCeilingInput;
   depth: number;
   kind?: CallbackKind;
+}
+
+/**
+ * A {@link CallbackCeiling} as the registering tool reads it. Permissions of
+ * `null` (unknown) are stored as the normalized "ask on every axis" they are
+ * enforced as.
+ */
+export type CallbackCeilingInput = Omit<CallbackCeiling, "permissions"> & { permissions: DefaultPermissions | null };
+
+/** A ceiling as stored: every axis present, identity fields only when they are strings. */
+function storedCeiling(ceiling: CallbackCeilingInput): CallbackCeiling {
+  return {
+    permissions: normalizePermissions(ceiling.permissions),
+    ...(typeof ceiling.agentAlias === "string" && ceiling.agentAlias && { agentAlias: ceiling.agentAlias }),
+    ...(typeof ceiling.proxyCaller === "string" && { proxyCaller: ceiling.proxyCaller }),
+  };
 }
 
 function addCallback(input: AddCallbackInput): PendingCallback {
@@ -121,6 +166,7 @@ function addCallback(input: AddCallbackInput): PendingCallback {
     childChatId: input.childChatId,
     parentChatId: input.parentChatId,
     ...(input.parentAgentAlias ? { parentAgentAlias: input.parentAgentAlias } : {}),
+    ceiling: storedCeiling(input.ceiling),
     depth: input.depth,
     ...(input.kind ? { kind: input.kind } : {}),
     createdAt: Date.now(),
@@ -143,6 +189,8 @@ export interface RegisterCallbackInput {
   /** The chat to notify. Undefined when the caller has no chat context. */
   parentChatId?: string;
   parentAgentAlias?: string;
+  /** The registering chat's effective permissions and identity, read as it registers. */
+  ceiling: CallbackCeilingInput;
   kind: CallbackKind;
 }
 
@@ -163,7 +211,7 @@ export interface CallbackRegistration {
  * callback is skipped and the reason is returned for the tool to report.
  */
 export function registerCompletionCallback(input: RegisterCallbackInput): CallbackRegistration {
-  const { childChatId, parentChatId, parentAgentAlias, kind } = input;
+  const { childChatId, parentChatId, parentAgentAlias, ceiling, kind } = input;
 
   if (!parentChatId) {
     return { registered: false, note: "No parent chat context available — cannot register completion callback." };
@@ -193,7 +241,14 @@ export function registerCompletionCallback(input: RegisterCallbackInput): Callba
     };
   }
 
-  const cb = addCallback({ childChatId, parentChatId, ...(parentAgentAlias ? { parentAgentAlias } : {}), depth, kind });
+  const cb = addCallback({
+    childChatId,
+    parentChatId,
+    ...(parentAgentAlias ? { parentAgentAlias } : {}),
+    ceiling,
+    depth,
+    kind,
+  });
   log.info(`Registered on-complete callback (${kind}): child ${childChatId} → parent ${parentChatId} (depth ${depth})`);
   return {
     registered: true,

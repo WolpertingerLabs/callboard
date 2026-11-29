@@ -94,7 +94,7 @@ async function recover(): Promise<void> {
 describe("runStartupRecovery", () => {
   it("delivers callbacks the previous process left ready", async () => {
     chatFileService.upsertChat("p", "/tmp/folder", "p", { metadata: "{}" });
-    callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.markChildComplete("gone");
     await recover();
     await new Promise((r) => setTimeout(r, 0));
@@ -103,7 +103,7 @@ describe("runStartupRecovery", () => {
 
   it("does not deliver ready callbacks from before the previous process, or with no heartbeat at all", async () => {
     chatFileService.upsertChat("p", "/tmp/folder", "p", { metadata: "{}" });
-    callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "gone", parentChatId: "p", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.markChildComplete("gone");
     previousDaemon({ bootedAt: Date.now() + HOUR, cleanExit: true }); // registered before that process booted
     await recover();
@@ -122,8 +122,8 @@ describe("runStartupRecovery", () => {
   it("never delivers at startup to a deleted or archived parent", async () => {
     chatFileService.upsertChat("root", "/tmp/folder", "root", { metadata: "{}" });
     chatFileService.upsertChat("archived", "/tmp/folder", "archived", { metadata: JSON.stringify({ parentChatId: "root", childArchived: true }) });
-    callbacks.registerCompletionCallback({ childChatId: "c1", parentChatId: "archived", kind: "spawned" });
-    callbacks.registerCompletionCallback({ childChatId: "c2", parentChatId: "deleted", kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "c1", parentChatId: "archived", ceiling: { permissions: null }, kind: "spawned" });
+    callbacks.registerCompletionCallback({ childChatId: "c2", parentChatId: "deleted", ceiling: { permissions: null }, kind: "spawned" });
     callbacks.markChildComplete("c1");
     callbacks.markChildComplete("c2");
     await recover();
