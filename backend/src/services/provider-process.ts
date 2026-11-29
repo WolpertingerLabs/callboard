@@ -217,21 +217,83 @@ export function isRecordedProcessAlive(rec: ProviderProcessRecord): boolean {
 // its memory lock, say) can stall the daemon's boot. It reads only /proc,
 // never a path another process's environment names.
 
-/** How long one /proc read may take before it counts as unreadable. */
-const PROC_READ_TIMEOUT_MS = 2_000;
+// A read that doesn't answer in time is *unknown*, never "gone": reading
+// `/proc/<pid>/environ` takes the target's mmap lock, so it blocks on exactly
+// the process most likely to still be working (stuck in a page fault on NFS,
+// heavy swap). Every caller treats unknown as alive — the chat stays refused
+// (fail closed). And since a blocked read holds a libuv thread-pool thread
+// until the kernel answers, at most {@link PROC_READS_IN_FLIGHT} are ever
+// outstanding, counting stuck ones: the rest of the daemon's `fs` keeps the
+// other threads (the pool is 4 by default).
 
+/** How long one /proc read (queueing included) may take before it is unknown. */
+const PROC_READ_TIMEOUT_MS = 2_000;
+/** Most /proc reads outstanding at once, stuck ones included. */
+const PROC_READS_IN_FLIGHT = 2;
+
+/** Thrown by {@link readProc} when a read did not answer in time. */
+class ProcReadUnknown extends Error {
+  constructor(path: string) {
+    super(`No answer reading ${path} within ${procReader.timeoutMs} ms`);
+  }
+}
+
+const procReader = {
+  read: (path: string): Promise<string> => readFileAsync(path, "utf8"),
+  timeoutMs: PROC_READ_TIMEOUT_MS,
+};
+
+/** Tests only: replace how /proc is read (a slow read), or restore it with `null`. */
+export function setProcReaderForTesting(override: { read?: (path: string) => Promise<string>; timeoutMs?: number } | null): void {
+  procReader.read = override?.read ?? ((path) => readFileAsync(path, "utf8"));
+  procReader.timeoutMs = override?.timeoutMs ?? PROC_READ_TIMEOUT_MS;
+}
+
+let inFlight = 0;
+const waiting: (() => void)[] = [];
+
+/**
+ * A /proc file's contents; null when it doesn't exist or can't be read
+ * (the process is gone, or isn't ours). Throws {@link ProcReadUnknown} when
+ * no answer came in time — including time spent waiting for a free slot.
+ */
 async function readProc(path: string): Promise<string | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), PROC_READ_TIMEOUT_MS);
+  let gaveUp = false;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      gaveUp = true;
+      resolve("timeout");
+    }, procReader.timeoutMs);
     timer.unref?.();
   });
+  const attempt = (async (): Promise<string | null> => {
+    if (inFlight >= PROC_READS_IN_FLIGHT) await new Promise<void>((resolve) => waiting.push(resolve));
+    // Nobody is waiting for it any more: don't take a thread for nothing.
+    if (gaveUp) {
+      waiting.shift()?.();
+      return null;
+    }
+    inFlight++;
+    try {
+      return await procReader.read(path).catch(() => null);
+    } finally {
+      // The slot is held until the read itself returns, however long after
+      // the caller gave up on it.
+      inFlight--;
+      waiting.shift()?.();
+    }
+  })();
   try {
-    return await Promise.race([readFileAsync(path, "utf8").catch(() => null), timeout]);
+    const result = await Promise.race([attempt, timeout]);
+    if (result === "timeout") throw new ProcReadUnknown(path);
+    return result;
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
+
+const isUnknown = (err: unknown) => err instanceof ProcReadUnknown;
 
 interface ProcInfo {
   ppid: number;
@@ -272,9 +334,15 @@ export async function isRecordedProcessAliveAsync(rec: ProviderProcessRecord): P
   if (!Number.isInteger(rec.pid) || rec.pid <= 1 || rec.pid === process.pid) return false;
   const bootId = currentBootId();
   if (rec.bootId && bootId && rec.bootId !== bootId) return false;
-  const info = await procInfo(rec.pid);
-  if (!info || info.state === "Z" || info.startTime !== rec.startTime) return false;
-  return hasMarker(rec.pid, rec.marker);
+  try {
+    const info = await procInfo(rec.pid);
+    if (!info || info.state === "Z" || info.startTime !== rec.startTime) return false;
+    return await hasMarker(rec.pid, rec.marker);
+  } catch (err) {
+    // Unknown counts as alive: the chat stays refused.
+    if (isUnknown(err)) return true;
+    throw err;
+  }
 }
 
 /** This process and its ancestors: never signalled, whatever their environment says. */
@@ -283,7 +351,7 @@ async function selfAndAncestorsAsync(): Promise<Set<number>> {
   let pid: number | null = process.ppid;
   for (let i = 0; pid && pid > 1 && i < 64 && !out.has(pid); i++) {
     out.add(pid);
-    pid = (await procInfo(pid))?.ppid ?? null;
+    pid = (await procInfo(pid).catch(() => null))?.ppid ?? null;
   }
   return out;
 }
@@ -303,12 +371,14 @@ interface TreeMember {
  * still carries the marker, and is left alone exactly as a graceful shutdown
  * leaves it. That includes a daemon a chat started, and that daemon's runs.
  */
-async function treeBelow(roots: number[], marker: string): Promise<TreeMember[]> {
+async function treeBelow(roots: number[], marker: string): Promise<{ members: TreeMember[]; unknown: number }> {
   const pids = await allPidsAsync();
   const infos = new Map<number, ProcInfo>();
   await Promise.all(
     pids.map(async (pid) => {
-      const info = await procInfo(pid);
+      // A stat with no answer can't be placed in any tree; the recorded CLI
+      // itself is covered regardless (terminateOrphan checks it last).
+      const info = await procInfo(pid).catch(() => null);
       if (info) infos.set(pid, info);
     }),
   );
@@ -330,22 +400,36 @@ async function treeBelow(roots: number[], marker: string): Promise<TreeMember[]>
     queue.push(...(children.get(pid) ?? []));
   }
   const out: TreeMember[] = [];
+  let unknown = 0;
   await Promise.all(
     tree.map(async (pid) => {
       const info = infos.get(pid)!;
-      if (skip.has(pid) || info.state === "Z" || !(await hasMarker(pid, marker))) return;
+      if (skip.has(pid) || info.state === "Z") return;
+      try {
+        if (!(await hasMarker(pid, marker))) return;
+      } catch (err) {
+        // In the tree, marker unknown: never signalled (unverified), but it
+        // keeps the result from being "gone".
+        if (isUnknown(err)) unknown++;
+        return;
+      }
       out.push({ pid, startTime: info.startTime });
     }),
   );
-  return out;
+  return { members: out, unknown };
 }
 
-/** Members still alive and still the same process (start time and marker). */
+/** Members still alive and still the same process (start time and marker). Unknown counts as alive. */
 async function stillAlive(members: TreeMember[], marker: string): Promise<TreeMember[]> {
   const alive = await Promise.all(
     members.map(async (m) => {
-      const info = await procInfo(m.pid);
-      return !!info && info.state !== "Z" && info.startTime === m.startTime && (await hasMarker(m.pid, marker));
+      try {
+        const info = await procInfo(m.pid);
+        return !!info && info.state !== "Z" && info.startTime === m.startTime && (await hasMarker(m.pid, marker));
+      } catch (err) {
+        if (isUnknown(err)) return true;
+        throw err;
+      }
     }),
   );
   return members.filter((_, i) => alive[i]);
@@ -356,16 +440,16 @@ async function stillAlive(members: TreeMember[], marker: string): Promise<TreeMe
  * far, plus anything those survivors have forked since (a test runner starting
  * workers during the grace period). Still bounded by the tree.
  */
-async function rewalk(targets: TreeMember[], marker: string): Promise<TreeMember[]> {
+async function rewalk(targets: TreeMember[], marker: string): Promise<{ members: TreeMember[]; unknown: number }> {
   const alive = await stillAlive(targets, marker);
-  if (!alive.length) return [];
+  if (!alive.length) return { members: [], unknown: 0 };
   const byPid = new Map(alive.map((m) => [m.pid, m]));
-  for (const m of await treeBelow(
+  const below = await treeBelow(
     alive.map((a) => a.pid),
     marker,
-  ))
-    if (!byPid.has(m.pid)) byPid.set(m.pid, m);
-  return [...byPid.values()];
+  );
+  for (const m of below.members) if (!byPid.has(m.pid)) byPid.set(m.pid, m);
+  return { members: [...byPid.values()], unknown: below.unknown };
 }
 
 export interface TerminateOptions {
@@ -393,8 +477,14 @@ export async function terminateOrphan(rec: ProviderProcessRecord, opts: Terminat
   const send = opts.sendSignal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const signal = async (m: TreeMember, sig: NodeJS.Signals) => {
-    // Identity again, immediately before the signal.
-    if (!(await stillAlive([m], rec.marker)).length) return;
+    // Identity again, immediately before the signal — positively: an
+    // unknown answer is not grounds to signal.
+    try {
+      const info = await procInfo(m.pid);
+      if (!info || info.state === "Z" || info.startTime !== m.startTime || !(await hasMarker(m.pid, rec.marker))) return;
+    } catch {
+      return;
+    }
     try {
       send(m.pid, sig);
     } catch {
@@ -406,27 +496,33 @@ export async function terminateOrphan(rec: ProviderProcessRecord, opts: Terminat
     while (Date.now() < end && (await stillAlive(members, rec.marker)).length) await sleep(pollMs);
   };
   if (!(await isRecordedProcessAliveAsync(rec))) return true;
+  // The recorded CLI itself, always among the targets checked at the end —
+  // even if its own stat went unanswered when the tree was walked.
+  const cli: TreeMember = { pid: rec.pid, startTime: rec.startTime };
+  const withCli = (members: TreeMember[]) => (members.some((m) => m.pid === cli.pid) ? members : [cli, ...members]);
 
   // The tree before anything is signalled: once the CLI dies its children are
   // re-parented, and could no longer be told from processes that left on purpose.
-  let targets = await treeBelow([rec.pid], rec.marker);
-  const cli = targets.find((m) => m.pid === rec.pid);
-  if (cli) {
-    await signal(cli, "SIGTERM");
-    await waitUntilGone([cli], graceMs);
-  }
+  let walk = await treeBelow([rec.pid], rec.marker);
+  let targets = withCli(walk.members);
+  await signal(cli, "SIGTERM");
+  await waitUntilGone([cli], graceMs);
 
-  targets = await rewalk(targets, rec.marker);
+  walk = await rewalk(targets, rec.marker);
+  targets = withCli(walk.members);
   for (const m of targets) await signal(m, m.pid === rec.pid ? "SIGKILL" : "SIGTERM");
   await waitUntilGone(targets, Math.min(graceMs, 5_000));
 
-  targets = await rewalk(targets, rec.marker);
+  walk = await rewalk(targets, rec.marker);
+  targets = withCli(walk.members);
   for (const m of targets) await signal(m, "SIGKILL");
   await waitUntilGone(targets, 2_000);
 
+  // Fail closed: anything still alive, or not known to be gone, is "not gone".
   const left = await stillAlive(targets, rec.marker);
-  if (left.length) log.warn(`Processes from a previous run survived SIGKILL: ${left.map((p) => p.pid).join(", ")}`);
-  return left.length === 0;
+  if (left.length) log.warn(`Processes from a previous run survived SIGKILL (or could not be checked): ${left.map((p) => p.pid).join(", ")}`);
+  if (walk.unknown) log.warn(`${walk.unknown} process(es) in a previous run's tree could not be checked`);
+  return left.length === 0 && walk.unknown === 0;
 }
 
 export interface WatchOptions {

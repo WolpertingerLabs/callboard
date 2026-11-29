@@ -16,7 +16,7 @@ import { assertReasoningEffort } from "./reasoning-capabilities.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
 import { sendMessage, type SendMessageOptions } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
-import { chatFileService } from "./chat-file-service.js";
+import { chatFileService, type Chat } from "./chat-file-service.js";
 import { getGitInfo } from "../utils/git.js";
 import { assertChatContextUnchanged, chatContextFingerprint } from "../utils/chat-context.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
@@ -60,12 +60,15 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   // Keyed by the record's own id — what everything that checks "starting"
   // (an interrupted-run Continue, idle delivery) looks up — even when the
   // caller passed a session id. A chat with no record yet keeps the id given.
-  const markId = chatFileService.getChat(req.chatId)?.id ?? req.chatId;
+  // The one stored-record lookup of the turn: the body below reuses it (for a
+  // chat whose id isn't its session id, getChat is a scan of every record).
+  const storedChat = chatFileService.getChat(req.chatId);
+  const markId = storedChat?.id ?? req.chatId;
   const token = sessionRegistry.markStarting(markId);
   let threw = true;
   let result: ChatTurnResult | undefined;
   try {
-    result = await startChatTurnUnmarked(req);
+    result = await startChatTurnUnmarked(req, storedChat);
     threw = false;
     return result;
   } finally {
@@ -77,7 +80,7 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   }
 }
 
-async function startChatTurnUnmarked(req: ChatTurnRequest): Promise<ChatTurnResult> {
+async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | null): Promise<ChatTurnResult> {
   const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, chatView } = req;
   try {
     assertNativeAgentControllable(chatId);
@@ -88,7 +91,6 @@ async function startChatTurnUnmarked(req: ChatTurnRequest): Promise<ChatTurnResu
   // ── Branch drift guard ──────────────────────────────────────
   // If the git branch changed since the last message in this chat,
   // block unless the client explicitly acknowledges.
-  const storedChat = chatFileService.getChat(chatId);
   const expectedContext = chatContextFingerprint(storedChat);
   const storedMeta = parseChatMetadata(storedChat?.metadata);
   const needsProvenance = !storedChat || storedMeta.provider == null;

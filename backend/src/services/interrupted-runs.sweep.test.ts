@@ -239,7 +239,8 @@ describe("provider processes the previous daemon left running", () => {
     });
     chat("orphaned", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
     sweepInterruptedRuns();
-    expect(rec("orphaned").runProcess).toBeUndefined();
+    // Kept on disk until the kill is confirmed: a daemon dying mid-kill still knows at the next boot.
+    expect(rec("orphaned").runProcess).toEqual(proc);
     expect(state.orphanedRuns.has("orphaned")).toBe(true);
     expect(continueInterrupted(["orphaned"])).toEqual({ accepted: [], skipped: [{ chatId: "orphaned", reason: "previous_run_alive" }] });
     expect(listInterrupted().groups[0].chats[0]).toMatchObject({ chatId: "orphaned", previousRunAlive: true });
@@ -248,6 +249,7 @@ describe("provider processes the previous daemon left running", () => {
     release();
     await waitForOrphanKillsForTesting();
     expect(state.orphanedRuns.has("orphaned")).toBe(false);
+    expect(rec("orphaned").runProcess).toBeUndefined(); // confirmed gone: the record goes
     expect(listInterrupted().groups[0].chats[0].previousRunAlive).toBeUndefined();
   });
 
@@ -268,8 +270,8 @@ describe("provider processes the previous daemon left running", () => {
     sweepInterruptedRuns();
     // Refused until the (asynchronous) check has looked: fail closed…
     expect(state.orphanedRuns.has("dead")).toBe(true);
-    expect(rec("dead").runProcess).toBeUndefined(); // the record is off disk before any check or kill
     await waitForOrphanKillsForTesting();
+    expect(rec("dead").runProcess).toBeUndefined(); // nothing alive: the record goes
     // …and released once it found nothing alive.
     expect(terminate).not.toHaveBeenCalled();
     expect(state.orphanedRuns.size).toBe(0);
@@ -351,27 +353,59 @@ describe("provider processes the previous daemon left running", () => {
     }
   });
 
-  it("takes the record off disk before the kill starts, so a crash or hang during it can't repeat at the next boot", async () => {
-    let onDiskWhenKilled: unknown = "unset";
+  it("keeps the record until the kill is confirmed; a kill that never settles blocks neither this boot nor the next, which retries it", async () => {
     setInterruptedRunsDepsForTesting({
       bootAt: BOOT,
       isProcessAlive: () => true,
-      terminateOrphan: async () => {
-        onDiskWhenKilled = rec("hang").runProcess;
-        return new Promise<boolean>(() => {}); // never settles: a hung kill
-      },
+      terminateOrphan: () => new Promise<boolean>(() => {}), // a hung kill
     });
     chat("hang", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
-    sweepInterruptedRuns(); // returns: nothing in the kill runs synchronously
+    sweepInterruptedRuns(); // returns: nothing in the check or the kill runs synchronously
     await new Promise((r) => setTimeout(r, 10));
-    expect(onDiskWhenKilled).toBeUndefined();
-    // The next boot finds nothing to kill again.
+    expect(rec("hang").runProcess).toEqual(proc);
+    expect(state.orphanedRuns.has("hang")).toBe(true);
+
+    // The daemon dies mid-kill. The next boot still knows about the orphan
+    // (the chat is now only a carried flag), and isn't blocked by it either.
     resetInterruptedRunsForTesting();
     state.resetInterruptedStateForTesting();
     const terminate = vi.fn(async () => true);
     setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => true, terminateOrphan: terminate });
     sweepInterruptedRuns();
+    expect(state.orphanedRuns.has("hang")).toBe(true);
+    expect(state.isAwaitingRestartDecision("hang")).toBe(true);
     await waitForOrphanKillsForTesting();
-    expect(terminate).not.toHaveBeenCalled();
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(state.orphanedRuns.has("hang")).toBe(false);
+    expect(rec("hang").runProcess).toBeUndefined();
+  });
+
+  it("retries an unconfirmed kill for a chat that was never flagged (a job's), without flagging it", async () => {
+    const terminate = vi.fn(async () => true);
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => true, terminateOrphan: terminate });
+    // Only the record is left: an earlier boot cleared the marker, then died mid-kill.
+    chat("job-left", { jobRunId: "r" }, { runProcess: proc });
+    sweepInterruptedRuns();
+    await waitForOrphanKillsForTesting();
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(state.interruptedCount()).toBe(0);
+    expect(rec("job-left").runProcess).toBeUndefined();
+  });
+
+  it("never clears a newer run's record when an older kill is confirmed", async () => {
+    let release!: () => void;
+    setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      isProcessAlive: () => true,
+      terminateOrphan: () => new Promise<boolean>((r) => (release = () => r(true))),
+    });
+    chat("moved-on", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns();
+    await new Promise((r) => setTimeout(r, 0));
+    const newer = { pid: 5151, startTime: "9", marker: "m-newer" };
+    chatFileService.setRunState("moved-on", { set: { runProcess: newer } });
+    release();
+    await waitForOrphanKillsForTesting();
+    expect(rec("moved-on").runProcess).toEqual(newer);
   });
 });
