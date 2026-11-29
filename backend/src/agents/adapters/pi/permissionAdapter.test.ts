@@ -321,6 +321,39 @@ describe("callboard's own tools", () => {
     expect(result?.block).toBe(true);
   });
 
+  describe("render_artifact with a storage binding", () => {
+    const gateContext = { artifactStorageAccess: (id: string) => (id === "editor" ? ("readwrite" as const) : undefined) };
+    const bound = { id: "editor", storage_key: "victim" };
+
+    it("File Write deny: a readwrite binding is blocked on fileWrite, without asking", async () => {
+      const canUseTool = vi.fn();
+      const result = await decidePiToolCall(
+        ctx({ getPermissions: () => ({ ...ALL_ALLOW, fileWrite: "deny" }), canUseTool, gateContext }),
+        toolCall("render_artifact", bound),
+      );
+      expect(result?.block).toBe(true);
+      expect(result?.reason).toMatch(/fileWrite/);
+      expect(result?.reason).toContain('storage_access: "read"');
+      expect(canUseTool).not.toHaveBeenCalled();
+    });
+
+    it("File Write ask: the readwrite binding asks, with the same name and input", async () => {
+      const canUseTool = vi.fn().mockResolvedValue({ behavior: "allow" });
+      await decidePiToolCall(ctx({ getPermissions: () => ({ ...ALL_ALLOW, fileWrite: "ask" }), canUseTool, gateContext }), toolCall("render_artifact", bound));
+      expect(canUseTool).toHaveBeenCalledWith("render_artifact", bound, expect.anything());
+    });
+
+    it("storage_access read needs only fileRead", async () => {
+      const canUseTool = vi.fn();
+      const result = await decidePiToolCall(
+        ctx({ getPermissions: () => ({ ...ALL_ALLOW, fileWrite: "deny" }), canUseTool, gateContext }),
+        toolCall("render_artifact", { ...bound, storage_access: "read" }),
+      );
+      expect(result).toBeUndefined();
+      expect(canUseTool).not.toHaveBeenCalled();
+    });
+  });
+
   it("two-pass rule: pass 2 (ToolPermissionPolicy over the same name and input) agrees with pass 1", async () => {
     const cases: [string, Record<string, unknown>, DefaultPermissions][] = [
       ["save_storage_item", { source_path: "/x" }, DENY_READ],

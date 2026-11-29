@@ -5150,6 +5150,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                             isRunning={item.toolResult === null && streaming}
                             backgroundPending={!!item.toolResult?.backgroundTaskId && !!pendingBackgroundIds?.has(item.toolResult.backgroundTaskId)}
                             chatId={tailChatId}
+                            ownerChatId={id}
                           />
                         </div>
                       );

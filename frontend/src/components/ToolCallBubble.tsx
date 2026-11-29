@@ -31,6 +31,13 @@ interface ToolCallBubbleProps {
    * it writes. A primitive, so memoisation still holds.
    */
   chatId?: string;
+  /**
+   * The chat this transcript is — always its real id, whatever the engine
+   * (unlike `chatId`, which only a tail-capable engine gets). An artifact it
+   * renders is held to this chat's live permissions; without it, the render
+   * gets no storage.
+   */
+  ownerChatId?: string;
 }
 
 /** A detached launch reads "Live output" while its newest stream was written this recently. */
@@ -91,7 +98,7 @@ export function formatElapsed(ms: number): string {
   return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
-function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = false, chatId }: ToolCallBubbleProps) {
+function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = false, chatId, ownerChatId }: ToolCallBubbleProps) {
   const [inputExpanded, setInputExpanded] = useState(false);
   const [resultExpanded, setResultExpanded] = useState(false);
   const [tailExpanded, setTailExpanded] = useState(false);
@@ -169,7 +176,7 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
   }
 
   if (artifactData) {
-    return <ArtifactRenderer data={artifactData} />;
+    return <ArtifactRenderer data={artifactData} owner={{ kind: "chat", chatId: ownerChatId }} />;
   }
 
   const toolName = toolUse.toolName || "unknown";
