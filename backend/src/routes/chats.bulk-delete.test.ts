@@ -30,6 +30,8 @@ process.env.CALLBOARD_DATA_DIR = mkdtempSync(join(tmpdir(), "callboard-bulk-dele
 const corpus = new Map<string, any>();
 /** Chats whose native agent refuses to be controlled — read-only children. */
 const readOnly = new Set<string>();
+/** Whether some record in the store cannot be read (getAllChatsChecked reports it incomplete). */
+const unreadableRecord = { value: false };
 
 const deleteSessionFiles = vi.fn();
 const deleteChat = vi.fn((sessionId: string) => {
@@ -63,6 +65,10 @@ vi.mock("../services/chat-file-service.js", () => ({
   chatFileService: {
     getChat: (...args: any[]) => (getChat as any)(...args),
     getAllChats: (...args: any[]) => (getAllChats as any)(...args),
+    getAllChatsChecked: (except?: string) => ({
+      chats: [...corpus.values()].filter((c) => `${c.session_id}.json` !== except),
+      complete: !unreadableRecord.value,
+    }),
     deleteChat: (...args: any[]) => (deleteChat as any)(...args),
   },
 }));
@@ -158,6 +164,7 @@ function makeChat(id: string, meta: Record<string, unknown> = {}, sessionId = `s
 beforeEach(() => {
   corpus.clear();
   readOnly.clear();
+  unreadableRecord.value = false;
   deleteSessionFiles.mockClear();
   deleteChat.mockClear();
   notifyMetadata.mockClear();
@@ -404,6 +411,18 @@ describe("a deleted chat's earlier sessions", () => {
 
     expect(res.code).toBe(200);
     expect(deleteSessionFiles.mock.calls.map((c) => c[0]).sort()).toEqual(["first-session", "session-multi"]);
+  });
+
+  it("are all left alone when some record cannot be read — it might claim one", async () => {
+    makeChat("multi", { session_ids: ["first-session", "session-multi"] });
+    unreadableRecord.value = true;
+
+    const res = await deleteOne("multi");
+
+    expect(res.code).toBe(200);
+    expect(corpus.has("multi")).toBe(false);
+    // The current session's log only: the delete itself is unaffected.
+    expect(deleteSessionFiles.mock.calls.map((c) => c[0])).toEqual(["session-multi"]);
   });
 
   it("does not fail the delete when an earlier log cannot be removed", async () => {

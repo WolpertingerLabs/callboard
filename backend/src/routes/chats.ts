@@ -3386,8 +3386,9 @@ function deleteOneChat(id: string, storedRecord?: SharedChat | null, children?: 
  * Narrow on purpose: only ids of a safe shape ({@link SAFE_SESSION_ID} — no
  * separators, so no path can be built out of one), and
  * only ids no other stored record claims as its session or one of its
- * sessions. Each goes through the provider's own exact-name removal, as the
- * current one does. Best effort: the current log and the record are what a
+ * sessions — and only when every other record could be read, since an
+ * unreadable one might claim an id. Each goes through the provider's own
+ * exact-name removal, as the current one does. Best effort: the current log and the record are what a
  * delete must remove, so a failure here is logged, never thrown.
  */
 /** The session-id shape git-trail-backfill's `isSafeSessionId` accepts. Inlined: that module drags git helpers in. */
@@ -3402,8 +3403,17 @@ function deleteEarlierSessionLogs(
     (sid): sid is string => typeof sid === "string" && sid !== chat.session_id && SAFE_SESSION_ID.test(sid),
   );
   if (!earlier.length) return;
+  // Every other record has to be readable to say none of them claims an id:
+  // an unreadable one might, so nothing is removed this time.
+  const { chats: others, complete } = chatFileService.getAllChatsChecked(`${chat.session_id}.json`);
+  if (!complete) {
+    log.warn(
+      `Chat ${chat.id}: not removing the logs of its ${earlier.length} earlier session(s) — a chat record could not be read, so it cannot be ruled out that one is shared`,
+    );
+    return;
+  }
   const claimedElsewhere = new Set<string>();
-  for (const other of chatFileService.getAllChats()) {
+  for (const other of others) {
     if (other.id === chat.id || other.session_id === chat.session_id) continue;
     claimedElsewhere.add(other.session_id);
     const otherIds = parseChatMetadata(other.metadata).session_ids;
