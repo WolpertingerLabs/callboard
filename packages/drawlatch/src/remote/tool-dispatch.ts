@@ -1889,6 +1889,33 @@ export const toolHandlers: Record<string, ToolHandler> = {
         };
       }
 
+      if (!existing) {
+        // Instances exist only on a listener that supports several.
+        if (!route.listenerConfig.supportsMultiInstance) {
+          return {
+            success: false,
+            connection,
+            instance_id,
+            error: `Connection "${connection}" does not support multi-instance listeners.`,
+          };
+        }
+        // A new instance would be a way round the operator's disable of the
+        // connection's listener (which covers every instance).
+        if (
+          context.origin !== 'admin' &&
+          ownEntry(callerConfig.ingestorOverrides, connection)?.disabled === true
+        ) {
+          return {
+            success: false,
+            connection,
+            instance_id,
+            error:
+              `The listener for connection "${connection}" is disabled by the operator. ` +
+              'Instances can be created only once the operator enables it.',
+          };
+        }
+      }
+
       if (existing) {
         existing.params = { ...(existing.params ?? {}), ...incoming };
         mergedParams = existing.params;
@@ -1916,13 +1943,19 @@ export const toolHandlers: Record<string, ToolHandler> = {
         // Agent rules even from the dashboard: saving params never starts a
         // listener the operator disabled.
         const restarted = await mgr.restartOne(context.callerAlias, connection, instance_id);
-        if (!Array.isArray(restarted) && !restarted.success) {
+        const failed = (Array.isArray(restarted) ? restarted : [restarted]).filter(
+          (r) => !r.success,
+        );
+        if (failed.length > 0) {
+          const reasons = failed
+            .map((r) => (r.instanceId ? `${r.instanceId}: ` : '') + (r.error ?? 'unknown error'))
+            .join('; ');
           return {
             success: true,
             connection,
             ...(instance_id && { instance_id }),
             params: projectListenerParams(mergedParams, route.listenerConfig.fields),
-            warning: `Params saved but the listener was not restarted: ${restarted.error ?? 'unknown error'}`,
+            warning: `Params saved but the listener was not restarted: ${reasons}`,
           };
         }
       } catch (err) {

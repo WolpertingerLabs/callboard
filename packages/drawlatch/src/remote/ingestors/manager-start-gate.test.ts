@@ -266,3 +266,120 @@ describe('admin (dashboard) paths', () => {
     });
   });
 });
+
+describe('a connection-level disable covers every instance', () => {
+  const disabledConnection = () => ({
+    ingestorOverrides: { multi: { disabled: true } },
+    listenerInstances: { multi: { on: {}, other: {} } },
+  });
+
+  it('an agent start of a named instance is refused, and nothing starts', async () => {
+    const { manager, control } = setup(disabledConnection());
+    const result = await control('agent', 'start', 'multi', 'on');
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/disabled by the operator/);
+    expect(result.error).toMatch(/any instance of it/);
+    expect(created).toHaveLength(0);
+    expect(manager.has('c', 'multi')).toBe(false);
+  });
+
+  it('an agent start of all instances is refused', async () => {
+    const { control } = setup(disabledConnection());
+    const result = await control('agent', 'start', 'multi');
+    expect(result).toMatchObject({ success: false });
+    expect(created).toHaveLength(0);
+  });
+
+  it('an agent restart (one or all) is refused', async () => {
+    const { control } = setup(disabledConnection());
+    expect((await control('agent', 'restart', 'multi', 'on')).success).toBe(false);
+    expect((await control('agent', 'restart', 'multi')).success).toBe(false);
+    expect(created).toHaveLength(0);
+  });
+
+  it('boot starts none of its instances, and still starts other connections', async () => {
+    const { manager } = setup(disabledConnection());
+    await manager.startAll();
+    expect(created.map((f) => f.instance)).toEqual([undefined]);
+    expect(manager.has('c', 'single')).toBe(true);
+    expect(manager.has('c', 'multi')).toBe(false);
+    await manager.stopAll();
+  });
+
+  it('the operator can still start an instance from the dashboard', async () => {
+    const { manager, control } = setup(disabledConnection());
+    await expect(control('admin', 'start', 'multi', 'on')).resolves.toMatchObject({
+      success: true,
+    });
+    expect(manager.has('c', 'multi', 'on')).toBe(true);
+  });
+
+  it('once the operator enables the connection, agent starts and boot work (positive control)', async () => {
+    const { manager, control, config } = setup(disabledConnection());
+    config.callers.c.ingestorOverrides = { multi: {} };
+    await expect(control('agent', 'start', 'multi', 'on')).resolves.toMatchObject({
+      success: true,
+    });
+    await manager.stopAll();
+    created.length = 0;
+    await manager.startAll();
+    expect(created.map((f) => f.instance).sort()).toEqual(['on', 'other', undefined].sort());
+    await manager.stopAll();
+  });
+});
+
+describe('a stop or restart while a start is in progress', () => {
+  it('a stop mid-start wins: the start reports failure and nothing is left running', async () => {
+    const { manager, control } = setup(twoInstances());
+    const starting = control('agent', 'start', 'multi', 'on');
+    // The fake's start takes a tick; stop while it's pending.
+    await new Promise((r) => setImmediate(r));
+    await expect(control('agent', 'stop', 'multi', 'on')).resolves.toMatchObject({
+      success: true,
+    });
+    const result = await starting;
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/stopped while it was starting/);
+    expect(manager.has('c', 'multi', 'on')).toBe(false);
+    expect(created).toHaveLength(1);
+    expect(created[0].getStatus().state).toBe('stopped');
+  });
+
+  it('a start after a stop mid-start does not join the cancelled attempt', async () => {
+    const { manager, control } = setup(twoInstances());
+    const first = control('agent', 'start', 'multi', 'on');
+    await new Promise((r) => setImmediate(r));
+    await control('agent', 'stop', 'multi', 'on');
+    const second = await control('agent', 'start', 'multi', 'on');
+    await first;
+    expect(second).toMatchObject({ success: true, state: 'connected' });
+    expect(manager.has('c', 'multi', 'on')).toBe(true);
+    // Exactly one running, and it's the tracked one.
+    const running = created.filter((f) => f.getStatus().state === 'connected');
+    expect(running).toHaveLength(1);
+    expect(manager.getStatuses('c')).toHaveLength(1);
+  });
+
+  it('a restart mid-start ends with exactly one tracked, running consumer', async () => {
+    const { manager, control } = setup(twoInstances());
+    const first = control('agent', 'start', 'multi', 'on');
+    await new Promise((r) => setImmediate(r));
+    const restarted = await control('agent', 'restart', 'multi', 'on');
+    await first;
+    expect(restarted).toMatchObject({ success: true, state: 'connected' });
+    expect(created.filter((f) => f.getStatus().state === 'connected')).toHaveLength(1);
+    expect(manager.getStatuses('c')).toEqual([
+      expect.objectContaining({ instanceId: 'on', state: 'connected' }),
+    ]);
+  });
+
+  it('stopAll mid-start leaves nothing running', async () => {
+    const { manager, control } = setup(twoInstances());
+    const starting = control('agent', 'start', 'multi', 'on');
+    await new Promise((r) => setImmediate(r));
+    await manager.stopAll();
+    await starting;
+    expect(manager.getStatuses('c')).toHaveLength(0);
+    expect(created.every((f) => f.getStatus().state === 'stopped')).toBe(true);
+  });
+});

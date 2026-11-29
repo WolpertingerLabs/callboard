@@ -483,7 +483,7 @@ server.tool(
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- registerTool is not available in this SDK version
 server.tool(
   'set_listener_params',
-  'Add or edit listener parameter overrides for a connection. Merges params into existing config: a key you omit, or send as "[redacted]", keeps its stored value; send null or "" to clear one. Secret-typed fields can be written but read back only as "[redacted]". Set create_instance to true to create a new multi-instance listener.',
+  'Add or edit listener parameter overrides for a connection. Merges params into existing config: a key you omit, or send as "[redacted]", keeps its stored value; send null or "" to clear one. Secret-typed fields can be written but read back only as "[redacted]". Set create_instance to true to create a new multi-instance listener (refused on a connection without multi-instance support, or whose listener the operator has disabled).',
   {
     connection: z.string().describe('Connection alias (e.g., "trello")'),
     instance_id: z

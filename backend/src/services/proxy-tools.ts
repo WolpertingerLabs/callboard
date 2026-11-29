@@ -471,7 +471,8 @@ export function buildProxyToolsSpec(keyAlias: string): ToolServerSpec {
         "set_listener_params",
         "Set listener parameter overrides for a connection. " +
           "Validates params against the schema, merges with existing config, and persists. " +
-          "Supports create_instance flag for multi-instance listeners. " +
+          "Supports create_instance flag for multi-instance listeners " +
+          "(refused while the operator has the connection's listener disabled). " +
           'A key you omit, or send as "[redacted]", keeps its stored value; send null or "" to clear one.',
         {
           connection: z.string().describe('Connection alias (e.g., "trello", "discord-bot")'),
