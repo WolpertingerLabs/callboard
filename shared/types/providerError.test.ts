@@ -154,9 +154,23 @@ describe("formatProviderError — real-world shapes", () => {
     }
   });
 
+  it("keeps a short message made of a few tags (not a page)", () => {
+    const text = "Invalid content: <p>hi</p><p>there</p><p>x</p>";
+    expect(formatProviderError(text)).toBe(text);
+    expect(formatProviderError("<p>a</p><p>b</p><p>c</p><p>d</p>")).toBe("<p>a</p><p>b</p><p>c</p><p>d</p>");
+  });
+
+  it("drops a long tag-dominated body with no document tag", () => {
+    const page = `<table class="error">${"<tr><td><span>x</span></td></tr>".repeat(20)}</table>`;
+    expect(page.length).toBeGreaterThan(400);
+    expect(formatProviderError(`503 Service Unavailable: ${page}, url: https://x.test/v1`)).toBe(
+      "503 Service Unavailable: (HTML error page omitted), url: https://x.test/v1",
+    );
+  });
+
   it("drops markup that is the whole message, after an optional status line", () => {
     expect(formatProviderError("<html><head><title>502</title></head><body>bad</body></html>")).toBe("(HTML error page omitted)");
-    expect(formatProviderError("503 Service Unavailable: <div><p>down</p><p>retry</p></div>, url: https://x.test/v1")).toBe(
+    expect(formatProviderError("503 Service Unavailable: <!doctype html><p>down</p>, url: https://x.test/v1")).toBe(
       "503 Service Unavailable: (HTML error page omitted), url: https://x.test/v1",
     );
   });

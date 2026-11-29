@@ -154,9 +154,17 @@ const LEAD_THEN_MARKUP = new RegExp(String.raw`^(` + RECONNECT_WRAPPER + String.
 const DOCUMENT_START = /^<(?:!doctype|html|head|body)\b/i;
 const TAG = /<\/?[a-z][\w-]*(?:\s[^<>]*)?>/gi;
 
-/** Markup that is a page: a document's opening tag, or at least three tags making up most of the text. */
+/** Shorter than this, markup without a document tag is a message that happens to use tags. */
+const MIN_PAGE_LENGTH = 400;
+
+/**
+ * Markup that is a page: a document's opening tag, or a long run of markup
+ * that is mostly tags. A short message made of a few tags
+ * (`<p>hi</p><p>there</p>`) is still a message.
+ */
 function isPage(markup: string): boolean {
   if (DOCUMENT_START.test(markup)) return true;
+  if (markup.length < MIN_PAGE_LENGTH) return false;
   const tags = markup.match(TAG) ?? [];
   return tags.length >= 3 && tags.join("").length * 2 >= markup.length;
 }
@@ -244,7 +252,7 @@ const SYNTHETIC_API_ERROR = new RegExp(
       String.raw`Please run /login · API Error\b`,
       String.raw`Gateway refused the request\b`,
       String.raw`AWS authentication failed\b`,
-      String.raw`AWS\b[^\n]{0,40}\bcredentials expired or invalid\b`,
+      String.raw`AWS (?:SSO )?credentials expired or invalid\b`,
       String.raw`Google Cloud authentication failed\b`,
       String.raw`Google Cloud credentials expired or invalid\b`,
       String.raw`Microsoft Foundry authentication failed\b`,

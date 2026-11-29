@@ -195,11 +195,11 @@ describe("Codex model-not-found: one error, live and on reload (S1)", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  async function liveReason(ctx: Record<string, unknown>): Promise<string> {
+  async function liveReason(ctx: Record<string, unknown>, message = PLAIN): Promise<string> {
     const events = await collect(
       [
-        { type: "error", message: PLAIN },
-        { type: "turn.failed", error: { message: PLAIN } },
+        { type: "error", message },
+        { type: "turn.failed", error: { message } },
       ],
       ctx,
     );
@@ -208,7 +208,7 @@ describe("Codex model-not-found: one error, live and on reload (S1)", () => {
     return only[0].reason!;
   }
 
-  function reloadedRows() {
+  function reloadedRows(message = PLAIN) {
     const p = join(dir, `rollout-2026-11-28T03-00-01-${THREAD_ID}.jsonl`);
     const lines = [
       { type: "turn_context", payload: { turn_id: "t1", model: "example-model-9" } },
@@ -220,7 +220,7 @@ describe("Codex model-not-found: one error, live and on reload (S1)", () => {
       {
         type: "event_msg",
         timestamp: "2026-11-28T08:00:02.000Z",
-        payload: { type: "task_complete", turn_id: "t1", last_agent_message: null, error: { message: PLAIN, codex_error_info: "model_not_found" } },
+        payload: { type: "task_complete", turn_id: "t1", last_agent_message: null, error: { message, codex_error_info: "model_not_found" } },
       },
     ];
     writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf-8");
@@ -243,5 +243,32 @@ describe("Codex model-not-found: one error, live and on reload (S1)", () => {
     expect(rows.find((m) => m.subtype === "session_error")!.content).not.toBe(live);
     // The page sees the persisted row as this run's error and adds no second bubble.
     expect(isStreamErrorPersisted(rows, live)).toBe(true);
+  });
+
+  it("keeps the not-found advice when the body has an explicit bare model_not_found code", async () => {
+    // 31 real rollouts: OpenAI's JSON with `code: "model_not_found"` and no
+    // subreason, whose message is the same sentence. The code decides — check
+    // the name and the account's access — not the sentence.
+    const coded = JSON.stringify({ type: "error", status: 400, error: { type: "invalid_request_error", message: PLAIN, code: "model_not_found" } });
+    const live = await liveReason({ requestedModel: "example-model-9" }, coded);
+    const rows = reloadedRows(coded);
+    const row = rows.find((m) => m.subtype === "session_error")!;
+    expect(live).toContain("was not found, or this account can't use it");
+    expect(live).toContain("Check the model name for typos, and that this account or API key has access to this model.");
+    expect(live).not.toContain("Update Callboard");
+    expect(row.content).toBe(live);
+    expect(isStreamErrorPersisted(rows, live)).toBe(true);
+  });
+
+  it("keeps the catalog advice when the body names the catalog subreason", async () => {
+    const coded = JSON.stringify({
+      type: "error",
+      status: 400,
+      error: { type: "invalid_request_error", message: PLAIN, code: "model_not_found", subreason: "model_not_in_accessible_catalog" },
+    });
+    const live = await liveReason({ requestedModel: "example-model-9" }, coded);
+    const row = reloadedRows(coded).find((m) => m.subtype === "session_error")!;
+    expect(live).toContain("Update Callboard");
+    expect(row.content).toBe(live);
   });
 });

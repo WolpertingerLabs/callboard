@@ -81,6 +81,7 @@ describe("isSyntheticApiError", () => {
     expect(isSyntheticApiError(assistant("Something the CLI wrote", "<synthetic>"))).toBe(false);
     expect(isSyntheticApiError(assistant("Here is why: API Error: 500 happens when…", "<synthetic>"))).toBe(false);
     expect(isSyntheticApiError(assistant("Your AWS bill is due", "<synthetic>"))).toBe(false);
+    expect(isSyntheticApiError(assistant("AWS is great and your credentials expired or invalid", "<synthetic>"))).toBe(false);
   });
 
   it("never fires for a model's own words", () => {
@@ -115,6 +116,14 @@ describe("linkifyErrorText", () => {
       { text: "https://x.test/a_(b)", href: "https://x.test/a_(b)" },
       { text: ")" },
     ]);
+  });
+
+  it("stays fast on a long run of brackets after a URL", () => {
+    const text = `see https://x.test/a${")".repeat(20_000)} and ${"(".repeat(10_000)}https://y.test/${")".repeat(20_000)}`;
+    const started = performance.now();
+    const parts = linkifyErrorText(text);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(parts.filter((p) => p.href).map((p) => p.href)).toEqual(["https://x.test/a", "https://y.test/"]);
   });
 
   it("never links anything but absolute http(s) URLs", () => {

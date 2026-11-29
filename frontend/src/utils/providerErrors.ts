@@ -30,11 +30,16 @@ const count = (text: string, ch: string) => text.split(ch).length - 1;
  * it closes the sentence's own (`(see https://…)`).
  */
 function trimUrl(raw: string): string {
+  // Bracket counts over the whole run, taken once and adjusted as characters
+  // are trimmed — linear however long a run of `)` follows the URL.
+  const open: Record<string, number> = { "(": count(raw, "("), "[": count(raw, "["), "{": count(raw, "{") };
+  const close: Record<string, number> = { ")": count(raw, ")"), "]": count(raw, "]"), "}": count(raw, "}") };
   let end = raw.length;
   while (end > 0 && TRAILING_PUNCTUATION.has(raw[end - 1])) {
     const ch = raw[end - 1];
     const opener = OPENER[ch];
-    if (opener && count(raw.slice(0, end), opener) >= count(raw.slice(0, end), ch)) break;
+    if (opener && open[opener] >= close[ch]) break;
+    if (opener) close[ch]--;
     end--;
   }
   return raw.slice(0, end);

@@ -35,9 +35,10 @@ export interface CodexModelNotFound {
   subreason?: string;
   /**
    * The rejection was recognised from OpenAI's own wording rather than a
-   * `code`/`subreason` — see {@link CATALOG_REJECTION}. Always the catalog
-   * case: that sentence is the message OpenAI sends with
-   * `model_not_in_accessible_catalog`.
+   * `code`/`subreason` — see {@link CATALOG_REJECTION}. Read as the catalog
+   * case (that sentence is the message OpenAI sends with
+   * `model_not_in_accessible_catalog`), and set only when the body carries no
+   * `code` at all: an explicit code decides.
    */
   catalogFromWording?: boolean;
 }
@@ -92,7 +93,10 @@ export function detectCodexModelNotFound(text: string | undefined | null): Codex
     openaiMessage,
     ...(typeof errorObject?.code === "string" && { code: errorObject.code }),
     ...(subreason && { subreason }),
-    ...(byWording && !subreason && { catalogFromWording: true }),
+    // Only with no code at all: an explicit bare `model_not_found` is OpenAI
+    // saying "not found / no access", and keeps that advice (check the name
+    // and the account's access) even when the sentence is in the message.
+    ...(byWording && !subreason && typeof errorObject?.code !== "string" && { catalogFromWording: true }),
   };
 }
 
