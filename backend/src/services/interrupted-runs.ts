@@ -26,8 +26,8 @@
  * send does — and branch drift is never acknowledged on the user's behalf. A
  * refusal leaves the chat flagged with `continueError`. Starts are ordered
  * leaves first (a parent resumes after the children it was waiting on, so its
- * briefing can say they are running again), in waves of {@link RESUME_WAVE_SIZE}
- * {@link RESUME_WAVE_GAP_MS} apart. That caps the spawn burst, not concurrency:
+ * briefing can say they are running again), in waves of up to
+ * {@link RESUME_WAVE_SIZE}, one depth per wave, {@link RESUME_WAVE_GAP_MS} apart. That caps the spawn burst, not concurrency:
  * restoring the runs the user had going is the point.
  *
  * A chat whose relatives (lineage descendants, or chats it holds an
@@ -157,12 +157,22 @@ export function lastOpenToolUse(messages: ParsedMessage[]): { toolName: string; 
 
 /**
  * Start order for a Continue batch, as waves: deepest first (a chat with more
- * of the batch above it resumes earlier), then the oldest cut-off first.
+ * of the batch above it resumes earlier), then the oldest cut-off first. A
+ * wave never mixes depths, so a parent never starts alongside the children it
+ * was waiting on: its briefing is built as it starts, and only lists them as
+ * resumed once their runs have registered.
  */
 export function orderForResume(items: { chatId: string; depth: number; interruptedAt: string }[], waveSize: number = RESUME_WAVE_SIZE): string[][] {
+  const size = Math.max(1, waveSize);
   const sorted = [...items].sort((a, b) => b.depth - a.depth || Date.parse(a.interruptedAt) - Date.parse(b.interruptedAt) || a.chatId.localeCompare(b.chatId));
   const waves: string[][] = [];
-  for (let i = 0; i < sorted.length; i += Math.max(1, waveSize)) waves.push(sorted.slice(i, i + Math.max(1, waveSize)).map((x) => x.chatId));
+  let depth: number | undefined;
+  for (const item of sorted) {
+    const current = waves.at(-1);
+    if (!current || current.length >= size || item.depth !== depth) waves.push([item.chatId]);
+    else current.push(item.chatId);
+    depth = item.depth;
+  }
   return waves;
 }
 
@@ -388,8 +398,9 @@ type Validated = { ok: true; chat: Chat } | { ok: false; reason: InterruptedSkip
 function validate(chatId: string): Validated {
   const chat = chatFileService.getChat(chatId);
   if (!chat) return { ok: false, reason: "not_found" };
-  if (!flagged.has(chat.id)) return { ok: false, reason: "not_interrupted" };
+  // Before the flag check: a batch start that has registered already cleared the flag.
   if (continuing.has(chat.id)) return { ok: false, reason: "already_continuing" };
+  if (!flagged.has(chat.id)) return { ok: false, reason: "not_interrupted" };
   if (isLive(chat) || sessionRegistry.isStarting(chat.id)) return { ok: false, reason: "running" };
   return { ok: true, chat };
 }

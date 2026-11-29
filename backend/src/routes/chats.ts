@@ -313,7 +313,7 @@ chatsRouter.get("/interrupted", (_req, res) => {
 chatsRouter.post("/interrupted/continue", (req, res) => {
   // #swagger.tags = ['Chats']
   // #swagger.summary = 'Continue chats a Callboard restart cut off'
-  // #swagger.description = 'Validates now and starts the accepted chats in the background: leaves first (a chat resumes before the chats waiting on it), three at a time, two seconds apart. Each start runs every check a send does (branch drift is never acknowledged); a refusal leaves the chat listed with continueError. A chat whose relatives were cut off too gets a restart briefing instead of the plain Continue prompt.'
+  // #swagger.description = 'Validates now and starts the accepted chats in the background: leaves first (a chat resumes before the chats waiting on it), up to three at a time and one depth per wave, two seconds apart. Each start runs every check a send does (branch drift is never acknowledged); a refusal leaves the chat listed with continueError. A chat whose relatives were cut off too gets a restart briefing instead of the plain Continue prompt.'
   /* #swagger.requestBody = {
     required: true,
     content: {
