@@ -3,7 +3,6 @@ import { setChatArchivedCheck, shutdownComputerUse } from "./services/computer-u
 import { closeComputerUseConnections } from "./services/computer-use-tools.js";
 import { sandboxDesktopRouter } from "./routes/sandbox-desktop.js";
 import { beginSandboxShutdown, sandboxAfterReaperPass, sandboxDrainHook, shutdownSandboxDesktop, startSandboxReaper } from "./services/sandbox-desktop.js";
-import dotenv from "dotenv";
 import { spawn } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import express from "express";
@@ -18,6 +17,7 @@ const __pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 // overrides it. This lets local dev runs use a local .env to override
 // the global ~/.callboard config (e.g. different ports, passwords, log levels).
 import { ENV_FILE, ensureDataDir, ensureEnvFile, ensureInstanceName, isValidIgnoredPrefix } from "./utils/paths.js";
+import { loadCheckedEnvFile } from "./utils/env-loader.js";
 ensureDataDir();
 const __isFirstRun = ensureEnvFile();
 migrateDrawlatchDirs();
@@ -25,17 +25,17 @@ migrateDrawlatchDirs();
 migrateDrawlatchKeyLayouts();
 // Once, before any router, watcher or session reads an agent's caller.
 migrateCallerBindings();
-if (existsSync(ENV_FILE)) {
-  dotenv.config({ path: ENV_FILE, override: true });
-}
+// Each file is checked before it is applied (`loadCheckedEnvFile`): an
+// INSTANCE_NAME that fails validation is ignored, and auth keys assigned more
+// than once with disagreeing values are dropped from that file — the shape an
+// injected assignment leaves behind. See `utils/env-loader.ts`.
+loadCheckedEnvFile(ENV_FILE);
 {
   const rootEnv = path.join(__pkgRoot, ".env");
-  if (existsSync(rootEnv)) {
-    // override: true — project-root .env takes priority over ~/.callboard/.env
-    const result = dotenv.config({ path: rootEnv, override: true });
-    if (result.parsed && Object.keys(result.parsed).length > 0 && __isFirstRun) {
-      console.warn(`[callboard] Loaded .env from project root (overrides ${ENV_FILE}).`);
-    }
+  // override: true — project-root .env takes priority over ~/.callboard/.env
+  const parsed = loadCheckedEnvFile(rootEnv);
+  if (parsed && Object.keys(parsed).length > 0 && __isFirstRun) {
+    console.warn(`[callboard] Loaded .env from project root (overrides ${ENV_FILE}).`);
   }
 }
 // Ensure instance name exists in .env (generates one on first run)
@@ -58,6 +58,7 @@ import { backgroundTasksRouter } from "./routes/background-tasks.js";
 import { initHeldMessageDispatcher } from "./services/held-message-dispatcher.js";
 import { isChatArchived } from "./services/chat-archived.js";
 import { foldersRouter } from "./routes/folders.js";
+import { instanceNameRouter } from "./routes/instance-name.js";
 import { gitRouter } from "./routes/git.js";
 import { appPluginsRouter } from "./routes/app-plugins.js";
 import { agentsRouter } from "./routes/agents.js";
@@ -263,28 +264,8 @@ app.use("/api/cards", cardsRouter);
 app.use("/api/spaces", spacesRouter);
 app.use("/api/api-keys", apiKeysRouter);
 
-// Instance name endpoints (requires auth)
-import { getInstanceName, saveInstanceName, generateInstanceName } from "./utils/paths.js";
-
-app.get("/api/instance-name", (_req, res) => {
-  res.json({ name: getInstanceName() });
-});
-
-app.put("/api/instance-name", (req, res) => {
-  const { name } = req.body;
-  if (!name || typeof name !== "string" || !name.trim()) {
-    res.status(400).json({ error: "Name is required" });
-    return;
-  }
-  saveInstanceName(name.trim());
-  res.json({ name: name.trim() });
-});
-
-app.post("/api/instance-name/randomize", (_req, res) => {
-  const name = generateInstanceName();
-  saveInstanceName(name);
-  res.json({ name });
-});
+// Instance name endpoints (reads: any auth; writes: session + same origin)
+app.use("/api/instance-name", instanceNameRouter);
 
 // Ignored project directories endpoints (requires auth)
 import { DEFAULT_IGNORED_PROJECT_DIR_PREFIXES, getIgnoredProjectDirPrefixes, saveIgnoredProjectDirPrefixes } from "./utils/paths.js";

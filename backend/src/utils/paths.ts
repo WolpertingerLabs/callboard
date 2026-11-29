@@ -1,4 +1,6 @@
-import { statSync, existsSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, readdirSync } from "fs";
+import { statSync, existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from "fs";
+import dotenv from "dotenv";
+import { formatEnvValue, setEnvAssignments } from "./dotenv-format.js";
 import { join } from "path";
 import { homedir } from "os";
 
@@ -438,40 +440,99 @@ export function generateInstanceName(): string {
   return `${a}-${b}-${c}`;
 }
 
+/** Longest instance name accepted, in code points. */
+export const INSTANCE_NAME_MAX_LENGTH = 64;
+
+/**
+ * What an instance name may contain: letters, combining marks, digits,
+ * punctuation, symbols (emoji included, with the zero-width joiner and
+ * variation selectors that compose them) and plain spaces. Everything else is
+ * refused — control characters (CR, LF, NUL, tab …), invisible format and
+ * bidi-override characters, line/paragraph separators and every other kind of
+ * whitespace — as are leading or trailing spaces.
+ *
+ * The name is stored in `.env`, so this is the first of two layers: the second
+ * is the dotenv writer (`dotenv-format.ts`), which refuses any value it cannot
+ * write as one line that parses back to itself. Checked again at startup, on
+ * what was read from disk.
+ */
+// Variation selectors are marks (\p{M}); the zero-width joiner is a format
+// character, so it is an alternative of its own rather than a class member.
+const INSTANCE_NAME_PATTERN = /^(?:[\p{L}\p{M}\p{N}\p{P}\p{S} ]|\u200d)+$/u;
+
+export function isValidInstanceName(name: unknown): name is string {
+  if (typeof name !== "string" || name.length === 0 || name !== name.trim()) return false;
+  if ([...name].length > INSTANCE_NAME_MAX_LENGTH || !INSTANCE_NAME_PATTERN.test(name)) return false;
+  try {
+    formatEnvValue(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The INSTANCE_NAME the data directory's `.env` assigns, as dotenv reads it. */
+function readInstanceNameFromEnvFile(): string | undefined {
+  return dotenv.parse(readFileSync(ENV_FILE, "utf-8")).INSTANCE_NAME;
+}
+
 /**
  * Ensure INSTANCE_NAME is set in the .env file.
- * If not present, generates a random name and appends it.
+ * If not present, generates a random name and writes it.
+ *
+ * A name on disk that fails {@link isValidInstanceName} is not used: the
+ * process gets a generated name for this run, with a warning, and the file is
+ * left for the operator (saving a name in Settings replaces the line).
  */
 export function ensureInstanceName(): string {
   ensureEnvFile();
-  const contents = readFileSync(ENV_FILE, "utf-8");
-  const match = contents.match(/^INSTANCE_NAME=(.+)$/m);
-  if (match) return match[1].trim();
+  const existing = readInstanceNameFromEnvFile();
+  if (existing !== undefined) {
+    if (isValidInstanceName(existing)) return existing;
+    // A valid name from the package-root .env (or the environment) still wins.
+    const fromEnv = process.env.INSTANCE_NAME;
+    if (fromEnv && isValidInstanceName(fromEnv)) return fromEnv;
+    const name = generateInstanceName();
+    console.warn(`[callboard] Ignoring invalid INSTANCE_NAME in ${ENV_FILE}; using "${name}" for this run. Set a new name in Settings to replace it.`);
+    process.env.INSTANCE_NAME = name;
+    return name;
+  }
 
   const name = generateInstanceName();
-  appendFileSync(ENV_FILE, `\n# Friendly name for this Callboard instance\nINSTANCE_NAME=${name}\n`);
+  writeEnvAssignments({ INSTANCE_NAME: name });
   process.env.INSTANCE_NAME = name;
   return name;
 }
 
 /** Get the current instance name. */
 export function getInstanceName(): string {
-  return process.env.INSTANCE_NAME || ensureInstanceName();
+  const fromEnv = process.env.INSTANCE_NAME;
+  if (fromEnv && isValidInstanceName(fromEnv)) return fromEnv;
+  return ensureInstanceName();
 }
 
-/** Update the instance name in the .env file and process.env. */
+export class InvalidInstanceNameError extends Error {}
+
+/**
+ * Update the instance name in the .env file and process.env.
+ * Throws {@link InvalidInstanceNameError} — and writes nothing — for a name
+ * {@link isValidInstanceName} refuses.
+ */
 export function saveInstanceName(name: string): void {
-  ensureEnvFile();
-  const contents = readFileSync(ENV_FILE, "utf-8");
-  const regex = /^INSTANCE_NAME=.+$/m;
-  let updated: string;
-  if (regex.test(contents)) {
-    updated = contents.replace(regex, `INSTANCE_NAME=${name}`);
-  } else {
-    updated = contents + `\n# Friendly name for this Callboard instance\nINSTANCE_NAME=${name}\n`;
-  }
-  writeFileSync(ENV_FILE, updated, { mode: 0o600 });
+  if (!isValidInstanceName(name)) throw new InvalidInstanceNameError("Invalid instance name.");
+  writeEnvAssignments({ INSTANCE_NAME: name });
   process.env.INSTANCE_NAME = name;
+}
+
+/**
+ * Apply `updates`/`keysToRemove` to the data directory's `.env` through the
+ * shared safe writer, mode 0600. `env-writer.ts`'s `updateEnvFile` is this.
+ */
+export function writeEnvAssignments(updates: Record<string, string>, keysToRemove: readonly string[] = []): void {
+  ensureEnvFile();
+  const content = readFileSync(ENV_FILE, "utf-8");
+  const updated = setEnvAssignments(content, updates, keysToRemove);
+  writeFileSync(ENV_FILE, updated, { mode: 0o600 });
 }
 
 function isDirectory(p: string): boolean {

@@ -43,6 +43,7 @@ export default function GeneralSettings() {
   const [saved, setSaved] = useState(false);
   const [instanceName, setInstanceName] = useState("");
   const [nameSaved, setNameSaved] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
 
   // Theme selector state
   const [customThemes, setCustomThemes] = useState<ThemeListItem[]>([]);
@@ -342,10 +343,11 @@ export default function GeneralSettings() {
     try {
       const saved = await updateInstanceName(trimmed);
       setInstanceName(saved);
+      setNameError(null);
       setNameSaved(true);
       setTimeout(() => setNameSaved(false), 2000);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setNameError(err instanceof Error ? err.message : "Failed to update instance name");
     }
   };
 
@@ -353,10 +355,11 @@ export default function GeneralSettings() {
     try {
       const name = await randomizeInstanceName();
       setInstanceName(name);
+      setNameError(null);
       setNameSaved(true);
       setTimeout(() => setNameSaved(false), 2000);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setNameError(err instanceof Error ? err.message : "Failed to randomize instance name");
     }
   };
 
@@ -398,7 +401,13 @@ export default function GeneralSettings() {
             id="instanceName"
             type="text"
             value={instanceName}
-            onChange={(e) => setInstanceName(e.target.value)}
+            maxLength={64}
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? "instanceNameError" : undefined}
+            onChange={(e) => {
+              setInstanceName(e.target.value);
+              setNameError(null);
+            }}
             style={{
               flex: 1,
               maxWidth: 300,
@@ -443,6 +452,11 @@ export default function GeneralSettings() {
             {nameSaved ? "Saved!" : "Save"}
           </button>
         </div>
+        {nameError && (
+          <div id="instanceNameError" role="alert" style={{ marginTop: 8, fontSize: 12, color: "var(--danger)" }}>
+            {nameError}
+          </div>
+        )}
       </div>
 
       {/* Contact Info Section */}
@@ -639,7 +653,12 @@ export default function GeneralSettings() {
                     (drawlatchDashboardUrl ? (
                       <>
                         {" "}
-                        <a href={drawlatchDashboardUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}>
+                        <a
+                          href={drawlatchDashboardUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}
+                        >
                           Add it in the drawlatch dashboard
                         </a>
                         .
@@ -1077,8 +1096,8 @@ export default function GeneralSettings() {
             </label>
             <div id="unpinOnArchive-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
               <div>
-                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears the
-                pin on every pinned chat in that tree.
+                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears
+                the pin on every pinned chat in that tree.
               </div>
               <div style={{ marginTop: 6 }}>
                 Whichever way this is set, an archived conversation&rsquo;s chats leave the sidebar: it drops them from the list entirely unless the{" "}

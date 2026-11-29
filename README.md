@@ -376,8 +376,8 @@ Callboard reads `~/.callboard/.env`. If the package root also has a `.env`, its 
 | `PORT`                             | `8000`                                 | Server port                                                                              |
 | `LOG_LEVEL`                        | `info`                                 | `error`, `warn`, `info`, `debug`. Process environment only (see below)                   |
 | `SESSION_COOKIE_NAME`              | `callboard_session`                    | Change to avoid cookie collisions on localhost. Process environment only                 |
-| `AUTH_PASSWORD_HASH` / `_SALT`     | —                                      | Written by `callboard set-password`; don't edit by hand                                  |
-| `INSTANCE_NAME`                    | generated                              | Friendly instance name                                                                   |
+| `AUTH_PASSWORD_HASH` / `_SALT`     | —                                      | Written by `callboard set-password`; don't edit by hand. If a file assigns either more than once with different values, the daemon ignores both from that file and warns at start; `set-password` rewrites them as one line each |
+| `INSTANCE_NAME`                    | generated                              | Friendly instance name, set in Settings (logged-in session only). Up to 64 letters, numbers, punctuation, symbols and spaces; an invalid value is ignored at start with a warning |
 | `CALLBOARD_DATA_DIR`               | `~/.callboard`                         | All stored data. Process environment only                                                |
 | `CALLBOARD_WORKSPACES_DIR`         | `$CALLBOARD_DATA_DIR/agent-workspaces` | Where agent workspaces live. Process environment only                                    |
 | `CALLBOARD_MAX_BACKGROUND_HOLD_MS` | `900000` (15 min)                      | How long a finished turn waits on its backgrounded shell tasks. Process environment only |
