@@ -11,7 +11,7 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { ComputerUseError } from "../contracts.js";
 import { PROTOCOL } from "./protocol.js";
@@ -347,25 +347,91 @@ export function sandboxContentDigest(context: string): string {
     .join("|");
   const memo = digestMemo.get(context);
   if (memo?.stamp === stamp) return memo.digest;
-  const hash = createHash("sha256").update("callboard-sandbox-content\0");
-  for (const file of files)
-    hash
-      .update(`${file}\0`)
-      .update(contentBytes(file, readFileSync(join(context, file))))
-      .update("\0");
-  const digest = hash.digest("hex");
+  const digest = digestContent(files.map((path) => ({ path, data: readFileSync(join(context, path)) })));
   digestMemo.set(context, { stamp, digest });
   return digest;
+}
+function digestContent(files: readonly { path: string; data: Buffer }[]): string {
+  const hash = createHash("sha256").update("callboard-sandbox-content\0");
+  for (const file of files) hash.update(`${file.path}\0`).update(contentBytes(file.path, file.data)).update("\0");
+  return hash.digest("hex");
 }
 
 /** The `version` in a package directory's `package.json`, or `"unknown"`. */
 export function sandboxPackageVersion(context: string): string {
   try {
-    const version = (JSON.parse(readFileSync(join(context, "package.json"), "utf8")) as { version?: unknown }).version;
+    return versionOf(readFileSync(join(context, "package.json")));
+  } catch {
+    return "unknown";
+  }
+}
+function versionOf(packageJson: Buffer): string {
+  try {
+    const version = (JSON.parse(packageJson.toString("utf8")) as { version?: unknown }).version;
     return typeof version === "string" && version ? version : "unknown";
   } catch {
     return "unknown";
   }
+}
+
+/** One file of a {@link SandboxContextSnapshot}. */
+export interface SandboxContextFile {
+  /** Relative, `/`-separated. */
+  path: string;
+  data: Buffer;
+  /** Its owner-execute bit was set (the tar entry is 0755, else 0644). */
+  executable: boolean;
+}
+/**
+ * The image's build context, read once: every content file's bytes (each
+ * opened without following a symlink and read through that one descriptor),
+ * with the {@link sandboxContentDigest} and version of exactly those bytes.
+ * The host builds from these bytes (`docker build -`, a tar on stdin), not
+ * from the directory, so what Docker builds is what the content label says,
+ * whatever happens to the directory after this returns.
+ */
+export interface SandboxContextSnapshot {
+  files: readonly SandboxContextFile[];
+  digest: string;
+  version: string;
+}
+export function sandboxContextSnapshot(context: string): SandboxContextSnapshot {
+  const files = contentFiles(context).map((path): SandboxContextFile => {
+    const fd = openSync(join(context, path), constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new ComputerUseError("invalid_request", `The image's build context file ${path} is not a regular file`);
+      return { path, data: readFileSync(fd), executable: (stat.mode & 0o100) !== 0 };
+    } finally {
+      closeSync(fd);
+    }
+  });
+  const pkg = files.find((file) => file.path === "package.json");
+  return { files, digest: digestContent(files), version: pkg ? versionOf(pkg.data) : "unknown" };
+}
+
+/**
+ * {@link sandboxImageBuildArgs} for a {@link SandboxContextSnapshot} sent on
+ * stdin: the labels are the snapshot's, the Dockerfile `docker/Dockerfile`
+ * inside it, the context `-`.
+ */
+export function sandboxSnapshotBuildArgs(options: { snapshot: SandboxContextSnapshot; image?: string; target?: "builder" }): string[] {
+  const image = options.image ?? (options.target === "builder" ? SANDBOX_BUILDER_IMAGE : SANDBOX_DEFAULT_IMAGE);
+  if (image.startsWith("-")) throw new ComputerUseError("invalid_request", "Invalid image");
+  if (!/^[0-9a-f]{64}$/.test(options.snapshot.digest)) throw new ComputerUseError("invalid_request", "Invalid content digest");
+  return [
+    "build",
+    "--label",
+    `${SANDBOX_IMAGE_LABELS.content}=${options.snapshot.digest}`,
+    "--label",
+    `${SANDBOX_IMAGE_LABELS.version}=${options.snapshot.version}`,
+    ...(options.target === "builder" ? ["--target", "builder"] : []),
+    "-t",
+    image,
+    "-f",
+    "docker/Dockerfile",
+    "-",
+  ];
 }
 
 /**

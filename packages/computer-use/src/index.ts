@@ -21,7 +21,11 @@ export { PROTOCOL, HOST_CAPABILITIES, OUTBOX_NAME, type HostIdentity, type HostC
 export {
   ensureSandboxNetwork,
   sandboxContentDigest,
+  sandboxContextSnapshot,
   sandboxImageBuildArgs,
+  sandboxSnapshotBuildArgs,
+  type SandboxContextFile,
+  type SandboxContextSnapshot,
   sandboxPackageVersion,
   sandboxNetworkCreateArgs,
   sandboxRunArgs,
