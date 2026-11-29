@@ -21,7 +21,7 @@
  * from the package for `docker run`); no shell, no Docker SDK.
  */
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -67,6 +67,7 @@ import {
   SANDBOX_PROTOCOL_LABEL_VALUE,
   type DockerRunner,
 } from "./sandbox-image.js";
+import { removeSessionDir, sessionsDirProblem } from "./sandbox-session-dir.js";
 import { createLogger } from "../utils/logger.js";
 
 export { sandboxOwnerId };
@@ -302,6 +303,13 @@ export class SandboxContainerManager {
   private readonly keptRecently = new Set<string>();
   /** Sessions whose `session.json` was found invalid, so the warning is logged once each. */
   private readonly warnedInvalidMeta = new Set<string>();
+  /**
+   * Sessions whose directory could not be fully removed (something unknown
+   * left in it, or a component that is a symlink): their record is dropped
+   * here, so they are no longer kept or counted, and what is left stays.
+   */
+  private readonly dropped = new Set<string>();
+  private readonly warned = new Set<string>();
   drainBeforeDestroy: DrainBeforeDestroy;
 
   constructor(private readonly options: SandboxManagerOptions) {
@@ -660,6 +668,9 @@ export class SandboxContainerManager {
       await mkdir(path, { recursive: true, mode: 0o700 });
       await chmod(path, 0o700);
     }
+    // Never a token (or later a removal) through a symlinked sandbox-desktop/ or sessions/.
+    const problem = await sessionsDirProblem(this.options.dataDir);
+    if (problem) throw new ComputerUseError("unsupported", `The sandbox session directory is unusable (${problem}); remove what is there and retry`);
     await mkdir(box.dir, { mode: 0o700 });
     await chmod(box.dir, 0o700);
     await writeFile(box.tokenFile, `${randomBytes(32).toString("hex")}\n`, { mode: 0o444, flag: "wx" });
@@ -780,10 +791,7 @@ export class SandboxContainerManager {
       }
       // Kept while the container may still exist, so the reaper can find (and
       // drain) it with its token and metadata; removed with the container.
-      if (removed)
-        await rm(box.dir, { recursive: true, force: true }).catch((error) =>
-          log.warn(`Sandbox ${box.name}: could not remove its token directory: ${error instanceof Error ? error.message : "unknown"}`),
-        );
+      if (removed) await this.removeDir(sessionId);
     })().finally(() => {
       if (this.boxes.get(sessionId) === box) this.boxes.delete(sessionId);
       this.removed.set(sessionId, Date.now());
@@ -845,6 +853,50 @@ export class SandboxContainerManager {
     await writeFile(temp, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
     await rename(temp, file);
   }
+  private warnOnce(key: string, message: string): void {
+    if (this.warned.has(key)) return;
+    if (this.warned.size > 256) this.warned.clear();
+    this.warned.add(key);
+    log.warn(message);
+  }
+  /** `sandbox-desktop/` and `sessions/` are real directories where they should be (or absent); warned once if not. */
+  private async sessionsUsable(): Promise<boolean> {
+    const problem = await sessionsDirProblem(this.options.dataDir);
+    if (problem)
+      this.warnOnce("sessions-dir", `Sandbox session directory refused (${problem}): nothing in it is read or removed until it is a plain directory again`);
+    return !problem;
+  }
+  /** Session directories: real directories (never a symlink) with a session-id name, in a usable sessions directory. */
+  private async sessionEntries(): Promise<string[]> {
+    if (!(await this.sessionsUsable())) return [];
+    const entries = await readdir(this.sessionsDir, { withFileTypes: true }).catch(() => []);
+    return entries.filter((e) => e.isDirectory() && SESSION_ID.test(e.name)).map((e) => e.name);
+  }
+  /**
+   * Remove a session directory: its known entries, then the directory,
+   * never recursively and never through a link (removeSessionDir). Anything
+   * left (an unknown entry, a symlinked component) stays, warned once, and
+   * the session's record is dropped all the same. Never throws.
+   */
+  private async removeDir(sessionId: string): Promise<void> {
+    try {
+      const result = await removeSessionDir(this.options.dataDir, sessionId);
+      if (result.outcome === "leftovers" || result.outcome === "refused") {
+        this.dropped.add(sessionId);
+        this.warnOnce(
+          `rm:${sessionId}`,
+          `Sandbox session ${sessionId}: its directory was not fully removed (${result.outcome === "leftovers" ? `unknown entries left in place: ${result.leftovers.join(", ")}` : result.reason}); its record is dropped`,
+        );
+      }
+    } catch (error) {
+      this.dropped.add(sessionId);
+      this.warnOnce(
+        `rm:${sessionId}`,
+        `Sandbox session ${sessionId}: could not remove its directory (${error instanceof Error ? error.message : "unknown"}); its record is dropped`,
+      );
+    }
+  }
+
   /**
    * A session's `session.json`, if it is exactly what {@link writeMeta}
    * writes: every field of the right type, the session id the directory's,
@@ -854,8 +906,15 @@ export class SandboxContainerManager {
    * container without {@link ownedContainer} checking Docker's labels.
    */
   private async readMeta(sessionId: string): Promise<SessionMeta | undefined> {
+    if (this.dropped.has(sessionId) || !(await this.sessionsUsable())) return undefined;
     let text: string;
     try {
+      // A real directory and a regular file: never metadata read through a planted link.
+      const [dir, file] = [await lstat(join(this.sessionsDir, sessionId)), await lstat(join(this.sessionsDir, sessionId, SESSION_META))];
+      if (!dir.isDirectory() || dir.isSymbolicLink() || !file.isFile()) {
+        this.warnOnce(`link:${sessionId}`, `Sandbox session ${sessionId}: its directory or session.json is not a plain directory and file; ignoring it`);
+        return undefined;
+      }
       text = await readFile(join(this.sessionsDir, sessionId, SESSION_META), "utf8");
     } catch {
       return undefined;
@@ -990,8 +1049,8 @@ export class SandboxContainerManager {
   /** Sandboxes a drain hook kept ({@link DrainResult}), from disk: they survive a restart. */
   async keptSandboxes(): Promise<KeptSandbox[]> {
     const out: KeptSandbox[] = [];
-    for (const entry of await readdir(this.sessionsDir).catch(() => [] as string[])) {
-      if (!SESSION_ID.test(entry) || this.boxes.has(entry)) continue;
+    for (const entry of await this.sessionEntries()) {
+      if (this.boxes.has(entry)) continue;
       const meta = await this.readMeta(entry);
       if (!meta?.keptAt) continue;
       out.push({
@@ -1025,7 +1084,7 @@ export class SandboxContainerManager {
   async forgetKept(sessionId: string): Promise<boolean> {
     if (!SESSION_ID.test(sessionId) || this.boxes.has(sessionId)) return false;
     if (!(await this.readMeta(sessionId))?.keptAt) return false;
-    await rm(join(this.sessionsDir, sessionId), { recursive: true, force: true });
+    await this.removeDir(sessionId);
     return true;
   }
 
@@ -1043,7 +1102,7 @@ export class SandboxContainerManager {
         throw error;
       }
     }
-    await rm(join(this.sessionsDir, sessionId), { recursive: true, force: true });
+    await this.removeDir(sessionId);
     return true;
   }
 
@@ -1189,17 +1248,16 @@ export class SandboxContainerManager {
         }
       }
     }
-    for (const entry of await readdir(this.sessionsDir).catch(() => [] as string[]))
-      if (SESSION_ID.test(entry) && !this.boxes.has(entry) && !keep.has(entry) && !(await this.readMeta(entry))?.keptAt)
-        await rm(join(this.sessionsDir, entry), { recursive: true, force: true }).catch(() => {});
+    for (const entry of await this.sessionEntries())
+      if (!this.boxes.has(entry) && !keep.has(entry) && !this.dropped.has(entry) && !(await this.readMeta(entry))?.keptAt) await this.removeDir(entry);
     if (removed.length) log.info(`Reaper removed ${removed.length} orphaned sandbox container(s)`);
     return removed;
   }
 
   /** Whether anything of a previous run may be left for a reaper: a session directory not of a live or kept sandbox. Disk only, no Docker. */
   async hasLeftovers(): Promise<boolean> {
-    for (const entry of await readdir(this.sessionsDir).catch(() => [] as string[]))
-      if (SESSION_ID.test(entry) && !this.boxes.has(entry) && !(await this.readMeta(entry))?.keptAt) return true;
+    for (const entry of await this.sessionEntries())
+      if (!this.boxes.has(entry) && !this.dropped.has(entry) && !(await this.readMeta(entry))?.keptAt) return true;
     return false;
   }
 
