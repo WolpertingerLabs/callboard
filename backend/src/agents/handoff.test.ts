@@ -110,6 +110,26 @@ describe("flattenForHandoff", () => {
   });
 });
 
+describe("provider error rows", () => {
+  // pi and Codex transcripts carry a failed turn's provider error as a
+  // `session_error` system row. It is callboard's record of the failure, not
+  // something either side said, so it must never reach a model as history —
+  // handoff, seeded forks and compression all project through this function.
+  it("are dropped from the projection", () => {
+    const { turns } = flattenForHandoff([
+      msg({ role: "user", type: "text", content: "please continue" }),
+      msg({ role: "system", type: "system", subtype: "session_error", content: "403 Key limit exceeded (daily limit)." }),
+      msg({ role: "user", type: "text", content: "try again" }),
+      msg({ role: "assistant", type: "text", content: "Done." }),
+    ]);
+    expect(turns).toEqual([
+      { role: "user", text: "please continue\n\ntry again" },
+      { role: "assistant", text: "Done." },
+    ]);
+    expect(JSON.stringify(turns)).not.toContain("Key limit");
+  });
+});
+
 describe("buildHandoffTurns", () => {
   it("prefixes a preamble exchange naming both harnesses", () => {
     const turns = buildHandoffTurns([msg({ role: "user", type: "text", content: "hi" })], "claude-code", "codex");
