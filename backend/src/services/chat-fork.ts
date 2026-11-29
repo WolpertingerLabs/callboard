@@ -16,6 +16,7 @@ import { historyBeforePrompt } from "./chat-rerun.js";
 import { buildCompressedTurns, type CompressDirection } from "../agents/compression.js";
 import { readChatSessionMessages } from "../utils/chat-lookup.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
+import { inheritedProxyCaller } from "./session-caller.js";
 import { isHandoffPreambleText, isUserTurn, type ParsedMessage } from "shared/types/index.js";
 
 export interface ForkSource {
@@ -159,6 +160,8 @@ export function writeCompressedSession(opts: {
  * permissions, reviewer screen, agent alias and branch. Not parentage, title,
  * provider, model or effort — those are the caller's decisions.
  */
+const pinField = (pin: string | undefined) => (typeof pin === "string" ? { proxyCaller: pin } : {});
+
 export function inheritedChatFields(meta: Record<string, any>): Record<string, unknown> {
   return {
     // No card field is inherited: the fork is a child in the parentage tree
@@ -172,8 +175,10 @@ export function inheritedChatFields(meta: Record<string, any>): Record<string, u
     ...(meta.agentAlias && { agentAlias: meta.agentAlias }),
     // The drawlatch identity pin of a chat started from an agent's context
     // (session-caller.ts) carries over like the agent alias: a fork of it must
-    // not fall back to the default caller.
-    ...(!meta.agentAlias && typeof meta.proxyCaller === "string" && { proxyCaller: meta.proxyCaller }),
+    // not fall back to the default caller. A legacy source (no stamp) passes on
+    // the pin its lineage gives it, so a chat created before its lineage is
+    // attached (a rerun's new chat) starts with the right identity.
+    ...pinField(inheritedProxyCaller(undefined, meta)),
     ...(meta.lastBranch && { lastBranch: meta.lastBranch }),
     // No gitTrail: a fork is a new child conversation and starts its own trail
     // with its first turn. (A supersede — compress, rerun, continue — carries

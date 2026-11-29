@@ -283,7 +283,7 @@ Setting `enabled: false` turns off an agent's crons, triggers and sessions.
 - `continue_chat` from an agent can't drive a non-agent chat that runs as a different caller, such as one of your own chats.
 - A job an agent writes (`create_job`, or `update_job` on any job) can only run steps as that agent or with no agent. A step with no agent gets no caller. A sub-job it calls inherits that restriction. Your edits to a job in Settings → Jobs lift it.
 - A job an agent spawns runs as the agent, even one you wrote: its steps with no agent get the agent's caller, a step that names a different agent refuses the spawn, and a job written by another agent is refused. An agent can't resume, retry, approve or reject a run that belongs to a different identity (ask the user to do it in Callboard), but it can cancel or pause one.
-- An older child chat, from before children recorded their caller, takes its caller from its parent chain when resumed. If that chain is broken (a parent chat was deleted), it gets no caller.
+- Every chat records who it runs as when it is created: an agent, a caller pinned from an agent's context, or you (the default caller), so deleting or splitting off its parent never changes it. An older chat from before that takes its caller from its parent chain once (when it is resumed, split off, or its parent is deleted) and records it. If its chain was already broken when it is first resumed, it gets no caller.
 
 Some things remain by design or are open follow-ups:
 

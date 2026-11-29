@@ -88,6 +88,7 @@ import { clearListCaches } from "../services/list-caches.js";
 import { parseIntParam } from "../utils/query-params.js";
 import { heldMessageService } from "../services/held-message-service.js";
 import { appPluginInScope } from "../services/space-agent-scope.js";
+import { childrenByParent, stampChildrenBeforeDelete } from "../services/session-caller.js";
 export { clearChatListCache, clearListCaches };
 
 const log = createLogger("chats");
@@ -3208,7 +3209,9 @@ class ChatDeleteError extends Error {
  *
  * Extracted so `DELETE /:id` and `POST /bulk-delete` cannot come to disagree
  * about what deleting a chat means — and the part most worth not re-deciding
- * is what this does about a chat's CHILDREN, which is nothing. A chat forked
+ * is what this does about a chat's CHILDREN, which is next to nothing: a
+ * legacy child gets its drawlatch identity stamped first (it was derived from
+ * this lineage — see session-caller.ts), and is otherwise untouched. A chat forked
  * from this one keeps its own record and its own session files; it is left
  * with a parent pointer at a chat that no longer exists, which the lineage
  * walk already tolerates (see `lineageOf` in ChatTreeList, and
@@ -3223,7 +3226,7 @@ class ChatDeleteError extends Error {
  * the bulk route builds. `undefined` means "look it up", which is what the
  * single route wants.
  */
-function deleteOneChat(id: string, storedRecord?: SharedChat | null): string {
+function deleteOneChat(id: string, storedRecord?: SharedChat | null, children?: ReadonlyMap<string, SharedChat[]>): string {
   try {
     // The deletion rule, not the control one: a native child whose rollout is
     // gone has nothing left to protect and must not be an undeletable ghost.
@@ -3249,6 +3252,13 @@ function deleteOneChat(id: string, storedRecord?: SharedChat | null): string {
   // avoid, and it would answer identically — nothing between here and there
   // touches the record.
   const fileChat = storedRecord !== undefined ? storedRecord : chatFileService.getChat(id);
+  // The one thing done for the children: a legacy child (no identity stamp)
+  // takes its drawlatch caller from its lineage, so stamp what it derives now,
+  // while this chat still exists — deleting it must not change who they run as.
+  stampChildrenBeforeDelete(
+    new Set([id, ...(fileChat ? [fileChat.id, fileChat.session_id] : [])]),
+    children ?? childrenByParent(chatFileService.getAllChats()),
+  );
   if (fileChat) chatFileService.deleteChat(fileChat.session_id);
   // Held messages are owned by the chat; nothing could ever deliver them now.
   heldMessageService.deleteAll(id);
@@ -3549,6 +3559,8 @@ chatsRouter.post("/bulk-delete", async (req, res) => {
     // other entries — they are separate files — and re-taking it per id would
     // reintroduce exactly the per-id directory read it exists to remove.
     const records = snapshotRecords();
+    // Who points at whom, once per batch: deleting a parent stamps its legacy children first.
+    const children = childrenByParent(new Set(records.values()));
     // Deduped, so an id repeated in one batch is one delete and one report
     // rather than a success followed by a spurious "Chat not found".
     const seen = new Set<string>();
@@ -3564,7 +3576,7 @@ chatsRouter.post("/bulk-delete", async (req, res) => {
         // `?? null` is load-bearing: `null` asserts "no stored record, do not
         // go looking" (the snapshot is authoritative), where `undefined` would
         // mean "look it up yourself" and buy back the scan.
-        notifyIds.push(deleteOneChat(id, records.get(id) ?? null));
+        notifyIds.push(deleteOneChat(id, records.get(id) ?? null, children));
         // The REQUESTED id, not the resolved record id: the client selected
         // rows keyed by what it asked for, and `deleted` is what it filters
         // its list by.

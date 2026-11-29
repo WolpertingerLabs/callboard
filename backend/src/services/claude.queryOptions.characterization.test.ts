@@ -574,15 +574,27 @@ describe("sendMessage queryOpts characterization", () => {
       pluginState.enabled = true;
     });
 
-    /** An operator-started chat whose record is then rewritten to name `parent` (or a legacy fork). */
+    /**
+     * A record as written before identities were stamped: an operator-started
+     * chat rewritten to name `parent` (or as a legacy fork), with no stamp and
+     * no pin.
+     */
     async function legacyChild(parent: string, field: "parentChatId" | "forkedFrom" = "parentChatId"): Promise<string> {
       const { chatFileService } = await import("./chat-file-service.js");
       const { chatId } = await turn({});
-      const meta = JSON.parse(chatFileService.getChat(chatId)!.metadata || "{}");
-      delete meta.proxyCaller;
-      chatFileService.updateChatMetadata(chatId, { ...meta, [field]: parent });
+      chatFileService.updateChatMetadata(chatId, { [field]: parent, proxyCaller: undefined, callerPinned: undefined });
       return chatId;
     }
+    const deleteRecord = async (chatId: string) => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      chatFileService.deleteChat(chatFileService.getChat(chatId)!.session_id);
+    };
+    /** What the chat delete route does first: stamp the legacy children of the chat about to go. */
+    const stampBeforeDelete = async (chatId: string) => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      const { childrenByParent, stampChildrenBeforeDelete } = await import("./session-caller.js");
+      stampChildrenBeforeDelete(new Set([chatId]), childrenByParent(chatFileService.getAllChats()));
+    };
     const resume = (chatId: string) => turn({ chatId, prompt: "again" });
     const storedPin = async (chatId: string) => {
       const { chatFileService } = await import("./chat-file-service.js");
@@ -616,6 +628,64 @@ describe("sendMessage queryOpts characterization", () => {
       const b = await legacyChild(a);
       chatFileService.updateChatMetadata(a, { parentChatId: b });
       expectOnlyKeyAlias(await resume(a), NO_CALLER_ALIAS);
+    });
+
+    it("a chat created today with a parent is stamped: an operator child keeps the default caller after its parent is deleted (#639 review)", async () => {
+      const root = await turn({});
+      const child = await turn({ parentChatId: root.chatId });
+      const grandchild = await turn({ parentChatId: child.chatId });
+      const expectOperator = async (chatId: string) => {
+        const serialized = JSON.stringify(await resume(chatId));
+        expect(serialized).toContain("alias=default-caller");
+        expect(serialized).toContain('"MCP_KEY_ALIAS":"plugin-default"');
+        expect(await storedPin(chatId)).toBeUndefined();
+      };
+      await deleteRecord(root.chatId);
+      await expectOperator(child.chatId);
+      await deleteRecord(child.chatId);
+      await expectOperator(grandchild.chatId);
+    });
+
+    it("a new chat started under an agent chat runs as the agent's child from its first turn (#639 review)", async () => {
+      const bound = await turn({ agentAlias: "keyed-agent" });
+      expectOnlyKeyAlias(await turn({ parentChatId: bound.chatId }), "agent-caller");
+      const unbound = await turn({ agentAlias: "bare-agent" });
+      const t = await turn({ parentChatId: unbound.chatId });
+      expectOnlyKeyAlias(t, NO_CALLER_ALIAS);
+      expect(JSON.stringify(t)).not.toContain("default-caller");
+    });
+
+    it("deleting a legacy child's parent stamps the child first, so it keeps the agent's caller", async () => {
+      const parent = await turn({ agentAlias: "keyed-agent" });
+      const child = await legacyChild(parent.chatId);
+      await stampBeforeDelete(parent.chatId);
+      await deleteRecord(parent.chatId);
+      expectOnlyKeyAlias(await resume(child), "agent-caller");
+    });
+
+    it("a legacy child whose parent was deleted without that stamp gets no caller (fail closed)", async () => {
+      const parent = await turn({ agentAlias: "keyed-agent" });
+      const child = await legacyChild(parent.chatId);
+      await deleteRecord(parent.chatId);
+      expectOnlyKeyAlias(await resume(child), NO_CALLER_ALIAS);
+    });
+
+    it("splitting off a legacy agent child keeps the agent's caller", async () => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      const { detachChatFromParent } = await import("./chat-detach.js");
+      const parent = await turn({ agentAlias: "keyed-agent" });
+      const child = await legacyChild(parent.chatId);
+      expect(detachChatFromParent(chatFileService.getChat(child)!).ok).toBe(true);
+      expect(JSON.parse(chatFileService.getChat(child)!.metadata!).parentChatId).toBeUndefined();
+      expectOnlyKeyAlias(await resume(child), "agent-caller");
+    });
+
+    it("a chat made from a legacy child's history inherits the pin its lineage gives it", async () => {
+      const { chatFileService } = await import("./chat-file-service.js");
+      const { inheritedChatFields } = await import("./chat-fork.js");
+      const parent = await turn({ agentAlias: "bare-agent" });
+      const child = await legacyChild(parent.chatId);
+      expect(inheritedChatFields(JSON.parse(chatFileService.getChat(child)!.metadata!))).toMatchObject({ proxyCaller: "" });
     });
 
     it("unchanged: an operator chat, an operator fork of one, and a stored pin", async () => {
