@@ -408,10 +408,14 @@ async function treeBelow(roots: number[], marker: string): Promise<{ members: Tr
       try {
         if (!(await hasMarker(pid, marker))) return;
       } catch (err) {
-        // In the tree, marker unknown: never signalled (unverified), but it
-        // keeps the result from being "gone".
-        if (isUnknown(err)) unknown++;
-        return;
+        if (!isUnknown(err)) return;
+        // In the tree, marker unknown: still a target. It is never signalled
+        // while unverified (signals need a positive identity check), and
+        // `stillAlive` counts it alive while unknown — so it keeps the kill
+        // from reporting "gone", across every later walk, even once it has
+        // been re-parented out of the tree. If it becomes readable and
+        // carries the marker, it is signalled like any other member.
+        unknown++;
       }
       out.push({ pid, startTime: info.startTime });
     }),
@@ -519,10 +523,11 @@ export async function terminateOrphan(rec: ProviderProcessRecord, opts: Terminat
   await waitUntilGone(targets, 2_000);
 
   // Fail closed: anything still alive, or not known to be gone, is "not gone".
+  // Unverified members are among the targets (see treeBelow), so this covers them.
   const left = await stillAlive(targets, rec.marker);
   if (left.length) log.warn(`Processes from a previous run survived SIGKILL (or could not be checked): ${left.map((p) => p.pid).join(", ")}`);
   if (walk.unknown) log.warn(`${walk.unknown} process(es) in a previous run's tree could not be checked`);
-  return left.length === 0 && walk.unknown === 0;
+  return left.length === 0;
 }
 
 export interface WatchOptions {

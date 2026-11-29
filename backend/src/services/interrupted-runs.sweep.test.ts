@@ -338,8 +338,8 @@ describe("provider processes the previous daemon left running", () => {
     // Survived: the list says so, so a client stops re-reading and stops saying "try again".
     expect(listInterrupted().groups[0].chats[0]).toMatchObject({ chatId: "stuck", previousRunAlive: true, previousRunSurvived: true });
     expect(state.orphanedRuns.has("stuck")).toBe(true);
-    expect(state.previousRunAliveMessage("stuck")).toMatch(/survived even SIGKILL.*Dismiss it, or restart/);
-    expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/survived even SIGKILL/);
+    expect(state.previousRunAliveMessage("stuck")).toMatch(/still running or couldn.t be checked.*Dismiss it, or restart/);
+    expect(() => state.assertNoOrphanedRun("stuck")).toThrow(/still running or couldn.t be checked/);
     await state.waitForOrphanKill("stuck"); // settled, for the job runner
   });
 
