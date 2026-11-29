@@ -462,7 +462,23 @@ function DriftRow({ engine }: { engine: EngineStatus }) {
  */
 function SandboxProfileRow({ engine }: { engine: EngineStatus }) {
   const profile = engine.sandboxProfile;
-  if (!profile || profile.supported) return null;
+  if (!profile) return null;
+  if (profile.supported) {
+    if (!profile.lastUnprotectedChat) return null;
+    return (
+      <StatusRow label="Sandbox">
+        <div style={{ display: "flex", gap: 5, alignItems: "flex-start", justifyContent: "flex-end" }}>
+          <AlertTriangle size={11} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 3 }} />
+          <span>
+            <span style={{ color: "var(--warning)" }}>A chat ran without protected files</span>
+            <div style={{ color: "var(--text-muted)", marginTop: 2 }}>
+              {profile.lastUnprotectedChat.reason}. It ran on the legacy tier with the image viewer off.
+            </div>
+          </span>
+        </div>
+      </StatusRow>
+    );
+  }
   return (
     <StatusRow label="Sandbox">
       <div style={{ display: "flex", gap: 5, alignItems: "flex-start", justifyContent: "flex-end" }}>

@@ -241,18 +241,49 @@ function expandHome(p: string, home: string): string {
   return p;
 }
 
+/** Whether anything (a file, a directory, a dangling symlink) is at `p`. */
+function present(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The form of a missing path a sandbox can deny: the path itself when its
+ * parent exists (a missing leaf), else its highest missing ancestor, the one
+ * directly below an existing directory. Codex can't place a `none` entry whose
+ * parent doesn't exist when that location is writable (the session fails to
+ * start), but denying the missing ancestor both starts and keeps the agent
+ * from creating it, and so anything under it (measured on codex-cli 0.172.0).
+ */
+export function sandboxDenyForm(p: string): string {
+  if (present(p)) return p;
+  let cur = p;
+  for (;;) {
+    const parent = dirname(cur);
+    if (parent === cur || present(parent)) return cur;
+    cur = parent;
+  }
+}
+
 /**
  * Every entry's path in its lexical and real form, deduplicated: what an
  * engine's own sandbox is told to deny (Codex's permission profile), since it
- * matches paths without Callboard's resolution.
+ * matches paths without Callboard's resolution. Missing entries are given in
+ * {@link sandboxDenyForm}; a readable entry that had to be collapsed to a
+ * missing ancestor is denied outright, since nothing below it exists to read.
  */
 export function protectedPathForms(opts: ProtectedEntryOptions = {}): { none: string[]; readable: string[] } {
   const none = new Set<string>();
   const readable = new Set<string>();
   for (const e of protectedEntries(opts)) {
-    const into = e.readable ? readable : none;
-    into.add(e.path);
-    into.add(realOfPrefix(e.path));
+    for (const form of new Set([e.path, realOfPrefix(e.path)])) {
+      const deny = sandboxDenyForm(form);
+      (e.readable && deny === form ? readable : none).add(deny);
+    }
   }
   return { none: [...none], readable: [...readable].filter((p) => !none.has(p)) };
 }

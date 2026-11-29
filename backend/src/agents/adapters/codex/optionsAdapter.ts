@@ -1,5 +1,6 @@
 import type { CodexSandboxWorkspaceWrite, CodexUiAliasPresence } from "../../../services/codex-execution-route.js";
-import { CODEX_PROFILE_NAME } from "../../../services/codex-sandbox-probe.js";
+import { CODEX_PROFILE_NAME, recordUnprotectedCodexChat } from "../../../services/codex-sandbox-probe.js";
+import { planSwapSafeWritables } from "./writableLocations.js";
 import { CALLBOARD_UI_NAMESPACE, CALLBOARD_UI_SERVER, CALLBOARD_UI_TOOLS } from "shared/types/callboard-ui-tools.js";
 /**
  * Options translation: Claude-SDK-shaped {@link AgentQueryRequest.options} →
@@ -891,7 +892,22 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   // profile. danger-full-access has no sandbox, so nothing can be denied there.
   let profile = "legacy";
   if (sandboxMode !== "danger-full-access") {
-    if (extras.protectedPaths) {
+    let workspaceWrite = extras.protectedPaths?.workspaceWrite;
+    // Workspace-write only: a writable location whose parent is also writable
+    // could be swapped for a link into a protected path mid-session
+    // (writableLocations.ts). Make the plan swap-safe, or give up on the profile.
+    let unprotectable: string | undefined;
+    if (extras.protectedPaths && sandboxMode === "workspace-write") {
+      const plan = planSwapSafeWritables({
+        cwd: cwd ?? process.cwd(),
+        tmpdir: (env ? env.TMPDIR : process.env.TMPDIR) || undefined,
+        workspaceWrite,
+      });
+      for (const c of plan.changes) log.info(`translateCodexOptions — protected control paths: ${c}`);
+      unprotectable = plan.unprotectable;
+      workspaceWrite = plan.workspaceWrite;
+    }
+    if (extras.protectedPaths && !unprotectable) {
       if (extras.protectedPaths.workspaceWrite === undefined && sandboxMode === "workspace-write")
         log.warn(
           "translateCodexOptions — the Codex config's [sandbox_workspace_write] is unknown (unreadable config); the profile uses Codex's defaults for it",
@@ -902,12 +918,19 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
           webAllowed: networkAccessEnabled === undefined,
           paths: extras.protectedPaths.paths,
           ...(extras.protectedPaths.readablePaths && { readablePaths: extras.protectedPaths.readablePaths }),
-          workspaceWrite: extras.protectedPaths.workspaceWrite,
+          workspaceWrite,
         }),
       ];
       profile = `${CODEX_PROFILE_NAME}(${sandboxMode}, ${extras.protectedPaths.paths.length} protected)`;
       sandboxMode = undefined;
       networkAccessEnabled = undefined;
+    } else if (unprotectable) {
+      // Never claim protection we can't give: the legacy tier, image viewer off, said plainly.
+      codexOpts.config = { ...codexOpts.config, "features.view_image": false };
+      const reason = `control paths not protected for this chat because ${unprotectable}`;
+      log.warn(`translateCodexOptions — ${reason}; running on the legacy sandbox tier with view_image off`);
+      recordUnprotectedCodexChat(reason);
+      profile = "legacy(unprotectable, view_image off)";
     } else if (extras.sandboxProfileUnavailable) {
       // Legacy fallback: at least the image viewer can't read them.
       codexOpts.config = { ...codexOpts.config, "features.view_image": false };

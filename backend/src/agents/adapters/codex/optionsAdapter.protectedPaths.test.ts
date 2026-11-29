@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { codexProfileOverrides, translateCodexOptions } from "./optionsAdapter.js";
-import { CODEX_PROFILE_NAME } from "../../../services/codex-sandbox-probe.js";
+import { CODEX_PROFILE_NAME, lastUnprotectedCodexChat, resetCodexSandboxProbe } from "../../../services/codex-sandbox-probe.js";
 
 const ALLOW: DefaultPermissions = {
   fileRead: "allow",
@@ -21,7 +21,12 @@ const PATHS = ["/home/u/.callboard/operator", "/home/u/.callboard/.env"];
 const P = `permissions.${CODEX_PROFILE_NAME}`;
 
 function run(permissions: DefaultPermissions, extra: Record<string, unknown> = {}) {
-  return translateCodexOptions({ codex: { permissions, protectedPaths: { paths: PATHS, workspaceWrite: null }, ...extra } });
+  // A fixed folder outside /tmp and no $TMPDIR, so the swap-safety plan doesn't depend on the machine.
+  return translateCodexOptions({
+    cwd: "/srv/repo",
+    env: { PATH: "/usr/bin" },
+    codex: { permissions, protectedPaths: { paths: PATHS, workspaceWrite: null }, ...extra },
+  });
 }
 const overrides = (r: ReturnType<typeof run>) => r.codexOpts.configOverrides ?? [];
 const filesystem = (r: ReturnType<typeof run>) => overrides(r).find((o) => o.startsWith(`${P}.filesystem=`));
@@ -75,6 +80,8 @@ describe("Codex permission profile for protected control paths", () => {
 
     it("through translateCodexOptions: web allow + the user's network_access", () => {
       const r = translateCodexOptions({
+        cwd: "/srv/repo",
+        env: { PATH: "/usr/bin" },
         codex: { permissions: ALLOW, sandboxMode: "workspace-write", protectedPaths: { paths: PATHS, workspaceWrite: { networkAccess: true } } },
       });
       expect(overrides(r)).toContain(`${P}.network={enabled=true}`);
@@ -120,6 +127,39 @@ describe("Codex permission profile for protected control paths", () => {
     expect(r.threadOptions.sandboxMode).toBe("workspace-write");
     expect(r.threadOptions.networkAccessEnabled).toBe(false);
     expect(r.codexOpts.config?.["features.view_image"]).toBeUndefined();
+  });
+
+  describe("swap-safe writable locations (#646 review B2)", () => {
+    it("a chat folder under /tmp: the profile excludes /tmp, so the folder's parent isn't writable", () => {
+      const r = translateCodexOptions({
+        cwd: "/tmp/cb-swap/w",
+        codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: PATHS, workspaceWrite: null } },
+      });
+      expect(r.threadOptions.sandboxMode).toBeUndefined();
+      expect(filesystem(r)).toContain('":slash_tmp"="read"');
+    });
+
+    it("$TMPDIR inside the chat's folder: no profile, the legacy tier with view_image off, and recorded for engine status", () => {
+      resetCodexSandboxProbe();
+      const r = translateCodexOptions({
+        cwd: "/srv/repo",
+        env: { PATH: "/usr/bin", TMPDIR: "/srv/repo/tmp" },
+        codex: { permissions: { ...ALLOW, webAccess: "deny" }, protectedPaths: { paths: PATHS, workspaceWrite: null } },
+      });
+      expect(r.threadOptions.sandboxMode).toBe("workspace-write");
+      expect(r.codexOpts.config?.["features.view_image"]).toBe(false);
+      expect(overrides(r).some((o) => o.startsWith("default_permissions="))).toBe(false);
+      expect(lastUnprotectedCodexChat()?.reason).toMatch(/^control paths not protected for this chat because \$TMPDIR .* is inside the chat's folder/);
+    });
+
+    it("read-only has no writable locations: the profile, unchanged", () => {
+      const r = translateCodexOptions({
+        cwd: "/tmp/cb-swap/w",
+        codex: { permissions: { ...ALLOW, fileWrite: "ask" }, protectedPaths: { paths: PATHS, workspaceWrite: null } },
+      });
+      expect(overrides(r)).toContain(`${P}.extends=":read-only"`);
+      expect(filesystem(r)).not.toContain(":slash_tmp");
+    });
   });
 
   it("lockdown runs get the read-only profile with the network off", () => {

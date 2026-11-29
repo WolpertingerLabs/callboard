@@ -48,7 +48,7 @@ import { resetBinaryPathCache, resolveBinaryPath, type BinaryPathCheck } from ".
 import { installGuidanceFor } from "./engine-install-recipes.js";
 import { getLatestVersions, isNewerVersion } from "./npm-registry.js";
 import { getSdkInfoAsync, refreshSdkInfoCache } from "./sdk-info.js";
-import { probeCodexSandboxProfile, resetCodexSandboxProbe } from "./codex-sandbox-probe.js";
+import { lastUnprotectedCodexChat, probeCodexSandboxProfile, resetCodexSandboxProbe } from "./codex-sandbox-probe.js";
 import { CONTROL_PATHS_UNPROTECTED } from "./protected-paths.js";
 
 const log = createLogger("engine-status");
@@ -804,7 +804,9 @@ async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]>
   const drift = codexVersionDrift(codexEffectiveVersion, codexActive ? "override" : "bundled", codexActive?.path);
   // The binary a chat runs (an active override, else the bundled one) — the
   // same answer buildCodexExtras acts on. Cached per binary.
-  const sandboxProfile = CONTROL_PATHS_UNPROTECTED ? undefined : await probeCodexSandboxProfile(codexActive?.path);
+  const probed = CONTROL_PATHS_UNPROTECTED ? undefined : await probeCodexSandboxProfile(codexActive?.path);
+  const unprotectedChat = lastUnprotectedCodexChat();
+  const sandboxProfile = probed && { ...probed, ...(unprotectedChat && { lastUnprotectedChat: unprotectedChat }) };
   engines.push({
     id: "codex",
     label: "Codex",

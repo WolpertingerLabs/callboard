@@ -55,9 +55,23 @@ export const PROBE_TIMEOUT_RETRY_MS = 60_000;
 /** Per binary: the probe, and (for a timed-out one) when its answer expires. */
 const cache = new Map<string, { pending: Promise<CodexSandboxProbeResult>; expiresAt?: number }>();
 
+/** The last confined Codex chat that couldn't get the profile, and why (engine status). */
+let lastUnprotectedChat: { reason: string; at: string } | undefined;
+
+/** Record that a chat ran on the legacy tier because its writable locations couldn't be made swap-safe. */
+export function recordUnprotectedCodexChat(reason: string): void {
+  lastUnprotectedChat = { reason, at: new Date().toISOString() };
+}
+
+/** The last such chat since the daemon started (or the last reset), if any. */
+export function lastUnprotectedCodexChat(): { reason: string; at: string } | undefined {
+  return lastUnprotectedChat;
+}
+
 /** Forget every cached answer (engine status Recheck, tests). */
 export function resetCodexSandboxProbe(): void {
   cache.clear();
+  lastUnprotectedChat = undefined;
 }
 
 /** The command that runs `binary` (an override path), or the bundled CLI when absent. */

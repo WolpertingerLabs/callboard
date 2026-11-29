@@ -597,7 +597,18 @@ export interface EngineStatus {
    * shell commands and patches can reach those files. Absent: not checked
    * (another engine, or the operator turned the protection off).
    */
-  sandboxProfile?: { supported: boolean; detail: string; checkedAt: string };
+  sandboxProfile?: {
+    supported: boolean;
+    detail: string;
+    checkedAt: string;
+    /**
+     * The last chat that ran without the profile although it is supported,
+     * and why ("control paths not protected for this chat because …": a
+     * writable location that could be swapped for a link). Absent: none since
+     * the daemon started.
+     */
+    lastUnprotectedChat?: { reason: string; at: string };
+  };
   /**
    * What the user can do about this engine, when there is anything.
    *
