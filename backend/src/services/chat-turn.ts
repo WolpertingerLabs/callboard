@@ -57,7 +57,11 @@ export const NOTHING_TO_SEND = { error: "prompt is required" };
  * its own mark from its entry until the run registers.
  */
 export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResult> {
-  const token = sessionRegistry.markStarting(req.chatId);
+  // Keyed by the record's own id — what everything that checks "starting"
+  // (an interrupted-run Continue, idle delivery) looks up — even when the
+  // caller passed a session id. A chat with no record yet keeps the id given.
+  const markId = chatFileService.getChat(req.chatId)?.id ?? req.chatId;
+  const token = sessionRegistry.markStarting(markId);
   let threw = true;
   let result: ChatTurnResult | undefined;
   try {
@@ -67,8 +71,8 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   } finally {
     // A start that ended without a run (a refusal, a throw): whatever this
     // mark deferred (a held message accepted as "running") is due again.
-    if (sessionRegistry.clearStarting(req.chatId, token) && (threw || !result?.ok) && !sessionRegistry.has(req.chatId)) {
-      sessionRegistry.notifyStartAbandoned(req.chatId);
+    if (sessionRegistry.clearStarting(markId, token) && (threw || !result?.ok) && !sessionRegistry.has(markId)) {
+      sessionRegistry.notifyStartAbandoned(markId);
     }
   }
 }

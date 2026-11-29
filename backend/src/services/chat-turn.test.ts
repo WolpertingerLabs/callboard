@@ -19,7 +19,8 @@ const state = vi.hoisted(() => ({
 
 vi.mock("./chat-file-service.js", () => ({
   chatFileService: {
-    getChat: (id: string) => (state.chat && state.chat.id === id ? state.chat : null),
+    // As the real one: by chat id, or by session id (the record's filename).
+    getChat: (id: string) => (state.chat && (state.chat.id === id || state.chat.session_id === id) ? state.chat : null),
     updateChatMetadata: (id: string, fields: Record<string, unknown>) => {
       state.writes.push({ id, fields });
       return true;
@@ -87,6 +88,15 @@ describe("startChatTurn", () => {
     expect(startingDuringCheck).toBe(true);
     expect(sessionRegistry.isStarting("c1")).toBe(false);
     expect(abandoned).toEqual(["c1"]);
+  });
+
+  it("marks the record's chat id even when called with its session id", async () => {
+    setChat({ lastBranch: "main" });
+    let marked: string[] = [];
+    state.duringEffortCheck = () => (marked = ["c1", "s1"].filter((id) => sessionRegistry.isStarting(id)));
+    await startChatTurn({ chatId: "s1", prompt: "hi", effort: "high" });
+    expect(marked).toEqual(["c1"]);
+    expect(sessionRegistry.isStarting("c1")).toBe(false);
   });
 
   it("releases its starting mark after a successful send too", async () => {

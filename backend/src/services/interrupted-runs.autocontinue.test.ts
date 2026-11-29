@@ -202,7 +202,8 @@ describe("runStartupRecovery", () => {
     ir.setInterruptedRunsDepsForTesting({
       bootAt: BOOT,
       now: () => BOOT,
-      sleep: async () => {},
+      // A real (if tiny) timer: the bounded wait races the kills, which settle first.
+      sleep: () => new Promise((r) => setTimeout(r, 20)),
       handleChatIdle: idle,
       transcriptMtimeMs: () => undefined,
       isProcessAlive: (rec) => alive.has(rec.pid),

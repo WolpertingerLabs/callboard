@@ -261,11 +261,16 @@ describe("provider processes the previous daemon left running", () => {
     expect(state.interruptedCount()).toBe(0);
   });
 
-  it("does nothing for a recorded process that is no longer the previous run's", () => {
+  it("does nothing for a recorded process that is no longer the previous run's", async () => {
     const terminate = vi.fn(async () => true);
     setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => false, terminateOrphan: terminate });
     chat("dead", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
     sweepInterruptedRuns();
+    // Refused until the (asynchronous) check has looked: fail closed…
+    expect(state.orphanedRuns.has("dead")).toBe(true);
+    expect(rec("dead").runProcess).toBeUndefined(); // the record is off disk before any check or kill
+    await waitForOrphanKillsForTesting();
+    // …and released once it found nothing alive.
     expect(terminate).not.toHaveBeenCalled();
     expect(state.orphanedRuns.size).toBe(0);
     expect(state.uncertainRuns.size).toBe(0);
@@ -344,5 +349,29 @@ describe("provider processes the previous daemon left running", () => {
     } finally {
       sessionRegistry.unregister("watched");
     }
+  });
+
+  it("takes the record off disk before the kill starts, so a crash or hang during it can't repeat at the next boot", async () => {
+    let onDiskWhenKilled: unknown = "unset";
+    setInterruptedRunsDepsForTesting({
+      bootAt: BOOT,
+      isProcessAlive: () => true,
+      terminateOrphan: async () => {
+        onDiskWhenKilled = rec("hang").runProcess;
+        return new Promise<boolean>(() => {}); // never settles: a hung kill
+      },
+    });
+    chat("hang", {}, { runStartedAt: iso(BOOT - 1000), runProcess: proc });
+    sweepInterruptedRuns(); // returns: nothing in the kill runs synchronously
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onDiskWhenKilled).toBeUndefined();
+    // The next boot finds nothing to kill again.
+    resetInterruptedRunsForTesting();
+    state.resetInterruptedStateForTesting();
+    const terminate = vi.fn(async () => true);
+    setInterruptedRunsDepsForTesting({ bootAt: BOOT, isProcessAlive: () => true, terminateOrphan: terminate });
+    sweepInterruptedRuns();
+    await waitForOrphanKillsForTesting();
+    expect(terminate).not.toHaveBeenCalled();
   });
 });

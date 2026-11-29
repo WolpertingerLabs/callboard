@@ -107,7 +107,7 @@ import {
   uncertainRuns,
 } from "./interrupted-runs-state.js";
 import { forgetRunsForTesting, runStartedInThisProcess } from "./run-markers.js";
-import { isRecordedProcessAlive, terminateOrphan, type ProviderProcessRecord } from "./provider-process.js";
+import { isRecordedProcessAliveAsync, terminateOrphan, type ProviderProcessRecord } from "./provider-process.js";
 import { statSync } from "fs";
 import { findChat } from "../utils/chat-lookup.js";
 import { readChatSessionMessages } from "../utils/chat-lookup.js";
@@ -147,7 +147,7 @@ interface Deps {
   startTimeoutMs: number;
   autoContinueDelayMs: number;
   /** Whether a recorded provider process is still the previous run's, alive. */
-  isProcessAlive: (rec: ProviderProcessRecord) => boolean;
+  isProcessAlive: (rec: ProviderProcessRecord) => boolean | Promise<boolean>;
   /** Stop it (SIGTERM, then SIGKILL); true once it is gone. */
   terminateOrphan: (rec: ProviderProcessRecord) => Promise<boolean>;
   /** Most the startup auto-continue waits for those kills. */
@@ -172,7 +172,7 @@ const defaultDeps: Deps = {
   waveGapMs: RESUME_WAVE_GAP_MS,
   startTimeoutMs: RESUME_START_TIMEOUT_MS,
   autoContinueDelayMs: AUTO_CONTINUE_DELAY_MS,
-  isProcessAlive: isRecordedProcessAlive,
+  isProcessAlive: isRecordedProcessAliveAsync,
   terminateOrphan: (rec) => terminateOrphan(rec),
   orphanWaitMs: 30_000,
   idleWaitMs: 45_000,
@@ -322,22 +322,29 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
     const leftRunning = chat.runStartedAt !== undefined && !runStartedInThisProcess(chat) && !isLive(chat);
     const carried = !leftRunning && chat.interruptedByRestartAt !== undefined && !isLive(chat);
     if (!leftRunning && !carried) continue;
+    // Its CLI may have outlived the previous daemon. Stopped whether or not
+    // the chat is flagged (a job step is about to be resumed by the job
+    // runner, and an archived chat's orphan is still spending) — but only
+    // after the record that names it is off disk, below, so a crash or hang
+    // during the kill can't repeat it on every boot.
+    const orphan = leftRunning ? chat.runProcess : undefined;
     try {
       if (leftRunning) {
         leftRunningIds.add(chat.id);
-        // Its CLI may have outlived the previous daemon. Stopped whether or not
-        // the chat is flagged: a job step is about to be resumed by the job
-        // runner, and an archived chat's orphan is still spending.
-        if (chat.runProcess) {
+        if (orphan) {
           // Checkable: alive (and being stopped) or gone, never "uncertain".
           recordedRuns.add(chat.id);
-          stopOrphanIfAlive(chat, chat.runProcess);
+          // Unresumable from this moment until the (asynchronous) check says
+          // otherwise: fail closed.
+          orphanedRuns.add(chat.id);
         } else if (!prevExitedCleanly) uncertainRuns.add(chat.id);
       }
       const excluded = exclusionReason(chat, read);
       if (excluded) {
         chatFileService.setRunState(chat.id, { clear: ["runStartedAt", "interruptedByRestartAt", "runProcess"] });
         uncertainRuns.delete(chat.id);
+        // Still refused (every send path checks) until the kill below confirms
+        // its process gone: the job runner, say, must not resume beside it.
         cleared++;
         log.info(`Chat ${chat.id} was cut off by the restart but is not flagged (${excluded})`);
         continue;
@@ -350,6 +357,8 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
       flagged.add(chat.id);
     } catch (err) {
       log.warn(`Sweeping chat ${chat.id} for a cut-off run failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      if (orphan) stopOrphanIfAlive(chat, orphan);
     }
   }
 
@@ -400,7 +409,7 @@ export function sweepInterruptedRuns(): { flagged: string[]; cleared: number } {
   if (newlyFlagged.length || cleared || lost.length || flagged.size || orphanedRuns.size) {
     log.info(
       `Restart sweep: ${newlyFlagged.length} chat(s) newly flagged as cut off, ${flagged.size} flagged in all, ${cleared} cut-off run(s) not flagged, ` +
-        `${lost.length} orphaned callback(s) settled, ${orphanedRuns.size} provider process(es) from the previous daemon being stopped` +
+        `${lost.length} orphaned callback(s) settled, ${recordedRuns.size} recorded provider process(es) being checked and stopped if still alive` +
         (uncertainRuns.size ? `, ${uncertainRuns.size} with no process record after an unclean exit` : ""),
     );
   }
@@ -422,29 +431,35 @@ const recordedRuns = new Set<string>();
  */
 const startupDeliveries = new Set<string>();
 
-/** If `rec` names a live process from the previous daemon, mark the chat and stop it in the background. */
+/**
+ * Check, in the background, whether `rec` still names the previous daemon's
+ * process for the chat, and stop it if so. Nothing here runs synchronously in
+ * the sweep: the check and the kill read /proc asynchronously, so no process
+ * state can hold up the boot. The chat is already in `orphanedRuns` (for a
+ * flagged chat) and leaves it only once the process is confirmed gone.
+ */
 function stopOrphanIfAlive(chat: Pick<Chat, "id" | "session_id">, rec: ProviderProcessRecord): void {
   const chatId = chat.id;
-  if (!deps.isProcessAlive(rec)) return;
-  orphanedRuns.add(chatId);
-  log.warn(`Chat ${chatId}: its provider process (pid ${rec.pid}) outlived the previous daemon — stopping it before the chat can be resumed`);
-  const kill = deps
-    .terminateOrphan(rec)
-    .then((gone) => {
-      if (gone) log.info(`Chat ${chatId}: the previous daemon's provider process is gone`);
-      else
-        log.warn(
-          `Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot (Dismiss it, or restart once it is gone)`,
-        );
-      return gone;
-    })
+  const kill = (async (): Promise<boolean> => {
+    await Promise.resolve();
+    if (!(await deps.isProcessAlive(rec))) return true;
+    log.warn(`Chat ${chatId}: its provider process (pid ${rec.pid}) outlived the previous daemon — stopping it before the chat can be resumed`);
+    const gone = await deps.terminateOrphan(rec);
+    if (gone) log.info(`Chat ${chatId}: the previous daemon's provider process is gone`);
+    else
+      log.warn(
+        `Chat ${chatId}: a process from the previous run survived SIGKILL — the chat stays unresumable this boot (Dismiss it, or restart once it is gone)`,
+      );
+    return gone;
+  })()
     .catch((err) => {
       log.error(`Stopping the previous provider process of ${chatId} failed: ${err instanceof Error ? err.message : err}`);
       return false;
     })
-    .then((gone) => {
+    .then(async (gone) => {
       // Unresumable only while something is alive; re-checked, never assumed.
-      if (gone || !deps.isProcessAlive(rec)) orphanedRuns.delete(chatId);
+      const stillAlive = gone ? false : await Promise.resolve(deps.isProcessAlive(rec)).catch(() => true);
+      if (gone || !stillAlive) orphanedRuns.delete(chatId);
       else survivedOrphans.add(chatId);
       sessionRegistry.bumpVersion();
     });
