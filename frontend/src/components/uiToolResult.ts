@@ -51,6 +51,9 @@ export function parseUiToolResult(use: ParsedMessage, result?: ParsedMessage | n
         (p.storage_key !== undefined && !isValidStorageKey(p.storage_key)) ||
         // A grant with nothing to grant it on is a malformed result, not "none".
         (p.storage_key === undefined && p.storage_access !== "none") ||
+        // The File Write marker is only ever written beside a readwrite grant.
+        (p.storage_write_approved !== undefined && typeof p.storage_write_approved !== "boolean") ||
+        (p.storage_write_approved === true && p.storage_access !== "readwrite") ||
         (p.display_mode !== undefined && !["inline", "fullscreen"].includes(p.display_mode))
       )
         return null;
