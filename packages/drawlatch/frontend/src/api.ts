@@ -284,7 +284,7 @@ export const api = {
       { alias, ...(name ? { name } : {}) },
     ),
   deleteCaller: (alias: string) =>
-    mutate<{ deleted: string }>("DELETE", `/api/admin/callers/${enc(alias)}`),
+    mutate<{ deleted: string; warning?: string }>("DELETE", `/api/admin/callers/${enc(alias)}`),
 
   // ── Credential issuance (caller credential bundle) ────────────────────
   // Returns the bundle ONCE (it contains the caller PRIVATE key). Re-issuing

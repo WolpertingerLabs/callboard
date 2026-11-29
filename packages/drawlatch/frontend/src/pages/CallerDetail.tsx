@@ -147,7 +147,9 @@ function CallerDetailPage({ alias }: { alias: string | undefined }) {
       setDeleteError(res.error);
       return;
     }
-    toast.show(`Deleted caller ${alias}`);
+    // The key directory may have been left in place (unsafe): say so.
+    if (res.data.warning) toast.show(res.data.warning, { kind: "error" });
+    else toast.show(`Deleted caller ${alias}`);
     navigate("/callers");
   };
 

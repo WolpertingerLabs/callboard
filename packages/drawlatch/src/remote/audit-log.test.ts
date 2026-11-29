@@ -1254,3 +1254,83 @@ describe('appendDaemonEvent', () => {
     expect((err as Error).message).not.toContain(parent);
   });
 });
+
+describe('caller audit directory paths', () => {
+  let outside: string;
+
+  /** Every file under `dir` with its contents. */
+  function snapshot(dir: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      const full = path.join(entry.parentPath, entry.name);
+      out[path.relative(dir, full)] = entry.isFile() ? fs.readFileSync(full, 'utf8') : '<dir>';
+    }
+    return out;
+  }
+
+  beforeEach(() => {
+    outside = path.join(parent, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'marker'), 'marker');
+    fs.mkdirSync(root, { recursive: true });
+  });
+
+  it.each([
+    ['live', () => outside],
+    ['dangling', () => path.join(outside, 'missing')],
+  ])('refuses a %s symlinked caller dir for both writers', async (_label, target) => {
+    fs.symlinkSync(target(), path.join(root, 'linked'));
+    const before = snapshot(outside);
+    expect(() => auditCallerDir(root, 'linked')).toThrow(/not a safe path segment/);
+    await expect(ingest(request([record()]), 'linked')).rejects.toThrow(/not a safe path segment/);
+    await expect(
+      appendDaemonEvent('linked', { 'drawlatch.event': 'x' }, { auditRoot: root, now: NOW }),
+    ).rejects.toThrow();
+    expect(snapshot(outside)).toEqual(before);
+    expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+    expect(fs.lstatSync(path.join(root, 'linked')).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a link planted after the call but before the queued write', async () => {
+    const before = snapshot(outside);
+    const pending = ingest(request([record()]), 'racy').catch((e: unknown) => e);
+    // The append runs in a later microtask; plant the link before it does.
+    fs.symlinkSync(outside, path.join(root, 'racy'));
+    const result = await pending;
+    expect(result).toBeInstanceOf(Error);
+    expect(snapshot(outside)).toEqual(before);
+
+    const evt = appendDaemonEvent(
+      'racy2',
+      { 'drawlatch.event': 'x' },
+      { auditRoot: root, now: NOW },
+    );
+    fs.symlinkSync(path.join(outside, 'missing'), path.join(root, 'racy2'));
+    await expect(evt).rejects.toThrow(/^audit write failed/);
+    expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+  });
+
+  it('does not write through a symlinked day file', async () => {
+    fs.mkdirSync(path.join(root, 'callboard'));
+    fs.symlinkSync(path.join(outside, 'marker'), fileFor());
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(ingest(request([record()]))).rejects.toThrow();
+    fs.rmSync(fileFor());
+    fs.symlinkSync(path.join(outside, 'missing'), fileFor());
+    await expect(ingest(request([record()]))).rejects.toThrow();
+    expect(fs.readFileSync(path.join(outside, 'marker'), 'utf8')).toBe('marker');
+    expect(fs.existsSync(path.join(outside, 'missing'))).toBe(false);
+  });
+
+  it('still appends and sequences normally in a real directory', async () => {
+    await ingest(request([record()]));
+    await ingest(request([record()]));
+    const lines = fs
+      .readFileSync(fileFor(), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as AuditLine);
+    expect(lines.map((l) => l['drawlatch.sequence'])).toEqual([1, 2]);
+    expect(fs.statSync(path.join(root, 'callboard')).mode & 0o777).toBe(0o700);
+  });
+});
