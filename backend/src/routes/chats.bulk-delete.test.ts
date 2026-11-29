@@ -395,6 +395,31 @@ describe("DELETE /api/chats/:id after the shared-helper refactor", () => {
  * the ids most likely to miss are the ones the client retries, since it keeps
  * failed ids selected and the dominant failure is "not found".
  */
+describe("a deleted chat's earlier sessions", () => {
+  it("have their logs removed too — only safe ids that no other record claims", async () => {
+    makeChat("other", { session_ids: ["shared-old"] });
+    makeChat("multi", { session_ids: ["first-session", "shared-old", "../escape", "session-multi"] });
+
+    const res = await deleteOne("multi");
+
+    expect(res.code).toBe(200);
+    expect(deleteSessionFiles.mock.calls.map((c) => c[0]).sort()).toEqual(["first-session", "session-multi"]);
+  });
+
+  it("does not fail the delete when an earlier log cannot be removed", async () => {
+    makeChat("stubborn", { session_ids: ["old-one"] });
+    deleteSessionFiles.mockImplementation((sid: string) => {
+      if (sid === "old-one") throw new Error("refused");
+    });
+
+    const res = await deleteOne("stubborn");
+
+    deleteSessionFiles.mockReset();
+    expect(res.code).toBe(200);
+    expect(corpus.has("stubborn")).toBe(false);
+  });
+});
+
 describe("the batch's cost", () => {
   it("takes ONE record snapshot for the whole batch and never scans per id", async () => {
     const ids = [makeChat("real-a"), makeChat("real-b"), "ghost-1", "ghost-2", "ghost-3"];

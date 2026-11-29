@@ -48,11 +48,13 @@ export type CallbackKind = "spawned" | "continued";
  * its drawlatch identity (session-caller.ts). Recorded so that nothing done on
  * the callback's behalf can ever claim more than the chat that asked for it.
  *
- * Delivery to a live parent resumes that chat under its own stored policy, so
- * the ceiling is not consulted there. When the parent is gone, the callback is
- * refused rather than revived (session-completion-handler.ts) — with or
- * without a ceiling; a record with no ceiling (written before this field
- * existed) is refused as unknown authority.
+ * Delivery (session-completion-handler.ts) needs a parent with a stored,
+ * readable chat record that runs as the identity recorded here; it resumes
+ * that chat under its own stored policy. Otherwise the callback is refused,
+ * never revived as a new session. A parent with no readable record refuses a
+ * callback with or without a ceiling; a record with no ceiling (written before
+ * this field existed) has no identity to compare and is delivered to a live
+ * parent as before.
  */
 export interface CallbackCeiling {
   permissions: DefaultPermissions;

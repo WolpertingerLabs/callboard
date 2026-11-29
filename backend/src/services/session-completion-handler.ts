@@ -14,7 +14,8 @@
  *
  * Delivery re-invokes the parent as a fresh turn with a lightweight notification;
  * the parent reads the child transcript itself. If the parent chat was deleted
- * its callbacks are dropped, never revived as a new session ({@link refuseRevival}).
+ * (no readable record) its callbacks are dropped, never revived as a new
+ * session ({@link refuseDelivery}).
  *
  * Chat notices (chat-notices.ts) ride the same path: a notice is due as soon
  * as it is queued, so a chat with one is a delivery candidate exactly like a
@@ -25,7 +26,11 @@
  */
 import type { EventEmitter } from "events";
 import { sessionRegistry, type SessionEvent } from "./session-registry.js";
-import { findChat } from "../utils/chat-lookup.js";
+import type { Chat } from "shared";
+import { chatFileService } from "./chat-file-service.js";
+import { getAgent } from "./agent-file-service.js";
+import { identityFromMetadata, inheritedProxyCaller } from "./session-caller.js";
+import { parseChatMetadataRecord } from "../utils/chat-metadata.js";
 import { appendActivity } from "./agent-activity.js";
 import {
   type CallbackKind,
@@ -274,7 +279,7 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
     return;
   }
 
-  const ready = getReadyForParent(parentChatId);
+  let ready = getReadyForParent(parentChatId);
   let notices = peekChatNotices(parentChatId);
   // Sending into an archived chat un-archives it (sendMessage reopens the
   // tree). A completion callback is the agent's own delegated work and keeps
@@ -297,6 +302,39 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
 
   if (!takeGuard(parentChatId, origin)) return;
   try {
+    // Only a stored, readable chat record counts as a live parent. Not
+    // findChat: with no record it resolves the id from the provider's session
+    // logs on disk, and sending there would recreate the record — reviving a
+    // deleted chat (whose older session's log outlived it) or overwriting an
+    // unreadable one, either way with no stored permissions or identity.
+    const record = storedChatRecord(parentChatId);
+
+    if (!record) {
+      // A notice describes this chat's own state (its computer-control
+      // session, its open approvals), which went with the chat.
+      if (notices.length) log.warn(`Chat ${parentChatId} has no readable record — dropping ${dropChatNotices(parentChatId)} undelivered notice(s)`);
+      if (ready.length === 0) return;
+      // Nothing is revived in its place: a replacement would be a new session
+      // started on the callback's say-so, with no policy of its own to run
+      // under. The child's transcript stays where it is; the deletion was the
+      // user's. Refused alike with or without a recorded ceiling.
+      refuseDelivery(parentChatId, ready, "parent_gone");
+      removeCallbacks(ready.map((c) => c.id));
+      clearChatDepth(parentChatId);
+      return;
+    }
+
+    // A callback whose recorded identity is not the chat it would wake is
+    // refused rather than delivered: it would run as some other identity than
+    // the one that asked for it.
+    const mismatched = ready.filter((c) => !identityMatchesCeiling(parentChatId, record, c));
+    if (mismatched.length) {
+      refuseDelivery(parentChatId, mismatched, "identity_mismatch");
+      removeCallbacks(mismatched.map((c) => c.id));
+      ready = ready.filter((c) => !mismatched.includes(c));
+      if (ready.length === 0 && notices.length === 0) return;
+    }
+
     const ids = ready.map((c) => c.id);
     const childChatIds = ready.map((c) => c.childChatId);
     const depth = ready.length ? Math.max(...ready.map((c) => c.depth)) : 0;
@@ -309,33 +347,13 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
       : "";
     const noticeIds = notices.map((n) => n.id);
 
-    const parentChat = findChat(parentChatId, false);
-
-    if (parentChat) {
-      // Normal path: resume the existing parent chat as a fresh turn.
-      const prompt = [callbackPrompt, ...notices.map((n) => n.text)].filter(Boolean).join("\n\n---\n\n");
-      await _sendMessage!({ chatId: parentChatId, prompt: toPromptIterable(prompt), maxTurns: 200 });
-      if (ready.length) setChatDepth(parentChatId, depth);
-      removeCallbacks(ids);
-      removeChatNotices(parentChatId, noticeIds);
-      log.info(`Delivered ${ids.length} completion(s) and ${noticeIds.length} notice(s) to chat ${parentChatId}${ready.length ? ` (depth ${depth})` : ""}`);
-      return;
-    }
-
-    // A notice describes this chat's own state (its computer-control
-    // session, its open approvals), which went with the chat.
-    if (noticeIds.length) log.warn(`Chat ${parentChatId} was deleted — dropping ${dropChatNotices(parentChatId)} undelivered notice(s)`);
-    if (ready.length === 0) return;
-
-    // Parent chat was deleted. Nothing is revived in its place: a replacement
-    // would be a new session started on the callback's say-so, and the only
-    // generic way to start one (an agent run) is unattended allow-all — more
-    // than a capped or pinned parent ever had. The child's transcript stays
-    // where it is; the deletion was the user's. Refused alike with or without
-    // a recorded ceiling (a record with none is unknown authority).
-    refuseRevival(parentChatId, ready);
+    // Resume the existing parent chat as a fresh turn, under its own policy.
+    const prompt = [callbackPrompt, ...notices.map((n) => n.text)].filter(Boolean).join("\n\n---\n\n");
+    await _sendMessage!({ chatId: parentChatId, prompt: toPromptIterable(prompt), maxTurns: 200 });
+    if (ready.length) setChatDepth(parentChatId, depth);
     removeCallbacks(ids);
-    clearChatDepth(parentChatId);
+    removeChatNotices(parentChatId, noticeIds);
+    log.info(`Delivered ${ids.length} completion(s) and ${noticeIds.length} notice(s) to chat ${parentChatId}${ready.length ? ` (depth ${depth})` : ""}`);
   } catch (err: any) {
     // Leave callbacks in "ready" (and notices queued) so they retry on a
     // future session stop — notices only up to their attempt cap.
@@ -351,29 +369,61 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
 }
 
 /**
- * Record that a deleted parent's callbacks were dropped instead of revived.
- *
- * This used to start a fresh chat for an agent parent, through the generic
- * agent run — which grants unattended allow-all whatever the registering chat
- * was allowed, so a capped parent's callback came back uncapped. Each callback
- * records its registering chat's ceiling (`PendingCallback.ceiling`), but a
- * revival under it would still be a session nobody started, so none is made.
- * The agent's activity feed says what was dropped, so its operator can see it.
+ * The parent's stored chat record, or null when there is none or it cannot be
+ * read. Never the session-log fallback `findChat` has — see `tryDeliver`.
+ * Exported for the held-message dispatcher, which needs the same answer.
  */
-function refuseRevival(parentChatId: string, ready: PendingCallback[]): void {
-  const childChatIds = ready.map((c) => c.childChatId);
-  const legacy = ready.filter((c) => !c.ceiling).length;
+export function storedChatRecord(chatId: string): Chat | null {
+  try {
+    return chatFileService.getChat(chatId);
+  } catch (err: unknown) {
+    log.warn(`Could not read the record of chat ${chatId}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * Whether the chat a callback would wake runs as the identity recorded when
+ * the callback was registered (`PendingCallback.ceiling`): the same agent, or
+ * for a non-agent chat the same `proxyCaller` pin (none = operator). A
+ * callback with no recorded ceiling (registered before it existed) has
+ * nothing to compare and is delivered as before, to the chat's own record.
+ */
+function identityMatchesCeiling(chatId: string, record: Chat, cb: PendingCallback): boolean {
+  if (!cb.ceiling) return true;
+  const meta = parseChatMetadataRecord(record.metadata);
+  const { agentAlias } = identityFromMetadata(meta);
+  if (cb.ceiling.agentAlias || agentAlias) return cb.ceiling.agentAlias === agentAlias;
+  return inheritedProxyCaller(chatId, meta) === cb.ceiling.proxyCaller;
+}
+
+type RefusalReason = "parent_gone" | "identity_mismatch";
+
+/**
+ * Record that callbacks were dropped instead of delivered.
+ *
+ * A deleted parent used to be revived as a fresh agent chat, through the
+ * generic agent run — unattended allow-all whatever the registering chat was
+ * allowed. Nothing is started now; the agent's activity feed says what was
+ * dropped, so its operator can see it — skipped for an agent that no longer
+ * exists, whose data directory the note would otherwise recreate.
+ */
+function refuseDelivery(parentChatId: string, refused: PendingCallback[], reason: RefusalReason): void {
+  const childChatIds = refused.map((c) => c.childChatId);
+  const legacy = refused.filter((c) => !c.ceiling).length;
+  const why = reason === "parent_gone" ? "has no readable record (deleted or unreadable)" : "no longer runs as the identity that registered them";
   log.warn(
-    `Parent chat ${parentChatId} was deleted — dropping ${ready.length} completion callback(s) for ${childChatIds.join(", ")} without reviving it` +
+    `Parent chat ${parentChatId} ${why} — dropping ${refused.length} completion callback(s) for ${childChatIds.join(", ")} without starting a session` +
       (legacy ? ` (${legacy} recorded no permission ceiling)` : ""),
   );
-  for (const agentAlias of new Set(ready.map((c) => c.parentAgentAlias).filter((a): a is string => !!a))) {
+  const message =
+    reason === "parent_gone"
+      ? "Completion callback not delivered: the chat that registered it was deleted, so no session was started for it."
+      : "Completion callback not delivered: the chat that registered it no longer runs as the same identity.";
+  for (const agentAlias of new Set(refused.map((c) => c.parentAgentAlias).filter((a): a is string => !!a))) {
+    if (!getAgent(agentAlias)) continue;
     try {
-      appendActivity(agentAlias, {
-        type: "system",
-        message: "Completion callback not delivered: the chat that registered it was deleted, so no session was started for it.",
-        metadata: { phoneHome: true, refused: "parent_deleted", originalParentChatId: parentChatId, childChatIds },
-      });
+      appendActivity(agentAlias, { type: "system", message, metadata: { phoneHome: true, refused: reason, originalParentChatId: parentChatId, childChatIds } });
     } catch (err: unknown) {
       log.warn(`Could not record the dropped callback for agent "${agentAlias}": ${err instanceof Error ? err.message : String(err)}`);
     }

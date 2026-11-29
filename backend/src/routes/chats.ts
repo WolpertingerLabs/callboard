@@ -3308,8 +3308,8 @@ class ChatDeleteError extends Error {
 }
 
 /**
- * Delete one chat: its session log in the provider's native storage, then its
- * stored record. Returns the id a metadata notification should name.
+ * Delete one chat: its session log in the provider's native storage (and its
+ * earlier sessions' — {@link deleteEarlierSessionLogs}), then its stored record. Returns the id a metadata notification should name.
  *
  * Extracted so `DELETE /:id` and `POST /bulk-delete` cannot come to disagree
  * about what deleting a chat means — and the part most worth not re-deciding
@@ -3350,7 +3350,10 @@ function deleteOneChat(id: string, storedRecord?: SharedChat | null, children?: 
   const provider = getSessionProviders().find((p) => p.kind === (meta.provider ?? "claude-code"));
   // Delete only the authoritative namespace, and only then remove metadata.
   // A routing failure must not partially delete a stored chat.
-  if (provider) provider.deleteSessionFiles(chat.session_id);
+  if (provider) {
+    provider.deleteSessionFiles(chat.session_id);
+    deleteEarlierSessionLogs(provider, chat, meta);
+  }
   // The same record `findChat` resolved above, not a second lookup for it: on
   // a miss that lookup is the whole-directory scan this parameter exists to
   // avoid, and it would answer identically — nothing between here and there
@@ -3372,6 +3375,48 @@ function deleteOneChat(id: string, storedRecord?: SharedChat | null, children?: 
   deleteSandboxChatData(fileChat?.id ?? id, fileChat ? (parseChatMetadata(fileChat.metadata) as Record<string, unknown>) : {});
   if (fileChat && fileChat.id !== id) deleteSandboxChatData(id);
   return fileChat?.id ?? id;
+}
+
+/**
+ * Remove the logs of a deleted chat's EARLIER sessions — every id in
+ * `session_ids` besides the current one, which the caller has removed. Left
+ * behind, the chat's history outlived its deletion, and its id still resolved
+ * through `findChat`'s session-log fallback.
+ *
+ * Narrow on purpose: only ids of a safe shape ({@link SAFE_SESSION_ID} — no
+ * separators, so no path can be built out of one), and
+ * only ids no other stored record claims as its session or one of its
+ * sessions. Each goes through the provider's own exact-name removal, as the
+ * current one does. Best effort: the current log and the record are what a
+ * delete must remove, so a failure here is logged, never thrown.
+ */
+/** The session-id shape git-trail-backfill's `isSafeSessionId` accepts. Inlined: that module drags git helpers in. */
+const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+function deleteEarlierSessionLogs(
+  provider: { deleteSessionFiles(sessionId: string): void },
+  chat: { id: string; session_id: string },
+  meta: { session_ids?: unknown },
+): void {
+  const earlier = (Array.isArray(meta.session_ids) ? meta.session_ids : []).filter(
+    (sid): sid is string => typeof sid === "string" && sid !== chat.session_id && SAFE_SESSION_ID.test(sid),
+  );
+  if (!earlier.length) return;
+  const claimedElsewhere = new Set<string>();
+  for (const other of chatFileService.getAllChats()) {
+    if (other.id === chat.id || other.session_id === chat.session_id) continue;
+    claimedElsewhere.add(other.session_id);
+    const otherIds = parseChatMetadata(other.metadata).session_ids;
+    if (Array.isArray(otherIds)) for (const sid of otherIds) if (typeof sid === "string") claimedElsewhere.add(sid);
+  }
+  for (const sid of new Set(earlier)) {
+    if (claimedElsewhere.has(sid)) continue;
+    try {
+      provider.deleteSessionFiles(sid);
+    } catch (error) {
+      log.warn(`Chat ${chat.id}: could not remove the log of its earlier session ${sid}: ${(error as Error).message}`);
+    }
+  }
 }
 
 /**

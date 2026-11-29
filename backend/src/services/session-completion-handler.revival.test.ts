@@ -6,13 +6,18 @@
  */
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DefaultPermissions } from "shared/types/index.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-completion-revival-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
+// A throwaway HOME, so the provider session logs planted below (and any the
+// code under test reads) live under tmpRoot, never the real ~/.claude.
+const fakeHome = join(tmpRoot, "home");
+mkdirSync(fakeHome, { recursive: true });
+process.env.HOME = fakeHome;
 
 // As in the app, claude.ts loads first and wires the handler and the agent
 // executor; both senders are swapped for spies below.
@@ -23,6 +28,9 @@ const { initSessionCompletionHandler, handleChatIdle } = await import("./session
 const { setExecutorMessageSender } = await import("./agent-executor.js");
 const callbacks = await import("./session-callbacks.js");
 const { createAgent } = await import("./agent-file-service.js");
+const { findChat } = await import("../utils/chat-lookup.js");
+const { enqueueChatNotice, peekChatNotices } = await import("./chat-notices.js");
+const { CLAUDE_PROJECTS_DIR } = await import("../utils/paths.js");
 
 // A real, enabled agent: the parent alias the callbacks name must resolve, or
 // a revival attempt would fail for want of an agent and prove nothing.
@@ -52,6 +60,19 @@ const CAPPED: DefaultPermissions = {
   computerControl: "deny",
   sandboxControl: "deny",
 };
+
+/**
+ * A Claude Code session log for `sessionId` with no chat record claiming it —
+ * what a deleted chat's earlier session leaves behind. `findChat` resolves an
+ * id like this from disk; delivery must not.
+ */
+function plantSessionLog(sessionId: string): void {
+  if (!CLAUDE_PROJECTS_DIR.startsWith(fakeHome)) throw new Error("refusing to write outside the fake HOME");
+  const dir = join(CLAUDE_PROJECTS_DIR, "-srv-project");
+  mkdirSync(dir, { recursive: true });
+  const line = { type: "user", sessionId, cwd: "/srv/project", timestamp: "2026-11-01T00:00:00.000Z", uuid: "u1", message: { role: "user", content: "hello" } };
+  writeFileSync(join(dir, `${sessionId}.jsonl`), JSON.stringify(line) + "\n");
+}
 
 beforeEach(() => {
   rmSync(STORE, { force: true });
@@ -133,6 +154,123 @@ describe("a deleted parent's callbacks", () => {
 
     expect(sessionsStarted()).toEqual([]);
     expect(callbacks.listPendingForParent("deleted-legacy-parent")).toEqual([]);
+  });
+});
+
+describe("a parent with no readable record", () => {
+  it("is refused when a deleted chat's older session log still resolves its id", async () => {
+    plantSessionLog("deleted-with-log");
+    // The precondition the bug needed: the id still resolves through the log.
+    expect(findChat("deleted-with-log", false)).toBeTruthy();
+    callbacks.registerCompletionCallback({
+      childChatId: "kid-a",
+      parentChatId: "deleted-with-log",
+      parentAgentAlias: "helper",
+      ceiling: { permissions: CAPPED, agentAlias: "helper" },
+      kind: "spawned",
+    });
+    callbacks.markChildComplete("kid-a");
+
+    await handleChatIdle("deleted-with-log");
+
+    expect(sessionsStarted()).toEqual([]);
+    expect(callbacks.listPendingForParent("deleted-with-log")).toEqual([]);
+    expect(chatFileService.getChat("deleted-with-log")).toBeNull();
+  });
+
+  it("is refused, and left as it is, when the record cannot be read", async () => {
+    plantSessionLog("corrupt-parent");
+    const recordPath = join(tmpRoot, "chats", "corrupt-parent.json");
+    mkdirSync(join(tmpRoot, "chats"), { recursive: true });
+    writeFileSync(recordPath, "{ not json");
+    expect(findChat("corrupt-parent", false)).toBeTruthy();
+    callbacks.registerCompletionCallback({ childChatId: "kid-b", parentChatId: "corrupt-parent", ceiling: { permissions: CAPPED }, kind: "spawned" });
+    callbacks.markChildComplete("kid-b");
+
+    await handleChatIdle("corrupt-parent");
+
+    expect(sessionsStarted()).toEqual([]);
+    expect(callbacks.listPendingForParent("corrupt-parent")).toEqual([]);
+    expect(readFileSync(recordPath, "utf8")).toBe("{ not json");
+  });
+
+  it("gets none of its notices delivered", async () => {
+    plantSessionLog("gone-noticed");
+    // A wake notice: queued on an idle chat, it is delivered straight away.
+    enqueueChatNotice("gone-noticed", "a notice");
+    await handleChatIdle("gone-noticed");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(sessionsStarted()).toEqual([]);
+    expect(peekChatNotices("gone-noticed")).toEqual([]);
+    expect(chatFileService.getChat("gone-noticed")).toBeNull();
+  });
+});
+
+describe("a live parent that runs as another identity", () => {
+  it("is refused when it is a different agent", async () => {
+    chatFileService.upsertChat("other-agent-parent", "/tmp/folder", "other-agent-parent", {
+      metadata: JSON.stringify({ provider: "claude-code", agentAlias: "other", callerPinned: true }),
+    });
+    callbacks.registerCompletionCallback({
+      childChatId: "kid-c",
+      parentChatId: "other-agent-parent",
+      parentAgentAlias: "helper",
+      ceiling: { permissions: CAPPED, agentAlias: "helper" },
+      kind: "spawned",
+    });
+    callbacks.markChildComplete("kid-c");
+
+    await handleChatIdle("other-agent-parent");
+
+    expect(sessionsStarted()).toEqual([]);
+    expect(callbacks.listPendingForParent("other-agent-parent")).toEqual([]);
+  });
+
+  it("is refused when a pinned registration would wake an operator chat", async () => {
+    chatFileService.upsertChat("operator-parent", "/tmp/folder", "operator-parent", {
+      metadata: JSON.stringify({ provider: "claude-code", callerPinned: true }),
+    });
+    callbacks.registerCompletionCallback({
+      childChatId: "kid-d",
+      parentChatId: "operator-parent",
+      ceiling: { permissions: CAPPED, proxyCaller: "" },
+      kind: "spawned",
+    });
+    callbacks.markChildComplete("kid-d");
+
+    await handleChatIdle("operator-parent");
+
+    expect(sessionsStarted()).toEqual([]);
+    expect(callbacks.listPendingForParent("operator-parent")).toEqual([]);
+  });
+
+  it("still gets the callbacks whose identity matches", async () => {
+    chatFileService.upsertChat("helper-parent", "/tmp/folder", "helper-parent", {
+      metadata: JSON.stringify({ provider: "claude-code", agentAlias: "helper", callerPinned: true }),
+    });
+    callbacks.registerCompletionCallback({
+      childChatId: "kid-ok",
+      parentChatId: "helper-parent",
+      parentAgentAlias: "helper",
+      ceiling: { permissions: CAPPED, agentAlias: "helper" },
+      kind: "spawned",
+    });
+    callbacks.registerCompletionCallback({
+      childChatId: "kid-bad",
+      parentChatId: "helper-parent",
+      ceiling: { permissions: CAPPED, agentAlias: "other" },
+      kind: "spawned",
+    });
+    callbacks.markChildComplete("kid-ok");
+    callbacks.markChildComplete("kid-bad");
+
+    await handleChatIdle("helper-parent");
+
+    expect(agentRun).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage.mock.calls[0][0].chatId).toBe("helper-parent");
+    expect(callbacks.listPendingForParent("helper-parent")).toEqual([]);
   });
 });
 
