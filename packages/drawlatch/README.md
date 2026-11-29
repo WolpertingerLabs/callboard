@@ -394,7 +394,7 @@ The daemon follows redirects itself rather than leaving them to fetch, whose def
 
 A hop that fails a check isn't followed and isn't an error. The 3xx comes back as the result, with its `Location` header, and the target is never contacted. Secrets in response header values, such as a refused `Location` that echoes `?key=…` back, are shown as `${NAME}`, both as-is and URL-encoded. Response bodies are scrubbed of [withheld secrets](#header-only-secrets) only. When redirects were followed, the result has a `url` field with the final URL, scrubbed the same way.
 
-`awsSigV4` connections never follow redirects, and an OAuth2 token endpoint is never followed either. Listener requests (polls, webhook auto-registration, Slack Socket Mode connect) and trigger dispatch follow redirects only on the request URL's own origin; see [INGESTORS.md](INGESTORS.md#polling).
+`awsSigV4` connections never follow redirects, and an OAuth2 token endpoint is never followed either. Listener requests (polls, webhook auto-registration, Slack Socket Mode connect) follow redirects only to URLs on the request URL's own origin that the connection's allowlist also accepts, checked on every hop; trigger dispatch follows them only on its own origin. See [INGESTORS.md](INGESTORS.md#polling).
 
 ### Audit log
 

@@ -27,8 +27,9 @@ import {
   type SlackDisconnect,
   type SlackConnectionsOpenResponse,
 } from './types.js';
+import { scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { safeFetch, sameOriginAs } from '../../safe-fetch.js';
+import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
 
 const log = createLogger('slack-sm');
 
@@ -42,6 +43,8 @@ export class SlackSocketModeIngestor extends BaseIngestor {
 
   /** The URL for the apps.connections.open endpoint. */
   private readonly connectUrl: string;
+  /** The connection's allowlist; apps.connections.open redirects must match it. */
+  private readonly allowedEndpoints: string[];
   private readonly eventFilter: string[];
   private readonly channelIds: Set<string>;
   private readonly userIds: Set<string>;
@@ -52,9 +55,11 @@ export class SlackSocketModeIngestor extends BaseIngestor {
     wsConfig: WebSocketIngestorConfig,
     bufferSize?: number,
     instanceId?: string,
+    allowedEndpoints: string[] = [],
   ) {
     super(connectionAlias, 'websocket', secrets, bufferSize, instanceId);
     this.connectUrl = wsConfig.gatewayUrl;
+    this.allowedEndpoints = allowedEndpoints;
     this.eventFilter = wsConfig.eventFilter ?? [];
     this.channelIds = new Set(wsConfig.channelIds ?? []);
     this.userIds = new Set(wsConfig.userIds ?? []);
@@ -113,7 +118,9 @@ export class SlackSocketModeIngestor extends BaseIngestor {
     let wsUrl: string;
     try {
       const { response } = await safeFetch(this.connectUrl, {
-        isAllowed: sameOriginAs(this.connectUrl),
+        isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: this.connectUrl }),
+        // The app token is a header; undici can quote a bad header value.
+        redactErrors: true,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${appToken}`,
@@ -126,7 +133,7 @@ export class SlackSocketModeIngestor extends BaseIngestor {
         this.state = 'error';
         this.errorMessage =
           response.status >= 300 && response.status < 400
-            ? `apps.connections.open returned HTTP ${response.status}: redirect not followed (only same-origin redirects are)`
+            ? `apps.connections.open returned HTTP ${response.status}: redirect not followed (only same-origin, allowlisted redirects are)`
             : `apps.connections.open failed: HTTP ${response.status} ${response.statusText}`;
         log.error(`${this.errorMessage} (${this.connectionAlias})`);
         return;
@@ -144,7 +151,10 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       wsUrl = body.url;
     } catch (err) {
       this.state = 'error';
-      this.errorMessage = `Failed to call apps.connections.open: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorMessage = scrubSecrets(
+        `Failed to call apps.connections.open: ${err instanceof Error ? err.message : String(err)}`,
+        this.secrets,
+      );
       log.error(`${this.errorMessage} (${this.connectionAlias})`);
       return;
     }
@@ -371,6 +381,8 @@ registerIngestorFactory(
       config.websocket,
       bufferSize,
       instanceId,
+      // Attached by the manager (IngestorManager.attachAllowlist).
+      (config as { _allowedEndpoints?: string[] })._allowedEndpoints ?? [],
     );
   },
 );

@@ -216,6 +216,8 @@ export class TriggerRuleEngine {
 
       const { response } = await safeFetch(url, {
         isAllowed: sameOriginAs(url),
+        // The API key is a header; undici can quote a bad header value.
+        redactErrors: true,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
