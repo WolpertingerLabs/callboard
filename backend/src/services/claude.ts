@@ -2472,18 +2472,13 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // runner's harvest) fires only after the loop truly ends.
 
       while (true) {
-        // The only spawn site: options for this CLI process, from the folder as
-        // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
-        // Prepared asynchronously (the scans must not block the daemon), so a
-        // stop can land while it runs: then no process is started at all.
-        const prepared = await spawner.prepare(queryOpts);
-        if (abortController.signal.aborted) break;
         // Mark this spawn so the CLI it starts can be recognised if the
         // daemon dies under it, and stopped before the chat is resumed
-        // (provider-process.ts). pi runs in this process: nothing to mark.
+        // (provider-process.ts). Set on the base env, which `prepare` carries
+        // into the spawn's options. pi runs in this process: nothing to mark.
         if (providerKind === "claude-code" || providerKind === "codex") {
           const marker = newRunMarker();
-          prepared.options = { ...prepared.options, env: { ...(prepared.options.env as Record<string, string | undefined>), [RUN_MARKER_ENV]: marker } };
+          queryOpts.options.env = { ...queryOpts.options.env, [RUN_MARKER_ENV]: marker };
           watchProviderProcess(
             marker,
             (proc) =>
@@ -2495,6 +2490,12 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
             () => !abortController.signal.aborted && sessionRegistry.get(trackingId)?.emitter === emitter,
           );
         }
+        // The only spawn site: options for this CLI process, from the folder as
+        // it is now, with a fresh 0600 settings file (claude-spawn-options.ts).
+        // Prepared asynchronously (the scans must not block the daemon), so a
+        // stop can land while it runs: then no process is started at all.
+        const prepared = await spawner.prepare(queryOpts);
+        if (abortController.signal.aborted) break;
         const conversation = agentProvider.query(prepared);
         // Hand this iteration's query to stopSession (via the registry's
         // closeQuery) so a stop kills the live provider run, not just the

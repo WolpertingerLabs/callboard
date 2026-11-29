@@ -256,7 +256,10 @@ function rescrub(value: unknown): unknown {
 function normalizeEnv(env: Record<string, string | undefined>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(env)) {
-    if (!isRunnerVar(k)) out[k] = typeof v === "string" ? scrub(v) : v;
+    if (isRunnerVar(k)) continue;
+    // A fresh random value per spawn (provider-process.ts): pinned by shape.
+    if (k === "CALLBOARD_RUN_MARKER") out[k] = typeof v === "string" && /^[0-9a-f-]{36}$/.test(v) ? "<run marker>" : v;
+    else out[k] = typeof v === "string" ? scrub(v) : v;
   }
   return out;
 }

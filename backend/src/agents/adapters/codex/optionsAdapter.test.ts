@@ -78,6 +78,11 @@ describe("translateCodexOptions — core option mapping", () => {
     expect(translateCodexOptions({}).resumeId).toBeNull();
   });
 
+  it("forwards the run marker to the Codex CLI's env, so a CLI that outlives the daemon can be found", () => {
+    const { codexOpts } = translateCodexOptions({ env: { PATH: "/bin", CALLBOARD_RUN_MARKER: "m-123" } });
+    expect(codexOpts.env).toMatchObject({ CALLBOARD_RUN_MARKER: "m-123" });
+  });
+
   it("model resolves from codex.model, falling back to options.model", () => {
     expect(translateCodexOptions({ model: "gpt-5.1-codex" }).threadOptions.model).toBe("gpt-5.1-codex");
     // codex.model wins over a top-level options.model
