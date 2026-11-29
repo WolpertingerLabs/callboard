@@ -252,7 +252,9 @@ export default function InterruptedRunsModal({
           ))}
         </div>
 
-        {result && <ResultNote result={result} />}
+        {result && (
+          <ResultNote result={result} survived={new Set(groups?.flatMap((g) => g.chats.filter((c) => c.previousRunSurvived).map((c) => c.chatId)) ?? [])} />
+        )}
         {actionError && (
           <p role="alert" style={{ margin: "12px 0 0", fontSize: 13, color: "var(--danger)" }}>
             {actionError}
@@ -438,7 +440,7 @@ function ChatRow({
   );
 }
 
-function ResultNote({ result }: { result: ActionResult }) {
+function ResultNote({ result, survived }: { result: ActionResult; survived: ReadonlySet<string> }) {
   const verbDone = result.verb === "continue" ? "Continuing" : "Dismissed";
   return (
     <div role="status" data-testid="interrupted-runs-result" style={{ marginTop: 12, fontSize: 13, color: "var(--text)", lineHeight: 1.4 }}>
@@ -458,7 +460,7 @@ function ResultNote({ result }: { result: ActionResult }) {
         <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--text-muted)", fontSize: 12 }}>
           {result.skipped.map((s) => (
             <li key={s.chatId}>
-              Skipped {s.title}: {skipReasonText(s.reason)}
+              Skipped {s.title}: {s.reason === "previous_run_alive" && survived.has(s.chatId) ? PREVIOUS_RUN_STUCK_TEXT : skipReasonText(s.reason)}
             </li>
           ))}
         </ul>

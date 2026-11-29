@@ -208,6 +208,19 @@ describe("InterruptedRunsModal", () => {
     );
   });
 
+  it("lists a previous_run_alive skip for a survived process as stuck, matching its row", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", previousRunAlive: true, previousRunSurvived: true });
+    h.continueInterruptedChats.mockResolvedValue({ accepted: ["p", "k"], skipped: [{ chatId: "s", reason: "previous_run_alive" }] });
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId("interrupted-runs-result").textContent).toContain(
+        "Skipped Solo: The previous run's process hasn't stopped. Dismiss this chat, or restart Callboard once it's gone.",
+      ),
+    );
+  });
+
   it("re-reads the list while an old process is being stopped, since that clears without the count moving", async () => {
     h.list.groups[1].chats[0] = item("s", { title: "Solo", previousRunAlive: true });
     renderModal();
