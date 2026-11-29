@@ -29,7 +29,7 @@ import {
 } from './types.js';
 import { scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
+import { describeFetchError, endpointPolicy, safeFetch } from '../../safe-fetch.js';
 
 const log = createLogger('slack-sm');
 
@@ -169,7 +169,8 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       this.ws = new WebSocket(url);
     } catch (err) {
       this.state = 'error';
-      this.errorMessage = `Failed to create WebSocket: ${err instanceof Error ? err.message : String(err)}`;
+      // The URL Slack hands back carries a connection ticket: keep it out.
+      this.errorMessage = `Failed to create WebSocket: ${describeFetchError(err, { url, headers: {} })}`;
       log.error(`${this.errorMessage} (${this.connectionAlias})`);
       return;
     }
