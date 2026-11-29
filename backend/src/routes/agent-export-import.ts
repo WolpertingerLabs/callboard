@@ -40,6 +40,7 @@ import { scheduleJob } from "../services/cron-scheduler.js";
 import { createLogger } from "../utils/logger.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
+import { removeCallerGrants } from "../services/caller-grants.js";
 
 const log = createLogger("agent-export-import");
 
@@ -662,6 +663,8 @@ agentExportImportRouter.post(
       return;
     }
     applied.commit();
+    // An import never inherits a grant left by an agent it replaces.
+    removeCallerGrants(alias);
     const workspacePath = ensureAgentWorkspaceDir(alias);
 
     const dataDir = getAgentDataDir(alias);

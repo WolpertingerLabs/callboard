@@ -4,6 +4,7 @@ import { dirname, join } from "path";
 import { DATA_DIR, WORKSPACES_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import type { AgentConfig } from "shared";
+import { removeCallerGrants } from "./caller-grants.js";
 
 const log = createLogger("agent-file-service");
 
@@ -96,11 +97,46 @@ export function agentExists(alias: string): boolean {
   return orAbsent(alias, false, (a) => existsSync(configPath(a)));
 }
 
-/** Write (create or overwrite) an agent's config. Throws `InvalidAgentAliasError`. */
+/**
+ * The caller-binding fields agent.json used to carry. The binding now lives in
+ * the operator's sealed grant store (caller-grants.ts); agent.json is never
+ * read for it, and these fields are dropped on every read and write.
+ * (agent-settings' `stripCallerBinding`, inlined: agent-settings imports this module.)
+ */
+const BINDING_FIELDS = ["mcpKeyAlias", "mcpKeyAliasLocal", "mcpKeyAliasRemote"] as const;
+
+function withoutBinding(config: AgentConfig): AgentConfig {
+  const copy = { ...config };
+  for (const field of BINDING_FIELDS) delete copy[field];
+  return copy;
+}
+
+/** Write (create or overwrite) an agent's config, without binding fields. Throws `InvalidAgentAliasError`. */
 export function createAgent(config: AgentConfig): void {
   const dir = getAgentDataDir(config.alias);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(configPath(config.alias), JSON.stringify(config, null, 2));
+  writeFileSync(configPath(config.alias), JSON.stringify(withoutBinding(config), null, 2));
+}
+
+/**
+ * The binding fields still present in an agent's raw agent.json, or undefined
+ * when there are none. For the one-time migration to the grant store only.
+ */
+export function readLegacyBinding(alias: string): Pick<AgentConfig, "mcpKeyAlias" | "mcpKeyAliasLocal" | "mcpKeyAliasRemote"> | undefined {
+  return orAbsent(alias, undefined, (a) => {
+    const path = configPath(a);
+    if (!existsSync(path)) return undefined;
+    let raw: Record<string, unknown> | null;
+    try {
+      raw = JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      return undefined;
+    }
+    if (!raw || typeof raw !== "object") return undefined;
+    const binding: Record<string, string> = {};
+    for (const field of BINDING_FIELDS) if (typeof raw[field] === "string") binding[field] = raw[field] as string;
+    return Object.keys(binding).length > 0 ? binding : undefined;
+  });
 }
 
 /**
@@ -118,7 +154,7 @@ export function getAgent(alias: string): AgentConfig | undefined {
       log.warn(`Ignoring agent "${a}": its agent.json names alias ${JSON.stringify(config?.alias)}`);
       return undefined;
     }
-    return config;
+    return withoutBinding(config);
   });
 }
 
@@ -164,6 +200,9 @@ export function provisionAgent(config: AgentConfig, setup?: (workspacePath: stri
   const workspacePath = getAgentWorkspacePath(config.alias);
   const dataDirExisted = existsSync(dataDir);
   const workspaceExisted = existsSync(workspacePath);
+  // A new agent starts unbound, even if a grant outlived an earlier agent of
+  // the same alias whose directory went away by other means.
+  if (!dataDirExisted) removeCallerGrants(config.alias);
   try {
     createAgent(config);
     ensureAgentWorkspaceDir(config.alias);
@@ -191,6 +230,7 @@ export function deleteAgent(alias: string): boolean {
   const workspacePath = getAgentWorkspacePath(alias);
   if (!existsSync(dir)) return false;
   rmSync(dir, { recursive: true, force: true });
+  removeCallerGrants(alias);
   if (existsSync(workspacePath)) {
     rmSync(workspacePath, { recursive: true, force: true });
   }

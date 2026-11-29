@@ -23,6 +23,8 @@ const __isFirstRun = ensureEnvFile();
 migrateDrawlatchDirs();
 // Before anything reads drawlatch keys — see migrateDrawlatchKeyLayouts.
 migrateDrawlatchKeyLayouts();
+// Once, before any router, watcher or session reads an agent's caller.
+migrateCallerBindings();
 if (existsSync(ENV_FILE)) {
   dotenv.config({ path: ENV_FILE, override: true });
 }
@@ -89,7 +91,7 @@ import { initEventWatchers, shutdownEventWatchers } from "./services/event-watch
 import { shutdownAuditLog } from "./services/audit-log.js";
 import { shutdownDebounce } from "./services/trigger-debounce.js";
 import { initCliWatcher, shutdownCliWatcher } from "./services/cli-watcher.js";
-import { getAgentSettings, migrateDrawlatchDirs, migrateDrawlatchKeyLayouts } from "./services/agent-settings.js";
+import { getAgentSettings, migrateCallerBindings, migrateDrawlatchDirs, migrateDrawlatchKeyLayouts } from "./services/agent-settings.js";
 import { ensureCallerEnrolled } from "./services/proxy-singleton.js";
 import { startLocalDaemon, stopLocalDaemon } from "./services/local-daemon.js";
 import { initSdkInfoCache } from "./services/sdk-info.js";
