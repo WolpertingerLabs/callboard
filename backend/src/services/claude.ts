@@ -2223,7 +2223,12 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           },
           providerKind === "claude-code" ? buildPermissionRequestGate({ scope: space?.agentScope, cwd: folder }) : undefined,
         ),
-        { cwd: folder, onRefuse: () => (hookAskOverride.reason = "") },
+        {
+          cwd: folder,
+          onRefuse: () => (hookAskOverride.reason = ""),
+          // App plugin folders (plugin-protection.ts): writable only while Code execution is Allow, read per call.
+          pluginWritesAllowed: () => getDefaultPermissions()?.codeExecution === "allow",
+        },
       ),
       stderr: (data: string) => {
         log.warn(`[SDK stderr] ${data.trimEnd()}`);

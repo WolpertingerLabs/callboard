@@ -10,10 +10,18 @@ import {
   setMcpServerEnv,
 } from "../services/app-plugins.js";
 import { createLogger } from "../utils/logger.js";
+import { requireSessionAuth } from "../auth.js";
 
 const log = createLogger("app-plugins-routes");
 
 export const appPluginsRouter = Router();
+
+// Every change is the operator's: only a cookie session (someone who logged in
+// with the password) may make one, never a bearer API key. Callboard runs an
+// enabled plugin's hooks and MCP servers without asking, so enabling one, or
+// changing a server's env, would let a key holder run code; disabling one, or
+// removing or rescanning a root, can take a guard hook away. Reading stays open.
+appPluginsRouter.use((req, res, next) => (req.method === "GET" || req.method === "HEAD" ? next() : requireSessionAuth(req, res, next)));
 
 // Get all app-wide plugins data (scan roots, plugins, MCP servers)
 appPluginsRouter.get("/", (req, res) => {

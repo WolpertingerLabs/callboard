@@ -247,7 +247,8 @@ export default function PluginsSettings() {
           <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Plugins & MCP Servers</span>
         </div>
         <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 16 }}>
-          Configure app-wide plugins and MCP servers available across all agent sessions. Add directories to scan for marketplace plugins.
+          Configure app-wide plugins and MCP servers available across all agent sessions. Add directories to scan for marketplace plugins. Newly found plugins
+          start disabled: Callboard runs their hooks and MCP servers, so turn on only the ones you trust.
         </div>
 
         {/* Error message */}

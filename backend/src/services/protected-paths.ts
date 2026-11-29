@@ -24,6 +24,12 @@
  * (where agents legitimately work or are handed paths); the source scan in
  * `protected-paths.test.ts` fails on a new data-dir name that is in neither.
  *
+ * Installed app plugins' folders are in it too, wherever they are (class
+ * `plugin`, readable): Callboard runs their hooks and MCP servers without
+ * asking. Unlike every other entry, a Claude Code or pi chat whose Code
+ * execution is Allow may write them ({@link CheckOptions.allowPluginWrites});
+ * see plugin-protection.ts.
+ *
  * ## Where it is enforced
  *
  * - Claude Code: flag-tier `permissions.deny` rules ({@link protectedPathsContributor},
@@ -61,12 +67,13 @@ import type { AgentSettings } from "shared/types/index.js";
 import { CONTROL_PATHS_UNPROTECTED, DATA_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import { getAgentSettings } from "./agent-settings.js";
+import { pluginProtectedEntries } from "./plugin-protection.js";
 
 const log = createLogger("protected-paths");
 
 export { CONTROL_PATHS_UNPROTECTED };
 
-export type ProtectedClass = "seal" | "drawlatch" | "secrets" | "identity" | "agents" | "injection" | "trust" | "tool-store" | "daemon-state";
+export type ProtectedClass = "seal" | "drawlatch" | "secrets" | "identity" | "agents" | "injection" | "trust" | "tool-store" | "daemon-state" | "plugin";
 
 /** What each class is, as the agent reads it in a refusal. */
 export const PROTECTED_CLASS_LABELS: Readonly<Record<ProtectedClass, string>> = {
@@ -79,6 +86,7 @@ export const PROTECTED_CLASS_LABELS: Readonly<Record<ProtectedClass, string>> = 
   trust: "folder trust, plugins, skills and launch settings",
   "tool-store": "a store Callboard's own tools manage",
   "daemon-state": "Callboard's own state and logs",
+  plugin: "an installed app plugin's code, which Callboard runs",
 };
 
 /** One protected entry, relative to a data directory. `dir` entries cover everything under them. */
@@ -260,6 +268,8 @@ export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEnt
       out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
   out.push({ path: opts.packageRootEnv ?? PACKAGE_ROOT_ENV, kind: "file", class: "secrets" });
   for (const p of extraDirsFor(opts)) out.push({ path: p, kind: "dir", class: "drawlatch" });
+  // Every installed app plugin's code, from each data dir's app-plugins.json (plugin-protection.ts).
+  out.push(...pluginProtectedEntries(dataDirs));
   return out;
 }
 
@@ -436,6 +446,12 @@ export interface CheckOptions extends ProtectedEntryOptions {
    * checks every entry.
    */
   access?: "read" | "write";
+  /**
+   * Leave out the `plugin` entries (plugin-protection.ts): for a Claude Code
+   * or pi call whose chat has Code execution Allow, read at that call, and
+   * for a session folder (a chat may work inside a plugin it develops).
+   */
+  allowPluginWrites?: boolean;
 }
 
 /**
@@ -510,6 +526,7 @@ export function checkProtectedPathUnconditionally(p: string, opts: CheckOptions 
   const cands = candidateForms(p, opts);
   if (!cands) return { path: p, entry: "", class: "invalid", relation: "invalid" };
   for (const { entry, forms } of formsFor(opts, opts.access)) {
+    if (opts.allowPluginWrites && entry.class === "plugin") continue;
     for (const c of cands)
       for (const f of forms)
         if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside", ...(entry.readable && { readable: true as const }) };
@@ -547,10 +564,24 @@ export function checkProtectedSearchRoot(root: string, opts: SearchRootOptions):
 /**
  * For a session folder or workspace directory: refused when it is inside a
  * protected entry. The data directory itself is allowed; the agent works in it
- * normally and only the protected entries are refused.
+ * normally and only the protected entries are refused. A folder inside an app
+ * plugin is allowed too: its files stay write-protected per call.
  */
 export function checkProtectedWorkingDir(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
-  return checkProtectedPath(dir, { ...opts, cwd: "/" });
+  return checkProtectedPath(dir, { ...opts, cwd: "/", allowPluginWrites: true });
+}
+
+/** The app plugin entry (plugin-protection.ts) `dir` is inside, or null. For Codex's workspace-write turns. */
+export function pluginEntryContaining(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  const cands = candidateForms(dir, { ...opts, cwd: "/" });
+  if (!cands) return null;
+  for (const { entry, forms } of formsFor(opts)) {
+    if (entry.class !== "plugin") continue;
+    for (const c of cands)
+      for (const f of forms) if (isWithin(f, c)) return { path: dir, entry: entry.path, class: entry.class, relation: "inside", readable: true };
+  }
+  return null;
 }
 
 /** The static (glob-free) leading directory of a glob pattern: `a/b/*.ts` → `a/b`, `**` → ``. */
@@ -576,6 +607,11 @@ export function protectedPathMessage(hit: ProtectedHit): string {
     return (
       `Refused: ${hit.path} contains Callboard's protected control files (${label}, at ${hit.entry}), and this tool would search inside them. ` +
       `Search a narrower folder that doesn't contain the Callboard data directory.`
+    );
+  if (hit.class === "plugin")
+    return (
+      `Refused: ${hit.path} is ${label}. Agents can read it but can't change it with file tools unless the chat's Code execution is Allow; ` +
+      `ask the user to change the plugin, or to allow Code execution for this chat.`
     );
   if (hit.readable)
     return (

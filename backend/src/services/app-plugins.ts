@@ -384,7 +384,12 @@ function scanDirectory(rootDir: string): { plugins: AppPlugin[] } {
           scanRoot: resolvedRoot,
           manifest,
           commands,
-          enabled: true,
+          // New plugins start disabled: Callboard runs their hooks and MCP
+          // servers, and anything with file write in a scan root could have
+          // put one there. Only the operator enables one (routes/app-plugins.ts).
+          // A rescan restores the state of a plugin it already knew, by path, so
+          // a marketplace `source` that now names another folder is a new plugin.
+          enabled: false,
           ...(mcpServers.length > 0 && { mcpServers }),
           ...(hooksConfig && { hooksConfig }),
         };

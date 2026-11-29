@@ -28,7 +28,14 @@ import { resolveReasoningTarget } from "./reasoning-capabilities.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
-import { CONTROL_PATHS_UNPROTECTED, protectedPathForms, protectedRoots, writableRootConflict, type ProtectedEntryOptions } from "./protected-paths.js";
+import {
+  CONTROL_PATHS_UNPROTECTED,
+  pluginEntryContaining,
+  protectedPathForms,
+  protectedRoots,
+  writableRootConflict,
+  type ProtectedEntryOptions,
+} from "./protected-paths.js";
 import { verifyProtectedRoots } from "./protected-root-identity.js";
 import { existsSync, realpathSync } from "node:fs";
 
@@ -160,8 +167,12 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // not break every Codex chat, and the status card is where it is reported.
   const codexBinary = getCodexExecutablePath(agentSettings);
   // Full access has no sandbox, so no path protection to lose to a moved root.
-  const fullAccess = resolveCodexPolicy(permissions, agentSettings.codexSandboxMode).sandboxMode === "danger-full-access";
-  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute, { fullAccess });
+  const sandboxMode = resolveCodexPolicy(permissions, agentSettings.codexSandboxMode).sandboxMode;
+  const fullAccess = sandboxMode === "danger-full-access";
+  const protectedFields = await codexProtectedPathFields(codexBinary, codexRoute, {
+    fullAccess,
+    ...(sandboxMode === "workspace-write" && { workspaceWriteCwd: folder }),
+  });
   const codex: CodexOptionsExtras = {
     ...protectedFields,
     authMode,
@@ -211,9 +222,25 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
 export async function codexProtectedPathFields(
   codexBinary: string | undefined,
   route: CodexExecutionRoute,
-  opts: { fullAccess?: boolean } = {},
+  opts: {
+    fullAccess?: boolean;
+    /** The turn's folder, when its tier is workspace-write. */
+    workspaceWriteCwd?: string;
+  } = {},
 ): Promise<Pick<CodexOptionsExtras, "protectedPaths" | "sandboxProfileUnavailable">> {
   if (CONTROL_PATHS_UNPROTECTED) return {};
+  // A writable folder inside an app plugin (plugin-protection.ts): whether
+  // the profile's read-only plugin entry beats the writable cwd below it
+  // couldn't be measured, and the legacy fallback has no entries at all. So
+  // the turn is refused; working on a plugin on Codex needs full access.
+  if (opts.workspaceWriteCwd !== undefined && !opts.fullAccess) {
+    const inPlugin = pluginEntryContaining(opts.workspaceWriteCwd);
+    if (inPlugin)
+      throw new Error(
+        `Refusing to start this Codex turn: ${opts.workspaceWriteCwd} is inside the installed app plugin ${inPlugin.entry}, which Callboard runs. ` +
+          `Codex can only change a plugin's files with full access (File read, File write, Code execution and Web access all Allow, and a global Codex sandbox setting that permits it).`,
+      );
+  }
   // Before every confined Codex turn (lockdown runs too, which are read-only):
   // a protected root that moved would leave the moved copy outside every
   // entry. Refuse, never collapse. A full-access turn has no sandbox and so no

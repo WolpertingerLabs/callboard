@@ -280,16 +280,21 @@ const PI_PATH_TOOLS: Readonly<Record<string, { search: false } | { search: true;
  * rooted inside one or above one; `ls` inside one (a listing above one shows
  * names only). `bash` is out of scope, as on Claude Code.
  */
-export function piProtectedPathHit(toolName: string, input: Record<string, unknown>, cwd: string | undefined): ProtectedHit | null {
+export function piProtectedPathHit(
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string | undefined,
+  opts: { allowPluginWrites?: boolean } = {},
+): ProtectedHit | null {
   const spec = Object.hasOwn(PI_PATH_TOOLS, toolName) ? PI_PATH_TOOLS[toolName] : undefined;
   if (!spec) return null;
   const raw = typeof input.path === "string" && input.path ? input.path : spec.search ? "." : undefined;
   if (raw === undefined) return null;
-  const opts = { ...(cwd && { cwd }) };
+  const base = { ...(cwd && { cwd }) };
   for (const p of piPathSpellings(raw)) {
     const hit = spec.search
-      ? checkProtectedSearchRoot(p, { ...opts, refuseAncestors: spec.refuseAncestors })
-      : checkProtectedPath(p, { ...opts, access: toolName === "read" ? "read" : "write" });
+      ? checkProtectedSearchRoot(p, { ...base, refuseAncestors: spec.refuseAncestors })
+      : checkProtectedPath(p, { ...base, access: toolName === "read" ? "read" : "write", allowPluginWrites: opts.allowPluginWrites === true });
     if (hit) return hit;
   }
   return null;
@@ -331,7 +336,9 @@ export async function decidePiToolCall(ctx: PiPermissionContext, event: ToolCall
 
   // Callboard's protected control paths: refused on every axis, Allow
   // included, before anything else decides, and never offered as a prompt.
-  const protectedHit = piProtectedPathHit(toolName, input, ctx.cwd);
+  // App plugin folders are the one exception: writable while Code execution
+  // is Allow, read now (plugin-protection.ts).
+  const protectedHit = piProtectedPathHit(toolName, input, ctx.cwd, { allowPluginWrites: ctx.getPermissions?.()?.codeExecution === "allow" });
   if (protectedHit) {
     log.info(`[PERM-DIAG] pi protected path refused: tool=${toolName}, path=${protectedHit.path}, entry=${protectedHit.entry}`);
     return { block: true, reason: protectedPathMessage(protectedHit) };
