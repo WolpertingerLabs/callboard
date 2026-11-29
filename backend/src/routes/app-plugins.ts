@@ -11,10 +11,23 @@ import {
 } from "../services/app-plugins.js";
 import { createLogger } from "../utils/logger.js";
 import { requireSessionAuth } from "../auth.js";
+import { pluginProtectionProblem } from "../services/plugin-protection.js";
 
 const log = createLogger("app-plugins-routes");
 
 export const appPluginsRouter = Router();
+
+/** The plugins data, each plugin with why Callboard can't protect its folder, if it can't (plugin-protection.ts), for the settings page. */
+function listedPluginsData() {
+  const data = getAllAppPluginsData();
+  return {
+    ...data,
+    plugins: data.plugins.map((p) => {
+      const problem = pluginProtectionProblem(p.pluginPath);
+      return problem ? { ...p, protectionProblem: problem } : p;
+    }),
+  };
+}
 
 // Every change is the operator's: only a cookie session (someone who logged in
 // with the password) may make one, never a bearer API key. Callboard runs an
@@ -30,8 +43,7 @@ appPluginsRouter.get("/", (req, res) => {
   // #swagger.description = 'Returns scan roots, all discovered plugins, and MCP servers with their enabled states.'
   /* #swagger.responses[200] = { description: "App-wide plugins data" } */
   try {
-    const data = getAllAppPluginsData();
-    res.json(data);
+    res.json(listedPluginsData());
   } catch (err: any) {
     log.error(`Error getting app plugins data: ${err.message}`);
     res.status(500).json({ error: "Failed to get app plugins data", details: err.message });
@@ -100,8 +112,7 @@ appPluginsRouter.post("/rescan", (req, res) => {
     } else {
       rescanAll();
     }
-    const data = getAllAppPluginsData();
-    res.json(data);
+    res.json(listedPluginsData());
   } catch (err: any) {
     log.error(`Error rescanning: ${err.message}`);
     res.status(500).json({ error: "Failed to rescan", details: err.message });

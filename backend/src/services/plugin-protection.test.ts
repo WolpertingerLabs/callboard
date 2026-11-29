@@ -7,7 +7,7 @@
  * Real files in temp dirs; `app-plugins.json` written as a scan would.
  */
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,7 @@ process.env.CALLBOARD_DATA_DIR = dataDir;
 mkdirSync(dataDir, { recursive: true });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-const { MAX_WALK_ENTRIES, pluginProtectedEntries, pluginProtectionProblem, resetPluginProtectionCache, walkPluginFolder } =
+const { MAX_WALK_ENTRIES, commandWords, pluginProtectedEntries, pluginProtectionProblem, resetPluginProtectionCache, walkPluginFolder } =
   await import("./plugin-protection.js");
 const {
   checkProtectedPathUnconditionally,
@@ -196,6 +196,50 @@ describe("which plugin paths are protected", () => {
     const f = fixture();
     expect(pluginProtectedEntries([dataDir]).map((e) => e.path)).toContain(f.plugin);
     expect(before).not.toContain(f.plugin);
+  });
+});
+
+describe("files hook commands name outside the plugin", () => {
+  it("absolute paths in a hook command (quoted, after =, ${CLAUDE_PLUGIN_ROOT}-relative ones excepted) are protected; relative words are not", () => {
+    const dir = join(root, `case-${n + 1}`);
+    const outsideDir = join(dir, "outside");
+    const script = join(outsideDir, "guard.sh");
+    const config = join(outsideDir, "guard.json");
+    const viaHome = join(home, "hook-helper.sh");
+    const f = fixture({
+      extra: () => {
+        writeFileSync(script, "");
+        writeFileSync(config, "{}");
+        mkdirSync(home, { recursive: true });
+        writeFileSync(viaHome, "");
+      },
+    });
+    const hooks = {
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [
+            { type: "command", command: `bash "${script}" --config=${config} && node \${CLAUDE_PLUGIN_ROOT}/hooks/guard.js` },
+            { type: "command", command: "bash ~/hook-helper.sh relative/thing.sh" },
+          ],
+        },
+      ],
+    };
+    const data = JSON.parse(readFileSync(join(dataDir, "app-plugins.json"), "utf8"));
+    data.plugins[0].hooksConfig = { hooks };
+    writeFileSync(join(dataDir, "app-plugins.json"), JSON.stringify(data));
+    resetPluginProtectionCache();
+    resetProtectedPathCache();
+    for (const p of [script, config]) expect(write(p, f.repo), p).toMatchObject({ class: "plugin" });
+    // `~` is the daemon's home, not the test's: only check what it reaches when it is this one.
+    const paths = protectedEntries(opts).map((e) => e.path);
+    expect(paths.some((p) => p.endsWith("relative/thing.sh"))).toBe(false);
+    // Control: the folder's other files are not.
+    expect(write(join(outsideDir, "other.txt"), f.repo)).toBeNull();
+  });
+
+  it("commandWords splits on blanks and shell punctuation, keeps the part after =, and drops quotes", () => {
+    expect(commandWords(`a "/x y" --c=/z;/w|v && 'q'`)).toEqual(["a", "/x", "y", "--c=/z", "/z", "/w", "v", "q"]);
   });
 });
 

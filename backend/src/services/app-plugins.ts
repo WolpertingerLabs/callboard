@@ -332,8 +332,14 @@ function findMarketplaceFiles(rootDir: string): DiscoveredMarketplace[] {
 /**
  * Scan a directory recursively and return all discovered plugins.
  * MCP servers are embedded inside the plugins they belong to.
+ *
+ * `known` is the marketplace each already-known plugin folder came from. Such
+ * a marketplace is always read, even where the walk didn't reach it (a root
+ * crowded past its bounds), and when several marketplaces list one folder it
+ * wins over the others, so a marketplace planted elsewhere in the root can't
+ * take a known plugin over. Otherwise the first marketplace found wins.
  */
-function scanDirectory(rootDir: string): { plugins: AppPlugin[] } {
+function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new Map()): { plugins: AppPlugin[] } {
   const resolvedRoot = resolve(rootDir);
 
   if (!existsSync(resolvedRoot)) {
@@ -346,10 +352,18 @@ function scanDirectory(rootDir: string): { plugins: AppPlugin[] } {
   }
 
   const marketplaces = findMarketplaceFiles(resolvedRoot);
+  const found = new Set(marketplaces.map((m) => m.marketplacePath));
+  // Known marketplaces first, so they win a folder they still list.
+  const knownFiles = [...new Set(known.values())].filter((m) => !found.has(m) && existsSync(m));
+  const ordered = [
+    ...marketplaces.filter((m) => [...known.values()].includes(m.marketplacePath)),
+    ...knownFiles.map((m) => ({ marketplacePath: m, marketplaceDir: resolve(m, "..", "..") })),
+    ...marketplaces.filter((m) => ![...known.values()].includes(m.marketplacePath)),
+  ];
   const plugins: AppPlugin[] = [];
   const seenPluginPaths = new Set<string>();
 
-  for (const { marketplacePath, marketplaceDir } of marketplaces) {
+  for (const { marketplacePath, marketplaceDir } of ordered) {
     try {
       const data = readFileSync(marketplacePath, "utf-8");
       const marketplace = JSON.parse(data);
@@ -479,14 +493,16 @@ export function rescanRoot(directory: string): ScanResult {
   const resolvedDir = resolve(directory);
   const data = loadAppPluginsData();
 
-  // Save current enabled states and user-set env values
+  // Save current enabled states and user-set env values, and where each plugin came from
   const pluginEnabledStates = new Map<string, boolean>();
+  const previous = new Map<string, AppPlugin>();
   const mcpEnabledStates = new Map<string, boolean>();
   const mcpEnvStates = new Map<string, Record<string, string>>();
 
   for (const p of data.plugins) {
     if (p.scanRoot === resolvedDir) {
       pluginEnabledStates.set(p.pluginPath, p.enabled);
+      previous.set(p.pluginPath, p);
       if (p.mcpServers) {
         for (const s of p.mcpServers) {
           const key = `${p.pluginPath}:${s.name}`;
@@ -500,11 +516,25 @@ export function rescanRoot(directory: string): ScanResult {
   // Remove old entries for this scan root
   data.plugins = data.plugins.filter((p) => p.scanRoot !== resolvedDir);
 
-  // Re-scan
-  const { plugins } = scanDirectory(resolvedDir);
+  // Re-scan, preferring each known plugin's own marketplace
+  const { plugins } = scanDirectory(resolvedDir, new Map([...previous].map(([path, p]) => [path, p.marketplacePath])));
 
   // Restore enabled states and user-set env values for plugins and their embedded MCP servers
   for (const plugin of plugins) {
+    // A known folder now listed by another marketplace, or under another
+    // name, is a new plugin: disabled, nothing carried over. The marketplace it
+    // came from stays protected (plugin-protection.ts) until the operator
+    // enables it again.
+    const prev = previous.get(plugin.pluginPath);
+    if (prev && (prev.marketplacePath !== plugin.marketplacePath || prev.manifest?.name !== plugin.manifest.name)) {
+      const former = [...new Set([prev.marketplacePath, ...(prev.formerMarketplacePaths ?? [])])].filter((m) => m && m !== plugin.marketplacePath);
+      if (former.length > 0) plugin.formerMarketplacePaths = former;
+      log.warn(
+        `Rescan of ${resolvedDir}: plugin folder ${plugin.pluginPath} is now listed by ${plugin.marketplacePath} as "${plugin.manifest.name}" (was ${prev.marketplacePath} as "${prev.manifest?.name}"); it is treated as a new plugin and starts disabled`,
+      );
+      continue;
+    }
+    if (prev?.formerMarketplacePaths?.length) plugin.formerMarketplacePaths = prev.formerMarketplacePaths;
     const prevEnabled = pluginEnabledStates.get(plugin.pluginPath);
     if (prevEnabled !== undefined) {
       plugin.enabled = prevEnabled;
@@ -583,6 +613,8 @@ export function setPluginEnabled(pluginId: string, enabled: boolean): void {
   }
 
   plugin.enabled = enabled;
+  // The operator has accepted where it comes from now.
+  if (enabled) delete plugin.formerMarketplacePaths;
 
   // Cascade: if disabling plugin, also disable its embedded MCP servers
   if (!enabled && plugin.mcpServers) {

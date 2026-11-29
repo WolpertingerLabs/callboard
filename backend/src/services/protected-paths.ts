@@ -59,7 +59,7 @@
  * all of it off ({@link CONTROL_PATHS_UNPROTECTED}): for developers who inspect
  * the data directory from chats. Never read from a file or a setting.
  */
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -496,11 +496,71 @@ function entryForms(entries: readonly ProtectedEntry[], access: "read" | "write"
     });
 }
 
+/**
+ * Per-process views of the filesystem: `/proc/self/cwd`, `/proc/<pid>/root`,
+ * `/proc/thread-self/…`, `/dev/fd/N` and the `/dev/std*` links name different
+ * files in different processes. The daemon checks a path the agent's engine
+ * (another process, with another cwd) opens, so the two would read one such
+ * path differently. No file tool needs them; any path that goes through one is
+ * refused as invalid. (Windows device namespaces are refused the same way.)
+ */
+const PROCESS_VIEW_ROOTS: readonly string[] = process.platform === "win32" ? [] : ["/proc", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
+
+const inProcessView = (p: string) => PROCESS_VIEW_ROOTS.some((r) => isWithin(r, p));
+
+/**
+ * Whether `raw` (resolved against `base`) goes through a per-process view
+ * ({@link PROCESS_VIEW_ROOTS}): lexically, at any component of the kernel's
+ * walk, or at any hop of a symlink met on the way (a link to `/proc/self/cwd`
+ * is resolved by the daemon to its own cwd, so only the hop shows it).
+ *
+ * Exported for tests.
+ */
+export function throughProcessView(raw: string, base: string): boolean {
+  if (process.platform === "win32") return /^[\\/]{2}[?.][\\/]/.test(raw) || /^[\\/]{2}[?.][\\/]/.test(base);
+  if (inProcessView(resolve(base, raw)) || inProcessView(resolve(base))) return true;
+  // A relative path is walked from the root through the base, so the base's own symlinks are seen too.
+  const full = isAbsolute(raw) ? raw : `${resolve(base)}${sep}${raw}`;
+  const root = parse(full).root;
+  let cur = resolve(root);
+  for (const part of full.slice(root.length).split(SEPARATORS)) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    cur = join(cur, part);
+    if (inProcessView(cur)) return true;
+    // Follow the links at this component, one hop at a time.
+    let hop = cur;
+    for (let i = 0; i < 40; i++) {
+      let target: string;
+      try {
+        if (!lstatSync(hop).isSymbolicLink()) break;
+        target = resolve(dirname(hop), readlinkSync(hop));
+      } catch {
+        break;
+      }
+      if (inProcessView(target)) return true;
+      hop = target;
+    }
+    try {
+      cur = realpathSync.native(cur);
+    } catch {
+      /* missing: keep the lexical join */
+    }
+    if (inProcessView(cur)) return true;
+  }
+  return false;
+}
+
 function candidateForms(p: string, opts: CheckOptions): string[] | null {
   const home = opts.home ?? homedir();
   const norm = normalizeArg(p, home);
   if (norm === undefined) return null;
   const base = opts.cwd ?? process.cwd();
+  // Read differently by the daemon and by the engine's process: refused (invalid).
+  if (throughProcessView(norm, base)) return null;
   const lexical = resolve(base, norm);
   // Three readings of one argument: as written (normalised), as the kernel
   // walks it, and the realpath of the normalised path (or of its deepest
@@ -601,7 +661,8 @@ export function globStaticPrefix(pattern: string): string {
 export function protectedPathMessage(hit: ProtectedHit): string {
   if (hit.relation === "unscannable")
     return `Refused: this call's input is too large or too deeply nested for Callboard to check it for protected control files. Send a smaller input.`;
-  if (hit.relation === "invalid") return `Refused: that path is not a valid file path (a NUL byte, or a file: URL that names no file).`;
+  if (hit.relation === "invalid")
+    return `Refused: that path is not a valid file path (a NUL byte, a file: URL that names no file, or a path through /proc or /dev/fd, which means something different in each process).`;
   const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
   if (hit.relation === "ancestor")
     return (

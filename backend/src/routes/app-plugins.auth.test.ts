@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import express from "express";
 import type { Server } from "node:http";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,7 @@ mkdirSync(join(root, "data"), { recursive: true });
 
 const { appPluginsRouter } = await import("./app-plugins.js");
 const { getAllAppPluginsData } = await import("../services/app-plugins.js");
+const { resetPluginProtectionCache } = await import("../services/plugin-protection.js");
 
 const scanRoot = join(root, "scan");
 const pluginDir = join(scanRoot, "probe");
@@ -91,5 +92,22 @@ describe("app plugin changes need a logged-in session", () => {
       expect((await call(method, path, "bearer", body)).status, `${method} ${path}`).toBe(403);
     }
     expect(plugin()).toMatchObject({ enabled: true });
+  });
+
+  it("the listing says why a plugin whose folder can't be protected is left out (for the settings page)", async () => {
+    const link = join(pluginDir, "tmp-link");
+    symlinkSync(tmpdir(), link);
+    try {
+      resetPluginProtectionCache();
+      const listed = (await (await call("GET", "/", "session")).json()) as { plugins: { manifest: { name: string }; protectionProblem?: string }[] };
+      expect(listed.plugins.find((p) => p.manifest.name === "probe")?.protectionProblem).toMatch(/temp/);
+      // Never stored: app-plugins.json doesn't carry it.
+      expect(plugin()).not.toHaveProperty("protectionProblem");
+    } finally {
+      rmSync(link);
+      resetPluginProtectionCache();
+    }
+    const listed = (await (await call("GET", "/", "session")).json()) as { plugins: { protectionProblem?: string }[] };
+    expect(listed.plugins[0].protectionProblem).toBeUndefined();
   });
 });

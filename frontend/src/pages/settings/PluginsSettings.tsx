@@ -492,6 +492,17 @@ export default function PluginsSettings() {
                     )}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>{plugin.manifest.description}</div>
+                  {plugin.protectionProblem && (
+                    <div role="alert" style={{ fontSize: 12, color: "var(--danger)", marginTop: 4 }}>
+                      {`Left out of every session: Callboard can't protect this plugin's folder from agent writes (${plugin.protectionProblem}). Its MCP servers don't start and its PreToolUse and PermissionRequest hooks block every tool call.`}
+                    </div>
+                  )}
+                  {!plugin.enabled && plugin.formerMarketplacePaths && plugin.formerMarketplacePaths.length > 0 && (
+                    <div style={{ fontSize: 12, color: "var(--warning)", marginTop: 4 }}>
+                      A rescan found this folder under a different marketplace or name ({plugin.marketplacePath}), so it starts disabled. Check it before
+                      enabling.
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

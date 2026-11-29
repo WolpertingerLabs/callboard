@@ -75,6 +75,18 @@ export interface AppPlugin {
   mcpServers?: McpServerConfig[];
   /** Hook definitions discovered from this plugin's hooks/hooks.json (if any) */
   hooksConfig?: PluginHooksConfig;
+  /**
+   * Marketplaces this folder was listed by before a rescan found it under
+   * another marketplace or name (it then starts disabled). They stay
+   * protected from agent writes until the operator enables the plugin again.
+   */
+  formerMarketplacePaths?: string[];
+  /**
+   * Why Callboard can't protect this plugin's folder from agent writes, when
+   * it can't (computed when listed, never stored). Such a plugin is left out
+   * of every session: its MCP servers don't start and its guard hooks block.
+   */
+  protectionProblem?: string;
 }
 
 /** Stored scan root entry with metadata */

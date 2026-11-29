@@ -23,9 +23,13 @@
  * not (an edit to a disabled one would run once it is enabled):
  *
  * - the plugin folder;
- * - its `marketplace.json`, which says where the folder is at the next rescan;
+ * - its `marketplace.json`, which says where the folder is at the next rescan,
+ *   and the ones a rescan found it under before, until the operator enables
+ *   it again (`formerMarketplacePaths`, app-plugins.ts);
  * - the `.mcp.json` folder, when it isn't inside the plugin;
  * - the files its MCP servers' commands and arguments name outside the plugin;
+ * - the files its hook commands name by absolute path outside the plugin
+ *   ({@link commandWords}; `${CLAUDE_PLUGIN_ROOT}`, `~` and `$HOME` expanded);
  * - every target outside the folder that a symlink inside it reaches, found by
  *   a bounded walk ({@link MAX_WALK_ENTRIES}, {@link MAX_WALK_DEPTH}) that
  *   follows such targets in turn.
@@ -51,11 +55,20 @@
  * and each folder's walk for {@link WALK_TTL_MS}. Only the operator and
  * Code-execution-Allow chats can change a protected folder, so a stale walk
  * admits nothing an agent without Code execution could have done itself.
+ *
+ * ## Cost
+ *
+ * The walk is synchronous (every protected-path check is) and lists entries
+ * with their types, so only symlinks cost a further call: about 100 ms for
+ * 50,000 entries on a warm disk, once per folder per {@link WALK_TTL_MS},
+ * on the daemon's event loop. A folder at the {@link MAX_WALK_ENTRIES} bound
+ * costs proportionally more.
  */
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { CONTROL_PATHS_UNPROTECTED } from "../utils/paths.js";
+import { pluginHookSources } from "./app-plugin-hook-sources.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("plugin-protection");
@@ -228,7 +241,9 @@ interface StoredServer {
 interface StoredPlugin {
   pluginPath?: unknown;
   marketplacePath?: unknown;
+  formerMarketplacePaths?: unknown;
   mcpServers?: unknown;
+  hooksConfig?: unknown;
 }
 
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0 && !v.includes("\0");
@@ -259,6 +274,72 @@ function serverFiles(server: StoredServer, pluginPath: string, realRoot: string)
   return out;
 }
 
+/**
+ * The words of a hook's shell command that can be paths: split on blanks and
+ * shell punctuation, quotes dropped, the part after an `=` (`--config=/x`)
+ * kept as well. Not a shell parser: it only has to find the absolute paths a
+ * command names, and a word it misreads is at worst a path left unprotected,
+ * as before.
+ *
+ * Exported for tests.
+ */
+export function commandWords(command: string): string[] {
+  const words: string[] = [];
+  for (const raw of command.split(/[\s;|&()<>`]+/)) {
+    const w = raw.replace(/["']/g, "");
+    if (!w) continue;
+    words.push(w);
+    const eq = w.lastIndexOf("=");
+    if (eq >= 0 && eq < w.length - 1) words.push(w.slice(eq + 1));
+  }
+  return words;
+}
+
+/** Every hook command a plugin has, from every source Callboard runs (app-plugin-hook-sources.ts). */
+function hookCommands(plugin: StoredPlugin & { pluginPath: string }): string[] {
+  const out: string[] = [];
+  const hooksConfig = plugin.hooksConfig && typeof plugin.hooksConfig === "object" ? (plugin.hooksConfig as { hooks?: unknown }) : undefined;
+  for (const source of pluginHookSources({ pluginPath: plugin.pluginPath, hooksConfig })) {
+    if (!source.hooks || typeof source.hooks !== "object") continue;
+    for (const matchers of Object.values(source.hooks as Record<string, unknown>)) {
+      if (!Array.isArray(matchers)) continue;
+      for (const m of matchers) {
+        const hooks = m && typeof m === "object" ? (m as { hooks?: unknown }).hooks : undefined;
+        if (!Array.isArray(hooks)) continue;
+        for (const h of hooks) if (h && typeof h === "object" && str((h as { command?: unknown }).command)) out.push((h as { command: string }).command);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Files outside the plugin its hook commands name by absolute path (after
+ * `${CLAUDE_PLUGIN_ROOT}` and `~` are expanded), when they exist as regular
+ * files. A relative path is read against the chat's folder, which no list
+ * can cover.
+ */
+function hookFiles(plugin: StoredPlugin & { pluginPath: string }, realRoot: string): string[] {
+  const home = homedir();
+  const out: string[] = [];
+  for (const command of hookCommands(plugin)) {
+    for (const word of commandWords(command)) {
+      let v = word.replace(/\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b/g, plugin.pluginPath);
+      if (v === "~" || v.startsWith("~/")) v = join(home, v.slice(1));
+      v = v.replace(/\$\{HOME\}|\$HOME\b/g, home);
+      if (!isAbsolute(v) || v.includes("$") || v.includes("*")) continue;
+      try {
+        if (!statSync(v).isFile()) continue;
+        const real = realpathSync.native(v);
+        if (!within(realRoot, real) && !within(plugin.pluginPath, v)) out.push(resolve(v));
+      } catch {
+        /* missing: nothing runs from it */
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
 /** Every protected path for one stored plugin. */
 function entriesForPlugin(plugin: StoredPlugin): PluginProtectedEntry[] {
   if (!str(plugin.pluginPath) || !isAbsolute(plugin.pluginPath)) return [];
@@ -267,6 +348,8 @@ function entriesForPlugin(plugin: StoredPlugin): PluginProtectedEntry[] {
   const add = (path: string, kind: "dir" | "file") => out.push({ path, kind, class: "plugin", readable: true });
   add(pluginPath, "dir");
   if (str(plugin.marketplacePath) && isAbsolute(plugin.marketplacePath)) add(resolve(plugin.marketplacePath), "file");
+  // Where a rescan last found it, until the operator accepts the new one (app-plugins.ts).
+  if (Array.isArray(plugin.formerMarketplacePaths)) for (const m of plugin.formerMarketplacePaths) if (str(m) && isAbsolute(m)) add(resolve(m), "file");
   const realRoot = realOfPrefix(pluginPath);
   if (Array.isArray(plugin.mcpServers)) {
     for (const s of plugin.mcpServers as StoredServer[]) {
@@ -275,6 +358,7 @@ function entriesForPlugin(plugin: StoredPlugin): PluginProtectedEntry[] {
       for (const f of serverFiles(s, pluginPath, realRoot)) add(f, "file");
     }
   }
+  for (const f of hookFiles({ ...plugin, pluginPath }, realRoot)) add(f, "file");
   for (const t of cachedWalk(pluginPath).outside) add(t.path, t.kind);
   return out;
 }

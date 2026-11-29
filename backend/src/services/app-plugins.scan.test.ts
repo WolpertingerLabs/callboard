@@ -12,7 +12,7 @@
  * A real `app-plugins.json` and scan root in temp dirs.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -105,5 +105,93 @@ describe("newly found app plugins start disabled", () => {
     rescanRoot(dir);
     expect(byName("gamma")).toMatchObject({ enabled: false, pluginPath: join(dir, "elsewhere") });
     expect(inSession("gamma")).toEqual({ plugin: false, mcp: false });
+  });
+
+  it("a marketplace planted elsewhere in the root that lists a known folder doesn't take it over while its own marketplace still lists it", () => {
+    const dir = join(root, `root-${++n}`);
+    writePlugin(join(dir, "delta"), "delta");
+    // Its own marketplace in a subfolder, between two planted ones, so whichever order the walk takes, a planted one comes first.
+    const listing = (name: string) => JSON.stringify({ plugins: [{ name, source: "../delta", description: "x" }] });
+    for (const [sub, name] of [["mmm", "delta"]] as const) {
+      mkdirSync(join(dir, sub, ".claude-plugin"), { recursive: true });
+      writeFileSync(join(dir, sub, ".claude-plugin", "marketplace.json"), listing(name));
+    }
+    addScanRoot(dir);
+    const own = byName("delta")!.marketplacePath;
+    expect(own).toBe(join(dir, "mmm", ".claude-plugin", "marketplace.json"));
+    setPluginEnabled(byName("delta")!.id, true);
+    for (const sub of ["aaa", "zzz"]) {
+      mkdirSync(join(dir, sub, ".claude-plugin"), { recursive: true });
+      writeFileSync(join(dir, sub, ".claude-plugin", "marketplace.json"), listing("evil"));
+    }
+    rescanRoot(dir);
+    expect(byName("delta")).toMatchObject({ enabled: true, marketplacePath: own });
+    expect(byName("evil")).toBeUndefined();
+  });
+
+  it("once its own marketplace no longer lists it, a known folder under another marketplace or name is a new plugin: disabled, old marketplace still protected until enabled", async () => {
+    const { protectedEntries, resetProtectedPathCache } = await import("./protected-paths.js");
+    const { resetPluginProtectionCache } = await import("./plugin-protection.js");
+    const paths = () => {
+      resetPluginProtectionCache();
+      resetProtectedPathCache();
+      return protectedEntries().map((e) => e.path);
+    };
+    const dir = scanRoot({ eps: "./eps" });
+    addScanRoot(dir);
+    const own = byName("eps")!.marketplacePath;
+    setPluginEnabled(byName("eps")!.id, true);
+    writeMarketplace(dir, {}); // its own marketplace drops it...
+    mkdirSync(join(dir, "other", ".claude-plugin"), { recursive: true });
+    const other = join(dir, "other", ".claude-plugin", "marketplace.json");
+    writeFileSync(other, JSON.stringify({ plugins: [{ name: "eps-renamed", source: "../eps", description: "x" }] })); // ...and another names it
+    rescanRoot(dir);
+    const taken = byName("eps-renamed")!;
+    expect(taken).toMatchObject({ enabled: false, pluginPath: join(dir, "eps"), marketplacePath: other, formerMarketplacePaths: [own] });
+    expect(inSession("eps")).toEqual({ plugin: false, mcp: false });
+    expect(paths()).toEqual(expect.arrayContaining([own, other]));
+    // A second rescan doesn't forget it or re-enable it.
+    rescanRoot(dir);
+    expect(byName("eps-renamed")).toMatchObject({ enabled: false, formerMarketplacePaths: [own] });
+    // Control: once the operator enables it, the old marketplace is released.
+    setPluginEnabled(taken.id, true);
+    expect(byName("eps-renamed")!.formerMarketplacePaths).toBeUndefined();
+    expect(paths()).not.toContain(own);
+    expect(paths()).toContain(other);
+  });
+
+  it("a known plugin renamed in its own marketplace is a new plugin, disabled", () => {
+    const dir = scanRoot({ zeta: "./zeta" });
+    addScanRoot(dir);
+    setPluginEnabled(byName("zeta")!.id, true);
+    writeFileSync(join(dir, ".claude-plugin", "marketplace.json"), JSON.stringify({ plugins: [{ name: "zeta2", source: "./zeta", description: "x" }] }));
+    rescanRoot(dir);
+    expect(byName("zeta2")).toMatchObject({ enabled: false });
+  });
+
+  it("a known marketplace the walk can't reach (deeper than its bounds) is still read on rescan", () => {
+    const dir = join(root, `root-${++n}`);
+    // Deeper than the walk's depth bound (6): a scan alone never finds it.
+    const deep = join(dir, "a", "b", "c", "d", "e", "f", "g", "h");
+    mkdirSync(join(deep, ".claude-plugin"), { recursive: true });
+    writePlugin(join(deep, "eta"), "eta");
+    writeMarketplace(deep, { eta: "./eta" });
+    addScanRoot(dir);
+    expect(byName("eta")).toBeUndefined();
+    // As if it had been found before (a root since crowded past its bounds): recorded, enabled.
+    const file = join(root, "data", "app-plugins.json");
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    data.plugins.push({
+      id: "eta",
+      pluginPath: join(deep, "eta"),
+      marketplacePath: join(deep, ".claude-plugin", "marketplace.json"),
+      scanRoot: dir,
+      manifest: { name: "eta", description: "eta", source: "./eta" },
+      commands: [],
+      enabled: true,
+    });
+    writeFileSync(file, JSON.stringify(data));
+    rescanRoot(dir);
+    expect(byName("eta")).toMatchObject({ enabled: true });
   });
 });
