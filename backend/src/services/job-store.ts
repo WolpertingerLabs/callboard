@@ -173,12 +173,14 @@ export function approvalTimeoutRouteErrors(input: Pick<JobDefinitionInput, "step
 /**
  * May this (frozen) definition's approval steps follow `onTimeout` to a step?
  * Only when a logged-in operator wrote it. Definitions from before the marker
- * existed fall back to who created them: no principal and created from the
- * jobs page or API. A wrong guess fails the run on timeout, the safe way.
+ * existed fall back to who created them: only one created from the jobs page
+ * (`createdBy.kind === "ui"`) with no principal. An API import may have come
+ * from a bearer key, so it is not trusted. A wrong guess fails the run on
+ * timeout, the safe way, until the operator saves the job again.
  */
 export function definitionHasOperatorGateRoutes(def: Pick<JobDefinition, "gateRoutesByOperator" | "principal" | "createdBy">): boolean {
   if (def.gateRoutesByOperator !== undefined) return def.gateRoutesByOperator === true;
-  return !def.principal && (def.createdBy?.kind === "ui" || def.createdBy?.kind === "api");
+  return !def.principal && def.createdBy?.kind === "ui";
 }
 
 export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {

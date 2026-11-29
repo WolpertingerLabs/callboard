@@ -317,6 +317,37 @@ describe("token binding", () => {
   });
 });
 
+describe("a gate re-opened by a run action can be answered with the next click", () => {
+  const post = async (runId: string, action: string, auth: "bearer" | "session" = "session") =>
+    (await (await call(`/runs/${runId}/${action}`, { method: "POST", body: {}, auth })).json()).run as JobRun;
+
+  it("resume after a pause returns the gate's token, and it approves", async () => {
+    const runId = spawnWaiting();
+    expect((await post(runId, "pause")).approvalToken).toBeUndefined();
+    const resumed = await post(runId, "resume");
+    expect(resumed.status).toBe("waiting_approval");
+    expect((await decide(runId, { decision: "approve", approvalToken: resumed.approvalToken })).status).toBe(200);
+  });
+
+  it("retry re-opens the gate with a new instance, and its response carries that gate's token", async () => {
+    const runId = spawnWaiting();
+    const oldToken = (await fetchRun(runId)).approvalToken;
+    const oldGate = store.getRun(runId)!.activeStep!.approvalGate!.gateId;
+    store.saveRun({ ...store.getRun(runId)!, status: "failed" });
+    const retried = await post(runId, "retry-step");
+    expect(retried.status).toBe("waiting_approval");
+    expect(store.getRun(runId)!.activeStep!.approvalGate!.gateId).not.toBe(oldGate);
+    expect((await decide(runId, { decision: "approve", approvalToken: oldToken })).status).toBe(409);
+    expect((await decide(runId, { decision: "approve", approvalToken: retried.approvalToken })).status).toBe(200);
+  });
+
+  it("a bearer key's action responses never carry a token", async () => {
+    const runId = spawnWaiting();
+    await post(runId, "pause", "bearer");
+    expect((await post(runId, "resume", "bearer")).approvalToken).toBeUndefined();
+  });
+});
+
 describe("gates pending from before gate instances existed", () => {
   it("get an instance when read, and the operator can still answer them", async () => {
     const runId = spawnWaiting();
@@ -401,6 +432,9 @@ describe("approval timeouts only route onward in a job the operator saved", () =
     expect(store.getRun(r1)!.error).toMatch(/not last saved by the user/);
     expect(sent).toHaveLength(0);
     expect((logged.match(/If the route is intended/g) ?? []).length - before).toBe(1);
+    expect(logged).toMatch(
+      /created through the API before this check existed, counts as not saved\)\. If the route is intended, open the job in Settings → Jobs and save it/,
+    );
   });
 
   it("the tools refuse to write an approval timeout route at all", async () => {
@@ -432,7 +466,8 @@ describe("approval timeouts only route onward in a job the operator saved", () =
 
   it.each([
     [{ createdBy: { kind: "ui" } }, true],
-    [{ createdBy: { kind: "api" } }, true],
+    // An API import may have used a bearer key: not trusted until re-saved.
+    [{ createdBy: { kind: "api" } }, false],
     [{ createdBy: { kind: "chat" } }, false],
     [{ createdBy: { kind: "agent" } }, false],
     [{ createdBy: { kind: "ui" }, principal: { agentAlias: "writer" } }, false],

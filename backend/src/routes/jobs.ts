@@ -1,7 +1,7 @@
 import { assertJobReasoningEfforts } from "../services/job-reasoning-validation.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
-import type { JobRunStatus } from "shared";
+import type { JobRun, JobRunStatus } from "shared";
 import {
   listJobs,
   getJob,
@@ -35,6 +35,18 @@ const log = createLogger("jobs-route");
 
 /** Did a logged-in operator, rather than a bearer API key, send this request? */
 const isOperatorSession = (res: Response) => res.locals.authMethod === "session";
+
+/**
+ * A run as this caller may see it: a logged-in browser session waiting on a
+ * gate also gets the token that answers it, so a gate re-opened by a resume,
+ * a retry or a decision can be answered with the very next click.
+ */
+function runForCaller(run: JobRun, res: Response): JobRun {
+  const approvalToken = isOperatorSession(res) ? issueApprovalToken(ensureApprovalGate(run)) : undefined;
+  if (!approvalToken) return run;
+  res.setHeader("Cache-Control", "no-store");
+  return { ...run, approvalToken };
+}
 
 export const jobsRouter = Router();
 
@@ -82,9 +94,7 @@ jobsRouter.get("/runs/:runId", (req, res): void => {
     return;
   }
   // Only a logged-in browser session gets the token that answers the gate.
-  const approvalToken = isOperatorSession(res) ? issueApprovalToken(ensureApprovalGate(run)) : undefined;
-  if (approvalToken) res.setHeader("Cache-Control", "no-store");
-  res.json({ run: approvalToken ? { ...run, approvalToken } : run });
+  res.json({ run: runForCaller(run, res) });
 });
 
 /**
@@ -132,7 +142,8 @@ jobsRouter.post("/runs/:runId/approval", (req, res): void => {
     }
   }
   try {
-    res.json({ run: respondToApproval(run.runId, decision, typeof comment === "string" ? comment : undefined, "ui", "operator") });
+    const decided = respondToApproval(run.runId, decision, typeof comment === "string" ? comment : undefined, "ui", "operator");
+    res.json({ run: runForCaller(decided, res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -142,7 +153,7 @@ jobsRouter.post("/runs/:runId/cancel", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Cancel a job run'
   try {
-    res.json({ run: cancelRun(req.params.runId) });
+    res.json({ run: runForCaller(cancelRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -152,7 +163,7 @@ jobsRouter.post("/runs/:runId/pause", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Pause a waiting/sleeping job run'
   try {
-    res.json({ run: pauseRun(req.params.runId) });
+    res.json({ run: runForCaller(pauseRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -162,7 +173,7 @@ jobsRouter.post("/runs/:runId/resume", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Resume a paused job run'
   try {
-    res.json({ run: resumeRun(req.params.runId) });
+    res.json({ run: runForCaller(resumeRun(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }
@@ -172,7 +183,7 @@ jobsRouter.post("/runs/:runId/retry-step", (req, res): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'Retry the current step of a failed run'
   try {
-    res.json({ run: retryRunStep(req.params.runId) });
+    res.json({ run: runForCaller(retryRunStep(req.params.runId), res) });
   } catch (err: any) {
     sendError(res, err);
   }

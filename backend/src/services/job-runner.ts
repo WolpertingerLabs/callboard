@@ -1908,7 +1908,8 @@ function warnGateRouteIgnored(run: JobRun): void {
   gateRouteWarned.add(key);
   log.warn(
     `Job "${run.definition.id}" (version ${run.definition.version}): an approval step's onTimeout route was not followed and run ${run.runId} failed, ` +
-      `because the job was not last saved by the user in Callboard. If the route is intended, open the job in Settings → Jobs and save it.`,
+      `because the job was not last saved by the user in Callboard (a job last written by an agent, a chat or an API key, or created through the API ` +
+      `before this check existed, counts as not saved). If the route is intended, open the job in Settings → Jobs and save it.`,
   );
 }
 

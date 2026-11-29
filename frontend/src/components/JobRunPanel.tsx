@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { usePolling } from "../hooks/usePolling";
 import { useNavigate } from "react-router-dom";
 import {
@@ -71,6 +71,20 @@ export default function JobRunPanel({ runId, compact, nested }: JobRunPanelProps
   // Keyed on the derived boolean, not `run`, so each fetch doesn't tear down
   // and rebuild the timer.
   usePolling(refresh, 4000, { enabled: !!run && !TERMINAL_STATUSES.includes(run.status) });
+
+  // A run shown waiting at a gate without that gate's token (it arrived from
+  // an action that re-opened the gate, or the run changed state under us) is
+  // fetched again at once, so the first Approve click carries a live token
+  // instead of waiting for the next poll. Once per gate instance, so a
+  // response that can never carry a token cannot loop.
+  const fetchedForGate = useRef<string | null>(null);
+  const waitingWithoutToken = run?.status === "waiting_approval" && !run.approvalToken;
+  const gateKey = `${run?.runId}:${run?.activeStep?.approvalGate?.gateId ?? ""}`;
+  useEffect(() => {
+    if (!waitingWithoutToken || fetchedForGate.current === gateKey) return;
+    fetchedForGate.current = gateKey;
+    refresh();
+  }, [waitingWithoutToken, gateKey, refresh]);
 
   const act = async (fn: () => Promise<JobRun>) => {
     setActing(true);

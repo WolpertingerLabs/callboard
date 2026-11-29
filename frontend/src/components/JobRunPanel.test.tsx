@@ -23,7 +23,7 @@ vi.mock("../api", () => ({
   retryJobStep: vi.fn(),
 }));
 
-import { getJobRun, respondJobApproval } from "../api";
+import { getJobRun, respondJobApproval, retryJobStep } from "../api";
 
 afterEach(() => {
   cleanup();
@@ -234,5 +234,31 @@ describe("JobRunPanel approval gate", () => {
     expect(getJobRun).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Reject" }));
     await waitFor(() => expect(respondJobApproval).toHaveBeenLastCalledWith("run-test", "reject", "fresh", undefined));
+  });
+
+  it("picks up the new gate's token at once when an action re-opens the gate", async () => {
+    const failed = baseRun({
+      status: "failed",
+      currentStepId: "ask",
+      definition: {
+        id: "job-test",
+        name: "Test Job",
+        version: 1,
+        steps: [{ id: "ask", type: "approval", message: "Deploy?" }],
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    });
+    const reopened = waiting("fresh");
+    const { approvalToken: _none, ...withoutToken } = reopened;
+    (getJobRun as Mock).mockResolvedValueOnce(failed).mockResolvedValue(reopened);
+    // An action response that re-opened the gate but carries no token.
+    (retryJobStep as Mock).mockResolvedValue(withoutToken);
+    (respondJobApproval as Mock).mockResolvedValue(baseRun({ status: "running" }));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: /Retry/ }));
+    await waitFor(() => expect(getJobRun).toHaveBeenCalledTimes(2));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(respondJobApproval).toHaveBeenCalledWith("run-test", "approve", "fresh", undefined));
   });
 });
