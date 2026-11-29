@@ -229,11 +229,17 @@ export function stampChildrenBeforeDelete(deletedIds: ReadonlySet<string>, child
     for (const candidate of children.get(parentId) ?? []) {
       if (deletedIds.has(candidate.id) || seen.has(candidate.id)) continue;
       seen.add(candidate.id);
-      const fresh = chatFileService.getChatBySessionId(candidate.session_id) ?? chatFileService.getChat(candidate.id);
+      const fresh = chatFileService.getChat(candidate.id);
       if (!fresh) continue;
       const meta = parseChatMetadataRecord(fresh.metadata);
       if (parentOf(meta) !== parentId) continue;
-      stampLegacyIdentity(fresh.id, meta, "before its parent was deleted");
+      // Best effort: a child left unstamped fails closed (no caller) later, so
+      // a failed write here must not block the delete.
+      try {
+        stampLegacyIdentity(fresh.id, meta, "before its parent was deleted");
+      } catch (error) {
+        log.warn(`Chat ${fresh.id}: could not stamp its identity before its parent was deleted: ${(error as Error).message}`);
+      }
     }
   }
 }
