@@ -120,6 +120,7 @@ import {
   visibleInFlight,
   type InFlightMessage,
 } from "../utils/inFlightMessages";
+import { isStreamErrorPersisted } from "../utils/providerErrors";
 import MessageBubble, { TEAM_COLORS } from "../components/MessageBubble";
 import InFlightBubbles from "../components/InFlightBubbles";
 import ProviderBadge from "../components/ProviderBadge";
@@ -1711,10 +1712,11 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 // auto-connect loop from coming straight back here.
                 refreshActivityAfterStreamEnd(streamChatId!);
                 // Refetch messages to show any partial content, then add error.
-                // OpenRouter sessions persist the failure on the session
-                // record (transcript session_end → session_error system
-                // message), so the refetch may already include it — only
-                // append when it doesn't, to avoid a double error bubble.
+                // pi and Codex transcripts carry the failure as a
+                // `session_error` row and Claude Code's as a `<synthetic>` API
+                // error line, so the refetch usually includes it already —
+                // append only when this turn's rows don't (see
+                // `isStreamErrorPersisted`), to avoid a double error bubble.
                 // A refusal straight after a run's own error (the retry beat the
                 // registry to the run ending) says less than that error did:
                 // keep showing the run's error, not "No active session found".
@@ -1725,7 +1727,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 getMessages(streamChatId!).then((msgs) => {
                   if (currentIdRef.current !== streamChatId || sendGenerationRef.current !== errorGeneration) return;
                   const msgArray = Array.isArray(msgs) ? msgs : [];
-                  const alreadyPersisted = msgArray.slice(-3).some((m) => m.subtype === "session_error" && m.content === errorContent);
+                  const alreadyPersisted = isStreamErrorPersisted(msgArray, errorContent);
                   // Same trailer the clean ending builds, for the same reason —
                   // an error kills the subprocess and every shell it owned, and
                   // this path ends the run without a `message_complete`, so it

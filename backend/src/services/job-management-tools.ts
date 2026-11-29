@@ -19,7 +19,7 @@ import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRu
 import { chatFileService } from "./chat-file-service.js";
 import type { JobDefinition, JobPrincipal, JobRun, JobRunStatus } from "shared";
 import type { DefaultPermissions } from "shared/types/index.js";
-import { guardUnattendedTools, unattendedRefusal, UNATTENDED_REQUIREMENT_NOTE } from "./permission-ceiling.js";
+import { guardUnattendedTools } from "./permission-ceiling.js";
 
 /** Who is calling these tools — recorded on created definitions and approvals. */
 export interface JobToolsContext {
@@ -54,7 +54,7 @@ const RUN_OWNER_NOTE =
 
 /**
  * The job tools that create, change or (re)start allow-all step sessions.
- * `respond_job_approval` is guarded inline instead — only its `approve`.
+ * `respond_job_approval` never starts any: it can only reject where that fails the run.
  */
 export const JOB_UNATTENDED_TOOLS = ["create_job", "update_job", "spawn_job", "retry_job_step", "resume_job_run"] as const;
 
@@ -96,7 +96,7 @@ Each step has { "id": "slug", "type": ..., "next": "<stepId>|end" (optional — 
 Prompt/message fields support {{inputs.<key>}}, {{steps.<stepId>.outputs.<key>}}, {{run.id}} templating.
 Step types:
 - "agent": spawn a session to do work. Fields: prompt (required), outputs (array of required output keys the session must report via its complete_job_step tool), folder, provider, model, effort, agentAlias, maxTurns, retry { attempts, backoffSeconds }, requireExplicitCompletion (boolean — re-prompt the session to keep working if it ends without calling complete_job_step, before retry/fail handling).
-- "approval": pause until the user approves/rejects. Fields: message (required), notify (default true — sends an off-platform notification), timeoutHours, onReject ("fail" default or stepId), onTimeout.
+- "approval": pause until the user approves/rejects in Callboard (no agent or tool can approve). Fields: message (required), notify (default true — sends an off-platform notification), timeoutHours, onReject ("fail" default or stepId), onTimeout ("fail"; a job written through these tools may not route an approval timeout to a step).
 - "poll": re-check until done. Fields: prompt (required — checker must report verdict "done"|"not_yet"), intervalMinutes (required), maxAttempts (required), outputs, onTimeout, plus session fields like agent.
 - "wait_event": sleep until a drawlatch event matches. Fields: filter { source?, eventType?, conditions?: [{ field, operator: equals|contains|matches|exists|not_exists, value }] }, timeoutMinutes, onTimeout.
 - "gate": deterministic branch. Fields: condition { all?: [...], any?: [...] } with conditions { ref: "steps.<id>.outputs.<key>", op: eq|neq|contains|exists|not_exists|gt|lt, value }, onFail (required: stepId or "fail"), onPass (default next), maxLoops (required when jumping backwards — bounds the loop).
@@ -254,7 +254,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
               ...input,
               createdBy: ctx.getCreatedBy(),
             },
-            { principal: ctx.getPrincipal?.() },
+            { principal: ctx.getPrincipal?.(), gateRoutesByOperator: false, forbidApprovalTimeoutRoutes: true },
           );
           return {
             content: [
@@ -290,7 +290,12 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
           await assertJobReasoningEfforts(input);
           // The writer's principal replaces the job's: an agent rewriting an
           // operator job does not inherit the operator's authority.
-          const job = updateJob(args.jobId, input, { principal: ctx.getPrincipal?.() ?? null });
+          // Nor its gate routes: only the user's own save lets a gate time out onward.
+          const job = updateJob(args.jobId, input, {
+            principal: ctx.getPrincipal?.() ?? null,
+            gateRoutesByOperator: false,
+            forbidApprovalTimeoutRoutes: true,
+          });
           return { content: [{ type: "text" as const, text: JSON.stringify({ updated: true, jobId: job.id, version: job.version }) }] };
         } catch (err: any) {
           if (err instanceof SyntaxError) return error(`definition_json is not valid JSON: ${err.message}`);
@@ -374,25 +379,22 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
 
     defineTool(
       "respond_job_approval",
-      "Approve or reject a job run that is waiting at an approval step. ONLY call this to relay an explicit decision from the user — never decide on their behalf. " +
-        `Approving starts the next step: ${UNATTENDED_REQUIREMENT_NOTE} Rejecting fails the run, or starts the step's onReject step when it names one. ` +
+      "Reject a job run that is waiting at an approval step, relaying an explicit decision from the user — never decide on their behalf. " +
+        'Only the user can APPROVE a run, in Callboard (the run\'s Job panel): decision "approve" is always refused here. To ask for their review, use summon_user or notify_user. ' +
+        "Rejecting works only where it fails the run; when the step's onReject routes to another step, only the user can reject it either. " +
         `${RUN_OWNER_NOTE}`,
       {
         runId: z.string().describe("The run id waiting for approval"),
-        decision: z.enum(["approve", "reject"]).describe("The user's decision"),
+        decision: z.enum(["approve", "reject"]).describe('The user\'s decision. Only "reject" is accepted from a tool.'),
         comment: z.string().optional().describe("Optional comment from the user, recorded in the run history"),
       },
       async (args) => {
-        // Approval resumes the run, and its next step runs allow-all — the
-        // same reach as spawn_job. Rejecting may too (an onReject step), but
-        // only as the run's own identity, which the principal check covers.
-        if (args.decision === "approve") {
-          const refusal = unattendedRefusal("respond_job_approval", ctx.getPermissions);
-          if (refusal) return refusal;
-        }
+        // No session, agent or step can approve: the runner refuses an
+        // approve from anything but the operator's browser, and a reject
+        // that would route onward rather than fail the run.
         try {
           assertCallerOwnsRun(args.runId);
-          const run = respondToApproval(args.runId, args.decision, args.comment, ctx.via);
+          const run = respondToApproval(args.runId, args.decision, args.comment, ctx.via, "agent");
           return { content: [{ type: "text" as const, text: JSON.stringify({ runId: run.runId, status: run.status, currentStepId: run.currentStepId }) }] };
         } catch (err: any) {
           return jobError(err);

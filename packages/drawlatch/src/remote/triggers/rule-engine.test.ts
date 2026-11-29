@@ -290,6 +290,24 @@ describe('TriggerRuleEngine', () => {
       expect(log[0].statusCode).toBe(500);
     });
 
+    it('scrubs the API key from a logged upstream error body', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse(401, { error: 'bad key sk-ant-test-key', pad: 'x'.repeat(170) }),
+      );
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      const engine = new TriggerRuleEngine([makeRule()], TEST_SECRETS);
+      engine.handleEvent(makeEvent());
+      await vi.waitFor(() => expect(engine.getDispatchLog()).toHaveLength(1));
+
+      const entry = engine.getDispatchLog()[0];
+      expect(entry.error).toContain('bad key ${ANTHROPIC_API_KEY}');
+      expect(entry.error).not.toContain('sk-ant-test-key');
+      const logged = warn.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(logged).toContain('${ANTHROPIC_API_KEY}');
+      expect(logged).not.toContain('sk-ant-test-key');
+    });
+
     it('should handle network errors gracefully', async () => {
       fetchSpy.mockRejectedValueOnce(new Error('Network error'));
 
