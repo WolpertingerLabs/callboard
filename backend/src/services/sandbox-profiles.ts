@@ -1,7 +1,7 @@
 /**
  * Sandbox desktop profiles: the registry of recipes, their images' state, and
  * the explicit build. Like sandbox-image.ts this imports only node builtins,
- * the computer-use package and sandbox-image.ts, because `bin/callboard.js`
+ * the computer-use package, sandbox-image.ts and sandbox-build-context.ts, because `bin/callboard.js`
  * imports it for `callboard sandbox build --profile`, `profiles` and `rm`.
  *
  * **Recipes** are data (`packages/computer-use/src/remote/profile.ts`): the
@@ -34,12 +34,12 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { createReadStream, createWriteStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { chmod, copyFile, link, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants, createWriteStream, readFileSync, readdirSync } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat, type FileHandle } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import type { IncomingMessage } from "node:http";
 import { BlockList, isIP } from "node:net";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
@@ -78,6 +78,7 @@ import {
   sandboxContentDigest,
   type DockerRunner,
 } from "./sandbox-image.js";
+import { contextEntries, tarStream, type TarEntry, type TarStreamed } from "./sandbox-build-context.js";
 import { ProfileStore, currentRecipe, getProfileStore } from "./sandbox-profile-store.js";
 import { BUILTIN_PROFILE_DIGESTS } from "./sandbox-builtin-digests.generated.js";
 
@@ -452,6 +453,9 @@ export function architectureProblem(entry: ProfileEntry, arch: string | undefine
 
 // ── Downloads ───────────────────────────────────────────────────────────
 
+/** A read size for hashing and streaming downloads. */
+const READ_CHUNK = 1024 * 1024;
+
 /** Per file. A profile's downloads together get {@link DOWNLOAD_TOTAL_LIMIT}. */
 export const DOWNLOAD_FILE_LIMIT = 4 * 1024 ** 3;
 export const DOWNLOAD_TOTAL_LIMIT = 8 * 1024 ** 3;
@@ -531,14 +535,47 @@ export interface FetchOptions {
   addressAllowed?: (address: string, url: URL) => boolean;
 }
 
-const sha256File = (file: string) =>
-  new Promise<string>((resolve, reject) => {
-    const hash = createHash("sha256");
-    createReadStream(file)
-      .on("data", (chunk) => hash.update(chunk))
-      .on("error", reject)
-      .on("end", () => resolve(hash.digest("hex")));
-  });
+/**
+ * A cached download, opened without following a symlink and without blocking
+ * (a FIFO planted in the cache would otherwise hang the open, or the read),
+ * then refused unless it is a regular file, before a byte is read. Undefined
+ * if there is no such file.
+ */
+async function openCached(file: string, url: string): Promise<{ handle: FileHandle; size: number } | undefined> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
+    throw new Error(
+      code === "ELOOP"
+        ? `Download refused: the cached copy of ${url} is a symlink. Nothing was built.`
+        : `Download refused: the cached copy of ${url} cannot be read (${code ?? String(error)}). Nothing was built.`,
+    );
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`Download refused: the cached copy of ${url} is not a regular file. Nothing was built.`);
+    if (stat.size > DOWNLOAD_FILE_LIMIT) throw new Error(`Download refused: ${url} is larger than ${DOWNLOAD_FILE_LIMIT / 1024 ** 3} GiB`);
+    return { handle, size: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+/** A SHA-256 of exactly the first `size` bytes behind `handle` (fewer: undefined). */
+async function sha256Handle(handle: FileHandle, size: number): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK, Math.max(size, 1)));
+  for (let position = 0; position < size; ) {
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+    if (bytesRead === 0) return undefined;
+    hash.update(chunk.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("hex");
+}
 
 /**
  * One https GET to an address checked beforehand: the request connects to
@@ -587,9 +624,16 @@ export async function fetchVerified(download: { url: string; sha256: string }, o
   const dir = join(options.dataDir, "sandbox-desktop", "profile-downloads");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, download.sha256);
-  if (existsSync(file)) {
-    if ((await sha256File(file)) === download.sha256) {
-      options.log?.(`Using the cached ${download.url} (sha256 ${download.sha256.slice(0, 12)}…)\n`);
+  const cached = await openCached(file, download.url);
+  if (cached) {
+    let digest: string | undefined;
+    try {
+      digest = await sha256Handle(cached.handle, cached.size);
+    } finally {
+      await cached.handle.close().catch(() => {});
+    }
+    if (digest === download.sha256) {
+      options.log?.(`Using the cached ${download.url}\n`);
       return file;
     }
     await rm(file, { force: true });
@@ -667,12 +711,57 @@ export async function fetchVerified(download: { url: string; sha256: string }, o
 
 // ── Building ────────────────────────────────────────────────────────────
 
-async function writeContext(root: string, files: Readonly<Record<string, string>>): Promise<void> {
-  for (const [path, content] of Object.entries(files)) {
-    const target = join(root, path);
-    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, content, { mode: 0o644 });
+/**
+ * A verified download as a build-context entry (`downloads/<index>`), read
+ * once through one descriptor and hashed as it is sent. The file is opened
+ * without following a symlink and must be a regular file within
+ * {@link DOWNLOAD_FILE_LIMIT}; exactly the size it had when it was opened is
+ * sent. Its last chunk is held back until the whole file has hashed to the
+ * approved SHA-256: if it does not (it was changed after it was verified),
+ * the entry fails unfinished, so the archive, and the build, fail with it.
+ * Nothing Docker reads is ever a path someone else could rewrite.
+ *
+ * The descriptor is closed when the body finishes or fails; `close` closes it
+ * if the body never ran.
+ */
+export async function verifiedDownloadEntry(
+  file: string,
+  download: { index: number; url: string; sha256: string },
+): Promise<TarStreamed & { close: () => Promise<void> }> {
+  const opened = await openCached(file, download.url).catch((error: Error) => {
+    throw new Error(error.message.replace("the cached copy", "the verified copy"));
+  });
+  if (!opened) throw new Error(`Download refused: the verified copy of ${download.url} is gone. Nothing was built.`);
+  const { handle, size } = opened;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await handle.close().catch(() => {});
+  };
+  const changed = () => new Error(`Download refused: ${download.url} changed after it was verified (sha256 mismatch). Nothing was built.`);
+  async function* body(): AsyncGenerator<Buffer> {
+    try {
+      const hash = createHash("sha256");
+      let position = 0;
+      let held: Buffer | undefined;
+      while (position < size) {
+        const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK, size - position));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        if (bytesRead === 0) throw changed();
+        const read = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
+        hash.update(read);
+        position += bytesRead;
+        if (held) yield held;
+        held = read;
+      }
+      if (hash.digest("hex") !== download.sha256) throw changed();
+      if (held) yield held;
+    } finally {
+      await close();
+    }
   }
+  return { name: `downloads/${download.index}`, size, body: body(), close };
 }
 
 export interface ProfileBuildOptions {
@@ -703,7 +792,16 @@ export interface ProfileBuildOptions {
  *    and the profile build (`--network=none`: downloads unpacked and setup
  *    run as the desktop user, then Callboard's epilogue), both from image
  *    IDs, so a base rebuilt meanwhile cannot slip in.
- * 4. The intermediate package image's tag is removed; the build directory always is.
+ * 4. The intermediate package image's tag is removed.
+ *
+ * Neither build reads a directory. Each one's context is a tar on the docker
+ * CLI's stdin (`docker build -`, sandbox-build-context.ts), made of the
+ * compiled recipe's in-memory files and, for the profile build, each verified
+ * download read once through a descriptor and hashed as it is sent
+ * ({@link verifiedDownloadEntry}). So what Docker builds is exactly what the
+ * recipe digest (and, for the downloads, the SHA-256s in it) covers, however
+ * the cache is changed meanwhile; and the build checks the downloads' SHA-256s
+ * again itself (`unpack.sh verify`) before it uses them.
  */
 export async function buildProfileImage(options: ProfileBuildOptions): Promise<{ image: string; id?: string }> {
   const { entry, docker } = options;
@@ -732,37 +830,53 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
   }
   const [baseId, builderId] = await Promise.all([imageId(docker, baseImage, options.signal), imageId(docker, builderImage, options.signal)]);
   if (!baseId || !builderId) throw new Error(`The base image ${baseImage} or its builder ${builderImage} is missing after building it.`);
-  const baseContent = sandboxContentDigest();
+  // The content label of the base actually built from (by ID), not a recomputation of the package directory:
+  // the profile is labelled with what it was built on.
+  const [baseInfo, builderInfo] = await Promise.all([
+    inspectSandboxImage(docker, baseId, options.signal),
+    inspectSandboxImage(docker, builderId, options.signal),
+  ]);
+  const baseContent = baseInfo.content;
+  if (!baseContent || !/^[0-9a-f]{64}$/.test(baseContent) || builderInfo.content !== baseContent)
+    throw new Error(`The base image ${baseImage} and its builder ${builderImage} do not carry the same content label; rebuild them.`);
   const compiled = compileProfile(entry.recipe);
-  const root = join(options.dataDir, "sandbox-desktop", "profile-builds", `${entry.scope}-${entry.recipe.name}-${randomBytes(6).toString("hex")}`);
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  await chmod(root, 0o700);
   const repository = entry.image.slice(0, entry.image.lastIndexOf(":"));
   const intermediate = profilePackagesTag(entry.recipe.name, entry.scope, repository);
+  // Every download first, before anything is built: a failure costs no build.
+  const verified: string[] = [];
+  let fetched = 0;
+  for (const download of compiled.downloads) {
+    const file = await fetchVerified(download, { dataDir: options.dataDir, signal: options.signal, log: say, ...options.fetch });
+    fetched += (await stat(file)).size;
+    if (fetched > DOWNLOAD_TOTAL_LIMIT) throw new Error(`The profile's downloads together exceed ${DOWNLOAD_TOTAL_LIMIT / 1024 ** 3} GiB`);
+    verified.push(file);
+  }
+  const opened: Awaited<ReturnType<typeof verifiedDownloadEntry>>[] = [];
   try {
-    await writeContext(join(root, "packages"), compiled.packagesContext);
-    await writeContext(join(root, "profile"), compiled.profileContext);
-    let total = 0;
-    for (const download of compiled.downloads) {
-      const cached = await fetchVerified(download, { dataDir: options.dataDir, signal: options.signal, log: say, ...options.fetch });
-      total += statSync(cached).size;
-      if (total > DOWNLOAD_TOTAL_LIMIT) throw new Error(`The profile's downloads together exceed ${DOWNLOAD_TOTAL_LIMIT / 1024 ** 3} GiB`);
-      const target = join(root, "profile", "downloads", String(download.index));
-      await link(cached, target).catch(() => copyFile(cached, target));
-    }
     say(`Building the packages of profile ${entry.id} (${compiled.packagesContext["packages.txt"]!.split("\n").filter(Boolean).length} Debian packages) …\n`);
-    await runDockerBuild(profilePackagesBuildArgs({ context: join(root, "packages"), builderImage: builderId, tag: intermediate }), {
+    await runDockerBuild(profilePackagesBuildArgs({ context: "-", builderImage: builderId, tag: intermediate }), {
       binary: options.binary,
       onOutput: options.onOutput,
       signal: options.signal,
       stdio: options.stdio,
+      input: tarStream(contextEntries(compiled.packagesContext)),
     });
     const packagesId = await imageId(docker, intermediate, options.signal);
     if (!packagesId) throw new Error("The package build produced no image");
+    // Opened now, after the long package build: whatever the cache holds now
+    // is sent only if it still hashes to the recipe's SHA-256, as it is sent.
+    let total = 0;
+    for (const [i, download] of compiled.downloads.entries()) {
+      const opening = await verifiedDownloadEntry(verified[i]!, download);
+      opened.push(opening);
+      total += opening.size;
+      if (total > DOWNLOAD_TOTAL_LIMIT) throw new Error(`The profile's downloads together exceed ${DOWNLOAD_TOTAL_LIMIT / 1024 ** 3} GiB`);
+    }
     say(`Building profile ${entry.id} (no network) …\n`);
+    const context: TarEntry[] = [...contextEntries(compiled.profileContext), ...opened];
     await runDockerBuild(
       profileImageBuildArgs({
-        context: join(root, "profile"),
+        context: "-",
         builderImage: builderId,
         packagesImage: packagesId,
         baseImage: baseId,
@@ -773,14 +887,69 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
         gl: compiled.gl,
         tag: entry.image,
       }),
-      { binary: options.binary, onOutput: options.onOutput, signal: options.signal, stdio: options.stdio },
+      { binary: options.binary, onOutput: options.onOutput, signal: options.signal, stdio: options.stdio, input: tarStream(context) },
     );
   } finally {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await Promise.all(opened.map((opening) => opening.close()));
     // Untags only: its layers stay as the profile image's parents (and the build cache).
     await docker(["rmi", intermediate], { timeoutMs: 60_000 }).catch(() => {});
   }
   return { image: entry.image, id: await imageId(docker, entry.image).catch(() => undefined) };
+}
+
+/** A build directory an earlier Callboard made: `<scope>-<name>-<12 hex>` or `relabel-<name>-<12 hex>`. */
+const LEFTOVER_BUILD_DIR = /^(?:global|w[0-9a-f]{12}|relabel)-[a-z][a-z0-9-]{0,30}[a-z0-9]-[0-9a-f]{12}$/;
+
+/**
+ * Build directories an older Callboard left in
+ * `<data dir>/sandbox-desktop/profile-builds/` (builds no longer use one, so
+ * only a crashed old build's can be there). Nothing is ever deleted
+ * recursively: a recursive delete can be steered outside the folder by a
+ * symlink swapped in while it runs. Instead:
+ *
+ * - an **empty** directory with a name Callboard gave one, directly inside
+ *   the parent, is removed with `rmdir`, which removes only an empty
+ *   directory and never follows a symlink (a symlink in its place fails, and
+ *   is left alone); then the parent, if that left it empty;
+ * - whatever remains is counted and reported once through `warn`, with the
+ *   parent's path, for the operator to remove by hand.
+ *
+ * Nothing is done unless the parent is a plain directory (not a symlink)
+ * that resolves to exactly `<real data dir>/sandbox-desktop/profile-builds`.
+ * Never throws.
+ */
+export async function reportLeftoverProfileBuildDirs(dataDir: string, warn?: (line: string) => void): Promise<{ removed: string[]; remaining: number }> {
+  const removed: string[] = [];
+  const parent = join(dataDir, "sandbox-desktop", "profile-builds");
+  try {
+    const parentStat = await lstat(parent).catch(() => undefined);
+    if (!parentStat) return { removed, remaining: 0 };
+    if (!parentStat.isDirectory() || (await realpath(parent)) !== join(await realpath(dataDir), "sandbox-desktop", "profile-builds")) {
+      warn?.(`${parent} is not a plain directory inside the data directory; left alone. Remove it by hand if nothing of yours is in it.`);
+      return { removed, remaining: 1 };
+    }
+    for (const entry of await readdir(parent, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !LEFTOVER_BUILD_DIR.test(entry.name)) continue;
+      // Non-recursive: fails on a non-empty directory (ENOTEMPTY) and on a symlink (ENOTDIR), removing nothing.
+      if (
+        await rmdir(join(parent, entry.name)).then(
+          () => true,
+          () => false,
+        )
+      )
+        removed.push(entry.name);
+    }
+    const remaining = (await readdir(parent)).length;
+    if (remaining === 0) await rmdir(parent).catch(() => {});
+    else
+      warn?.(
+        `${remaining} leftover entr${remaining === 1 ? "y" : "ies"} in ${parent}, from profile builds an older Callboard did not finish. Nothing uses them now; you can remove them by hand.`,
+      );
+    return { removed, remaining };
+  } catch (error) {
+    warn?.(`Could not check ${parent} for leftover profile builds: ${error instanceof Error ? error.message : String(error)}`);
+    return { removed, remaining: 0 };
+  }
 }
 
 /** The relabel build's Dockerfile: a constant. The source is an image ID, passed as a build argument. */
@@ -808,29 +977,22 @@ export async function relabelProfileImage(options: {
   const { sourceId, target, promotedFrom } = options;
   if (!/^sha256:[0-9a-f]{64}$/.test(sourceId)) throw new Error("Invalid source image ID");
   if (!isProfileScopeKey(promotedFrom.scope) || !Number.isInteger(promotedFrom.version)) throw new Error("Invalid promotion");
-  const root = join(options.dataDir, "sandbox-desktop", "profile-builds", `relabel-${target.recipe.name}-${randomBytes(6).toString("hex")}`);
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  try {
-    await writeFile(join(root, "Dockerfile"), PROFILE_RELABEL_DOCKERFILE, { mode: 0o644 });
-    await runDockerBuild(
-      [
-        "build",
-        "--network=none",
-        "--build-arg",
-        `CALLBOARD_SOURCE=${sourceId}`,
-        "--label",
-        `${PROFILE_LABELS.scope}=${target.scope}`,
-        "--label",
-        `${PROFILE_PROMOTED_LABEL}=${promotedFrom.scope}/${target.recipe.name}@v${promotedFrom.version}`,
-        "-t",
-        target.image,
-        root,
-      ],
-      { binary: options.binary, signal: options.signal },
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
-  }
+  await runDockerBuild(
+    [
+      "build",
+      "--network=none",
+      "--build-arg",
+      `CALLBOARD_SOURCE=${sourceId}`,
+      "--label",
+      `${PROFILE_LABELS.scope}=${target.scope}`,
+      "--label",
+      `${PROFILE_PROMOTED_LABEL}=${promotedFrom.scope}/${target.recipe.name}@v${promotedFrom.version}`,
+      "-t",
+      target.image,
+      "-",
+    ],
+    { binary: options.binary, signal: options.signal, input: tarStream([{ name: "Dockerfile", data: PROFILE_RELABEL_DOCKERFILE }]) },
+  );
   return { image: target.image, id: await imageId(options.docker, target.image).catch(() => undefined) };
 }
 

@@ -18,6 +18,8 @@ import {
   SANDBOX_SECURITY_FLOOR,
   sandboxNetworkCreateArgs,
   sandboxRunArgs,
+  sandboxContextSnapshot,
+  sandboxSnapshotBuildArgs,
 } from "../dist/index.js";
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -227,4 +229,31 @@ test("the image declares the security floor the package requires, and run.sh lab
   ]);
   assert.match(sandboxContentDigest(packageDir), /^[0-9a-f]{64}$/);
   assert.throws(() => sandboxImageBuildArgs({ context: packageDir, image: "--evil" }), { code: "invalid_request" });
+});
+
+test("sandboxContextSnapshot: the content files' bytes, read once, with the digest and version of exactly those bytes", () => {
+  const snapshot = sandboxContextSnapshot(packageDir);
+  assert.equal(snapshot.digest, sandboxContentDigest(packageDir));
+  assert.equal(snapshot.version, sandboxPackageVersion(packageDir));
+  const paths = snapshot.files.map((file) => file.path);
+  assert.ok(paths.includes("docker/Dockerfile") && paths.includes("package.json") && paths.includes("dist/driver-host-cli.js"));
+  assert.ok(!paths.some((path) => path.endsWith(".map") || path.startsWith("/") || path.split("/").includes("..")));
+  assert.deepEqual([...paths].sort(), paths);
+  const args = sandboxSnapshotBuildArgs({ snapshot, image: "callboard/test:x", target: "builder" });
+  assert.deepEqual(args, [
+    "build",
+    "--label",
+    `${SANDBOX_IMAGE_LABELS.content}=${snapshot.digest}`,
+    "--label",
+    `${SANDBOX_IMAGE_LABELS.version}=${snapshot.version}`,
+    "--target",
+    "builder",
+    "-t",
+    "callboard/test:x",
+    "-f",
+    "docker/Dockerfile",
+    "-",
+  ]);
+  assert.throws(() => sandboxSnapshotBuildArgs({ snapshot, image: "--evil" }), { code: "invalid_request" });
+  assert.throws(() => sandboxSnapshotBuildArgs({ snapshot: { ...snapshot, digest: "x" } }), { code: "invalid_request" });
 });
