@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -31,7 +32,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROTOCOL, SANDBOX_IMAGE_LABELS, SANDBOX_SECURITY_FLOOR, compileProfile, parseProfileRecipe } from "@wolpertingerlabs/computer-use";
 import { buildSandboxImage, sandboxContentDigest, type DockerRunner } from "./sandbox-image.js";
-import { buildProfileImage, fetchVerified, makeEntry, removeLeftoverProfileBuildDirs, verifiedDownloadEntry } from "./sandbox-profiles.js";
+import { buildProfileImage, fetchVerified, makeEntry, reportLeftoverProfileBuildDirs, verifiedDownloadEntry } from "./sandbox-profiles.js";
 
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const PAYLOAD = "the approved download bytes\n".repeat(1000);
@@ -315,60 +316,89 @@ describe("leftover profile build directories", () => {
     return { dataDir, parent };
   };
 
-  it("removes plain directories named as Callboard named them, and the parent once empty", async () => {
+  it("are reported once, with a count and the parent's path, and nothing in them is deleted", async () => {
     const { dataDir, parent } = setup();
-    for (const name of ["global-blender-0123456789ab", "w0123456789ab-demo-abcdef012345", "relabel-blender-ffffffffffff"]) {
+    for (const name of ["global-blender-0123456789ab", "relabel-blender-ffffffffffff"]) {
       mkdirSync(join(parent, name, "profile", "downloads"), { recursive: true });
       writeFileSync(join(parent, name, "profile", "downloads", "0"), "x");
     }
-    expect((await removeLeftoverProfileBuildDirs(dataDir)).sort()).toEqual([
-      "global-blender-0123456789ab",
-      "relabel-blender-ffffffffffff",
-      "w0123456789ab-demo-abcdef012345",
-    ]);
+    const lines: string[] = [];
+    const result = await removeLeftover(dataDir, lines);
+    expect(result).toEqual({ removed: [], remaining: 2 });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("2 leftover entries");
+    expect(lines[0]).toContain(parent);
+    expect(lines[0]).toMatch(/remove them by hand/);
+    for (const name of ["global-blender-0123456789ab", "relabel-blender-ffffffffffff"])
+      expect(readFileSync(join(parent, name, "profile", "downloads", "0"), "utf8")).toBe("x");
+  });
+
+  it("removes only empty directories with Callboard's names (and then the empty parent), quietly", async () => {
+    const { dataDir, parent } = setup();
+    mkdirSync(join(parent, "global-blender-0123456789ab"));
+    mkdirSync(join(parent, "w0123456789ab-demo-abcdef012345"));
+    const lines: string[] = [];
+    const result = await removeLeftover(dataDir, lines);
+    expect(result.removed.sort()).toEqual(["global-blender-0123456789ab", "w0123456789ab-demo-abcdef012345"]);
+    expect(result.remaining).toBe(0);
+    expect(lines).toEqual([]);
     expect(existsSync(parent)).toBe(false);
   });
 
-  it("follows no symlink and touches nothing outside the parent, nor anything not named as a build directory", async () => {
+  it("cannot reach outside the parent: a symlinked entry, even to an empty directory, is left alone, and so is everything else", async () => {
     const { dataDir, parent } = setup();
     const outside = temp();
+    mkdirSync(join(outside, "empty"));
     writeFileSync(join(outside, "precious"), "keep");
-    // A symlink named like a build directory, to a directory outside.
-    symlinkSync(outside, join(parent, "global-evil-0123456789ab"));
-    // A real build directory holding a symlink to the outside: the link goes, never what it points at.
+    // Named like a build directory, pointing outside: to an empty directory, and to one with a file.
+    symlinkSync(join(outside, "empty"), join(parent, "global-evil-0123456789ab"));
+    symlinkSync(outside, join(parent, "global-evil2-0123456789ab"));
+    // A build directory holding a symlink out: not empty, so not removed, and the link is never followed.
     mkdirSync(join(parent, "global-real-0123456789ab"));
     symlinkSync(outside, join(parent, "global-real-0123456789ab", "link"));
     // Not Callboard's names, or not directories.
     mkdirSync(join(parent, "something-else"));
     writeFileSync(join(parent, "global-file-0123456789ab"), "a file");
-    expect(await removeLeftoverProfileBuildDirs(dataDir)).toEqual(["global-real-0123456789ab"]);
+    const lines: string[] = [];
+    const result = await removeLeftover(dataDir, lines);
+    expect(result).toEqual({ removed: [], remaining: 5 });
     expect(readFileSync(join(outside, "precious"), "utf8")).toBe("keep");
-    expect(existsSync(join(parent, "global-evil-0123456789ab"))).toBe(true);
-    expect(existsSync(join(parent, "something-else"))).toBe(true);
-    expect(existsSync(join(parent, "global-file-0123456789ab"))).toBe(true);
+    expect(existsSync(join(outside, "empty"))).toBe(true);
+    for (const name of ["global-evil-0123456789ab", "global-evil2-0123456789ab", "global-real-0123456789ab/link", "something-else", "global-file-0123456789ab"])
+      expect(existsSync(join(parent, name)) || lstatExists(join(parent, name))).toBe(true);
+    expect(lines).toHaveLength(1);
   });
 
-  it("leaves a parent that is a symlink alone, and does nothing without one", async () => {
-    const dataDir = temp();
+  it("does nothing when the parent is a symlink, or reached through a symlinked sandbox-desktop, or absent", async () => {
+    const symlinked = temp();
     const outside = temp();
     mkdirSync(join(outside, "global-blender-0123456789ab"));
-    mkdirSync(join(dataDir, "sandbox-desktop"));
-    symlinkSync(outside, join(dataDir, "sandbox-desktop", "profile-builds"));
+    mkdirSync(join(symlinked, "sandbox-desktop"));
+    symlinkSync(outside, join(symlinked, "sandbox-desktop", "profile-builds"));
     const lines: string[] = [];
-    expect(await removeLeftoverProfileBuildDirs(dataDir, (line) => lines.push(line))).toEqual([]);
+    expect((await removeLeftover(symlinked, lines)).removed).toEqual([]);
     expect(existsSync(join(outside, "global-blender-0123456789ab"))).toBe(true);
-    expect(lines.join("\n")).toMatch(/not a plain directory/);
-    expect(await removeLeftoverProfileBuildDirs(temp())).toEqual([]);
-  });
+    expect(lines.join("\n")).toMatch(/not a plain directory inside the data directory/);
 
-  it("leaves a parent reached through a symlinked sandbox-desktop alone", async () => {
-    const dataDir = temp();
-    const outside = temp();
-    mkdirSync(join(outside, "profile-builds", "global-blender-0123456789ab"), { recursive: true });
-    symlinkSync(outside, join(dataDir, "sandbox-desktop"));
-    const lines: string[] = [];
-    expect(await removeLeftoverProfileBuildDirs(dataDir, (line) => lines.push(line))).toEqual([]);
-    expect(readdirSync(join(outside, "profile-builds"))).toEqual(["global-blender-0123456789ab"]);
-    expect(lines.join("\n")).toMatch(/does not resolve to itself/);
+    const ancestor = temp();
+    const elsewhere = temp();
+    mkdirSync(join(elsewhere, "profile-builds", "global-blender-0123456789ab"), { recursive: true });
+    symlinkSync(elsewhere, join(ancestor, "sandbox-desktop"));
+    expect((await removeLeftover(ancestor, [])).removed).toEqual([]);
+    expect(existsSync(join(elsewhere, "profile-builds", "global-blender-0123456789ab"))).toBe(true);
+
+    const none: string[] = [];
+    expect(await removeLeftover(temp(), none)).toEqual({ removed: [], remaining: 0 });
+    expect(none).toEqual([]);
   });
 });
+
+const removeLeftover = (dataDir: string, lines: string[]) => reportLeftoverProfileBuildDirs(dataDir, (line) => lines.push(line));
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}

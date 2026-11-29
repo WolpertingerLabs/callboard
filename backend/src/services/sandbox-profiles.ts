@@ -901,45 +901,55 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
 const LEFTOVER_BUILD_DIR = /^(?:global|w[0-9a-f]{12}|relabel)-[a-z][a-z0-9-]{0,30}[a-z0-9]-[0-9a-f]{12}$/;
 
 /**
- * Remove the build directories an older Callboard left in
- * `<data dir>/sandbox-desktop/profile-builds/` (builds no longer use one:
- * a crashed build's stayed behind). Only plain directories named as Callboard
- * named them, directly inside that parent, and only when the parent is itself
- * a plain directory (not a symlink) at exactly that path; nothing is followed,
- * and nothing outside it is touched. The parent goes too once it is empty.
- * Returns what was removed. Never throws.
+ * Build directories an older Callboard left in
+ * `<data dir>/sandbox-desktop/profile-builds/` (builds no longer use one, so
+ * only a crashed old build's can be there). Nothing is ever deleted
+ * recursively: a recursive delete can be steered outside the folder by a
+ * symlink swapped in while it runs. Instead:
+ *
+ * - an **empty** directory with a name Callboard gave one, directly inside
+ *   the parent, is removed with `rmdir`, which removes only an empty
+ *   directory and never follows a symlink (a symlink in its place fails, and
+ *   is left alone); then the parent, if that left it empty;
+ * - whatever remains is counted and reported once through `warn`, with the
+ *   parent's path, for the operator to remove by hand.
+ *
+ * Nothing is done unless the parent is a plain directory (not a symlink)
+ * that resolves to exactly `<real data dir>/sandbox-desktop/profile-builds`.
+ * Never throws.
  */
-export async function removeLeftoverProfileBuildDirs(dataDir: string, log?: (line: string) => void): Promise<string[]> {
+export async function reportLeftoverProfileBuildDirs(dataDir: string, warn?: (line: string) => void): Promise<{ removed: string[]; remaining: number }> {
   const removed: string[] = [];
+  const parent = join(dataDir, "sandbox-desktop", "profile-builds");
   try {
-    const desktop = join(dataDir, "sandbox-desktop");
-    const parent = join(desktop, "profile-builds");
     const parentStat = await lstat(parent).catch(() => undefined);
-    if (!parentStat) return removed;
-    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
-      log?.(`Left ${parent} alone: it is not a plain directory.`);
-      return removed;
-    }
-    // The parent must be where it says it is: no symlinked ancestor between the data directory and it.
-    if ((await realpath(parent)) !== join(await realpath(dataDir), "sandbox-desktop", "profile-builds")) {
-      log?.(`Left ${parent} alone: it does not resolve to itself.`);
-      return removed;
+    if (!parentStat) return { removed, remaining: 0 };
+    if (!parentStat.isDirectory() || (await realpath(parent)) !== join(await realpath(dataDir), "sandbox-desktop", "profile-builds")) {
+      warn?.(`${parent} is not a plain directory inside the data directory; left alone. Remove it by hand if nothing of yours is in it.`);
+      return { removed, remaining: 1 };
     }
     for (const entry of await readdir(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || !LEFTOVER_BUILD_DIR.test(entry.name)) continue;
-      const dir = join(parent, entry.name);
-      const now = await lstat(dir).catch(() => undefined);
-      if (!now?.isDirectory() || now.isSymbolicLink()) continue;
-      // rm's recursion unlinks a symlink it meets inside, and never follows it.
-      await rm(dir, { recursive: true, force: true });
-      removed.push(entry.name);
+      if (!entry.isDirectory() || !LEFTOVER_BUILD_DIR.test(entry.name)) continue;
+      // Non-recursive: fails on a non-empty directory (ENOTEMPTY) and on a symlink (ENOTDIR), removing nothing.
+      if (
+        await rmdir(join(parent, entry.name)).then(
+          () => true,
+          () => false,
+        )
+      )
+        removed.push(entry.name);
     }
-    await rmdir(parent).catch(() => {});
-    if (removed.length) log?.(`Removed ${removed.length} leftover profile build director${removed.length === 1 ? "y" : "ies"} from ${parent}.`);
+    const remaining = (await readdir(parent)).length;
+    if (remaining === 0) await rmdir(parent).catch(() => {});
+    else
+      warn?.(
+        `${remaining} leftover entr${remaining === 1 ? "y" : "ies"} in ${parent}, from profile builds an older Callboard did not finish. Nothing uses them now; you can remove them by hand.`,
+      );
+    return { removed, remaining };
   } catch (error) {
-    log?.(`Leftover profile build directories not cleaned: ${error instanceof Error ? error.message : String(error)}`);
+    warn?.(`Could not check ${parent} for leftover profile builds: ${error instanceof Error ? error.message : String(error)}`);
+    return { removed, remaining: 0 };
   }
-  return removed;
 }
 
 /** The relabel build's Dockerfile: a constant. The source is an image ID, passed as a build argument. */
