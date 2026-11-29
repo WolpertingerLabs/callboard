@@ -5,7 +5,7 @@
  * `migrateCallerBindings`).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -161,23 +161,75 @@ describe("migrating bindings out of agent.json", () => {
     }
   });
 
+  const marker = () => join(dataDir, "caller-grants-migrated");
+
   it("runs once: a binding written into agent.json afterwards is never migrated", async () => {
     enroll("c1");
     writeAgentJson("bot");
     await migrate();
     expect(readdirSync(join(dataDir, "operator")).sort()).toEqual(["caller-grants.json", "seal.key"]);
+    expect(existsSync(marker())).toBe(true);
     writeAgentJson("bot", { mcpKeyAliasLocal: "c1" });
     await restart();
     await migrate();
     expect(grants.getCallerGrant("bot", "local")).toBeUndefined();
   });
 
-  it("does not run when only the key exists", async () => {
+  it("removing operator/ after the migration leaves agents unbound; it never re-migrates", async () => {
     enroll("c1");
-    mkdirSync(join(dataDir, "operator"), { recursive: true });
-    writeFileSync(keyFile(), Buffer.alloc(32, 1));
     writeAgentJson("bot", { mcpKeyAliasLocal: "c1" });
     await migrate();
+    expect(grants.getCallerGrant("bot", "local")).toBe("c1");
+    rmSync(join(dataDir, "operator"), { recursive: true });
+    writeAgentJson("bot", { mcpKeyAliasLocal: "c1" });
+    await restart();
+    await migrate();
+    expect(grants.getCallerGrant("bot", "local")).toBeUndefined();
+  });
+
+  it.each([
+    ["a key with no grants file", () => writeFileSync(keyFile(), Buffer.alloc(32, 1))],
+    ["a grants file with no key", () => writeFileSync(grantsFile(), JSON.stringify({ v: 1, gen: 1, grants: {}, mac: "0".repeat(64) }))],
+  ])("an unfinished migration (%s, no marker) is redone from agent.json, not lost", async (_label, leftover) => {
+    enroll("c1");
+    mkdirSync(join(dataDir, "operator"), { recursive: true, mode: 0o700 });
+    leftover();
+    writeAgentJson("bot", { mcpKeyAliasLocal: "c1" });
+    await migrate();
+    expect(grants.getCallerGrant("bot", "local")).toBe("c1");
+    expect(existsSync(marker())).toBe(true);
+    expect(rawAgentJson("bot")).not.toHaveProperty("mcpKeyAliasLocal");
+  });
+
+  it("a store committed before a crash (no marker yet) is kept and marked done", async () => {
+    enroll("c1");
+    enroll("c2");
+    grants.setCallerGrant("bot", "local", "c2");
+    writeAgentJson("bot", { mcpKeyAliasLocal: "c1" });
+    await restart();
+    await migrate();
+    expect(grants.getCallerGrant("bot", "local")).toBe("c2");
+    expect(existsSync(marker())).toBe(true);
+    expect(rawAgentJson("bot")).not.toHaveProperty("mcpKeyAliasLocal");
+  });
+});
+
+describe("rollback and file checks", () => {
+  it("an older copy written back while the daemon runs fails closed", () => {
+    grants.setCallerGrant("bot", "local", "c1");
+    const older = readFileSync(grantsFile(), "utf8");
+    grants.setCallerGrant("bot", "local", undefined);
+    writeFileSync(grantsFile(), older);
+    expect(grants.getCallerGrant("bot", "local")).toBeUndefined();
+  });
+
+  it("a symlinked key file is not read", async () => {
+    grants.setCallerGrant("bot", "local", "c1");
+    const real = join(dataDir, "elsewhere.key");
+    writeFileSync(real, readFileSync(keyFile()));
+    rmSync(keyFile());
+    symlinkSync(real, keyFile());
+    await restart();
     expect(grants.getCallerGrant("bot", "local")).toBeUndefined();
   });
 });
@@ -196,5 +248,22 @@ describe("who may write grants", () => {
     };
     walk(root);
     expect(importers.sort()).toEqual(["routes/agent-export-import.ts", "services/agent-file-service.ts", "services/agent-settings.ts"]);
+  });
+
+  it("only the Overview route sets a grant (grantAgentCaller)", () => {
+    const root = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
+    const users: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (/\.ts$/.test(entry.name) && !/\.test\.ts$/.test(entry.name) && /\bgrantAgentCaller\b/.test(readFileSync(path, "utf8")))
+          users.push(path.slice(root.length + 1));
+      }
+    };
+    walk(root);
+    expect(users.sort()).toEqual(["routes/agents.ts", "services/agent-settings.ts"]);
+    const settings = readFileSync(join(root, "services", "agent-settings.ts"), "utf8");
+    expect(settings.match(/\bsetCallerGrant\(/g)).toHaveLength(1);
   });
 });

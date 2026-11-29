@@ -13,19 +13,25 @@
  * Anything that fails to verify — a malformed file, a MAC that doesn't match,
  * a missing or changed key — reads as no grants at all, and is logged: a
  * forged or edited grant leaves the agent unbound rather than bound to what
- * the edit names. One MAC covers the whole file, so grants can't be moved
- * between agents or mixed in from an older copy.
+ * the edit names. One MAC covers the whole file, so grants can't be edited,
+ * moved between agents, or spliced together from parts of different copies.
+ * What one MAC can't stop is a whole earlier copy, valid under the same key,
+ * being written back. Within a daemon's lifetime the sealed generation
+ * counter catches that (a copy older than the newest this process has seen
+ * fails); across a restart it doesn't, so restoring a copy needs read access
+ * to `operator/`, which is the limit below anyway.
  *
- * The key is read once per process and held: a key file that changes while
- * the daemon runs is treated as tampering. Limits (README → Agents): the key
- * is a file in the data directory, so a session that can read or replace
- * files under `DATA_DIR/operator/` can defeat the seal (a replaced key takes
- * effect at the next restart), and code running as the daemon's user can do
- * anything the daemon can. Keeping file tools out of that directory is a
- * separate guard.
+ * The key is read at boot (agent-settings `migrateCallerBindings`) and held:
+ * a key file that changes while the daemon runs is treated as tampering. The
+ * directory and files must be real (not symlinks) and owned by this user.
+ * Limits (README → Agents): the key is a file in the data directory, so a
+ * session that can read or replace files under `DATA_DIR/operator/` can
+ * defeat the seal (a replaced key takes effect at the next restart), and code
+ * running as the daemon's user can do anything the daemon can. Keeping file
+ * tools out of that directory is a separate guard.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
 import { join } from "path";
 import { CALLER_ALIAS_REGEX } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { DATA_DIR } from "../utils/paths.js";
@@ -47,6 +53,8 @@ export type CallerGrants = Record<string, CallerGrant>;
 
 interface SealedFile {
   v: 1;
+  /** Bumped on every write and sealed with the grants (rollback detection within a daemon's lifetime). */
+  gen: number;
   grants: CallerGrants;
   mac: string;
 }
@@ -66,7 +74,22 @@ const isAgentAlias = (v: string) => AGENT_ALIAS.test(v) && v.length >= 2 && v.le
 /** The key this process verifies and seals with, once read or created. */
 let pinnedKey: Buffer | null = null;
 
+/**
+ * Whether `path` is a real directory/file (no symlink) owned by this user.
+ * Anything else under `operator/` is not the store this process wrote.
+ */
+function isOwned(path: string, kind: "dir" | "file"): boolean {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || (kind === "dir" ? !st.isDirectory() : !st.isFile())) return false;
+    return typeof process.getuid !== "function" || st.uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
 function readKeyFile(): Buffer | null {
+  if (!isOwned(OPERATOR_DIR, "dir") || !isOwned(KEY_FILE, "file")) return null;
   try {
     const bytes = readFileSync(KEY_FILE);
     return bytes.length === KEY_BYTES ? bytes : null;
@@ -97,11 +120,14 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function macOf(key: Buffer, grants: CallerGrants): Buffer {
+function macOf(key: Buffer, gen: number, grants: CallerGrants): Buffer {
   return createHmac("sha256", key)
-    .update(MAC_DOMAIN + canonicalJson(grants))
+    .update(MAC_DOMAIN + canonicalJson({ gen, grants }))
     .digest();
 }
+
+/** The newest generation this process has read or written; an older one is a restored copy. */
+let highestGen = 0;
 
 function isGrants(value: unknown): value is CallerGrants {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -126,12 +152,23 @@ function verify(raw: string, key: Buffer | null): CallerGrants | string {
     return "the file is not valid JSON";
   }
   const file = parsed as Partial<SealedFile> | null;
-  if (!file || typeof file !== "object" || file.v !== 1 || !isGrants(file.grants) || typeof file.mac !== "string") {
+  if (
+    !file ||
+    typeof file !== "object" ||
+    file.v !== 1 ||
+    !Number.isSafeInteger(file.gen) ||
+    (file.gen as number) < 1 ||
+    !isGrants(file.grants) ||
+    typeof file.mac !== "string"
+  ) {
     return "the file is malformed";
   }
-  const expected = macOf(key, file.grants);
+  const gen = file.gen as number;
+  const expected = macOf(key, gen, file.grants);
   const given = /^[0-9a-f]{64}$/.test(file.mac) ? Buffer.from(file.mac, "hex") : Buffer.alloc(0);
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return "the seal does not match";
+  if (gen < highestGen) return `it is an older copy (generation ${gen}; this process has seen ${highestGen})`;
+  highestGen = gen;
   // Rebuild from own properties only, so nothing the parse put on a prototype survives.
   const grants: CallerGrants = Object.create(null);
   for (const [alias, g] of Object.entries(file.grants)) {
@@ -154,10 +191,6 @@ function fileStamp(path: string): string {
   }
 }
 
-/** Whether either store file exists (the migration runs only when neither does). */
-export function callerGrantStoreExists(): boolean {
-  return existsSync(GRANTS_FILE) || existsSync(KEY_FILE);
-}
 
 /** Every verified grant; empty when there is no store or it fails to verify. */
 function loadGrants(): { grants: CallerGrants; failure?: string } {
@@ -169,6 +202,7 @@ function loadGrants(): { grants: CallerGrants; failure?: string } {
   }
   let raw: string;
   try {
+    if (!isOwned(GRANTS_FILE, "file")) throw new Error("not a regular file owned by this user");
     raw = readFileSync(GRANTS_FILE, "utf8");
   } catch (error) {
     return { grants: Object.create(null), failure: `the file could not be read (${(error as Error).message})` };
@@ -195,16 +229,21 @@ export function getCallerGrant(agentAlias: string, mode: ProxyMode): string | un
   return mode === "remote" ? grant?.remote : grant?.local;
 }
 
-/** Every agent granted `caller` in `mode`. */
-export function agentsGrantedCaller(caller: string, mode: ProxyMode): string[] {
-  const { grants } = loadGrants();
-  return Object.keys(grants).filter((alias) => (mode === "remote" ? grants[alias].remote : grants[alias].local) === caller);
+/** Whether a store exists and verifies (the migration's "already done" check, beside its marker). */
+export function callerGrantStoreVerifies(): boolean {
+  return existsSync(GRANTS_FILE) && !loadGrants().failure;
+}
+
+/** Read (and so pin) the seal key now — at boot, so a key replaced later only counts after a restart. */
+export function pinCallerGrantKey(): void {
+  loadGrants();
 }
 
 // ── Writing (operator paths only) ───────────────────────────────────
 
 function ensureOperatorDir(): void {
   mkdirSync(OPERATOR_DIR, { recursive: true, mode: 0o700 });
+  if (!isOwned(OPERATOR_DIR, "dir")) throw new Error(`${OPERATOR_DIR} is not a directory owned by this user; refusing to write caller grants there`);
   chmodSync(OPERATOR_DIR, 0o700);
 }
 
@@ -225,9 +264,11 @@ function writeGrants(grants: CallerGrants): void {
   const key = sealingKey();
   const sorted: CallerGrants = {};
   for (const alias of Object.keys(grants).sort()) sorted[alias] = grants[alias];
-  const file: SealedFile = { v: 1, grants: sorted, mac: macOf(key, sorted).toString("hex") };
+  const gen = highestGen + 1;
+  const file: SealedFile = { v: 1, gen, grants: sorted, mac: macOf(key, gen, sorted).toString("hex") };
   atomicWriteFileSync(GRANTS_FILE, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
   chmodSync(GRANTS_FILE, 0o600);
+  highestGen = gen;
   cache = null;
 }
 
@@ -266,15 +307,26 @@ export function removeCallerGrants(agentAlias: string): void {
   log.info(`Removed caller grants for agent "${agentAlias}"`);
 }
 
-/** Write the initial store from migrated bindings. Refuses when a store already exists. */
+/**
+ * The migration's one write: replace whatever an unfinished earlier attempt
+ * left in `operator/` with a store holding exactly `grants`, under a fresh
+ * key, then read it back. Throws unless the new store verifies — the caller
+ * marks the migration done only after this returns.
+ */
 export function initCallerGrants(grants: CallerGrants): void {
-  if (callerGrantStoreExists()) throw new Error("caller grant store already exists");
   for (const [alias, grant] of Object.entries(grants)) {
     if (!isAgentAlias(alias)) throw new Error(`Invalid agent alias ${JSON.stringify(alias)}`);
     for (const c of [grant.local, grant.remote])
       if (c !== undefined && !CALLER_ALIAS_REGEX.test(c)) throw new Error(`Invalid caller alias ${JSON.stringify(c)}`);
   }
+  ensureOperatorDir();
+  rmSync(GRANTS_FILE, { force: true });
+  rmSync(KEY_FILE, { force: true });
+  pinnedKey = null;
+  cache = null;
   writeGrants(grants);
+  const { failure } = loadGrants();
+  if (failure) throw new Error(`the caller grant store did not verify after writing it: ${failure}`);
 }
 
 /** Test hook: forget the pinned key and cache, as a fresh process would. */
@@ -282,4 +334,5 @@ export function resetCallerGrantsForTesting(): void {
   pinnedKey = null;
   cache = null;
   lastLoggedFailure = null;
+  highestGen = 0;
 }

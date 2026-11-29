@@ -35,7 +35,8 @@ import { DATA_DIR, ensureDataDir, DEFAULT_MCP_LOCAL_DIR, DEFAULT_MCP_REMOTE_DIR,
 import { BINARY_OVERRIDE_PHRASING, checkBinaryPath, type BinaryPathCheck } from "../utils/binary-path.js";
 import { createLogger } from "../utils/logger.js";
 import { createAgent, getAgent, listAgents, readLegacyBinding } from "./agent-file-service.js";
-import { callerGrantStoreExists, getCallerGrant, initCallerGrants, setCallerGrant, type CallerGrants } from "./caller-grants.js";
+import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGrantKey, setCallerGrant, type CallerGrants } from "./caller-grants.js";
+import { atomicWriteFileSync } from "../utils/atomic-write.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { getLatestAnthropicRoleModels } from "./openrouter-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
@@ -1030,18 +1031,55 @@ function legacyBindingForMode(binding: Partial<AgentConfig>, mode: "local" | "re
 }
 
 /**
+ * Marks the one-time move of bindings out of agent.json as done. Kept outside
+ * `operator/` on purpose: removing the grant store (to clear a seal error, or
+ * by anything else) must leave every agent unbound, never re-run the
+ * migration from agent.json.
+ */
+const CALLER_GRANTS_MIGRATED = join(DATA_DIR, "caller-grants-migrated");
+
+/** Rewrite each agent.json that still carries binding fields without them (getAgent ignores them anyway). */
+function stripLegacyBindingFields(): void {
+  for (const { alias } of listAgents()) {
+    if (!readLegacyBinding(alias)) continue;
+    const agent = getAgent(alias);
+    if (agent) createAgent(agent);
+  }
+}
+
+/**
  * One-time move of agent ↔ caller bindings out of agent.json into the sealed
- * grant store. Runs only when no store exists yet; carries over only callers
- * fully enrolled in that mode, logging each grant kept or dropped; then
- * rewrites each agent.json without the fields (getAgent ignores them anyway,
- * so a crash between the two steps leaves them inert).
+ * grant store, at boot, before anything reads a binding.
+ *
+ * - Done once: the marker {@link CALLER_GRANTS_MIGRATED} is written only after
+ *   the new store has been written and verified, and its presence stops every
+ *   later run, whatever state `operator/` is in.
+ * - Crash-safe: without the marker, a store that verifies (one this migration
+ *   committed before crashing) is kept and marked done; anything else there (a
+ *   key with no grants, a half-written pair) is an unfinished attempt and is
+ *   replaced by a fresh migration from agent.json, whose fields are only
+ *   stripped after the marker exists.
+ * - Carries over only callers fully enrolled in that mode, and logs each grant
+ *   kept or dropped once the store is committed.
+ *
+ * Also pins the seal key, so a key file replaced later takes effect only at
+ * the next restart.
  */
 export function migrateCallerBindings(): void {
-  if (callerGrantStoreExists()) return;
+  if (existsSync(CALLER_GRANTS_MIGRATED)) {
+    pinCallerGrantKey();
+    return;
+  }
+  if (callerGrantStoreVerifies()) {
+    atomicWriteFileSync(CALLER_GRANTS_MIGRATED, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    stripLegacyBindingFields();
+    log.info("Caller grant store already present; marked the migration from agent.json as done");
+    return;
+  }
   const grants: CallerGrants = {};
-  const aliases = listAgents().map((a) => a.alias);
+  const outcomes: string[] = [];
   const grantedAt = new Date().toISOString();
-  for (const alias of aliases) {
+  for (const { alias } of listAgents()) {
     const binding = readLegacyBinding(alias);
     if (!binding) continue;
     const grant: { local?: string; remote?: string } = {};
@@ -1050,19 +1088,17 @@ export function migrateCallerBindings(): void {
       if (!caller) continue;
       if (isCallerEnrolled(caller, mode)) {
         grant[mode] = caller;
-        log.info(`Migrated caller binding: agent "${alias}" → "${caller}" (${mode} mode)`);
+        outcomes.push(`Migrated caller binding: agent "${alias}" → "${caller}" (${mode} mode)`);
       } else {
-        log.info(`Dropped caller binding: agent "${alias}" → "${caller}" (${mode} mode) — not an enrolled caller`);
+        outcomes.push(`Dropped caller binding: agent "${alias}" → "${caller}" (${mode} mode) — not an enrolled caller`);
       }
     }
     if (grant.local !== undefined || grant.remote !== undefined) grants[alias] = { ...grant, grantedAt };
   }
   initCallerGrants(grants);
-  for (const alias of aliases) {
-    if (!readLegacyBinding(alias)) continue;
-    const agent = getAgent(alias);
-    if (agent) createAgent(agent);
-  }
+  atomicWriteFileSync(CALLER_GRANTS_MIGRATED, `${grantedAt}\n`, { mode: 0o600 });
+  for (const line of outcomes) log.info(line);
+  stripLegacyBindingFields();
   log.info(`Caller grants moved to the operator store (${Object.keys(grants).length} agent(s) bound)`);
 }
 
