@@ -5,6 +5,7 @@ import {
   EgressBlockedError,
   egressPolicyFor,
   findEgressBlocked,
+  METADATA_ADDRESSES,
   parseIp,
   validateAllowPrivateNetwork,
   type AddressCategory,
@@ -177,6 +178,14 @@ describe('compilePolicy', () => {
 });
 
 describe('cloud metadata endpoints', () => {
+  it('every listed address parses and classifies as metadata', () => {
+    expect(METADATA_ADDRESSES).toHaveLength(16);
+    for (const address of METADATA_ADDRESSES) {
+      expect(parseIp(address), address).not.toBeNull();
+      expect(classifyAddress(address), address).toBe('metadata');
+    }
+  });
+
   const allowed = (policy: Parameters<typeof compilePolicy>[0], address: string) =>
     compilePolicy(policy)(address);
   const metadata = [
@@ -191,7 +200,14 @@ describe('cloud metadata endpoints', () => {
     '169.254.0.23',
     '192.0.0.192',
     'fe80::a9fe:a9fe',
+    '169.254.169.252',
+    'fd00:c1::a9fe:a9fe',
+    '169.254.42.42',
+    'fd00:42::42',
+    'fd00:a9fe:a9fe::1',
     // Other spellings of the IPv4 ones.
+    '::ffff:169.254.42.42',
+    '64:ff9b::a9fe:a9fc',
     '::ffff:169.254.169.254',
     '::ffff:a9fe:a9fe',
     '64:ff9b::a9fe:a9fe',
@@ -207,6 +223,7 @@ describe('cloud metadata endpoints', () => {
       { allowPrivateNetwork: ['0.0.0.0/0', '::/0'] },
       { allowPrivateNetwork: ['169.254.0.0/16', '100.64.0.0/10', 'fd00::/8', 'fe80::/10'] },
       { allowPrivateNetwork: ['168.63.129.0/24', 'fd00:ec2::/32', 'fd20:ce::/32', '192.0.0.0/24'] },
+      { allowPrivateNetwork: ['fd00:42::/32', 'fd00:c1::/32', 'fd00:a9fe::/32', 'fd00::/7'] },
     ]) {
       expect(allowed(policy, address), JSON.stringify(policy)).toEqual({
         allowed: false,
@@ -229,6 +246,8 @@ describe('cloud metadata endpoints', () => {
     const p = { allowPrivateNetwork: true as const };
     expect(allowed(p, '100.100.100.201').allowed).toBe(true);
     expect(allowed(p, 'fd00:ec2::255').allowed).toBe(true);
+    expect(allowed(p, 'fd00:42::43').allowed).toBe(true);
+    expect(allowed(p, 'fd00:a9fe:a9fe::2').allowed).toBe(true);
     // Azure's WireServer is public space, but refused by default.
     expect(allowed({}, '168.63.129.17').allowed).toBe(true);
   });

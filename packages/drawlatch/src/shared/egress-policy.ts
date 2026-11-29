@@ -192,17 +192,27 @@ function classifyV6(bytes: number[]): AddressCategory {
  * `metadata.google.internal` resolve to one of these.
  */
 export const METADATA_ADDRESSES: readonly string[] = [
-  '169.254.169.254', // AWS, GCP, Azure, OCI, DigitalOcean, OpenStack, Hetzner, … IMDS
+  // Best-effort, from provider docs and cloud-init's datasources
+  // (cloudinit/sources/DataSource*.py and helpers/). Providers not listed
+  // separately use 169.254.169.254: DigitalOcean, Hetzner (also
+  // fe80::a9fe:a9fe), Vultr, Exoscale, UpCloud, IBM Cloud VPC, OVHcloud and
+  // Huawei (OpenStack), CloudCIX, NWCS.
+  '169.254.169.254', // AWS, GCP, Azure, OCI, OpenStack, Akamai/Linode and most others
+  '169.254.169.252', // GKE metadata server (Workload Identity)
   '169.254.170.2', // AWS ECS task metadata and credentials
   '169.254.170.23', // AWS EKS Pod Identity agent
   'fd00:ec2::254', // AWS IMDS over IPv6
   'fd00:ec2::23', // AWS EKS Pod Identity agent over IPv6
   'fd20:ce::254', // GCP metadata server over IPv6
+  'fd00:c1::a9fe:a9fe', // Oracle Cloud metadata over IPv6
+  '192.0.0.192', // Oracle Cloud (legacy) metadata
+  '169.254.42.42', // Scaleway metadata
+  'fd00:42::42', // Scaleway metadata over IPv6
+  'fd00:a9fe:a9fe::1', // Akamai/Linode metadata over IPv6
   '100.100.100.200', // Alibaba Cloud metadata
   '168.63.129.16', // Azure WireServer
   '169.254.0.23', // Tencent Cloud metadata
-  '192.0.0.192', // Oracle Cloud (legacy) metadata
-  'fe80::a9fe:a9fe', // OpenStack metadata over IPv6 link-local
+  'fe80::a9fe:a9fe', // OpenStack and Hetzner metadata over IPv6 link-local
 ];
 
 const METADATA_BYTES: number[][] = METADATA_ADDRESSES.map((a) => parseIp(a)?.bytes ?? []);
