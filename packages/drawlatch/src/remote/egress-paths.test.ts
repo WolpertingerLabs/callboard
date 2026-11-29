@@ -14,6 +14,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { resolveRoutes, type ResolvedRoute, type Route } from '../shared/config.js';
 import { setEgressResolverForTesting } from './egress-guard.js';
 import { IngestorManager } from './ingestors/manager.js';
+import { DiscordGatewayIngestor } from './ingestors/discord/discord-gateway.js';
 import { PollIngestor } from './ingestors/poll/poll-ingestor.js';
 import { SlackSocketModeIngestor } from './ingestors/slack/socket-mode.js';
 import type { IngestorConfig } from './ingestors/types.js';
@@ -200,6 +201,21 @@ describe("Slack's apps.connections.open", () => {
     await ingestor.start();
     await ingestor.stop();
     expect(ingestor.getStatus().error).toMatch(REFUSED);
+    expect(received).toEqual([]);
+  });
+});
+
+describe('listener sockets', () => {
+  it('a refused Discord gateway reports the egress reason', async () => {
+    resolveAllTo127('gateway.internal.test');
+    const ingestor = new DiscordGatewayIngestor(
+      'discord',
+      { DISCORD_BOT_TOKEN: 'bot-token' },
+      { gatewayUrl: 'wss://gateway.internal.test/?v=10', protocol: 'discord' },
+    );
+    await ingestor.start();
+    await expect.poll(() => ingestor.getStatus().error ?? '', { timeout: 5000 }).toMatch(REFUSED);
+    await ingestor.stop();
     expect(received).toEqual([]);
   });
 });

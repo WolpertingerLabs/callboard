@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   connectorEgressWarnings,
   EgressBlockedError,
+  egressRefusal,
   guardedFetch,
   guardedWebSocket,
   resetEgressDispatchers,
@@ -183,7 +184,39 @@ describe('guardedFetch: IP-literal URLs', () => {
       signal: AbortSignal.timeout(5000),
     }).catch((e: unknown) => e);
     expect((err as Error).cause).toBeInstanceOf(EgressBlockedError);
-    expect(((err as Error).cause as EgressBlockedError).category).toBe('link-local');
+    expect(((err as Error).cause as EgressBlockedError).category).toBe('metadata');
+  });
+});
+
+describe('metadata hostnames', () => {
+  it.each([
+    ['metadata.google.internal', '169.254.169.254'],
+    ['metadata.tencentyun.com', '169.254.0.23'],
+    ['imds.test', 'fd00:ec2::254'],
+    ['alibaba.test', '100.100.100.200'],
+  ])(
+    '%s (resolving to %s) is refused even under allowPrivateNetwork: true',
+    async (name, address) => {
+      setEgressResolverForTesting(tableResolver({ [name]: [address] }).resolve);
+      for (const policy of [{}, { allowPrivateNetwork: true as const }]) {
+        const err = await guardedFetch(`http://${name}/computeMetadata/v1/`, {}, policy).catch(
+          (e: unknown) => e,
+        );
+        expect(((err as Error).cause as EgressBlockedError).category).toBe('metadata');
+      }
+    },
+  );
+
+  it('an exact CIDR opens the one address it names', async () => {
+    setEgressResolverForTesting(
+      tableResolver({ 'metadata.google.internal': ['169.254.169.254'] }).resolve,
+    );
+    await expect(
+      resolveEgress('metadata.google.internal', { allowPrivateNetwork: ['169.254.169.254/32'] }),
+    ).resolves.toHaveLength(1);
+    await expect(
+      resolveEgress('metadata.google.internal', { allowPrivateNetwork: ['169.254.0.0/16'] }),
+    ).rejects.toBeInstanceOf(EgressBlockedError);
   });
 });
 
@@ -311,6 +344,20 @@ describe('guardedWebSocket', () => {
     expect(outcome).toBe('closed');
     expect(calls).toEqual(['gateway.test']);
     expect(received).toEqual([]);
+  });
+
+  it('reports why the guard refused it', async () => {
+    setEgressResolverForTesting(tableResolver({ 'gateway.test': ['fd00:ec2::254'] }).resolve);
+    const ws = guardedWebSocket('wss://gateway.test/', { allowPrivateNetwork: true });
+    await new Promise<void>((done) => ws.addEventListener('close', () => done()));
+    expect(egressRefusal(ws)?.category).toBe('metadata');
+  });
+
+  it('reports nothing for a socket the guard allowed', async () => {
+    // Connection refused by the (closed) port, not by the guard.
+    const ws = guardedWebSocket('wss://127.0.0.1:1/', LOCAL);
+    await new Promise<void>((done) => ws.addEventListener('close', () => done()));
+    expect(egressRefusal(ws)).toBeUndefined();
   });
 });
 

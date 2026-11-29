@@ -24,7 +24,8 @@ describe('classifyAddress', () => {
     ['100.128.0.1', 'public'],
     ['127.0.0.1', 'loopback'],
     ['127.255.255.254', 'loopback'],
-    ['169.254.169.254', 'link-local'],
+    ['169.254.169.254', 'metadata'],
+    ['169.254.169.253', 'link-local'],
     ['169.254.0.1', 'link-local'],
     ['172.15.255.255', 'public'],
     ['172.16.0.1', 'private'],
@@ -65,8 +66,9 @@ describe('classifyAddress', () => {
     // Embedded IPv4: classified as the IPv4 address it reaches.
     ['::ffff:127.0.0.1', 'loopback'],
     ['::ffff:7f00:1', 'loopback'],
-    ['::ffff:169.254.169.254', 'link-local'],
-    ['::ffff:a9fe:a9fe', 'link-local'],
+    ['::ffff:169.254.169.254', 'metadata'],
+    ['::ffff:a9fe:a9fe', 'metadata'],
+    ['::ffff:169.254.1.1', 'link-local'],
     ['::ffff:10.1.2.3', 'private'],
     ['::ffff:8.8.8.8', 'public'],
     ['64:ff9b::7f00:1', 'loopback'],
@@ -171,6 +173,70 @@ describe('compilePolicy', () => {
       expect(allowed(p, a), a).toBe(false);
       expect(allowed({ allowPrivateNetwork: true }, a), a).toBe(false);
     }
+  });
+});
+
+describe('cloud metadata endpoints', () => {
+  const allowed = (policy: Parameters<typeof compilePolicy>[0], address: string) =>
+    compilePolicy(policy)(address);
+  const metadata = [
+    '169.254.169.254',
+    '169.254.170.2',
+    '169.254.170.23',
+    'fd00:ec2::254',
+    'fd00:ec2::23',
+    'fd20:ce::254',
+    '100.100.100.200',
+    '168.63.129.16',
+    '169.254.0.23',
+    '192.0.0.192',
+    'fe80::a9fe:a9fe',
+    // Other spellings of the IPv4 ones.
+    '::ffff:169.254.169.254',
+    '::ffff:a9fe:a9fe',
+    '64:ff9b::a9fe:a9fe',
+    '::ffff:100.100.100.200',
+    '[fd00:ec2:0:0:0:0:0:254]',
+  ];
+
+  it.each(metadata)('%s is refused under every broad policy', (address) => {
+    expect(classifyAddress(address)).toBe('metadata');
+    for (const policy of [
+      {},
+      { allowPrivateNetwork: true as const },
+      { allowPrivateNetwork: ['0.0.0.0/0', '::/0'] },
+      { allowPrivateNetwork: ['169.254.0.0/16', '100.64.0.0/10', 'fd00::/8', 'fe80::/10'] },
+      { allowPrivateNetwork: ['168.63.129.0/24', 'fd00:ec2::/32', 'fd20:ce::/32', '192.0.0.0/24'] },
+    ]) {
+      expect(allowed(policy, address), JSON.stringify(policy)).toEqual({
+        allowed: false,
+        category: 'metadata',
+      });
+    }
+  });
+
+  it('only an exact CIDR opens one, and covers its other spellings', () => {
+    const p = { allowPrivateNetwork: ['169.254.169.254/32', 'fd00:ec2::254/128'] };
+    expect(allowed(p, '169.254.169.254').allowed).toBe(true);
+    expect(allowed(p, '::ffff:169.254.169.254').allowed).toBe(true);
+    expect(allowed(p, 'fd00:ec2::254').allowed).toBe(true);
+    // Its neighbours are still governed by their own category.
+    expect(allowed(p, '169.254.170.2').allowed).toBe(false);
+    expect(allowed(p, 'fd00:ec2::23').allowed).toBe(false);
+  });
+
+  it('true still opens the rest of CGNAT and ULA', () => {
+    const p = { allowPrivateNetwork: true as const };
+    expect(allowed(p, '100.100.100.201').allowed).toBe(true);
+    expect(allowed(p, 'fd00:ec2::255').allowed).toBe(true);
+    // Azure's WireServer is public space, but refused by default.
+    expect(allowed({}, '168.63.129.17').allowed).toBe(true);
+  });
+
+  it('the refusal points at an exact CIDR', () => {
+    expect(new EgressBlockedError('metadata').message).toMatch(
+      /cloud metadata address.*exact address as a CIDR/,
+    );
   });
 });
 

@@ -21,7 +21,7 @@
  */
 
 import { BaseIngestor } from '../base-ingestor.js';
-import { guardedWebSocket } from '../../egress-guard.js';
+import { egressRefusal, guardedWebSocket } from '../../egress-guard.js';
 import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { isServiceWebSocketUrl } from '../ws-url.js';
 import type { WebSocketIngestorConfig } from '../types.js';
@@ -37,6 +37,13 @@ import {
 import { createLogger } from '../../../shared/logger.js';
 
 const log = createLogger('discord-gw');
+
+/**
+ * Discord hands out resume hosts that are siblings of the configured gateway
+ * (`gateway-us-east1-b.discord.gg` next to `gateway.discord.gg`). Applies only
+ * to a gateway configured under this domain (see isServiceWebSocketUrl).
+ */
+const DISCORD_GATEWAY_DOMAIN = 'discord.gg';
 
 // ── Discord Gateway ingestor ────────────────────────────────────────────
 
@@ -156,9 +163,17 @@ export class DiscordGatewayIngestor extends BaseIngestor {
       }
     });
 
-    this.ws.addEventListener('error', () => {
+    const ws = this.ws;
+    ws.addEventListener('error', () => {
       // The 'close' event always follows 'error', so we handle reconnection there.
-      log.error(`WebSocket error for ${this.connectionAlias}`);
+      // A refusal by the egress guard says why (category only, no host or address).
+      const refused = egressRefusal(ws);
+      if (refused) {
+        this.errorMessage = refused.message;
+        log.error(`WebSocket for ${this.connectionAlias} refused: ${refused.message}`);
+      } else {
+        log.error(`WebSocket error for ${this.connectionAlias}`);
+      }
     });
   }
 
@@ -253,7 +268,10 @@ export class DiscordGatewayIngestor extends BaseIngestor {
       this.discordSessionId = readyData.session_id;
       // Server-supplied: kept only if it stays on the gateway's own domain.
       const resumeUrl = readyData.resume_gateway_url;
-      if (typeof resumeUrl === 'string' && isServiceWebSocketUrl(this.gatewayUrl, resumeUrl)) {
+      if (
+        typeof resumeUrl === 'string' &&
+        isServiceWebSocketUrl(this.gatewayUrl, resumeUrl, DISCORD_GATEWAY_DOMAIN)
+      ) {
         this.resumeGatewayUrl = resumeUrl;
       } else {
         this.resumeGatewayUrl = null;

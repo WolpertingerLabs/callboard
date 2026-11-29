@@ -146,7 +146,7 @@ The dashboard and `set_listener_params` also accept `intervalMs`, `bufferSize`, 
 
 ## Network egress
 
-Every listener connection (polls, webhook auto-registration, and the Discord and Slack sockets) goes through the same egress check as `secure_request`: the daemon resolves the host itself, refuses internal addresses unless the connection's custom connector sets `allowPrivateNetwork`, and connects only to the addresses it checked. See [Private network access](README.md#private-network-access). A refused poll reports `Outbound connection refused …` as its error; a refused socket closes and is retried like any other disconnect.
+Every listener connection (polls, webhook auto-registration, and the Discord and Slack sockets) goes through the same egress check as `secure_request`: the daemon resolves the host itself, refuses internal addresses unless the connection's custom connector sets `allowPrivateNetwork`, and connects only to the addresses it checked. See [Private network access](README.md#private-network-access). A refused poll reports `Outbound connection refused …` as its error. A refused socket logs that reason, shows it as the listener's error, and is retried like any other disconnect.
 
 ## Discord
 
@@ -168,13 +168,13 @@ The template requests intents `3276799`, which is every intent including the pri
 | `GUILD_PRESENCES` (privileged) | 256 | `AUTO_MODERATION_EXECUTION` | 2097152 |
 | `GUILD_MESSAGES` | 512 | | |
 
-The listener heartbeats and resumes sessions after disconnects. It reconnects with exponential backoff (capped at 30 s, up to 10 attempts). Close codes 4004 and 4010–4014 are fatal. The gateway URL must be `wss:`. The `resume_gateway_url` Discord sends in `READY` is used only when it is a `wss:` URL on the configured gateway's domain (`*.discord.gg` for the template); otherwise reconnects go to the configured gateway.
+The listener heartbeats and resumes sessions after disconnects. It reconnects with exponential backoff (capped at 30 s, up to 10 attempts). Close codes 4004 and 4010–4014 are fatal. The gateway URL must be `wss:`. The `resume_gateway_url` Discord sends in `READY` is used only when it is a `wss:` URL on the configured gateway's host or under it, or, for a gateway configured under `discord.gg` (the template), anywhere under `discord.gg`; an IP-literal host must match exactly. Otherwise reconnects go to the configured gateway.
 
 Common `eventFilter` values: `MESSAGE_CREATE`, `MESSAGE_UPDATE`, `MESSAGE_DELETE`, `MESSAGE_REACTION_ADD`, `MESSAGE_REACTION_REMOVE`, `GUILD_MEMBER_ADD` (needs `GUILD_MEMBERS`), `PRESENCE_UPDATE` (needs `GUILD_PRESENCES`), `TYPING_START`, `INTERACTION_CREATE`.
 
 ## Slack
 
-The listener calls `apps.connections.open` with `SLACK_APP_TOKEN`, connects to the returned socket, and acknowledges each envelope. The returned socket URL must be `wss:` on the configured endpoint's domain (`*.slack.com` for the template); otherwise the listener goes to `error` without connecting. Subscribe to the events you want under Event Subscriptions in the Slack app. It reconnects on `disconnect` messages with the same backoff as Discord.
+The listener calls `apps.connections.open` with `SLACK_APP_TOKEN`, connects to the returned socket, and acknowledges each envelope. The returned socket URL must be `wss:` on the configured endpoint's host or a subdomain of it (`*.slack.com` for the template); otherwise the listener goes to `error` without connecting. Subscribe to the events you want under Event Subscriptions in the Slack app. It reconnects on `disconnect` messages with the same backoff as Discord.
 
 To reply to a slash command or interaction, call `chat.postMessage` (or another Web API method) through `secure_request`. The payload's `response_url` is on `hooks.slack.com`, outside the `slack` allowlist, so the proxy rejects it.
 

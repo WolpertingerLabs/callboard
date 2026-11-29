@@ -260,9 +260,34 @@ export function guardedWebSocket(url: string, policy: EgressPolicy = PUBLIC_ONLY
   if (!URL.canParse(url) || new URL(url).protocol !== 'wss:') {
     throw new Error('WebSocket URL must be a wss: URL');
   }
-  return new UndiciWebSocket(url, {
-    dispatcher: egressDispatcher(policy),
-  }) as unknown as WebSocket;
+  // A dispatcher of its own, so a refusal can be reported: undici's WebSocket
+  // fires a bare `error` event and drops the connect error. A listener holds
+  // one socket at a time, so this costs one connection pool per socket.
+  const refusal: { error?: EgressBlockedError } = {};
+  const base = guardedConnector(checkFor(policy));
+  const agent = new Agent({
+    allowH2: false,
+    connect: (opts, callback) =>
+      base(opts, (...args) => {
+        const blocked = args[0] ? findEgressBlocked(args[0]) : undefined;
+        if (blocked) refusal.error = blocked;
+        callback(...args);
+      }),
+  });
+  const ws = new UndiciWebSocket(url, { dispatcher: agent }) as unknown as WebSocket;
+  ws.addEventListener('close', () => void agent.close().catch(() => undefined));
+  refusals.set(ws, refusal);
+  return ws;
+}
+
+const refusals = new WeakMap<WebSocket, { error?: EgressBlockedError }>();
+
+/**
+ * Why the egress guard refused a socket from guardedWebSocket, if it did.
+ * Read it in the socket's `error` or `close` handler.
+ */
+export function egressRefusal(ws: WebSocket): EgressBlockedError | undefined {
+  return refusals.get(ws)?.error;
 }
 
 // ── Startup check ───────────────────────────────────────────────────────────

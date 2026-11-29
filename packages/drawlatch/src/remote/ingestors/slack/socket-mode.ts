@@ -33,7 +33,7 @@ import {
 import { scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
 import { describeFetchError, endpointPolicy, safeFetch } from '../../safe-fetch.js';
-import { guardedWebSocket } from '../../egress-guard.js';
+import { egressRefusal, guardedWebSocket } from '../../egress-guard.js';
 import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { isServiceWebSocketUrl } from '../ws-url.js';
 
@@ -214,9 +214,17 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       }
     });
 
-    this.ws.addEventListener('error', () => {
+    const ws = this.ws;
+    ws.addEventListener('error', () => {
       // The 'close' event always follows 'error', so we handle reconnection there.
-      log.error(`WebSocket error for ${this.connectionAlias}`);
+      // A refusal by the egress guard says why (category only, no host or address).
+      const refused = egressRefusal(ws);
+      if (refused) {
+        this.errorMessage = refused.message;
+        log.error(`WebSocket for ${this.connectionAlias} refused: ${refused.message}`);
+      } else {
+        log.error(`WebSocket error for ${this.connectionAlias}`);
+      }
     });
   }
 

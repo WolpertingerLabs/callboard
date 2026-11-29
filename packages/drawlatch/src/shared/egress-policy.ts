@@ -20,10 +20,11 @@ export type AddressCategory =
   | 'multicast'
   | 'unspecified'
   | 'broadcast'
-  | 'reserved';
+  | 'reserved'
+  | 'metadata';
 
-/** Categories `allowPrivateNetwork: true` opens. Link-local (and with it the
- *  metadata service at 169.254.169.254) needs an explicit CIDR. */
+/** Categories `allowPrivateNetwork: true` opens. Link-local needs an explicit
+ *  CIDR, and a metadata endpoint (METADATA_ADDRESSES) an exact one. */
 const PRIVATE_NETWORK_CATEGORIES: ReadonlySet<AddressCategory> = new Set([
   'loopback',
   'private',
@@ -182,10 +183,56 @@ function classifyV6(bytes: number[]): AddressCategory {
   return 'public';
 }
 
+/**
+ * Cloud metadata and credential endpoints. Several sit outside link-local, in
+ * ranges `allowPrivateNetwork: true` opens (unique-local, carrier-grade NAT)
+ * or even in public space, so they are matched by exact address, under every
+ * policy: only a CIDR naming the exact address (`/32`, `/128`) opens one.
+ * IPv4-mapped and NAT64 forms of the IPv4 ones match too. Names such as
+ * `metadata.google.internal` resolve to one of these.
+ */
+export const METADATA_ADDRESSES: readonly string[] = [
+  '169.254.169.254', // AWS, GCP, Azure, OCI, DigitalOcean, OpenStack, Hetzner, … IMDS
+  '169.254.170.2', // AWS ECS task metadata and credentials
+  '169.254.170.23', // AWS EKS Pod Identity agent
+  'fd00:ec2::254', // AWS IMDS over IPv6
+  'fd00:ec2::23', // AWS EKS Pod Identity agent over IPv6
+  'fd20:ce::254', // GCP metadata server over IPv6
+  '100.100.100.200', // Alibaba Cloud metadata
+  '168.63.129.16', // Azure WireServer
+  '169.254.0.23', // Tencent Cloud metadata
+  '192.0.0.192', // Oracle Cloud (legacy) metadata
+  'fe80::a9fe:a9fe', // OpenStack metadata over IPv6 link-local
+];
+
+const METADATA_BYTES: number[][] = METADATA_ADDRESSES.map((a) => parseIp(a)?.bytes ?? []);
+
+/** The IPv4 address an IPv4-mapped (::ffff:a.b.c.d) or NAT64 (64:ff9b::/96) address embeds. */
+function embeddedV4(ip: ParsedIp): number[] | null {
+  if (ip.version !== 6) return null;
+  const b = ip.bytes;
+  const mapped = b.slice(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff;
+  return mapped || inPrefix(b, v6('64:ff9b::'), 96) ? b.slice(12) : null;
+}
+
+const sameBytes = (a: number[], b: number[]) =>
+  a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** The address itself and, for an embedding IPv6 form, the IPv4 address inside. */
+function addressForms(ip: ParsedIp): number[][] {
+  const v4 = embeddedV4(ip);
+  return v4 ? [ip.bytes, v4] : [ip.bytes];
+}
+
+function isMetadata(ip: ParsedIp): boolean {
+  return addressForms(ip).some((form) => METADATA_BYTES.some((m) => sameBytes(m, form)));
+}
+
 /** Classify an IPv4 or IPv6 address. A string that is neither is `reserved`. */
 export function classifyAddress(address: string): AddressCategory {
   const ip = parseIp(address);
   if (!ip) return 'reserved';
+  if (isMetadata(ip)) return 'metadata';
   return ip.version === 4 ? classifyV4(ip.bytes) : classifyV6(ip.bytes);
 }
 
@@ -199,6 +246,11 @@ export function classifyAddress(address: string): AddressCategory {
  *   - a list of CIDRs (`"192.168.1.0/24"`, `"127.0.0.1/32"`, `"fd00::/8"`):
  *     those ranges only, whatever their category. This is the only way to
  *     reach link-local addresses.
+ *
+ * Cloud metadata endpoints (METADATA_ADDRESSES) are refused under `true` and
+ * under any CIDR that merely contains them: only a `/32` or `/128` naming the
+ * exact address opens one. That holds for the public-space ones (Azure's
+ * WireServer) under the default policy too.
  *
  * Unspecified, multicast and broadcast addresses are never allowed. An IPv4
  * CIDR also matches the IPv4-mapped IPv6 form of its addresses.
@@ -275,6 +327,15 @@ export function compilePolicy(policy: EgressPolicy): AddressCheck {
   return (address) => {
     const ip = parseIp(address);
     if (!ip) return { allowed: false, category: 'reserved' };
+    // Metadata endpoints: whatever range they sit in, only an exact CIDR opens one.
+    if (isMetadata(ip)) {
+      const named = cidrs.some(
+        (c) =>
+          c.bits === (c.version === 4 ? 32 : 128) &&
+          addressForms(ip).some((form) => sameBytes(form, c.bytes)),
+      );
+      return named ? { allowed: true } : { allowed: false, category: 'metadata' };
+    }
     const category = ip.version === 4 ? classifyV4(ip.bytes) : classifyV6(ip.bytes);
     if (category === 'public') return { allowed: true };
     if (NEVER_ALLOWED.has(category)) return { allowed: false, category };
@@ -310,13 +371,16 @@ export class EgressBlockedError extends Error {
   readonly code = 'DRAWLATCH_EGRESS_BLOCKED';
   constructor(readonly category: AddressCategory) {
     super(
-      `Outbound connection refused: the upstream host resolves to a ${category} address, ` +
+      `Outbound connection refused: the upstream host resolves to a ${
+        category === 'metadata' ? 'cloud metadata' : category
+      } address, ` +
         'which drawlatch does not connect to' +
         (NEVER_ALLOWED.has(category)
           ? '.'
           : ' unless the connector allows it. An operator can allow it for a custom ' +
-            'connector with "allowPrivateNetwork" in remote.config.json (README → ' +
-            'Private network access).'),
+            'connector with "allowPrivateNetwork" in remote.config.json' +
+            (category === 'metadata' ? ', listing that exact address as a CIDR' : '') +
+            ' (README → Private network access).'),
     );
     this.name = 'EgressBlockedError';
   }
