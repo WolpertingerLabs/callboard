@@ -1,11 +1,25 @@
 import type { Express, NextFunction, Request, Response } from "express";
 
 /**
- * The default `Content-Security-Policy` every response starts with: framing
- * only, nothing about scripts or styles. A full policy for the SPA (inline
- * styles, Vite chunks, workers, artifact frames) is deliberately deferred.
+ * The default `Content-Security-Policy` every response starts with: framing,
+ * plus where images and media may load from. Nothing about scripts or styles
+ * yet: a full policy for the SPA (inline styles, Vite chunks, workers,
+ * artifact frames) is deliberately deferred.
+ *
+ * `img-src` / `media-src 'self' data: blob:` is the backstop for remote
+ * Markdown images: the UI shows a remote image as a placeholder until the user
+ * clicks "Load image", and then loads it through the same-origin proxy
+ * (`/api/files/serve?url=…&as=image`), never from the remote host. So nothing
+ * the SPA renders needs another origin, and a sink the UI gate misses (or a
+ * theme value that names a `url()`) is refused by the browser rather than
+ * becoming a request to an outside server. Everything the app shows comes from
+ * `'self'` (`/api/images`, served files, artifacts, canvases, storage items,
+ * the favicon), `data:` (screenshots) or `blob:` (upload previews).
+ *
+ * Only documents this server sends get it. In development Vite serves the SPA
+ * document, so there only the UI gate applies.
  */
-export const DEFAULT_CSP = "frame-ancestors 'self'";
+export const DEFAULT_CSP = "frame-ancestors 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:";
 
 /**
  * Baseline hardening headers for every response, mounted first in `index.ts`.

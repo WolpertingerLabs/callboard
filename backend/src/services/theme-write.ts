@@ -20,6 +20,11 @@
  * 2. **Correct** what a lightness move can bring up to AA.
  * 3. **Refuse** anything still below it.
  *
+ * Before any of that, a write carrying a value that could make the browser
+ * fetch something (`url()` and friends — see `isUnsafeThemeValue`) is refused
+ * outright with {@link UnsafeThemeValueError}. Unlike contrast there is no
+ * opt-out: no theme needs one.
+ *
  * ── The one deliberate asymmetry ────────────────────────────────────
  *
  * Step 3 has an opt-out, `allowBelowAA`, and it is reachable **only over HTTP**.
@@ -44,9 +49,30 @@
 import type { ThemeVariables, ThemeContrastFailure, ThemeContrastReport } from "shared/types/index.js";
 import { auditThemeVars, correctThemeContrast } from "./theme-contrast.js";
 import type { Correction } from "./theme-contrast.js";
-import { THEME_VARIABLE_NAMES } from "./theme-variables.js";
+import { THEME_VARIABLE_NAMES, isUnsafeThemeValue } from "./theme-variables.js";
 
 const ALLOWED = new Set(THEME_VARIABLE_NAMES);
+
+/** A theme write named a value that could make the browser fetch something. `message` is safe to show, and names the variables. */
+export class UnsafeThemeValueError extends Error {
+  constructor(readonly variables: string[]) {
+    super(
+      `Theme not saved: ${variables.map((v) => `--${v}`).join(", ")} ` +
+        `${variables.length === 1 ? "has a value" : "have values"} that would load an external resource (url(), image-set(), @import or a CSS escape). ` +
+        `Theme values must be colours, lengths or shadows.`,
+    );
+    this.name = "UnsafeThemeValueError";
+  }
+}
+
+/** Throws {@link UnsafeThemeValueError} if any value in either mode is unsafe. */
+export function assertSafeThemeValues(...modes: (ThemeVariables | undefined)[]): void {
+  const bad = new Set<string>();
+  for (const vars of modes) {
+    for (const [name, value] of Object.entries(vars ?? {})) if (isUnsafeThemeValue(value)) bad.add(name);
+  }
+  if (bad.size > 0) throw new UnsafeThemeValueError([...bad].sort());
+}
 
 /**
  * The rule step 3 enforces, and why it is finally the literal one.
@@ -131,6 +157,9 @@ export async function prepareThemeWrite(input: PrepareThemeWriteInput): Promise<
 
   const mergedDark = { ...(input.existing?.dark ?? {}), ...dark.kept };
   const mergedLight = { ...(input.existing?.light ?? {}), ...light.kept };
+  // On the merged result, so a stored value is covered too (getTheme already
+  // filters those on load; this is the write side of the same rule).
+  assertSafeThemeValues(mergedDark, mergedLight);
 
   if (input.allowBelowAA) {
     const contrast = auditThemeVars(mergedDark, mergedLight);
