@@ -149,6 +149,8 @@ export const PROTECTED_DATA_DIR_ENTRIES: readonly DataDirEntry[] = [
   // Misc daemon state.
   { name: "logs", kind: "dir", class: "daemon-state" },
   { name: "callboard.pid", kind: "file", class: "daemon-state" },
+  // When the previous process was last alive: the restart sweep dates cut-off runs by it.
+  { name: "daemon-heartbeat.json", kind: "file", class: "daemon-state" },
   { name: "engine-versions.json", kind: "file", class: "daemon-state" },
   { name: "version-check.json", kind: "file", class: "daemon-state" },
   { name: "keywords.json", kind: "file", class: "daemon-state" },
