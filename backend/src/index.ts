@@ -42,6 +42,7 @@ loadCheckedEnvFile(ENV_FILE);
 ensureInstanceName();
 
 import { warnIfControlPathsUnprotected } from "./services/protected-paths.js";
+import { reportTrustedOrigins } from "./utils/same-origin.js";
 import { recordProtectedRoots } from "./services/protected-root-identity.js";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
@@ -519,6 +520,7 @@ server.once("listening", () => {
   log.info(`Log level: ${process.env.LOG_LEVEL || "info"}`);
   log.info(`Config: ${ENV_FILE}`);
   warnIfControlPathsUnprotected();
+  reportTrustedOrigins(log);
   // Where the protected roots are now: every confined spawn checks they haven't moved.
   recordProtectedRoots();
 

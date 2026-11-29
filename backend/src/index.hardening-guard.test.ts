@@ -56,3 +56,36 @@ describe("index.ts", () => {
     expect(between).not.toMatch(/\bapp\s*\.\s*(use|get|post|put|patch|delete|all|options|head|route|set|enable|disable|engine|param)\s*\(/);
   });
 });
+
+/**
+ * The same-origin check on cookie-session writes lives inside `requireAuth`
+ * (see utils/same-origin.ts), so it covers exactly the routes mounted after
+ * it. Two things would quietly undo that:
+ *
+ * - a state-changing route registered on the app ahead of `requireAuth`, other
+ *   than login (no ambient credential) and logout (checks for itself);
+ * - a body parser for the form encodings a cross-origin page can send without
+ *   a preflight. The check refuses those requests regardless, but nothing
+ *   needs to parse them, and an endpoint that did would give such a form a
+ *   body to act on.
+ */
+describe("same-origin writes", () => {
+  const index = stripComments(readFileSync(join(SRC, "index.ts"), "utf8"));
+
+  it("no state-changing route is registered before requireAuth except login and logout", () => {
+    const gate = index.indexOf('app.use("/api", requireAuth)');
+    expect(gate).toBeGreaterThan(-1);
+    const before = index.slice(0, gate);
+    const routes = [...before.matchAll(/\bapp\s*\.\s*(post|put|patch|delete|all)\s*\(\s*["'`]([^"'`]+)/g)].map((m) => `${m[1]} ${m[2]}`);
+    expect(routes).toEqual(["post /api/auth/login", "post /api/auth/logout"]);
+  });
+
+  it("nothing under backend/src parses urlencoded or text/plain bodies", () => {
+    const parser = /\b(?:express|bodyParser)\s*\.\s*(?:urlencoded|text)\s*\(/;
+    const offenders = sourceFiles(SRC)
+      .filter((file) => !/\.test\.ts$/.test(file))
+      .filter((file) => parser.test(stripComments(readFileSync(file, "utf8"))))
+      .map((file) => relative(SRC, file));
+    expect(offenders).toEqual([]);
+  });
+});

@@ -28,13 +28,17 @@ afterAll(() => {
 });
 
 function makeReq(overrides: Partial<Request> = {}): Request {
-  return {
+  const req = {
+    method: "GET",
     path: "/api/chats",
+    originalUrl: "/api/chats",
     headers: {},
     cookies: {},
     socket: { remoteAddress: "127.0.0.1" },
     ...overrides,
   } as unknown as Request;
+  req.get = ((name: string) => (req.headers as Record<string, string | undefined>)[name.toLowerCase()]) as Request["get"];
+  return req;
 }
 
 function makeRes() {

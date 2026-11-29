@@ -7,6 +7,7 @@ import { allowlistSubject, arrivedOverHttps, getClientKey } from "./utils/client
 import { isIpAllowed } from "./utils/ip-allowlist.js";
 import { readAgentSettings } from "./services/agent-settings.js";
 import { createLogger } from "./utils/logger.js";
+import { isUnsafeMethod, sameOriginError } from "./utils/same-origin.js";
 
 const log = createLogger("auth");
 
@@ -191,6 +192,10 @@ export async function loginHandler(req: Request, res: Response) {
 }
 
 export function logoutHandler(req: Request, res: Response) {
+  // Registered ahead of `requireAuth`, so it applies the same-origin rule
+  // itself: otherwise any same-site page could sign the user out.
+  const reason = sameOriginError(req);
+  if (reason) return refuseCrossOrigin(req, res, reason);
   for (const { token } of presentedSessionCookies(req)) {
     if (typeof token === "string") deleteSession(token);
   }
@@ -415,6 +420,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const cookie = liveSessionCookie(req);
   if (!cookie) return res.status(401).json({ error: "Session expired" });
 
+  // Every state-changing request a cookie session makes must come from this
+  // server's own origin; SameSite=Strict only scopes the cookie by site. Here,
+  // not as a separate middleware, so no router mounted after `requireAuth` can
+  // be wired up without it. Bearer requests returned above, deliberately: see
+  // utils/same-origin.ts for why a bearer key is not an ambient credential.
+  if (isUnsafeMethod(req.method)) {
+    const reason = sameOriginError(req);
+    if (reason) return refuseCrossOrigin(req, res, reason);
+  }
+
   // Auto-extend the session on every authenticated request (rolling session)
   rollSession(cookie, res);
   res.locals.authMethod = "session";
@@ -442,18 +457,23 @@ export function requireSessionAuth(req: Request, res: Response, next: NextFuncti
  * computer-control confirmation inside `POST /api/chats/:id/respond`.
  *
  * Returns the refusal message, or undefined when the request is same-origin.
- * The session cookie is already `SameSite=strict`, so this is defense in depth
- * — it also refuses a request that arrives with no `Origin` at all, which a
- * browser always sends on a cross-origin-capable method like POST.
  */
 export function controlOriginError(req: Request): string | undefined {
-  try {
-    const origin = new URL(req.get("origin") || "");
-    if (!["http:", "https:"].includes(origin.protocol) || origin.host !== req.get("host") || req.get("sec-fetch-site") === "cross-site") {
-      return "Computer control requires a same-origin browser session.";
-    }
-  } catch {
-    return "Computer control requires a valid Origin header.";
-  }
-  return undefined;
+  // The same rule `requireAuth` now applies to every cookie-session mutation
+  // (see utils/same-origin.ts). These routes keep their own call because they
+  // also run it inside handlers whose decision depends on it.
+  return sameOriginError(req) ? "Computer control requires a same-origin browser session." : undefined;
+}
+
+/**
+ * The 403 a cookie-authenticated mutation gets when it is not same-origin.
+ * Logged with the reason (never a cookie) so a reverse proxy that rewrites
+ * `Host` is easy to diagnose; see CALLBOARD_TRUSTED_ORIGINS in the README.
+ */
+function refuseCrossOrigin(req: Request, res: Response, reason: string) {
+  log.warn(`Refused ${req.method} ${req.originalUrl.split("?")[0]} from a browser session: ${reason}`);
+  return res.status(403).json({
+    error: `Refused: this change must come from a Callboard page on this server's own origin, and ${reason}. If Callboard is behind a reverse proxy, see CALLBOARD_TRUSTED_ORIGINS in the README.`,
+    code: "cross_origin",
+  });
 }
