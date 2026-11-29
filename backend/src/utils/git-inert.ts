@@ -12,7 +12,14 @@
  * What this module does, by subcommand tier ({@link classify}):
  *
  *  - **every call** gets {@link GIT_FIXED_ARGS}: no hooks, no fsmonitor, no
- *    submodule recursion or inline submodule diff, no auto-gc/maintenance. Free.
+ *    submodule recursion or inline submodule diff, no auto-gc/maintenance —
+ *    and {@link inertEnv}: the daemon's own `GIT_*` environment is not
+ *    inherited (only `GIT_CONFIG_GLOBAL`/`SYSTEM`/`NOSYSTEM`, which choose the
+ *    operator's config). Otherwise `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
+ *    could add a filter after (and over) the overrides below, and `GIT_DIR`
+ *    and friends could point git at another repository than the one checked.
+ *    Caller `-c` is limited to {@link CALLER_CONFIG} and placed before the
+ *    fixed args, and a caller flag that undoes an injected one is refused.
  *  - **worktree tier** (anything that reads the work tree, and anything
  *    unknown) additionally enumerates the config and overrides every
  *    repository-scope filter or git-lfs command key — restoring the user or
@@ -38,7 +45,7 @@
  * That is why `start_chat_session`'s branch arguments stay behind the
  * codeExecution gate.
  *
- * Imported only by `git.ts` (and `GIT_FIXED_ARGS` by the permission-rules scan).
+ * Imported only by `git.ts` (and `GIT_FIXED_ARGS`/`inertEnv` by the permission-rules scan).
  */
 import { execFile, execFileSync } from "child_process";
 import {
@@ -93,6 +100,27 @@ export const GIT_FIXED_ARGS: readonly string[] = Object.freeze([
   "status.submoduleSummary=false",
 ]);
 
+/** Kept from the daemon's environment: they choose the operator's (trusted) config files. */
+const GIT_ENV_PASS_THROUGH = new Set(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]);
+const GIT_ENV = /^GIT_/i;
+
+/**
+ * A snapshot of the daemon's environment for a git child: every `GIT_*`
+ * variable dropped except {@link GIT_ENV_PASS_THROUGH}. A prefix strip, not a
+ * denylist — git reads too many (`GIT_DIR`, `GIT_CONFIG_PARAMETERS`,
+ * `GIT_EXEC_PATH`, `GIT_ATTR_SOURCE`, `GIT_INDEX_FILE`, …) to list. Matched
+ * case-insensitively, as Windows treats environment names. The daemon runs
+ * no network git, so nothing in the `GIT_SSH*`/`GIT_ASKPASS` family is needed.
+ */
+export function inertEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (GIT_ENV.test(k) && !GIT_ENV_PASS_THROUGH.has(k.toUpperCase())) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
 export type GitTier = "refs" | "worktree" | "checkout";
 
 const REFS_COMMANDS = new Set(["rev-parse", "branch", "symbolic-ref", "for-each-ref", "show-ref", "rev-list", "remote", "config"]);
@@ -105,6 +133,62 @@ const INJECTED_FLAGS: Record<string, readonly string[]> = {
   checkout: ["--no-recurse-submodules"],
 };
 
+/**
+ * Long options that, given by the caller after an {@link INJECTED_FLAGS}
+ * subcommand, would undo an injected flag (git takes the later one) — or, for
+ * `--output`, write a file. Refused with any value, and in any abbreviation
+ * git's option parser would accept (`status`/`checkout` take unambiguous
+ * prefixes, e.g. `--recurse-sub`).
+ */
+const OVERRIDING_OPTIONS = ["ext-diff", "textconv", "recurse-submodules", "submodule", "ignore-submodules", "output"] as const;
+/** Real options that happen to be a prefix of an {@link OVERRIDING_OPTIONS} name (an exact match beats an abbreviation). */
+const EXACT_NOT_OVERRIDING = new Set(["text"]);
+
+function refuseOverridingFlags(args: readonly string[], index: number): void {
+  for (let j = index + 1; j < args.length && args[j] !== "--"; j++) {
+    const a = args[j];
+    if (!a.startsWith("--") || a === "--") continue;
+    const eq = a.indexOf("=");
+    const name = (eq < 0 ? a.slice(2) : a.slice(2, eq)).toLowerCase();
+    if (EXACT_NOT_OVERRIDING.has(name)) continue;
+    if (OVERRIDING_OPTIONS.some((o) => name.startsWith(o) || o.startsWith(name))) {
+      throw new Error(`git-inert: ${JSON.stringify(a)} is not allowed after \`git ${args[index]}\``);
+    }
+  }
+}
+
+/**
+ * The only config a caller may set with a leading `-c` (keys lower-case, no
+ * subsection): presentation only. Values are checked against the kind.
+ */
+export const CALLER_CONFIG: Readonly<Record<string, "bool" | "color">> = Object.freeze({
+  "core.quotepath": "bool",
+  "color.ui": "color",
+  "color.diff": "color",
+  "color.status": "color",
+  "color.branch": "color",
+  "diff.noprefix": "bool",
+  "diff.renames": "bool",
+});
+const GIT_BOOL = /^(?:true|false|yes|no|on|off|1|0|)$/i;
+const GIT_COLOR = /^(?:always|never|auto)$/i;
+
+/** A caller's `-c key[=value]`, validated; `value` null for the bare (boolean true) form. */
+export interface CallerConfig {
+  key: string;
+  value: string | null;
+}
+
+function parseCallerConfig(token: string): CallerConfig {
+  const eq = token.indexOf("=");
+  const key = (eq < 0 ? token : token.slice(0, eq)).toLowerCase();
+  const value = eq < 0 ? null : token.slice(eq + 1);
+  const kind = Object.prototype.hasOwnProperty.call(CALLER_CONFIG, key) ? CALLER_CONFIG[key] : undefined;
+  const ok = kind !== undefined && (value === null || GIT_BOOL.test(value) || (kind === "color" && GIT_COLOR.test(value)));
+  if (!ok) throw new Error(`git-inert: -c ${JSON.stringify(eq < 0 ? token : token.slice(0, eq))} is not allowed`);
+  return { key, value };
+}
+
 /** Subcommands whose work tree is pinned to the checkout root. */
 const PIN_WORK_TREE = new Set(["status", "diff", "ls-files", "checkout"]);
 
@@ -115,33 +199,38 @@ export interface Classified {
   command: string | undefined;
   /** Every `-C <dir>` before the subcommand, in order (git applies each relative to the last). */
   chdirs: string[];
+  /** Every leading `-c`, validated against {@link CALLER_CONFIG}, in order. */
+  configs: CallerConfig[];
 }
 
 /** Global options that change nothing about which repository, config or work tree git uses. */
 const NEUTRAL_GLOBAL_OPTIONS = new Set(["--no-optional-locks", "--no-pager", "-P", "--literal-pathspecs", "--no-replace-objects"]);
 
 /**
- * Which tier `args` belongs to. Leading `-c k=v`, `-C dir` and the
- * {@link NEUTRAL_GLOBAL_OPTIONS} are skipped; any other leading option
+ * Which tier `args` belongs to. Leading `-c k=v` (only {@link CALLER_CONFIG}
+ * keys), `-C dir` and the {@link NEUTRAL_GLOBAL_OPTIONS} are skipped; any other leading option
  * (`--git-dir`, `--work-tree`, `--exec-path`, `--bare`, `--config-env`, …)
  * throws, because it would move git away from what was checked. Anything not
  * known to be refs-only is treated as touching the work tree — fail closed.
  */
 export function classify(args: readonly string[]): Classified {
   const chdirs: string[] = [];
+  const configs: CallerConfig[] = [];
   let i = 0;
   while (i < args.length) {
     const a = args[i];
     if (a === "-c" || a === "-C") {
       if (args[i + 1] === undefined) throw new Error(`git-inert: ${a} without a value`);
       if (a === "-C") chdirs.push(args[i + 1]);
+      else configs.push(parseCallerConfig(args[i + 1]));
       i += 2;
     } else if (NEUTRAL_GLOBAL_OPTIONS.has(a)) i += 1;
     else if (a.startsWith("-")) throw new Error(`git-inert: unsupported git global option ${JSON.stringify(a)}`);
     else break;
   }
   const command = args[i];
-  const at = (tier: GitTier): Classified => ({ tier, index: command === undefined ? -1 : i, command, chdirs });
+  if (command !== undefined && INJECTED_FLAGS[command]) refuseOverridingFlags(args, i);
+  const at = (tier: GitTier): Classified => ({ tier, index: command === undefined ? -1 : i, command, chdirs, configs });
   if (command === undefined) return at("worktree");
   if (command === "worktree") {
     const sub = args[i + 1];
@@ -235,7 +324,7 @@ function getGitVersion(): [number, number] | null {
   if (failVersionForTest) return null;
   if (gitVersion !== undefined) return gitVersion;
   try {
-    const m = /git version (\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8", stdio: "pipe", timeout: 5000 }));
+    const m = /git version (\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8", stdio: "pipe", timeout: 5000, env: inertEnv() }));
     if (m) gitVersion = [Number(m[1]), Number(m[2])];
     return m ? gitVersion! : null;
   } catch {
@@ -396,8 +485,8 @@ function pinFor(dir: string, fs: RepoLocation | null, git: GitAnswer | null): { 
 
 // --- cache ----------------------------------------------------------------
 
-function trustedConfigFiles(): string[] {
-  const env = process.env;
+/** The operator's config files, as git will find them from `env` (the call's own snapshot). */
+function trustedConfigFiles(env: NodeJS.ProcessEnv): string[] {
   const files: string[] = [];
   if (env.GIT_CONFIG_GLOBAL) files.push(env.GIT_CONFIG_GLOBAL);
   else {
@@ -416,8 +505,9 @@ interface Signature {
   newestCtimeMs: number;
 }
 
-function signature(loc: RepoLocation): Signature {
-  const files = [join(loc.commonDir, "config"), join(loc.gitDir, "config.worktree"), join(loc.gitDir, "HEAD"), ...trustedConfigFiles()];
+function signature(loc: RepoLocation, env: NodeJS.ProcessEnv): Signature {
+  const trusted = trustedConfigFiles(env);
+  const files = [join(loc.commonDir, "config"), join(loc.gitDir, "config.worktree"), join(loc.gitDir, "HEAD"), ...trusted];
   let newest = 0;
   const parts = files.map((f) => {
     const st = statSync(f, { bigint: true, throwIfNoEntry: false });
@@ -444,6 +534,9 @@ function signature(loc: RepoLocation): Signature {
   const commondir = st(join(loc.gitDir, "commondir"));
   parts.push(!commondir ? "-" : `${commondir.ino}:${commondir.size}:${commondir.mtimeNs}:${commondir.ctimeNs}`);
   parts.push(dirKey(loc.gitDir, false), dirKey(loc.commonDir, false), dirKey(join(loc.commonDir, "objects"), true), dirKey(join(loc.commonDir, "refs"), true));
+  // Which operator files, not just their stats: a `GIT_CONFIG_GLOBAL` pointed
+  // at another file must miss even where the two stat alike.
+  parts.push(JSON.stringify(trusted));
   return { key: parts.join("|"), newestCtimeMs: newest };
 }
 
@@ -495,37 +588,37 @@ const SPAWN_OPTS = { encoding: "utf8" as const, timeout: 10_000, maxBuffer: 16 *
 /** Exit 128 from rev-parse: not a repository. Anything else is a failure to report. */
 const notARepo = (err: unknown) => (err as { status?: unknown })?.status === 128 || (err as { code?: unknown })?.code === 128;
 
-function resolveSync(dir: string, fs: RepoLocation | null): { resolved: Resolved; agreed: boolean } {
+function resolveSync(dir: string, fs: RepoLocation | null, env: NodeJS.ProcessEnv): { resolved: Resolved; agreed: boolean } {
   let git: GitAnswer | null;
   try {
-    git = parseProbe(dir, execFileSync("git", PROBE_ARGS, { ...SPAWN_OPTS, cwd: dir, stdio: "pipe" }));
+    git = parseProbe(dir, execFileSync("git", PROBE_ARGS, { ...SPAWN_OPTS, cwd: dir, env, stdio: "pipe" }));
   } catch (err) {
     if (!notARepo(err)) throw err;
     git = null;
   }
   const { pin, agreed } = pinFor(dir, fs, git);
   inertStats.enumerations++;
-  const verdict = verdictFor(parseScopedListing(execFileSync("git", LIST_ARGS, { ...SPAWN_OPTS, cwd: dir, stdio: "pipe" })));
+  const verdict = verdictFor(parseScopedListing(execFileSync("git", LIST_ARGS, { ...SPAWN_OPTS, cwd: dir, env, stdio: "pipe" })));
   return { resolved: { verdict, pin }, agreed };
 }
 
-function run(dir: string, args: readonly string[]): Promise<string> {
+function run(dir: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((res, rej) => {
-    execFile("git", args, { ...SPAWN_OPTS, cwd: dir }, (err, stdout) => (err ? rej(Object.assign(err, { status: err.code })) : res(stdout))).stdin?.end();
+    execFile("git", args, { ...SPAWN_OPTS, cwd: dir, env }, (err, stdout) => (err ? rej(Object.assign(err, { status: err.code })) : res(stdout))).stdin?.end();
   });
 }
 
-async function resolveAsync(dir: string, fs: RepoLocation | null): Promise<{ resolved: Resolved; agreed: boolean }> {
+async function resolveAsync(dir: string, fs: RepoLocation | null, env: NodeJS.ProcessEnv): Promise<{ resolved: Resolved; agreed: boolean }> {
   inertStats.enumerations++;
   const [probe, listing] = await Promise.all([
-    run(dir, PROBE_ARGS).then(
+    run(dir, PROBE_ARGS, env).then(
       (out) => parseProbe(dir, out),
       (err) => {
         if (notARepo(err)) return null;
         throw err;
       },
     ),
-    run(dir, LIST_ARGS),
+    run(dir, LIST_ARGS, env),
   ]);
   const { pin, agreed } = pinFor(dir, fs, probe);
   return { resolved: { verdict: verdictFor(parseScopedListing(listing)), pin }, agreed };
@@ -535,8 +628,8 @@ async function resolveAsync(dir: string, fs: RepoLocation | null): Promise<{ res
 
 export interface InertInvocation {
   args: string[];
-  /** Undefined: inherit the daemon's environment unchanged. */
-  env: NodeJS.ProcessEnv | undefined;
+  /** The whole environment for the child: never the daemon's own `GIT_*` ({@link inertEnv}). */
+  env: NodeJS.ProcessEnv;
 }
 
 interface Plan {
@@ -545,27 +638,51 @@ interface Plan {
   dir: string;
   loc: RepoLocation | null;
   sig: Signature | null;
+  /**
+   * The one environment snapshot for this call: the signature's trusted
+   * files, the probe and listing, and the returned env all come from it.
+   */
+  env: NodeJS.ProcessEnv;
 }
 
 function plan(cwd: string, args: readonly string[]): Plan {
   const cls = classify(args);
   const dir = physical(cls.chdirs.reduce((d, c) => resolve(d, c), resolve(cwd)));
-  if (cls.tier === "refs") return { cls, dir, loc: null, sig: null };
+  const env = inertEnv();
+  if (cls.tier === "refs") return { cls, dir, loc: null, sig: null, env };
   const v = getGitVersion();
   if (v === null) throw new UnsafeRepoConfigError(`Callboard could not determine the installed git's version, so it will not run \`git ${cls.command}\`.`);
   if (!atLeast(v, 2, 26)) {
     throw new UnsafeRepoConfigError(`git ${v.join(".")} is too old for Callboard to run \`git ${cls.command}\` safely; git 2.26 or newer is required.`);
   }
   const loc = locateRepo(dir);
-  return { cls, dir, loc, sig: loc ? signature(loc) : null };
+  return { cls, dir, loc, sig: loc ? signature(loc, env) : null, env };
 }
 
 function build(args: readonly string[], p: Plan, resolved: Resolved | null): InertInvocation {
-  const { cls } = p;
-  const out = [...GIT_FIXED_ARGS, ...args];
+  const { cls, env } = p;
+  // The caller's (allowlisted) `-c` first, so the fixed args win any overlap.
+  // The arguments keep their count, so the subcommand stays at
+  // GIT_FIXED_ARGS.length + cls.index.
+  const callerConfig = cls.configs.flatMap((c) => ["-c", c.value === null ? c.key : `${c.key}=${c.value}`]);
+  const rest: string[] = [];
+  for (let j = 0; j < args.length; j++) {
+    if (j < cls.index || cls.index < 0) {
+      if (args[j] === "-c") {
+        j++;
+        continue;
+      }
+      if (args[j] === "-C") {
+        rest.push(args[j], args[++j]);
+        continue;
+      }
+    }
+    rest.push(args[j]);
+  }
+  const out = [...callerConfig, ...GIT_FIXED_ARGS, ...rest];
   const flags = cls.command !== undefined ? INJECTED_FLAGS[cls.command] : undefined;
   if (flags) out.splice(GIT_FIXED_ARGS.length + cls.index + 1, 0, ...flags);
-  if (cls.tier === "refs" || resolved === null) return { args: out, env: undefined };
+  if (cls.tier === "refs" || resolved === null) return { args: out, env };
   const { verdict, pin } = resolved;
   const where = pin ?? p.dir;
 
@@ -582,14 +699,12 @@ function build(args: readonly string[], p: Plan, resolved: Resolved | null): Ine
     );
   }
 
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  const base = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10);
-  const start = Number.isInteger(base) && base > 0 ? base : 0;
+  // `env` holds no inherited GIT_CONFIG_* (inertEnv), so the pairs start at 0.
   verdict.pairs.forEach(([k, v], i) => {
-    env[`GIT_CONFIG_KEY_${start + i}`] = k;
-    env[`GIT_CONFIG_VALUE_${start + i}`] = v;
+    env[`GIT_CONFIG_KEY_${i}`] = k;
+    env[`GIT_CONFIG_VALUE_${i}`] = v;
   });
-  if (verdict.pairs.length > 0) env.GIT_CONFIG_COUNT = String(start + verdict.pairs.length);
+  if (verdict.pairs.length > 0) env.GIT_CONFIG_COUNT = String(verdict.pairs.length);
   if (pin !== null && cls.command !== undefined && PIN_WORK_TREE.has(cls.command)) env.GIT_WORK_TREE = pin;
   if (cls.tier === "checkout") env.GIT_LFS_SKIP_SMUDGE = "1";
   return { args: out, env };
@@ -602,7 +717,7 @@ export function inertInvocationSync(cwd: string, args: readonly string[]): Inert
   const { loc, sig } = p;
   const hit = loc && sig ? cached(loc, sig) : undefined;
   if (hit) return build(args, p, hit);
-  const { resolved, agreed } = resolveSync(p.dir, loc);
+  const { resolved, agreed } = resolveSync(p.dir, loc, p.env);
   if (loc && sig && agreed) remember(loc, sig, resolved);
   return build(args, p, resolved);
 }
@@ -617,10 +732,10 @@ export async function inertInvocation(cwd: string, args: readonly string[]): Pro
   const { loc, sig } = p;
   const hit = loc && sig ? cached(loc, sig) : undefined;
   if (hit) return build(args, p, hit);
-  const flightKey = loc && sig ? `${loc.gitDir}\0${sig.key}` : `dir\0${p.dir}`;
+  const flightKey = loc && sig ? `${loc.gitDir}\0${sig.key}` : `dir\0${p.dir}\0${JSON.stringify(trustedConfigFiles(p.env))}`;
   let pending = inFlight.get(flightKey);
   if (!pending) {
-    pending = resolveAsync(p.dir, loc).then(
+    pending = resolveAsync(p.dir, loc, p.env).then(
       ({ resolved, agreed }) => {
         inFlight.delete(flightKey);
         if (loc && sig && agreed) remember(loc, sig, resolved);

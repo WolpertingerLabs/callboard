@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const tmpRoot = realpathSync(mkdtempSync(join(tmpdir(), "callboard-git-inert-")));
 const globalConfig = join(tmpRoot, "gitconfig");
@@ -48,6 +48,8 @@ const {
   switchBranch,
 } = await import("./git.js");
 const inert = await import("./git-inert.js");
+/** The environment every test starts from; tests that set `GIT_*` get it back in afterEach. */
+const baseEnv = { ...process.env };
 
 afterAll(() => {
   for (const [k, v] of [
@@ -61,6 +63,8 @@ afterAll(() => {
 });
 
 afterEach(() => {
+  for (const k of Object.keys(process.env)) if (!(k in baseEnv)) delete process.env[k];
+  Object.assign(process.env, baseEnv);
   writeFileSync(globalConfig, "");
   inert.__setGitVersionForTest(undefined);
   inert.__setInertClockForTest(undefined);
@@ -768,7 +772,10 @@ describe("classify and the injected flags", () => {
   it("puts every call behind the fixed args and the injected flags before any --", () => {
     const dir = mk("flags");
     const { args } = inert.inertInvocationSync(dir, ["-c", "core.quotePath=false", "diff", "--cached", "--", "tracked.txt"]);
-    expect(args.slice(0, inert.GIT_FIXED_ARGS.length)).toEqual([...inert.GIT_FIXED_ARGS]);
+    // The caller's -c first, so the fixed args come later and win.
+    expect(args.slice(0, 2)).toEqual(["-c", "core.quotepath=false"]);
+    expect(args.slice(2, 2 + inert.GIT_FIXED_ARGS.length)).toEqual([...inert.GIT_FIXED_ARGS]);
+    expect(args.indexOf("diff")).toBe(inert.GIT_FIXED_ARGS.length + 2);
     const dashdash = args.indexOf("--");
     for (const f of ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"]) {
       expect(args.indexOf(f)).toBeGreaterThan(args.indexOf("diff"));
@@ -777,7 +784,282 @@ describe("classify and the injected flags", () => {
     expect(inert.inertInvocationSync(dir, ["checkout", "other"]).args).toContain("--no-recurse-submodules");
     expect(inert.inertInvocationSync(dir, ["status"]).env?.GIT_WORK_TREE).toBe(dir);
     expect(inert.inertInvocationSync(dir, ["checkout", "other"]).env?.GIT_LFS_SKIP_SMUDGE).toBe("1");
-    expect(inert.inertInvocationSync(dir, ["for-each-ref"]).env).toBeUndefined();
+    expect(inert.inertInvocationSync(dir, ["for-each-ref"]).env.GIT_CONFIG_GLOBAL).toBe(globalConfig);
+  });
+});
+
+describe("the daemon's own GIT_* environment is not inherited", () => {
+  const later = () => inert.__setInertClockForTest(() => Date.now() + 60_000);
+  const countFilter = (marker: string) => ({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "filter.audit.clean", GIT_CONFIG_VALUE_0: touchCat(marker) });
+  const paramsFilter = (marker: string) => ({ GIT_CONFIG_PARAMETERS: `'filter.audit.clean=${touchCat(marker)}'` });
+  const dirty = (dir: string) => writeFileSync(join(dir, "tracked.txt"), "HELLO\n");
+  const hasInternalDiff = async (dir: string) => expect((await getGitDiffStructured(dir)).find((f) => f.filename === "tracked.txt")?.diff).toContain("+HELLO");
+
+  it("a filter added through GIT_CONFIG_COUNT after a clean listing was cached: hasUncommittedChanges, getGitDiffStructured", async () => {
+    later();
+    const subject = mk("env-count-subject");
+    hasUncommittedChanges(subject);
+    await getGitDiffStructured(subject);
+    const before = inert.inertStats.enumerations;
+
+    const control = mk("env-count-control");
+    const cm = newMarker("env-count-control");
+    Object.assign(process.env, countFilter(cm));
+    dirty(control);
+    raw(control, ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control did not fire — fixture is broken").toBe(true);
+
+    const m = newMarker("env-count-subject");
+    Object.assign(process.env, countFilter(m));
+    dirty(subject);
+    expect(hasUncommittedChanges(subject)).toBe(true);
+    await hasInternalDiff(subject);
+    expect(existsSync(m), "the daemon's git ran a filter from its inherited environment").toBe(false);
+    expect(inert.inertStats.enumerations - before, "the cached listing is still used").toBe(0);
+  });
+
+  it("a filter in GIT_CONFIG_PARAMETERS, on an uncached call: hasUncommittedChanges, getGitDiffStructured", async () => {
+    const control = mk("env-params-control");
+    const subject = mk("env-params-subject");
+    dirty(control);
+    dirty(subject);
+    const cm = newMarker("env-params-control");
+    Object.assign(process.env, paramsFilter(cm));
+    raw(control, ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control did not fire — fixture is broken").toBe(true);
+
+    const m = newMarker("env-params-subject");
+    Object.assign(process.env, paramsFilter(m));
+    expect(hasUncommittedChanges(subject)).toBe(true);
+    await hasInternalDiff(subject);
+    expect(existsSync(m), "the daemon's git ran a filter from its inherited environment").toBe(false);
+  });
+
+  it.each(["GIT_DIR", "GIT_COMMON_DIR"])("%s cannot send git to another repository's config", (name) => {
+    /** A second repository whose own config arms the clean filter; returns its git dir. */
+    const elsewhere = (role: string, marker: string) => {
+      const other = mk(`env-${name}-${role}-other`);
+      setLocal(other, "filter.audit.clean", touchCat(marker));
+      return join(other, ".git");
+    };
+    // Every repository is made before the variable is set (it would redirect the fixture's own git too).
+    const control = mk(`env-${name}-control`);
+    const cm = newMarker(`env-${name}-control`);
+    const controlOther = elsewhere("control", cm);
+    const subject = mk(`env-${name}-subject`);
+    const m = newMarker(`env-${name}-subject`);
+    const subjectOther = elsewhere("subject", m);
+    dirty(control);
+    dirty(subject);
+
+    process.env[name] = controlOther;
+    rawLoose(control, ["status", "--porcelain"]);
+    expect(existsSync(cm), "positive control did not fire — fixture is broken").toBe(true);
+
+    process.env[name] = subjectOther;
+    expect(hasUncommittedChanges(subject)).toBe(true);
+    expect(existsSync(m), "the daemon's git used another repository's config").toBe(false);
+    // And git agrees with the walk about which repository this is (refs tier too).
+    const inv = inert.inertInvocationSync(subject, ["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
+    const [gitDir, commonDir] = execFileSync("git", inv.args, { cwd: subject, env: inv.env, encoding: "utf8" }).trim().split("\n");
+    expect(gitDir).toBe(join(subject, ".git"));
+    expect(resolve(subject, commonDir)).toBe(join(subject, ".git"));
+  });
+
+  it("GIT_INDEX_FILE cannot swap the index git compares against", () => {
+    const dir = mk("env-index");
+    process.env.GIT_INDEX_FILE = join(dirname(dir), "no-such-index");
+    expect(raw(dir, ["status", "--porcelain"]).trim(), "positive control: raw git used the other index").not.toBe("");
+    expect(hasUncommittedChanges(dir)).toBe(false);
+  });
+
+  it("no tier's env carries an inherited GIT_* variable but the three that choose the operator's config", () => {
+    const dir = mk("env-tiers");
+    Object.assign(process.env, {
+      GIT_DIR: "/nonexistent",
+      GIT_EXEC_PATH: "/nonexistent",
+      GIT_CONFIG_PARAMETERS: "'x.y=z'",
+      GIT_TRACE: "1",
+      git_work_tree: "/nonexistent", // Windows reads environment names case-insensitively
+      GIT_CONFIG_SYSTEM: "/nonexistent-system",
+    });
+    const ours = new Set(["GIT_WORK_TREE", "GIT_LFS_SKIP_SMUDGE"]);
+    for (const args of [["for-each-ref"], ["status"], ["checkout", "other"]]) {
+      const { env } = inert.inertInvocationSync(dir, args);
+      const inherited = Object.keys(env).filter((k) => /^git_/i.test(k) && !ours.has(k));
+      expect(inherited.sort(), args.join(" ")).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM"]);
+      expect(env.GIT_CONFIG_GLOBAL).toBe(globalConfig);
+    }
+    expect(inert.inertInvocationSync(dir, ["status"]).env.GIT_WORK_TREE).toBe(dir);
+    // And git still runs (it would not, with that GIT_DIR or GIT_EXEC_PATH).
+    expect(hasUncommittedChanges(dir)).toBe(false);
+    expect(inert.inertEnv().GIT_DIR).toBeUndefined();
+  });
+
+  it("a GIT_CONFIG_GLOBAL pointed at another path misses the cache, even when it stats the same", () => {
+    later();
+    const dir = mk("env-global");
+    const before = inert.inertStats.enumerations;
+    hasUncommittedChanges(dir);
+    hasUncommittedChanges(dir);
+    expect(inert.inertStats.enumerations - before).toBe(1);
+    // A symlink to the same file: every stat in the key is identical, only the path differs.
+    const link = join(dirname(dir), "gitconfig-link");
+    symlinkSync(globalConfig, link);
+    process.env.GIT_CONFIG_GLOBAL = link;
+    hasUncommittedChanges(dir);
+    expect(inert.inertStats.enumerations - before).toBe(2);
+    const other = join(dirname(dir), "gitconfig-other");
+    writeFileSync(other, "");
+    process.env.GIT_CONFIG_GLOBAL = other;
+    hasUncommittedChanges(dir);
+    hasUncommittedChanges(dir);
+    expect(inert.inertStats.enumerations - before).toBe(3);
+  });
+});
+
+describe("a caller's -c is limited to presentation keys, and goes before the fixed args", () => {
+  it("-c core.hooksPath, in any case, cannot undo the fixed args", async () => {
+    const hooks = (dir: string) => join(dir, ".git", "hooks");
+    const p = pair("c-hooks", (d, m) => {
+      hook(d, "post-index-change", m);
+      touchTracked(d);
+    });
+    await expectInert(
+      p,
+      // The control: a later -c, differently cased, beats the fixed one.
+      (dir) => raw(dir, [...inert.GIT_FIXED_ARGS, "-c", `CORE.HooksPath=${hooks(dir)}`, "status", "--porcelain"]),
+      (dir) => {
+        expect(() => inert.inertInvocationSync(dir, ["-c", `CORE.HooksPath=${hooks(dir)}`, "status", "--porcelain"])).toThrow(/is not allowed/);
+        expect(hasUncommittedChanges(dir)).toBe(false);
+      },
+    );
+  });
+
+  it("-c filter.<name>.clean cannot define a filter", async () => {
+    const p = pair("c-filter", (d, m) => {
+      touchCat(m);
+      writeFileSync(join(d, "tracked.txt"), "HELLO\n");
+    });
+    await expectInert(
+      p,
+      (dir) => raw(dir, ["-c", `filter.audit.clean=${p.control.marker}.sh`, "status", "--porcelain"]),
+      (dir) => {
+        expect(() => inert.inertInvocationSync(dir, ["-c", `filter.audit.clean=${p.subject.marker}.sh`, "status"])).toThrow(/is not allowed/);
+        expect(hasUncommittedChanges(dir)).toBe(true);
+      },
+    );
+  });
+
+  it.each([
+    ["filter.audit.clean=cat"],
+    ["CORE.HOOKSPATH=/tmp"],
+    ["core.fsmonitor=true"],
+    ["include.path=/tmp/x"],
+    ["includeIf.gitdir:/.path=/tmp/x"],
+    ["core.quotepath=maybe"],
+    ["color.ui.x=always"],
+    ['diff.noprefix=true\n[filter "x"]'],
+    ["color.ui=always\n"],
+    ["=true"],
+    [""],
+    ["__proto__"],
+    ["constructor=true"],
+  ])("refuses -c %j", (kv) => {
+    expect(() => inert.classify(["-c", kv, "diff"])).toThrow(/git-inert: -c .* is not allowed/);
+  });
+
+  it.each([[["--config-env=core.quotepath=X", "diff"]], [["--config-env", "core.quotepath=X", "diff"]], [["-ccore.quotepath=false", "diff"]]])(
+    "refuses the other ways to set config: %j",
+    (args) => {
+      expect(() => inert.classify(args)).toThrow(/unsupported git global option/);
+    },
+  );
+
+  it("passes the allowlisted keys, lower-cased, ahead of the fixed args, and keeps -C in place", () => {
+    const dir = mk("c-allowed");
+    const fixed = inert.GIT_FIXED_ARGS.length;
+    expect(inert.inertInvocationSync(dir, ["-c", "core.quotePath=false", "diff"]).args.slice(0, 2 + fixed)).toEqual([
+      "-c",
+      "core.quotepath=false",
+      ...inert.GIT_FIXED_ARGS,
+    ]);
+    expect(inert.inertInvocationSync(dir, ["-c", "core.quotepath", "diff"]).args.slice(0, 2)).toEqual(["-c", "core.quotepath"]);
+    const { args } = inert.inertInvocationSync(dir, ["-c", "color.ui=Always", "-C", ".", "-c", "diff.renames=no", "diff", "--cached"]);
+    expect(args).toEqual([
+      "-c",
+      "color.ui=Always",
+      "-c",
+      "diff.renames=no",
+      ...inert.GIT_FIXED_ARGS,
+      "-C",
+      ".",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--ignore-submodules=dirty",
+      "--submodule=short",
+      "--cached",
+    ]);
+    expect(execFileSync("git", inert.inertInvocationSync(dir, ["-c", "core.quotepath", "status", "--porcelain"]).args, { cwd: dir, encoding: "utf8" })).toBe(
+      "",
+    );
+  });
+
+  it("the allowlist cannot reach a fixed key or an override key", () => {
+    const fixed = inert.GIT_FIXED_ARGS.filter((_, i) => i % 2 === 1).map((kv) => kv.slice(0, kv.indexOf("=")).toLowerCase());
+    for (const key of Object.keys(inert.CALLER_CONFIG)) {
+      expect(key).toBe(key.toLowerCase());
+      expect(key.split("."), key).toHaveLength(2);
+      expect(fixed).not.toContain(key);
+      expect(key).not.toMatch(/^(?:filter|lfs|include|includeif|submodule|core\.(?:hookspath|fsmonitor|worktree))\b/);
+    }
+  });
+});
+
+describe("a caller's flag cannot undo an injected one", () => {
+  it("diff --ext-diff (the control shows git takes the later flag)", async () => {
+    const p = pair("ext-flag", (d, m) => {
+      setLocal(d, "diff.external", `sh -c 'touch "${m}"' #`);
+      writeFileSync(join(d, "tracked.txt"), "changed\n");
+    });
+    await expectInert(
+      p,
+      (dir) => raw(dir, ["diff", "--no-ext-diff", "--ext-diff"]),
+      async (dir) => {
+        expect(() => inert.inertInvocationSync(dir, ["diff", "--ext-diff"])).toThrow(/is not allowed after `git diff`/);
+        expect((await getGitDiffStructured(dir)).find((f) => f.filename === "tracked.txt")?.diff).toContain("+changed");
+      },
+    );
+  });
+
+  it.each([
+    [["diff", "--ext-diff"]],
+    [["diff", "--textconv"]],
+    [["diff", "--output=/tmp/x"]],
+    [["diff", "--output", "/tmp/x"]],
+    [["diff", "--submodule=log"]],
+    [["diff", "--ignore-submodules=none"]],
+    [["diff", "--ext"]],
+    [["status", "--ignore-submodules"]],
+    [["status", "--ignore-sub=none"]], // status takes unambiguous abbreviations
+    [["checkout", "--recurse-submodules", "main"]],
+    [["checkout", "--recurse-sub", "main"]],
+    [["-c", "core.quotepath=false", "diff", "--cached", "--textconv", "--", "f"]],
+  ])("refuses %j", (args) => {
+    expect(() => inert.classify(args)).toThrow(/is not allowed after/);
+  });
+
+  it.each([
+    [["diff", "--text"]],
+    [["diff", "--no-ext-diff", "--no-textconv"]],
+    [["diff", "--cached", "--", "--ext-diff"]],
+    [["diff", "--no-index", "--", "/dev/null", "x"]],
+    [["checkout", "--no-recurse-submodules", "main"]],
+    [["status", "--porcelain", "-z", "--ignored=traditional"]],
+    [["ls-files", "--others"]],
+  ])("allows %j", (args) => {
+    expect(() => inert.classify(args)).not.toThrow();
   });
 });
 
