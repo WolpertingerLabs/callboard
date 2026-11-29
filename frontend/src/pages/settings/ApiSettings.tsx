@@ -2340,7 +2340,9 @@ export default function ApiSettings() {
                 The most access any Codex chat gets. Each chat runs at the stricter of this and its own permissions. Codex can&apos;t ask before each of its
                 built-in actions, so in a chat whose Code execution is Ask or Deny, Codex&apos;s built-in shell is off, and in one whose Web access isn&apos;t
                 Allow, Codex&apos;s network and web search are off. Callboard&apos;s own tools still ask. Full access needs File write, Code execution and Web
-                access all set to Allow. workspace-write also lets Codex write to the temp directory and to any writable_roots in your Codex config.
+                access all set to Allow. workspace-write also lets Codex write to the temp directory and to any writable_roots in your Codex config. MCP servers
+                from plugins or your Codex config, and Codex&apos;s hooks, apps and plugins, run outside the sandbox, so a chat gets them only when File read,
+                File write, Code execution and Web access are all Allow and this is danger-full-access.
               </div>
             </div>
 
