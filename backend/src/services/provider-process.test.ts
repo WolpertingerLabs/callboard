@@ -15,6 +15,8 @@ import {
   currentBootId,
   environHasMarker,
   findOwnChildWithMarker,
+  isRecordedProcessAliveAsync,
+  setProcReaderForTesting,
   isRecordedProcessAlive,
   newRunMarker,
   processStartTime,
@@ -104,6 +106,7 @@ const until = async (cond: () => boolean, ms = 5000) => {
 };
 
 afterEach(() => {
+  setProcReaderForTesting(null);
   for (const pid of extra.splice(0)) {
     try {
       process.kill(pid, "SIGKILL");
@@ -276,5 +279,70 @@ describe.skipIf(!processTrackingAvailable())("provider-process (Linux /proc)", (
     const unmarked: ProviderProcessRecord = { ...stale, startTime: processStartTime(bystander.pid!)! };
     await terminateOrphan(unmarked, { graceMs: 200, pollMs: 25 });
     expect(alive(bystander.pid!)).toBe(true);
+  });
+
+  describe("a /proc read that never answers", () => {
+    /** Reads that never return, counting how many are outstanding at once. */
+    function stuckReads(): { maxOutstanding: () => number; release: () => void } {
+      let outstanding = 0;
+      let max = 0;
+      const pending: (() => void)[] = [];
+      setProcReaderForTesting({
+        timeoutMs: 50,
+        read: () =>
+          new Promise<string>((_, reject) => {
+            outstanding++;
+            max = Math.max(max, outstanding);
+            pending.push(() => {
+              outstanding--;
+              reject(new Error("released"));
+            });
+          }),
+      });
+      return { maxOutstanding: () => max, release: () => pending.splice(0).forEach((f) => f()) };
+    }
+
+    it("is unknown, and unknown counts as alive — even for a pid that is long gone", async () => {
+      const reads = stuckReads();
+      try {
+        expect(await isRecordedProcessAliveAsync({ pid: 2 ** 22 - 7, startTime: "1", marker: newRunMarker() })).toBe(true);
+      } finally {
+        reads.release();
+      }
+    });
+
+    it("makes the kill report not gone, and signals nothing it couldn't verify", async () => {
+      const marker = newRunMarker();
+      const cli = startCli(marker, { tool: true });
+      const pids = await cliPids(cli);
+      const rec = findOwnChildWithMarker(marker)!;
+      const reads = stuckReads();
+      const sent: number[] = [];
+      try {
+        expect(await terminateOrphan(rec, { graceMs: 100, pollMs: 25, sendSignal: (pid) => sent.push(pid) })).toBe(false);
+        expect(sent).toEqual([]);
+      } finally {
+        reads.release();
+      }
+      expect(alive(cli.pid!) && alive(pids.tool!)).toBe(true);
+    });
+
+    it("never has more than two reads outstanding, stuck ones included", async () => {
+      const marker = newRunMarker();
+      const cli = startCli(marker, { tool: true });
+      await cliPids(cli);
+      const rec = findOwnChildWithMarker(marker)!;
+      const reads = stuckReads();
+      try {
+        await Promise.all([
+          isRecordedProcessAliveAsync(rec),
+          isRecordedProcessAliveAsync(rec),
+          terminateOrphan(rec, { graceMs: 100, pollMs: 25, sendSignal: () => {} }),
+        ]);
+        expect(reads.maxOutstanding()).toBeLessThanOrEqual(2);
+      } finally {
+        reads.release();
+      }
+    });
   });
 });
