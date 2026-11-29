@@ -97,26 +97,43 @@ export function tarHeader(name: string, size: number, mode: number, type: "file"
 const padding = (size: number) => Buffer.alloc((BLOCK - (size % BLOCK)) % BLOCK);
 
 /**
- * The archive of `entries`, in order, each parent directory first (once).
- * Every name is checked before the first byte is produced; a duplicate, or a
- * file where a directory is needed, fails it.
+ * Check a whole context's names before any of it is written: each one
+ * ({@link tarNameProblem}), no duplicate, and no entry inside another entry's
+ * file. Returns the directories to emit before each entry, in order.
  */
-export async function* tarChunks(entries: Iterable<TarEntry> | AsyncIterable<TarEntry>): AsyncGenerator<Buffer> {
-  const dirs = new Set<string>();
+function plan(entries: readonly TarEntry[]): string[][] {
   const files = new Set<string>();
-  for await (const entry of entries) {
+  for (const entry of entries) {
     const problem = tarNameProblem(entry.name);
     if (problem) throw new Error(`Invalid build context entry name ${JSON.stringify(entry.name)}: it ${problem}`);
-    if (files.has(entry.name) || dirs.has(entry.name)) throw new Error(`Duplicate build context entry ${entry.name}`);
+    if (files.has(entry.name)) throw new Error(`Duplicate build context entry ${entry.name}`);
+    files.add(entry.name);
+  }
+  const dirs = new Set<string>();
+  return entries.map((entry) => {
     const segments = entry.name.split("/");
+    const parents: string[] = [];
     for (let i = 1; i < segments.length; i++) {
       const dir = segments.slice(0, i).join("/");
       if (files.has(dir)) throw new Error(`Build context entry ${entry.name} is inside the file ${dir}`);
       if (dirs.has(dir)) continue;
       dirs.add(dir);
-      yield tarHeader(split(`${dir}/`) ? `${dir}/` : dir, 0, 0o755, "dir");
+      parents.push(dir);
     }
-    files.add(entry.name);
+    return parents;
+  });
+}
+
+/**
+ * The archive of `entries`, in order, each parent directory first (once).
+ * Every name is checked before the first byte is produced (a bad name, a
+ * duplicate, or a file where a directory is needed fails it with nothing
+ * written); a streamed entry's size and body are checked as it is written.
+ */
+export async function* tarChunks(entries: readonly TarEntry[]): AsyncGenerator<Buffer> {
+  const parents = plan(entries);
+  for (const [i, entry] of entries.entries()) {
+    for (const dir of parents[i]!) yield tarHeader(split(`${dir}/`) ? `${dir}/` : dir, 0, 0o755, "dir");
     const mode = entry.mode ?? 0o644;
     if ("data" in entry) {
       const data = typeof entry.data === "string" ? Buffer.from(entry.data, "utf8") : entry.data;
@@ -141,7 +158,7 @@ export async function* tarChunks(entries: Iterable<TarEntry> | AsyncIterable<Tar
 }
 
 /** {@link tarChunks} as a stream: `runDockerBuild`'s `input`. It errors, unfinished, if the archive fails. */
-export function tarStream(entries: Iterable<TarEntry> | AsyncIterable<TarEntry>): Readable {
+export function tarStream(entries: readonly TarEntry[]): Readable {
   return Readable.from(tarChunks(entries), { objectMode: false });
 }
 

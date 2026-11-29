@@ -48,6 +48,7 @@ import {
   loadBuiltinProfiles,
   makeEntry,
   relabelProfileImage,
+  removeLeftoverProfileBuildDirs,
   removeProfileImage,
   resolveProfile,
   resolveProfileId,
@@ -822,6 +823,8 @@ export function startSandboxReaper(
   options: number | { intervalMs?: number; drainBeforeDestroy?: DrainBeforeDestroy; afterPass?: () => Promise<void> } = {},
 ): void {
   if (reaperTimer) return;
+  // Builds no longer use a directory; an older Callboard's crashed builds may have left some.
+  void removeLeftoverProfileBuildDirs(DATA_DIR, (line) => log.info(line));
   const { intervalMs = 5 * 60_000, drainBeforeDestroy, afterPass } = typeof options === "number" ? { intervalMs: options } : options;
   // Installed before the first pass, so a crashed run's sandboxes are drained, not just removed.
   if (drainBeforeDestroy) getSandboxManager().drainBeforeDestroy = drainBeforeDestroy;

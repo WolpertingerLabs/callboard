@@ -34,8 +34,8 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { constants as fsConstants, createReadStream, createWriteStream, existsSync, readFileSync, readdirSync } from "node:fs";
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { constants as fsConstants, createWriteStream, readFileSync, readdirSync } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat, type FileHandle } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import type { IncomingMessage } from "node:http";
 import { BlockList, isIP } from "node:net";
@@ -453,6 +453,9 @@ export function architectureProblem(entry: ProfileEntry, arch: string | undefine
 
 // ── Downloads ───────────────────────────────────────────────────────────
 
+/** A read size for hashing and streaming downloads. */
+const READ_CHUNK = 1024 * 1024;
+
 /** Per file. A profile's downloads together get {@link DOWNLOAD_TOTAL_LIMIT}. */
 export const DOWNLOAD_FILE_LIMIT = 4 * 1024 ** 3;
 export const DOWNLOAD_TOTAL_LIMIT = 8 * 1024 ** 3;
@@ -532,14 +535,47 @@ export interface FetchOptions {
   addressAllowed?: (address: string, url: URL) => boolean;
 }
 
-const sha256File = (file: string) =>
-  new Promise<string>((resolve, reject) => {
-    const hash = createHash("sha256");
-    createReadStream(file)
-      .on("data", (chunk) => hash.update(chunk))
-      .on("error", reject)
-      .on("end", () => resolve(hash.digest("hex")));
-  });
+/**
+ * A cached download, opened without following a symlink and without blocking
+ * (a FIFO planted in the cache would otherwise hang the open, or the read),
+ * then refused unless it is a regular file, before a byte is read. Undefined
+ * if there is no such file.
+ */
+async function openCached(file: string, url: string): Promise<{ handle: FileHandle; size: number } | undefined> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
+    throw new Error(
+      code === "ELOOP"
+        ? `Download refused: the cached copy of ${url} is a symlink. Nothing was built.`
+        : `Download refused: the cached copy of ${url} cannot be read (${code ?? String(error)}). Nothing was built.`,
+    );
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`Download refused: the cached copy of ${url} is not a regular file. Nothing was built.`);
+    if (stat.size > DOWNLOAD_FILE_LIMIT) throw new Error(`Download refused: ${url} is larger than ${DOWNLOAD_FILE_LIMIT / 1024 ** 3} GiB`);
+    return { handle, size: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+/** A SHA-256 of exactly the first `size` bytes behind `handle` (fewer: undefined). */
+async function sha256Handle(handle: FileHandle, size: number): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK, Math.max(size, 1)));
+  for (let position = 0; position < size; ) {
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+    if (bytesRead === 0) return undefined;
+    hash.update(chunk.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("hex");
+}
 
 /**
  * One https GET to an address checked beforehand: the request connects to
@@ -588,8 +624,15 @@ export async function fetchVerified(download: { url: string; sha256: string }, o
   const dir = join(options.dataDir, "sandbox-desktop", "profile-downloads");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, download.sha256);
-  if (existsSync(file)) {
-    if ((await sha256File(file)) === download.sha256) {
+  const cached = await openCached(file, download.url);
+  if (cached) {
+    let digest: string | undefined;
+    try {
+      digest = await sha256Handle(cached.handle, cached.size);
+    } finally {
+      await cached.handle.close().catch(() => {});
+    }
+    if (digest === download.sha256) {
       options.log?.(`Using the cached ${download.url}\n`);
       return file;
     }
@@ -668,9 +711,6 @@ export async function fetchVerified(download: { url: string; sha256: string }, o
 
 // ── Building ────────────────────────────────────────────────────────────
 
-/** A read size for streaming a download into a build context. */
-const READ_CHUNK = 1024 * 1024;
-
 /**
  * A verified download as a build-context entry (`downloads/<index>`), read
  * once through one descriptor and hashed as it is sent. The file is opened
@@ -688,29 +728,17 @@ export async function verifiedDownloadEntry(
   file: string,
   download: { index: number; url: string; sha256: string },
 ): Promise<TarStreamed & { close: () => Promise<void> }> {
-  const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
-    throw new Error(
-      error.code === "ELOOP"
-        ? `Download refused: the verified copy of ${download.url} was replaced by a symlink. Nothing was built.`
-        : `Download refused: the verified copy of ${download.url} cannot be read (${error.code ?? error.message}). Nothing was built.`,
-    );
+  const opened = await openCached(file, download.url).catch((error: Error) => {
+    throw new Error(error.message.replace("the cached copy", "the verified copy"));
   });
+  if (!opened) throw new Error(`Download refused: the verified copy of ${download.url} is gone. Nothing was built.`);
+  const { handle, size } = opened;
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
     await handle.close().catch(() => {});
   };
-  let size: number;
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error(`Download refused: the verified copy of ${download.url} is not a regular file. Nothing was built.`);
-    if (stat.size > DOWNLOAD_FILE_LIMIT) throw new Error(`Download refused: ${download.url} is larger than ${DOWNLOAD_FILE_LIMIT / 1024 ** 3} GiB`);
-    size = stat.size;
-  } catch (error) {
-    await close();
-    throw error;
-  }
   const changed = () => new Error(`Download refused: ${download.url} changed after it was verified (sha256 mismatch). Nothing was built.`);
   async function* body(): AsyncGenerator<Buffer> {
     try {
@@ -802,7 +830,15 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
   }
   const [baseId, builderId] = await Promise.all([imageId(docker, baseImage, options.signal), imageId(docker, builderImage, options.signal)]);
   if (!baseId || !builderId) throw new Error(`The base image ${baseImage} or its builder ${builderImage} is missing after building it.`);
-  const baseContent = sandboxContentDigest();
+  // The content label of the base actually built from (by ID), not a recomputation of the package directory:
+  // the profile is labelled with what it was built on.
+  const [baseInfo, builderInfo] = await Promise.all([
+    inspectSandboxImage(docker, baseId, options.signal),
+    inspectSandboxImage(docker, builderId, options.signal),
+  ]);
+  const baseContent = baseInfo.content;
+  if (!baseContent || !/^[0-9a-f]{64}$/.test(baseContent) || builderInfo.content !== baseContent)
+    throw new Error(`The base image ${baseImage} and its builder ${builderImage} do not carry the same content label; rebuild them.`);
   const compiled = compileProfile(entry.recipe);
   const repository = entry.image.slice(0, entry.image.lastIndexOf(":"));
   const intermediate = profilePackagesTag(entry.recipe.name, entry.scope, repository);
@@ -859,6 +895,51 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
     await docker(["rmi", intermediate], { timeoutMs: 60_000 }).catch(() => {});
   }
   return { image: entry.image, id: await imageId(docker, entry.image).catch(() => undefined) };
+}
+
+/** A build directory an earlier Callboard made: `<scope>-<name>-<12 hex>` or `relabel-<name>-<12 hex>`. */
+const LEFTOVER_BUILD_DIR = /^(?:global|w[0-9a-f]{12}|relabel)-[a-z][a-z0-9-]{0,30}[a-z0-9]-[0-9a-f]{12}$/;
+
+/**
+ * Remove the build directories an older Callboard left in
+ * `<data dir>/sandbox-desktop/profile-builds/` (builds no longer use one:
+ * a crashed build's stayed behind). Only plain directories named as Callboard
+ * named them, directly inside that parent, and only when the parent is itself
+ * a plain directory (not a symlink) at exactly that path; nothing is followed,
+ * and nothing outside it is touched. The parent goes too once it is empty.
+ * Returns what was removed. Never throws.
+ */
+export async function removeLeftoverProfileBuildDirs(dataDir: string, log?: (line: string) => void): Promise<string[]> {
+  const removed: string[] = [];
+  try {
+    const desktop = join(dataDir, "sandbox-desktop");
+    const parent = join(desktop, "profile-builds");
+    const parentStat = await lstat(parent).catch(() => undefined);
+    if (!parentStat) return removed;
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+      log?.(`Left ${parent} alone: it is not a plain directory.`);
+      return removed;
+    }
+    // The parent must be where it says it is: no symlinked ancestor between the data directory and it.
+    if ((await realpath(parent)) !== join(await realpath(dataDir), "sandbox-desktop", "profile-builds")) {
+      log?.(`Left ${parent} alone: it does not resolve to itself.`);
+      return removed;
+    }
+    for (const entry of await readdir(parent, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !LEFTOVER_BUILD_DIR.test(entry.name)) continue;
+      const dir = join(parent, entry.name);
+      const now = await lstat(dir).catch(() => undefined);
+      if (!now?.isDirectory() || now.isSymbolicLink()) continue;
+      // rm's recursion unlinks a symlink it meets inside, and never follows it.
+      await rm(dir, { recursive: true, force: true });
+      removed.push(entry.name);
+    }
+    await rmdir(parent).catch(() => {});
+    if (removed.length) log?.(`Removed ${removed.length} leftover profile build director${removed.length === 1 ? "y" : "ies"} from ${parent}.`);
+  } catch (error) {
+    log?.(`Leftover profile build directories not cleaned: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return removed;
 }
 
 /** The relabel build's Dockerfile: a constant. The source is an image ID, passed as a build argument. */

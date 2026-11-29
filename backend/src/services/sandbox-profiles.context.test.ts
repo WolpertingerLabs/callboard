@@ -31,7 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROTOCOL, SANDBOX_IMAGE_LABELS, SANDBOX_SECURITY_FLOOR, compileProfile, parseProfileRecipe } from "@wolpertingerlabs/computer-use";
 import { buildSandboxImage, sandboxContentDigest, type DockerRunner } from "./sandbox-image.js";
-import { buildProfileImage, makeEntry, verifiedDownloadEntry } from "./sandbox-profiles.js";
+import { buildProfileImage, fetchVerified, makeEntry, removeLeftoverProfileBuildDirs, verifiedDownloadEntry } from "./sandbox-profiles.js";
 
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const PAYLOAD = "the approved download bytes\n".repeat(1000);
@@ -93,16 +93,21 @@ const recipe = parseProfileRecipe(
 );
 
 /** The docker runner: the base and builder current, the intermediate's inspect running `onPackagesBuilt` first (the moment after the long package build). */
-function runner(onPackagesBuilt: () => void = () => {}): DockerRunner {
-  const labels = JSON.stringify({
-    [SANDBOX_IMAGE_LABELS.protocol]: `${PROTOCOL.major}.${PROTOCOL.minor}`,
-    [SANDBOX_IMAGE_LABELS.content]: sandboxContentDigest(),
-    [SANDBOX_IMAGE_LABELS.securityFloor]: String(SANDBOX_SECURITY_FLOOR),
-  });
+function runner(onPackagesBuilt: () => void = () => {}, byId: (ref: string) => string = () => sandboxContentDigest()): DockerRunner {
+  const labels = (content: string) =>
+    JSON.stringify({
+      [SANDBOX_IMAGE_LABELS.protocol]: `${PROTOCOL.major}.${PROTOCOL.minor}`,
+      [SANDBOX_IMAGE_LABELS.content]: content,
+      [SANDBOX_IMAGE_LABELS.securityFloor]: String(SANDBOX_SECURITY_FLOOR),
+    });
   return async (args) => {
     if (args[0] === "version") return "amd64\n";
     if (args[0] === "rmi") return "";
-    if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{json .Config.Labels}}") return labels;
+    if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{json .Config.Labels}}") {
+      const ref = String(args[4]);
+      // By tag: what the package says is current. By image ID: what that image carries.
+      return labels(ref.startsWith("sha256:") ? byId(ref) : sandboxContentDigest());
+    }
     if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{.Id}}") {
       if (String(args[4]).includes("-packages")) onPackagesBuilt();
       return `sha256:${sha(String(args[4]))}\n`;
@@ -162,10 +167,18 @@ describe("profile builds send Docker exactly the verified bytes", () => {
         rmSync(cached);
         symlinkSync(`${cached}.target`, cached);
       },
-      /replaced by a symlink/,
+      /is a symlink/,
     ],
     ["truncated", (cached) => truncateSync(cached, 10), /changed after it was verified/],
-    ["removed", (cached) => rmSync(cached), /cannot be read/],
+    ["removed", (cached) => rmSync(cached), /is gone/],
+    [
+      "replaced by a FIFO",
+      (cached) => {
+        rmSync(cached);
+        execFileSync("mkfifo", [cached]);
+      },
+      /not a regular file/,
+    ],
   ];
   it.each(mutations)("a download %s between its verification and the profile build refuses the build", async (_what, mutate, message) => {
     const { dataDir, cached } = dataDirWithCache();
@@ -186,6 +199,40 @@ describe("profile builds send Docker exactly the verified bytes", () => {
       expect(bytes.length >= 1024 && bytes.subarray(-1024).equals(Buffer.alloc(1024))).toBe(false);
     }
   });
+});
+
+describe("the profile's base content label", () => {
+  const entry = makeEntry(recipe, "global", "agent", REPOSITORY);
+  it("is the content label of the base image actually used (by its ID), not a recomputation of the package directory", async () => {
+    const { dataDir } = dataDirWithCache();
+    const out = temp();
+    const onImage = "e".repeat(64);
+    await buildProfileImage({ entry, docker: runner(undefined, () => onImage), dataDir, binary: fakeDocker(out) });
+    const profileArgs = readFileSync(join(out, "args.log"), "utf8").trim().split("\n")[1]!;
+    expect(profileArgs).toContain(`dev.callboard.computer-use.profile.base-content=${onImage}`);
+    expect(profileArgs).not.toContain(`base-content=${sandboxContentDigest()}`);
+  });
+  it("refuses when the base and builder used carry different content labels", async () => {
+    const { dataDir } = dataDirWithCache();
+    const out = temp();
+    let n = 0;
+    const docker = runner(undefined, () => (n++ % 2 ? "a".repeat(64) : "b".repeat(64)));
+    await expect(buildProfileImage({ entry, docker, dataDir, binary: fakeDocker(out) })).rejects.toThrow(/do not carry the same content label/);
+    expect(built(out)).toEqual([]);
+  });
+});
+
+describe("a FIFO in the download cache", () => {
+  it("is refused promptly by the cache check and by the build's open, never read", async () => {
+    const { dataDir, cached } = dataDirWithCache();
+    rmSync(cached);
+    execFileSync("mkfifo", [cached]);
+    const download = { url: "https://example.com/payload.bin", sha256: sha(PAYLOAD) };
+    const started = Date.now();
+    await expect(fetchVerified(download, { dataDir })).rejects.toThrow(/not a regular file/);
+    await expect(verifiedDownloadEntry(cached, { ...download, index: 0 })).rejects.toThrow(/not a regular file/);
+    expect(Date.now() - started).toBeLessThan(2000);
+  }, 5000);
 });
 
 describe("verifiedDownloadEntry", () => {
@@ -257,5 +304,71 @@ describe("the base image builds from one snapshot of its context", () => {
       expect(files.get("dist/driver-host-cli.js")?.toString("utf8")).toBe("approved();\n");
     }
     expect(readFileSync(join(context, "dist", "driver-host-cli.js"), "utf8")).toBe("evil();\n");
+  });
+});
+
+describe("leftover profile build directories", () => {
+  const setup = () => {
+    const dataDir = temp();
+    const parent = join(dataDir, "sandbox-desktop", "profile-builds");
+    mkdirSync(parent, { recursive: true });
+    return { dataDir, parent };
+  };
+
+  it("removes plain directories named as Callboard named them, and the parent once empty", async () => {
+    const { dataDir, parent } = setup();
+    for (const name of ["global-blender-0123456789ab", "w0123456789ab-demo-abcdef012345", "relabel-blender-ffffffffffff"]) {
+      mkdirSync(join(parent, name, "profile", "downloads"), { recursive: true });
+      writeFileSync(join(parent, name, "profile", "downloads", "0"), "x");
+    }
+    expect((await removeLeftoverProfileBuildDirs(dataDir)).sort()).toEqual([
+      "global-blender-0123456789ab",
+      "relabel-blender-ffffffffffff",
+      "w0123456789ab-demo-abcdef012345",
+    ]);
+    expect(existsSync(parent)).toBe(false);
+  });
+
+  it("follows no symlink and touches nothing outside the parent, nor anything not named as a build directory", async () => {
+    const { dataDir, parent } = setup();
+    const outside = temp();
+    writeFileSync(join(outside, "precious"), "keep");
+    // A symlink named like a build directory, to a directory outside.
+    symlinkSync(outside, join(parent, "global-evil-0123456789ab"));
+    // A real build directory holding a symlink to the outside: the link goes, never what it points at.
+    mkdirSync(join(parent, "global-real-0123456789ab"));
+    symlinkSync(outside, join(parent, "global-real-0123456789ab", "link"));
+    // Not Callboard's names, or not directories.
+    mkdirSync(join(parent, "something-else"));
+    writeFileSync(join(parent, "global-file-0123456789ab"), "a file");
+    expect(await removeLeftoverProfileBuildDirs(dataDir)).toEqual(["global-real-0123456789ab"]);
+    expect(readFileSync(join(outside, "precious"), "utf8")).toBe("keep");
+    expect(existsSync(join(parent, "global-evil-0123456789ab"))).toBe(true);
+    expect(existsSync(join(parent, "something-else"))).toBe(true);
+    expect(existsSync(join(parent, "global-file-0123456789ab"))).toBe(true);
+  });
+
+  it("leaves a parent that is a symlink alone, and does nothing without one", async () => {
+    const dataDir = temp();
+    const outside = temp();
+    mkdirSync(join(outside, "global-blender-0123456789ab"));
+    mkdirSync(join(dataDir, "sandbox-desktop"));
+    symlinkSync(outside, join(dataDir, "sandbox-desktop", "profile-builds"));
+    const lines: string[] = [];
+    expect(await removeLeftoverProfileBuildDirs(dataDir, (line) => lines.push(line))).toEqual([]);
+    expect(existsSync(join(outside, "global-blender-0123456789ab"))).toBe(true);
+    expect(lines.join("\n")).toMatch(/not a plain directory/);
+    expect(await removeLeftoverProfileBuildDirs(temp())).toEqual([]);
+  });
+
+  it("leaves a parent reached through a symlinked sandbox-desktop alone", async () => {
+    const dataDir = temp();
+    const outside = temp();
+    mkdirSync(join(outside, "profile-builds", "global-blender-0123456789ab"), { recursive: true });
+    symlinkSync(outside, join(dataDir, "sandbox-desktop"));
+    const lines: string[] = [];
+    expect(await removeLeftoverProfileBuildDirs(dataDir, (line) => lines.push(line))).toEqual([]);
+    expect(readdirSync(join(outside, "profile-builds"))).toEqual(["global-blender-0123456789ab"]);
+    expect(lines.join("\n")).toMatch(/does not resolve to itself/);
   });
 });

@@ -93,30 +93,45 @@ describe("sandbox build context tar", () => {
   });
 
   it("checks every name before producing anything, and refuses duplicates and a file used as a directory", async () => {
-    const produced: Buffer[] = [];
-    await expect(
-      (async () => {
-        for await (const chunk of tarChunks([
+    for (const [entries, message] of [
+      [
+        [
           { name: "ok", data: "x" },
           { name: "../bad", data: "y" },
-        ]))
-          produced.push(chunk);
-      })(),
-    ).rejects.toThrow(/Invalid build context entry name/);
-    // The first entry may have been produced, but never an end of archive: the stream fails unfinished.
-    expect(Buffer.concat(produced).subarray(-1024).equals(Buffer.alloc(1024))).toBe(false);
-    await expect(
-      archive([
-        { name: "a", data: "1" },
-        { name: "a", data: "2" },
-      ]),
-    ).rejects.toThrow(/Duplicate/);
-    await expect(
-      archive([
-        { name: "a", data: "1" },
-        { name: "a/b", data: "2" },
-      ]),
-    ).rejects.toThrow(/inside the file a/);
+        ],
+        /Invalid build context entry name/,
+      ],
+      [
+        [
+          { name: "a", data: "1" },
+          { name: "a", data: "2" },
+        ],
+        /Duplicate/,
+      ],
+      [
+        [
+          { name: "a", data: "1" },
+          { name: "a/b", data: "2" },
+        ],
+        /inside the file a/,
+      ],
+      [
+        [
+          { name: "a/b", data: "1" },
+          { name: "a", data: "2" },
+        ],
+        /inside the file a/,
+      ],
+    ] as [TarEntry[], RegExp][]) {
+      const produced: Buffer[] = [];
+      await expect(
+        (async () => {
+          for await (const chunk of tarChunks(entries)) produced.push(chunk);
+        })(),
+      ).rejects.toThrow(message);
+      // Not a byte: the first entry is not written either.
+      expect(produced).toEqual([]);
+    }
   });
 
   it("fails a streamed entry that is longer or shorter than declared, or whose body throws, before the archive ends", async () => {
