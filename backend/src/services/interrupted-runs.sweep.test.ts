@@ -153,6 +153,11 @@ describe("sweepInterruptedRuns", () => {
     sweepInterruptedRuns();
     const ready = callbacks.getReadyForParent("parent");
     expect(ready.map((c) => [c.childChatId, c.outcome])).toEqual([["gone-child", "lost"]]);
-    expect(callbacks.listWaitingCallbacks().map((c) => c.childChatId).sort()).toEqual(["flagged-child", "job-child"]);
+    expect(
+      callbacks
+        .listWaitingCallbacks()
+        .map((c) => c.childChatId)
+        .sort(),
+    ).toEqual(["flagged-child", "job-child"]);
   });
 });

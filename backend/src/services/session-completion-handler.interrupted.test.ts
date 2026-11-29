@@ -84,7 +84,9 @@ describe("buildNotification", () => {
     const lines = text.split("\n");
     expect(lines[0]).toBe('🔔 A session you spawned has completed: "done".');
     expect(lines[1]).toContain('Session "dismissed" was cut off when Callboard restarted and was not resumed (dismissed by the user).');
-    expect(lines[2]).toContain('Session "lost" was cut off when Callboard restarted and was not resumed (it had already stopped reporting — likely an earlier restart).');
+    expect(lines[2]).toContain(
+      'Session "lost" was cut off when Callboard restarted and was not resumed (it had already stopped reporting — likely an earlier restart).',
+    );
     expect(lines[2]).toContain("Read its transcript with read_session_messages");
   });
 });

@@ -48,7 +48,9 @@ describe("isRestartContinuePrompt", () => {
   });
 
   it("recognises a briefing behind a ride-along block", () => {
-    expect(isRestartContinuePrompt(`${formatRideAlongBlock([controlWithdrawnNotice("browser", "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b", "revoked")])}\n\n${briefing}`)).toBe(true);
+    expect(
+      isRestartContinuePrompt(`${formatRideAlongBlock([controlWithdrawnNotice("browser", "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b", "revoked")])}\n\n${briefing}`),
+    ).toBe(true);
   });
 
   it("does not take the plain Continue prompt or other text for one", () => {

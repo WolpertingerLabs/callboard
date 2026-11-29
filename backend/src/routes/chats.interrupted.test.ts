@@ -17,7 +17,10 @@ afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
 
 const service = vi.hoisted(() => ({
   listInterrupted: vi.fn(() => ({ groups: [{ rootChatId: "r", rootTitle: "Root", chats: [] }], total: 0 })),
-  continueInterrupted: vi.fn((ids: string[]) => ({ accepted: ids.slice(0, 1), skipped: ids.slice(1).map((chatId) => ({ chatId, reason: "not_interrupted" })) })),
+  continueInterrupted: vi.fn((ids: string[]) => ({
+    accepted: ids.slice(0, 1),
+    skipped: ids.slice(1).map((chatId) => ({ chatId, reason: "not_interrupted" })),
+  })),
   dismissInterrupted: vi.fn((ids: string[]) => ({ dismissed: ids, skipped: [], settledCallbacks: 2 })),
 }));
 vi.mock("../services/interrupted-runs.js", () => ({ ...service, MAX_INTERRUPTED_BATCH: 200 }));

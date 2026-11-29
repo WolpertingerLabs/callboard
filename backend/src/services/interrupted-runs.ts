@@ -43,7 +43,15 @@
  * neither flagged nor job-owned will never be answered, so the sweep settles
  * it as `lost`, and {@link runStartupRecovery} delivers what is ready.
  */
-import type { ContinueInterruptedResponse, DismissInterruptedResponse, InterruptedChatItem, InterruptedRunGroup, InterruptedRunsResponse, InterruptedSkipReason, ParsedMessage } from "shared/types/index.js";
+import type {
+  ContinueInterruptedResponse,
+  DismissInterruptedResponse,
+  InterruptedChatItem,
+  InterruptedRunGroup,
+  InterruptedRunsResponse,
+  InterruptedSkipReason,
+  ParsedMessage,
+} from "shared/types/index.js";
 import { CONTINUE_PROMPT, DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS, buildRestartContinuePrompt, type RestartBriefingChat } from "shared/types/index.js";
 import { chatFileService, type Chat } from "./chat-file-service.js";
 import { sessionRegistry } from "./session-registry.js";

@@ -95,7 +95,10 @@ describe("run markers", () => {
     const first = chatFileService.getChat(id)!.runStartedAt;
     const spy = vi.spyOn(chatFileService, "setRunState");
     sessionRegistry.register(id, web());
-    expect(spy.mock.calls.map((c) => c[1])).toEqual([{ clear: ["runStartedAt", "restartAutoContinues"] }, { set: { runStartedAt: expect.any(String) }, clear: ["interruptedByRestartAt"] }]);
+    expect(spy.mock.calls.map((c) => c[1])).toEqual([
+      { clear: ["runStartedAt", "restartAutoContinues"] },
+      { set: { runStartedAt: expect.any(String) }, clear: ["interruptedByRestartAt"] },
+    ]);
     spy.mockRestore();
     expect(chatFileService.getChat(id)!.runStartedAt).toEqual(expect.any(String));
     expect(first).toEqual(expect.any(String));

@@ -371,7 +371,13 @@ export function buildNotification(childChatIds: string[], kinds: CallbackKind[],
   const cutOff: number[] = [];
   childChatIds.forEach((_, i) => (outcomes[i] ? cutOff : done).push(i));
   const parts: string[] = [];
-  if (done.length) parts.push(completedHeader(done.map((i) => childChatIds[i]), done.map((i) => kinds[i])));
+  if (done.length)
+    parts.push(
+      completedHeader(
+        done.map((i) => childChatIds[i]),
+        done.map((i) => kinds[i]),
+      ),
+    );
   for (const i of cutOff) parts.push(cutOffLine(childChatIds[i], outcomes[i]!));
   const guidance = done.length
     ? "Use the read_session_messages tool with each chatId above to review the results, and get_session_status to confirm how each session finished. " +

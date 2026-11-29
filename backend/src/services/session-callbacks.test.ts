@@ -145,7 +145,11 @@ describe("settling callbacks for children that will never finish", () => {
 
     expect(lost.map((c) => c.childChatId)).toEqual(["gone"]);
     expect(getReadyForParent("parent-1").map((c) => [c.childChatId, c.outcome])).toEqual([["gone", "lost"]]);
-    expect(listWaitingCallbacks().map((c) => c.childChatId).sort()).toEqual(["flagged", "step-child"]);
+    expect(
+      listWaitingCallbacks()
+        .map((c) => c.childChatId)
+        .sort(),
+    ).toEqual(["flagged", "step-child"]);
   });
 
   it("markChildComplete readies a waiting child as completed, with no outcome", () => {
