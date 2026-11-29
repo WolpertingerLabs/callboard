@@ -29,6 +29,29 @@ export interface Chat {
    * before this field existed).
    */
   stoppedByUserAt?: string;
+  /**
+   * When this chat's current web run registered (ISO time). Set as the run
+   * registers and removed as it unregisters, however it ends, so a value left
+   * on disk at boot means the previous daemon died with the run going.
+   * Daemon bookkeeping (`services/run-markers.ts`): clients shouldn't key UI
+   * on it.
+   */
+  runStartedAt?: string;
+  /**
+   * Estimated time a Callboard restart, crash or power loss cut this chat's
+   * run off (ISO time; accurate to about a minute). Set at boot for a run the
+   * previous process left registered (`services/interrupted-runs.ts`), and
+   * cleared when the chat's next run registers or the user dismisses it.
+   * Absent ⇒ the last run was not cut off by a restart (or nobody is left to
+   * decide). Never set together with {@link stoppedByUserAt} for the same run.
+   */
+  interruptedByRestartAt?: string;
+  /**
+   * How many times the daemon has auto-continued the current run after a
+   * restart. Written before each automatic start and removed when the run
+   * ends, so a run cut off again by a crash loop is not auto-resumed twice.
+   */
+  restartAutoContinues?: number;
   session_id: string;
   session_log_path: string | null;
   metadata: string;
@@ -163,6 +186,12 @@ export interface ChatTreeNode {
   lastReadAt?: string;
   /** An open summon on the chat (`metadata.summon`). Additive; absent from older daemons. */
   summon?: { urgency: string; createdAt: string };
+  /**
+   * Set when a Callboard restart cut this chat's run off and nobody has
+   * continued or dismissed it yet — see `Chat.interruptedByRestartAt`.
+   * Additive; absent from older daemons.
+   */
+  interruptedByRestartAt?: string;
   folder: string;
   createdAt: string;
   updatedAt: string;

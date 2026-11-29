@@ -340,6 +340,12 @@ export interface SessionPollResponse {
    * agent chat). Sent with `sessions`; absent from older daemons.
    */
   awaitingBelow?: string[];
+  /**
+   * How many chats a Callboard restart cut off that are still waiting for the
+   * user to Continue or Dismiss them. Sent with `sessions`; absent from older
+   * daemons — read as "no information", not as 0.
+   */
+  interruptedCount?: number;
   activeSummons?: Record<string, SummonInfo>;
 }
 
