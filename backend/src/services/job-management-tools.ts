@@ -15,7 +15,7 @@ import { z } from "zod";
 import { defineTool } from "../agents/ports/tools.js";
 import type { AnyToolDefinition } from "../agents/ports/tools.js";
 import { listJobs, getJob, createJob, updateJob, deleteJob, listRuns, getRun, JobValidationError } from "./job-store.js";
-import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRunStep } from "./job-runner.js";
+import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRunStep, assertRunWithinPrincipal } from "./job-runner.js";
 import { chatFileService } from "./chat-file-service.js";
 import type { JobDefinition, JobPrincipal, JobRun, JobRunStatus } from "shared";
 import type { DefaultPermissions } from "shared/types/index.js";
@@ -176,6 +176,16 @@ export function buildJobManagementTools(ctx: JobToolsContext): AnyToolDefinition
 }
 
 function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
+  /**
+   * Resume, retry and approve/reject start step sessions as the run's frozen
+   * identity, so a restricted caller may only drive its own runs. A missing
+   * run is left to the runner's own not-found error. Cancel and pause only
+   * stop work and stay unrestricted.
+   */
+  const assertCallerOwnsRun = (runId: string) => {
+    const run = getRun(runId);
+    if (run) assertRunWithinPrincipal(run, ctx.getPrincipal?.());
+  };
   return [
     defineTool(
       "list_jobs",
@@ -304,7 +314,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
-          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, await resolveSpawnRootChatId(ctx));
+          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...(await resolveSpawnRootChatId(ctx)), spawner: ctx.getPrincipal?.() });
           return {
             content: [
               {
@@ -356,7 +366,8 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
     defineTool(
       "respond_job_approval",
       "Approve or reject a job run that is waiting at an approval step. ONLY call this to relay an explicit decision from the user — never decide on their behalf. " +
-        `Approving starts the next step: ${UNATTENDED_REQUIREMENT_NOTE} Rejecting starts nothing and is always allowed.`,
+        `Approving starts the next step: ${UNATTENDED_REQUIREMENT_NOTE} Rejecting fails the run, or starts the step's onReject step when it names one. ` +
+        "A session running as an agent (or pinned to an agent's caller) may only answer runs that run under that same identity.",
       {
         runId: z.string().describe("The run id waiting for approval"),
         decision: z.enum(["approve", "reject"]).describe("The user's decision"),
@@ -364,12 +375,14 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         // Approval resumes the run, and its next step runs allow-all — the
-        // same reach as spawn_job. Rejecting only stops it, so anyone may.
+        // same reach as spawn_job. Rejecting may too (an onReject step), but
+        // only as the run's own identity, which the principal check covers.
         if (args.decision === "approve") {
           const refusal = unattendedRefusal("respond_job_approval", ctx.getPermissions);
           if (refusal) return refusal;
         }
         try {
+          assertCallerOwnsRun(args.runId);
           const run = respondToApproval(args.runId, args.decision, args.comment, ctx.via);
           return { content: [{ type: "text" as const, text: JSON.stringify({ runId: run.runId, status: run.status, currentStepId: run.currentStepId }) }] };
         } catch (err: any) {
@@ -418,6 +431,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
+          assertCallerOwnsRun(args.runId);
           const run = resumeRun(args.runId);
           return { content: [{ type: "text" as const, text: JSON.stringify({ runId: run.runId, status: run.status }) }] };
         } catch (err: any) {
@@ -434,6 +448,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
+          assertCallerOwnsRun(args.runId);
           const run = retryRunStep(args.runId);
           return { content: [{ type: "text" as const, text: JSON.stringify({ runId: run.runId, status: run.status, currentStepId: run.currentStepId }) }] };
         } catch (err: any) {
