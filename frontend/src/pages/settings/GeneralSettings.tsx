@@ -696,7 +696,12 @@ export default function GeneralSettings() {
                     (drawlatchDashboardUrl ? (
                       <>
                         {" "}
-                        <a href={drawlatchDashboardUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}>
+                        <a
+                          href={drawlatchDashboardUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}
+                        >
                           Add it in the drawlatch dashboard
                         </a>
                         .
@@ -1134,8 +1139,8 @@ export default function GeneralSettings() {
             </label>
             <div id="unpinOnArchive-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
               <div>
-                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears the
-                pin on every pinned chat in that tree.
+                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears
+                the pin on every pinned chat in that tree.
               </div>
               <div style={{ marginTop: 6 }}>
                 Whichever way this is set, an archived conversation&rsquo;s chats leave the sidebar: it drops them from the list entirely unless the{" "}
@@ -1316,8 +1321,8 @@ export default function GeneralSettings() {
           <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Interrupted Chats</span>
         </div>
         <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 14, lineHeight: 1.5 }}>
-          A restart, crash or power loss cuts off every chat that was running. Callboard flags them when it starts again, and the sidebar offers to review
-          them: continue each where it left off, or dismiss it.
+          A restart, crash or power loss cuts off every chat that was running. Callboard flags them when it starts again, and the sidebar offers to review them:
+          continue each where it left off, or dismiss it.
         </div>
 
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
@@ -1326,8 +1331,8 @@ export default function GeneralSettings() {
               Resume interrupted chats automatically on startup
             </label>
             <div id="autoContinueInterrupted-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
-              Continues them a few seconds after Callboard starts, children before the chats waiting on them. Each run is resumed automatically at most
-              once, so a crash loop can&rsquo;t keep restarting it; you can still continue it yourself. Off by default. Saved as soon as you flip it.
+              Continues them a few seconds after Callboard starts, children before the chats waiting on them. Each run is resumed automatically at most once, so
+              a crash loop can&rsquo;t keep restarting it; you can still continue it yourself. Off by default. Saved as soon as you flip it.
             </div>
           </div>
           <button
@@ -1410,6 +1415,7 @@ export default function GeneralSettings() {
           <button
             onClick={handleAutoContinueHoursSave}
             disabled={hoursSaving}
+            aria-label="Save auto-continue hours"
             style={{
               background: "var(--accent)",
               color: "var(--text-on-accent)",

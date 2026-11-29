@@ -1,0 +1,170 @@
+// @vitest-environment jsdom
+/**
+ * The Review list for chats a restart cut off: grouped by tree and indented by
+ * depth, everything checked to start, Continue and Dismiss posting exactly the
+ * checked ids, and what came back (skips, refusals) shown in place.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import type { InterruptedChatItem, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
+
+const h = vi.hoisted(() => ({
+  list: null as unknown as InterruptedRunsResponse,
+  getInterruptedChats: vi.fn(),
+  continueInterruptedChats: vi.fn(),
+  dismissInterruptedChats: vi.fn(),
+}));
+
+vi.mock("../api", async (importOriginal) => ({
+  ...((await importOriginal()) as Record<string, unknown>),
+  getInterruptedChats: h.getInterruptedChats,
+  continueInterruptedChats: h.continueInterruptedChats,
+  dismissInterruptedChats: h.dismissInterruptedChats,
+}));
+
+const { default: InterruptedRunsModal, skipReasonText } = await import("./InterruptedRunsModal");
+
+const item = (chatId: string, over: Partial<InterruptedChatItem> = {}): InterruptedChatItem => ({
+  chatId,
+  title: `Title ${chatId}`,
+  interruptedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+  depth: 0,
+  folder: "/repo",
+  hasInterruptedDescendants: false,
+  continuePrompt: "p",
+  ...over,
+});
+
+beforeEach(() => {
+  h.list = {
+    total: 3,
+    groups: [
+      {
+        rootChatId: "p",
+        rootTitle: "Parent",
+        chats: [
+          item("p", { title: "Parent", hasInterruptedDescendants: true }),
+          item("k", { title: "Kid", parentChatId: "p", depth: 1, lastToolName: "Bash" }),
+        ],
+      },
+      { rootChatId: "s", rootTitle: "Solo", chats: [item("s", { title: "Solo", continueError: "The branch changed since this chat last ran" })] },
+    ],
+  };
+  h.getInterruptedChats.mockReset().mockImplementation(async () => h.list);
+  h.continueInterruptedChats.mockReset().mockResolvedValue({ accepted: ["p", "k"], skipped: [{ chatId: "s", reason: "running" }] });
+  h.dismissInterruptedChats.mockReset().mockResolvedValue({ dismissed: ["s"], skipped: [], settledCallbacks: 1 });
+});
+
+afterEach(cleanup);
+
+const renderModal = (onClose = () => {}) =>
+  render(
+    <MemoryRouter>
+      <InterruptedRunsModal onClose={onClose} />
+    </MemoryRouter>,
+  );
+
+const rows = () => screen.getAllByTestId("interrupted-chat-row");
+
+describe("InterruptedRunsModal", () => {
+  it("groups by tree, indents by depth, and shows what each was doing", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    const parent = screen.getByRole("region", { name: "Parent" });
+    expect(
+      within(parent)
+        .getAllByTestId("interrupted-chat-row")
+        .map((r) => r.getAttribute("data-depth")),
+    ).toEqual(["0", "1"]);
+    expect(within(parent).getByText(/was running:/).textContent).toContain("Bash");
+    expect(within(parent).getByText("Will be told which of its chats were resumed")).toBeTruthy();
+    expect(within(parent).getAllByText(/Cut off 5 minutes ago/)).toHaveLength(2);
+    // A one-chat group has no group toggle.
+    expect(screen.queryByRole("checkbox", { name: "Select all in Solo" })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Select all in Parent" })).toBeTruthy();
+  });
+
+  it("shows a refused Continue on its row", async () => {
+    renderModal();
+    await waitFor(() => expect(screen.getByText(/Couldn.t continue: The branch changed/)).toBeTruthy());
+  });
+
+  it("checks every chat to start, and Continue posts them all", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    expect(screen.getAllByRole("checkbox").every((c) => (c as HTMLInputElement).checked)).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() => expect(h.continueInterruptedChats).toHaveBeenCalledWith(["p", "k", "s"]));
+    await waitFor(() => expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("Continuing 2 chats."));
+    expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("Skipped Solo: already running");
+  });
+
+  it("posts only the checked ids, and the group toggle unchecks its tree", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all in Parent" }));
+    fireEvent.click(screen.getByRole("button", { name: /Dismiss selected/ }));
+    await waitFor(() => expect(h.dismissInterruptedChats).toHaveBeenCalledWith(["s"]));
+    await waitFor(() => expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("Dismissed 1 chat."));
+    expect(screen.getByTestId("interrupted-runs-result").textContent).toContain("1 chat waiting on them was told they won’t finish.");
+  });
+
+  it("keeps an unchecked chat unchecked across a refresh, and checks a new one", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Kid" }));
+    h.list = { ...h.list, groups: [...h.list.groups, { rootChatId: "n", rootTitle: "New", chats: [item("n", { title: "New" })] }] };
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(h.continueInterruptedChats).toHaveBeenCalledWith(["p", "s"]);
+    expect((screen.getByRole("checkbox", { name: "Select Kid" }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole("checkbox", { name: "Select New" }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("disables the actions with nothing checked", async () => {
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    for (const c of ["Select all in Parent", "Select Solo"]) fireEvent.click(screen.getByRole("checkbox", { name: c }));
+    expect((screen.getByRole("button", { name: /Continue selected/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /Dismiss selected/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows a spinner on a chat that is being continued", async () => {
+    h.list.groups[1].chats[0] = item("s", { title: "Solo", continuing: true });
+    renderModal();
+    await waitFor(() => expect(screen.getByText("Continuing…")).toBeTruthy());
+  });
+
+  it("says when nothing is left", async () => {
+    h.list = { groups: [], total: 0 };
+    renderModal();
+    await waitFor(() => expect(screen.getByText("Nothing left to review.")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /Continue selected/ })).toBeNull();
+  });
+
+  it("shows a failed action", async () => {
+    h.continueInterruptedChats.mockRejectedValue(new Error("boom"));
+    renderModal();
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: /Continue selected/ }));
+    await waitFor(() => expect(screen.getAllByRole("alert").some((a) => a.textContent === "boom")).toBe(true));
+  });
+
+  it("closes on Escape and from a chat link", async () => {
+    const onClose = vi.fn();
+    renderModal(onClose);
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("link", { name: "Kid" }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("skipReasonText", () => {
+  it("words every known reason and passes an unknown one through", () => {
+    expect(skipReasonText("not_found")).toBe("chat not found");
+    expect(skipReasonText("some_new_reason")).toBe("some new reason");
+  });
+});
