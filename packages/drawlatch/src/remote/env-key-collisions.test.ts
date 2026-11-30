@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  callerCollisionProblems,
   envKeyConflictProblems,
   envKeyOwnership,
   getCallerKeysDir,
@@ -53,6 +54,7 @@ const built = fs.existsSync(path.join(repoRoot, 'dist/cli/generate-keys.js'));
 const A_VALUE = 'hand-set-for-a-as-B_TOKEN';
 const ENV_KEYS = [
   'A_B_TOKEN',
+  'A_B_STRAY',
   'A_GITHUB_TOKEN',
   'A_B_GITHUB_TOKEN',
   'P_TOKEN',
@@ -335,16 +337,88 @@ describe('an overlapping pair already in the config', () => {
     });
   }
 
-  it('deleting either one leaves the shared var', () => {
+  it('deleting a clears every contested var, so a-b reads nothing (rename repro)', () => {
+    process.env.A_B_STRAY = 'hand-set-nobody-claims';
+    process.env.Z_TOKEN = 'z-own';
+    fs.writeFileSync(
+      getEnvFilePath(),
+      `A_B_TOKEN=${A_VALUE}\nA_B_STRAY=hand-set-nobody-claims\nA_GITHUB_TOKEN=a-github\nZ_TOKEN=z-own\n`,
+    );
     writeRaw({
       a: { connections: ['btok'], env: { B_TOKEN: '${A_B_TOKEN}' } },
-      'a-b': { connections: ['tok'], env: { TOKEN: '${A_B_TOKEN}' } },
+      'a-b': { connections: ['tok'] },
+      z: { connections: ['tok'] },
     });
-    deleteCaller('a-b');
-    expect(process.env.A_B_TOKEN).toBe(A_VALUE);
+    const out: string[] = [];
+    const orig = { log: console.log, warn: console.warn, error: console.error };
+    for (const k of ['log', 'warn', 'error'] as const) {
+      console[k] = (...args: unknown[]) => void out.push(args.map(String).join(' '));
+    }
+    let result: ReturnType<typeof deleteCaller>;
+    try {
+      result = deleteCaller('a');
+    } finally {
+      Object.assign(console, orig);
+    }
+    expect(result.clearedEnvVars).toEqual(['A_B_STRAY', 'A_B_TOKEN']);
+    // Names only, never values, in the result and the log.
+    expect(JSON.stringify(result)).not.toContain(A_VALUE);
+    expect(out.join('\n')).toContain('A_B_STRAY, A_B_TOKEN');
+    expect(out.join('\n')).not.toContain(A_VALUE);
+    expect(out.join('\n')).not.toContain('hand-set-nobody-claims');
+
+    expect(resolved('a-b', 'tok', 'TOKEN')).toBeUndefined();
+    expect(isSecretSetForCaller('TOKEN', 'a-b')).toBe(false);
+    expect(process.env.A_B_TOKEN).toBeUndefined();
+    expect(process.env.A_B_STRAY).toBeUndefined();
+    expect(envFile()).not.toContain('A_B_');
+    // Other callers' vars, and a's own var outside the overlap, aren't touched.
+    expect(envFile()).toContain('Z_TOKEN=z-own');
+    expect(envFile()).toContain('A_GITHUB_TOKEN=a-github');
+    expect(resolved('z', 'tok', 'TOKEN')).toBe('z-own');
+    Reflect.deleteProperty(process.env, 'Z_TOKEN');
+  });
+
+  it('three levels: deleting the middle caller clears only what is no longer contested', () => {
+    process.env.A_B_X = 'ab-x';
+    process.env.A_B_C_TOKEN = 'abc';
+    fs.writeFileSync(getEnvFilePath(), 'A_B_X=ab-x\nA_B_C_TOKEN=abc\n');
+    writeRaw({
+      a: { connections: [] },
+      'a-b': { connections: [] },
+      'a-b-c': { connections: ['tok'] },
+    });
+    const result = deleteCaller('a-b');
+    // A_B_TOKEN (from beforeEach) and A_B_X were contested only by a and a-b;
+    // A_B_C_* is still contested by a and a-b-c.
+    expect(result.clearedEnvVars).toEqual(['A_B_TOKEN', 'A_B_X']);
+    expect(process.env.A_B_X).toBeUndefined();
+    expect(process.env.A_B_C_TOKEN).toBe('abc');
+    expect(envFile()).toContain('A_B_C_TOKEN=abc');
+    expect(callerCollisionProblems(loadRemoteConfig().callers)).toEqual([
+      expect.stringContaining('Callers "a" and "a-b-c"'),
+    ]);
+    expect(resolved('a-b-c', 'tok', 'TOKEN')).toBeUndefined();
+    expect(() => setCallerSecrets({ B_C_TOKEN: 'x' }, 'a', loadRemoteConfig())).toThrow(
+      /already used by another caller/,
+    );
+    for (const k of ['A_B_X', 'A_B_C_TOKEN']) Reflect.deleteProperty(process.env, k);
+  });
+
+  it('if .env cannot be rewritten, the delete is refused and the block stays', () => {
+    writeRaw({ a: { connections: ['btok'] }, 'a-b': { connections: ['tok'] } });
+    // Neither the file nor its directory writable: writeFileAtomic has no way in.
+    fs.chmodSync(getEnvFilePath(), 0o400);
+    fs.chmodSync(dir, 0o500);
+    try {
+      expect(() => deleteCaller('a')).toThrow();
+    } finally {
+      fs.chmodSync(dir, 0o700);
+      fs.chmodSync(getEnvFilePath(), 0o600);
+    }
+    expect(Object.keys(loadRemoteConfig().callers).sort()).toEqual(['a', 'a-b']);
+    expect(resolved('a-b', 'tok', 'TOKEN')).toBeUndefined();
     expect(envFile()).toContain(A_VALUE);
-    // With the overlap gone, `a` gets its secret back.
-    expect(resolved('a', 'btok', 'B_TOKEN')).toBe(A_VALUE);
   });
 });
 
@@ -412,7 +486,15 @@ describe('aliases whose prefixes do not overlap are unaffected (positive control
         expect(resolved(alias, 'github', 'GITHUB_TOKEN')).toBe(`${alias}-token`);
         expect(isSecretSetForCaller('GITHUB_TOKEN', alias, cfg.callers[alias].env)).toBe(true);
       }
-      for (const alias of order) deleteCaller(alias);
+      // Deleting a caller that overlaps nobody clears only its own vars.
+      const [first, ...others] = order;
+      expect(deleteCaller(first).clearedEnvVars).toBeUndefined();
+      expect(envFile()).not.toContain(`${first}-token`);
+      for (const alias of others) {
+        expect(resolved(alias, 'github', 'GITHUB_TOKEN')).toBe(`${alias}-token`);
+        expect(envFile()).toContain(`${alias}-token`);
+      }
+      for (const alias of others) deleteCaller(alias);
       for (const k of ENV_KEYS) Reflect.deleteProperty(process.env, k);
     }
   });

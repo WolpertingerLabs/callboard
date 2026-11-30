@@ -1252,7 +1252,9 @@ export function callerCollisionProblems(callers: Record<string, unknown>): strin
         : `have overlapping secret prefixes (${p}_ and ${q}_)`;
     return (
       `Callers "${a}" and "${b}" ${why}. Neither resolves, sets or deletes any secret ` +
-      `stored as ${longer}_*, since either could own it. Rename one of them.`
+      `stored as ${longer}_*, since either could own it. Rename one of them: renaming or ` +
+      `deleting either clears every ${longer}_* variable from .env, so the survivor's ` +
+      'values there must be entered again.'
     );
   });
 }
@@ -1368,6 +1370,43 @@ export function envKeyBlockedFor(
 }
 
 /**
+ * The env keys among `candidates` whose ownership deleting `alias` would
+ * settle, though nobody can tell who wrote them: keys contested for some
+ * remaining caller now (a namespace it shared with an overlapping alias, or
+ * a key several callers claim) that wouldn't be once `alias` is gone. With
+ * `a` and `a-b`, deleting `a` frees every `A_B_*` key, including ones only
+ * `a` wrote, and the survivor would read them as its own. The caller must
+ * clear these before the deletion takes effect. Keys that stay contested
+ * (another overlap remains), and keys of non-overlapping callers, aren't
+ * listed.
+ */
+export function contestedKeysFreedByDeleting(
+  config: RemoteServerConfig,
+  alias: string,
+  candidates: Iterable<string>,
+): string[] {
+  if (!Object.hasOwn(config.callers, alias)) return [];
+  const { [alias]: _gone, ...rest } = config.callers;
+  const after: RemoteServerConfig = { ...config, callers: rest };
+  const ownersBefore = envKeyOwnership(config).owners;
+  const ownersAfter = envKeyOwnership(after).owners;
+  const contested = (cfg: RemoteServerConfig, owners: Map<string, string>, r: string, k: string) =>
+    inContestedNamespace(cfg.callers, r, k) || owners.get(k) === CONTESTED;
+  const survivors = Object.keys(rest);
+  const freed = new Set<string>();
+  for (const key of candidates) {
+    if (
+      survivors.some(
+        (r) => contested(config, ownersBefore, r, key) && !contested(after, ownersAfter, r, key),
+      )
+    ) {
+      freed.add(key);
+    }
+  }
+  return [...freed].sort();
+}
+
+/**
  * Why adding caller `alias` (with `callerConfig`) would contest an env key
  * another caller claims, or undefined. Prefix overlaps are checked by
  * {@link collidingCallerAlias}; this catches an `env` mapping elsewhere that
@@ -1421,7 +1460,8 @@ export function envKeyConflictProblems(config: RemoteServerConfig): string[] {
   return envKeyOwnership(config).conflicts.map(
     (c) =>
       `Callers ${c.aliases.map((a) => `"${a}"`).join(', ')} all use the secret env var ` +
-      `${c.key}, so none of them resolves, sets or deletes it until only one does.`,
+      `${c.key}, so none of them resolves, sets or deletes it until only one does. ` +
+      'Deleting a caller so that only one does clears it from .env: enter it again.',
   );
 }
 

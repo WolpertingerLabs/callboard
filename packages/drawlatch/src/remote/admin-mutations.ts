@@ -232,7 +232,12 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
     try {
       const result = deleteCaller(req.params.alias);
       deps.removePeer(req.params.alias);
-      res.json({ deleted: req.params.alias, ...(result.warning && { warning: result.warning }) });
+      res.json({
+        deleted: req.params.alias,
+        ...(result.warning && { warning: result.warning }),
+        // Names only: vars cleared because this deletion ended a prefix overlap.
+        ...(result.clearedEnvVars && { clearedEnvVars: result.clearedEnvVars }),
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(errorStatus(message)).json({ error: message });

@@ -29,6 +29,7 @@ import {
   samePrefixCallerAlias,
   newCallerEnvKeyCollision,
   envKeyBlockedFor,
+  contestedKeysFreedByDeleting,
   newEnvKeyConflicts,
   envKeyConflictError,
   envKeyOwnership,
@@ -66,7 +67,7 @@ import {
   replaceFile,
   replaceFiles,
 } from '../shared/caller-paths.js';
-import { setEnvVars } from '../shared/env-utils.js';
+import { loadEnvFile, setEnvVars } from '../shared/env-utils.js';
 import { createLogger } from '../shared/logger.js';
 import { purgeCaller } from './vault/service.js';
 
@@ -482,6 +483,12 @@ export interface DeleteCallerResult {
   keysDir: 'removed' | 'absent' | 'left-unsafe' | 'left-shared';
   /** Set when the key directory was left in place: say so to the operator. */
   warning?: string;
+  /**
+   * Names (never values) of the env vars cleared because this deletion ended
+   * an overlap with another caller's prefix: their owner was ambiguous, so
+   * the remaining caller's values must be entered again. Absent when none.
+   */
+  clearedEnvVars?: string[];
 }
 
 /**
@@ -538,10 +545,10 @@ export function deleteCaller(alias: string): DeleteCallerResult {
   // Clean up prefixed env vars referenced by this caller's env mapping, but
   // none a remaining caller claims (see "Env key claims" in shared/config.ts).
   const caller = config.callers[alias];
+  const { [alias]: _gone, ...others } = config.callers;
+  const envUpdates: Record<string, string> = {};
   if (caller.env) {
-    const { [alias]: _gone, ...others } = config.callers;
     const stillClaimed = envKeyOwnership({ ...config, callers: others }).owners;
-    const envUpdates: Record<string, string> = {};
     for (const mapping of Object.values(caller.env)) {
       const envMatch = /^\$\{(.+)\}$/.exec(mapping);
       if (!envMatch) continue;
@@ -550,7 +557,23 @@ export function deleteCaller(alias: string): DeleteCallerResult {
       if (stillClaimed.has(envMatch[1])) continue;
       envUpdates[envMatch[1]] = ''; // empty string = delete
     }
-    if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);
+  }
+  // If this deletion ends an overlap, nobody can tell who wrote the vars that
+  // were contested, and the survivor would read them as its own: clear them
+  // all, whoever's `env` named them. Same write as above, before the config
+  // changes: if it fails, the caller (and so the block) stays.
+  const cleared = contestedKeysFreedByDeleting(config, alias, [
+    ...Object.keys(loadEnvFile()),
+    ...Object.keys(process.env),
+  ]);
+  for (const key of cleared) envUpdates[key] = '';
+  if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);
+  if (cleared.length > 0) {
+    log.warn(
+      `Deleting caller "${alias}" ended an overlap with another caller's secret prefix; ` +
+        `cleared ${cleared.length} contested variable(s) from .env, since their owner was ` +
+        `ambiguous: ${cleared.join(', ')}. Enter the remaining caller's values again.`,
+    );
   }
   const sharedKeyDirWith = keyDirSafe ? sharedKeyDirOwner(callersRoot, alias, sharers) : undefined;
 
@@ -567,7 +590,7 @@ export function deleteCaller(alias: string): DeleteCallerResult {
       `place because it is also caller "${sharedKeyDirWith}"'s (the aliases differ only in ` +
       'letter case on a case-insensitive filesystem).';
     log.warn(warning);
-    return { alias, keysDir, warning };
+    return { alias, keysDir, warning, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
   }
   if (keyDirSafe) {
     try {
@@ -589,10 +612,10 @@ export function deleteCaller(alias: string): DeleteCallerResult {
       'in place because it is unsafe (a symlink, or not a valid caller path). Nothing was ' +
       'followed; remove it by hand.';
     log.warn(warning);
-    return { alias, keysDir, warning };
+    return { alias, keysDir, warning, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
   }
   log.info(`Deleted caller "${alias}"`);
-  return { alias, keysDir };
+  return { alias, keysDir, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
 }
 
 /**

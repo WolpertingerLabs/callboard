@@ -336,16 +336,18 @@ describe('an existing collision at startup', () => {
     expect(fs.existsSync(path.join(getCallerKeysDir(), 'my_team'))).toBe(false);
   });
 
-  it('deleting either caller keeps the shared env vars', () => {
-    deleteCaller('my_team');
-    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBe(SHARED_TOKEN);
-    expect(envFile()).toContain(SHARED_TOKEN);
-  });
-
-  it('lifts once the collision is gone', () => {
-    deleteCaller('my_team');
+  it('deleting either caller clears the shared env vars, and the survivor gets nothing', () => {
+    const result = deleteCaller('my_team');
+    expect(result.clearedEnvVars).toEqual(['MY_TEAM_GITHUB_TOKEN']);
+    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBeUndefined();
+    expect(envFile()).not.toContain(SHARED_TOKEN);
     expect(callerCollisionProblems(loadRemoteConfig().callers)).toEqual([]);
-    expect(githubToken('my-team')).toBe(SHARED_TOKEN);
+    expect(githubToken('my-team')).toBeUndefined();
+    // The survivor's value can be entered again.
+    const cfg = loadRemoteConfig();
+    setCallerSecrets({ GITHUB_TOKEN: 'entered-again' }, 'my-team', cfg);
+    saveRemoteConfig(cfg);
+    expect(githubToken('my-team')).toBe('entered-again');
   });
 });
 
