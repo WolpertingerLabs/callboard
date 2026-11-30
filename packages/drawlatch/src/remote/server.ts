@@ -68,6 +68,26 @@ import { callerChildPath } from '../shared/caller-paths.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
 import {
+  admit,
+  AUTH_BODY_MAX_BYTES,
+  BoundedRateLimitStore,
+  clientKey,
+  ConcurrencyGate,
+  HANDSHAKE_BODY_MAX_BYTES,
+  ipRateLimiter,
+  readBody,
+  refuseUnread,
+  REQUEST_BODY_DEADLINE_MS,
+  REQUEST_BODY_IDLE_MS,
+  REQUEST_BODY_MAX_BYTES,
+  REQUEST_BODY_MIN_BYTES_PER_SEC,
+  SMALL_BODY_DEADLINE_MS,
+  SMALL_BODY_IDLE_MS,
+  SMALL_REQUEST_BYTES,
+  WEBHOOK_BODY_MAX_BYTES,
+  WindowCounterStore,
+} from './admission.js';
+import {
   bearerToken,
   createRefusalLogger,
   issueLocalStreamTokenOnListen,
@@ -156,6 +176,11 @@ const sessions = new Map<string, Session>();
 const pendingHandshakes = new Map<string, PendingHandshake>();
 
 let rateLimitPerMinute = 240;
+
+/** Handshakes awaiting their finish step, at most. Each lives HANDSHAKE_TTL. */
+export const MAX_PENDING_HANDSHAKES = 256;
+/** `/request` calls with a missing or unknown session, per client per minute. */
+export const REQUEST_FAILURES_PER_MINUTE = 30;
 
 /** Read package.json version once at module load. */
 const PKG_VERSION: string = (() => {
@@ -393,6 +418,9 @@ export function cleanupSessions(
   for (const [id, hs] of pendingMap) {
     if (now - hs.createdAt > HANDSHAKE_TTL) {
       pendingMap.delete(id);
+      // The session created at init was never finished: drop it with its
+      // handshake instead of leaving it for the full SESSION_TTL.
+      sessionsMap.delete(id);
       expiredHandshakes.push(id);
     }
   }
@@ -477,71 +505,107 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
 
-  // Parse JSON for handshake endpoints (64kb limit — handshake messages are <2KB)
-  app.use('/handshake', express.json({ limit: '64kb' }));
+  // ── Admission (everything before a body is read) ───────────────────────
+  // The daemon may be reachable from the network (host-bound or through the
+  // Quick Tunnel), so on every route an unauthenticated request can reach, the
+  // per-IP limiter, any header-only checks (session, webhook path, dashboard
+  // cookie) and a concurrency gate all run BEFORE the body is read, and the
+  // body itself is read by readBody (admission.ts): a hard size cap, a
+  // deadline and an idle timeout. Refusals don't read the body and close the
+  // connection when it could be large. Per-IP state lives in bounded,
+  // expiring stores (WindowCounterStore); clientKey() decides who a request
+  // counts against, including behind the tunnel.
+  const rateLimitsOn = !options.disableRateLimiting;
+  const ipCounters = new WindowCounterStore({ windowMs: 60_000, maxKeys: 50_000 });
+  const limitByIp = (name: string, max: number): express.RequestHandler =>
+    rateLimitsOn
+      ? ipRateLimiter(ipCounters, max, (req) => `${name}:${clientKey(req)}`)
+      : (_req, _res, next) => next();
 
-  // Raw buffer for encrypted request endpoint (50 MB to accommodate base64-encoded file uploads)
-  app.use('/request', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
+  // Bodies being read at once. A slot is released as soon as the body is in,
+  // so long-held tools (wait_for_events) don't occupy one. Every surface is
+  // capped per key at a small fraction of its total, so one client (or one
+  // session or caller) can't refuse everyone else.
+  //
+  // /request: per session (4 bodies, 2 max-size bodies' worth of bytes), per
+  // caller (16 bodies, 4 max-size bodies' worth: sessions are cheap to mint)
+  // and overall (64 bodies, 8 max-size bodies' worth). Bodies of at most
+  // SMALL_REQUEST_BYTES reserve no bytes, so ordinary calls get in however
+  // many uploads are running.
+  const requestBytes = {
+    bodyLimit: REQUEST_BODY_MAX_BYTES,
+    smallBytes: SMALL_REQUEST_BYTES,
+  };
+  const requestSessionGate = new ConcurrencyGate({
+    maxPerKey: 4,
+    maxBytesPerKey: 2 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
+  });
+  const requestCallerGate = new ConcurrencyGate({
+    maxPerKey: 16,
+    maxBytesPerKey: 4 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
+  });
+  const requestGlobalGate = new ConcurrencyGate({
+    max: 64,
+    maxBytes: 8 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
+  });
+  const sessionOf = (req: express.Request): string => req.headers['x-session-id'] as string;
+  const callerOf = (req: express.Request): string =>
+    sessions.get(sessionOf(req))?.callerAlias ?? sessionOf(req);
+  const admitRequest = admit([
+    [requestSessionGate, sessionOf],
+    [requestCallerGate, callerOf],
+    [requestGlobalGate, () => ''],
+  ]);
 
-  // Raw buffer for webhook endpoints (needed for signature verification)
-  app.use('/webhooks', express.raw({ type: 'application/json', limit: '1mb' }));
+  // Handshakes and dashboard auth have separate gates, and a direct local
+  // client skips them: remote clients can't keep a local caller from
+  // connecting or the operator from signing in.
+  const handshakeGate = new ConcurrencyGate({ max: 32, maxPerKey: 4 });
+  const authGateSlots = new ConcurrencyGate({ max: 16, maxPerKey: 4 });
+  const skipLocal = { skip: isDirectLoopbackClient };
 
-  // ── Dashboard auth body/cookie parsers ───────────────────────────────────
-  // Scoped to the dashboard surface only — the daemon keeps its per-route
-  // body-parser pattern, so no global JSON parser is introduced. cookie-parser
-  // is needed by requireAuth on both /api/auth and /api/admin to read the
-  // session cookie; JSON parsing is needed only by the auth handlers.
+  // Webhooks: per client within a path (2), per client overall (4 of 64),
+  // and per path as a backstop (16), so slow senders can't refuse a real
+  // provider's deliveries.
+  const webhookClientGate = new ConcurrencyGate({ max: 64, maxPerKey: 4 });
+  const webhookPathClientGate = new ConcurrencyGate({ maxPerKey: 2 });
+  const webhookPathGate = new ConcurrencyGate({ maxPerKey: 16 });
+  const webhookPathOf = (req: express.Request): string => req.params.path as string;
+  const admitWebhook = admit([
+    [webhookClientGate, (req) => clientKey(req)],
+    [webhookPathClientGate, (req) => `${webhookPathOf(req)} ${clientKey(req)}`],
+    [webhookPathGate, webhookPathOf],
+  ]);
+
+  const smallBody = { deadlineMs: SMALL_BODY_DEADLINE_MS, idleMs: SMALL_BODY_IDLE_MS };
+  const handshakeBody = readBody({
+    limit: HANDSHAKE_BODY_MAX_BYTES,
+    type: 'application/json',
+    json: true,
+    ...smallBody,
+  });
+  const authBody = readBody({
+    limit: AUTH_BODY_MAX_BYTES,
+    type: 'application/json',
+    json: true,
+    ...smallBody,
+  });
+
+  app.use(
+    '/handshake',
+    limitByIp('handshake', 30),
+    admit(handshakeGate, (req) => clientKey(req), skipLocal),
+  );
+  app.use('/webhooks', limitByIp('webhooks', 120));
+  app.use('/health', limitByIp('health', 60));
+  // /api/admin is password-gated but the dashboard polls — give it more headroom than /health
+  app.use('/api/admin', limitByIp('admin', 300));
+
+  // Dashboard auth reads only the session cookie before the body.
   app.use('/api', cookieParser());
-  app.use('/api/auth', express.json({ limit: '1mb' }));
-
-  // ── Per-IP rate limiting for pre-auth endpoints ──────────────────────────
-  // The per-session rate limit (checkRateLimit) only applies to authenticated
-  // /request calls. These limiters protect unauthenticated endpoints against
-  // volumetric abuse and brute-force attacks.
-  if (!options.disableRateLimiting) {
-    const ipRequestCounts = new Map<string, { windowStart: number; count: number }>();
-
-    function getIpRateLimit(
-      ip: string,
-      windowMs: number,
-      max: number,
-    ): { allowed: boolean; remaining: number } {
-      const now = Date.now();
-      const key = `${ip}:${windowMs}:${max}`;
-      let entry = ipRequestCounts.get(key);
-
-      if (!entry || now - entry.windowStart > windowMs) {
-        entry = { windowStart: now, count: 0 };
-        ipRequestCounts.set(key, entry);
-      }
-
-      entry.count++;
-      const allowed = entry.count <= max;
-      return { allowed, remaining: Math.max(0, max - entry.count) };
-    }
-
-    function ipRateLimiter(windowMs: number, max: number) {
-      return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
-        const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-        const { allowed, remaining } = getIpRateLimit(ip, windowMs, max);
-
-        res.setHeader('X-RateLimit-Limit', max);
-        res.setHeader('X-RateLimit-Remaining', remaining);
-
-        if (!allowed) {
-          res.status(429).json({ error: 'Too many requests' });
-          return;
-        }
-        next();
-      };
-    }
-
-    app.use('/handshake', ipRateLimiter(60_000, 30));
-    app.use('/webhooks', ipRateLimiter(60_000, 120));
-    app.use('/health', ipRateLimiter(60_000, 60));
-    // /api/admin is password-gated but the dashboard polls — give it more headroom than /health
-    app.use('/api/admin', ipRateLimiter(60_000, 300));
-  }
 
   const config = options.config ?? loadRemoteConfig();
   const ownKeys = options.ownKeys ?? loadKeyBundle(getServerKeysDir());
@@ -622,7 +686,12 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // ── Handshake init ─────────────────────────────────────────────────────
 
-  app.post('/handshake/init', (req, res) => {
+  app.post('/handshake/init', handshakeBody, (req, res) => {
+    if (pendingHandshakes.size >= MAX_PENDING_HANDSHAKES) {
+      res.setHeader('Retry-After', '5');
+      res.status(503).json({ error: 'Too many handshakes in progress' });
+      return;
+    }
     try {
       const init: HandshakeInit = req.body;
       const responder = new HandshakeResponder(
@@ -677,13 +746,22 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // ── Handshake finish ───────────────────────────────────────────────────
 
-  app.post('/handshake/finish', (req, res) => {
-    const sessionId = req.headers['x-session-id'] as string;
-    if (!sessionId) {
-      res.status(400).json({ error: 'Missing X-Session-Id header' });
+  // Checked from the header before the body is read.
+  const requirePendingHandshake: express.RequestHandler = (req, res, next) => {
+    const sessionId = req.headers['x-session-id'];
+    if (typeof sessionId !== 'string' || !sessionId) {
+      refuseUnread(req, res, 400, { error: 'Missing X-Session-Id header' });
       return;
     }
+    if (!sessions.has(sessionId) || !pendingHandshakes.has(sessionId)) {
+      refuseUnread(req, res, 404, { error: 'No pending handshake for this session' });
+      return;
+    }
+    next();
+  };
 
+  app.post('/handshake/finish', requirePendingHandshake, handshakeBody, (req, res) => {
+    const sessionId = req.headers['x-session-id'] as string;
     const session = sessions.get(sessionId);
     const pending = pendingHandshakes.get(sessionId);
 
@@ -717,120 +795,165 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // ── Encrypted request ──────────────────────────────────────────────────
 
-  app.post('/request', async (req, res) => {
-    const sessionId = req.headers['x-session-id'] as string;
-    if (!sessionId) {
-      res.status(400).send('Missing X-Session-Id header');
+  // The session is named by the X-Session-Id header, so it is checked, and
+  // the per-session rate limit applied, before a byte of the body is read.
+  // Requests that fail the check count against the client; past
+  // REQUEST_FAILURES_PER_MINUTE it is refused outright. Direct loopback
+  // clients are exempt, since every local caller re-handshakes through one
+  // 401 after a daemon restart.
+  const requireRequestSession: express.RequestHandler = (req, res, next) => {
+    const countsFailures = rateLimitsOn && !isDirectLoopbackClient(req);
+    const failureKey = `request-fail:${clientKey(req)}`;
+    if (countsFailures) {
+      const seen = ipCounters.peek(failureKey);
+      if (seen && seen.count >= REQUEST_FAILURES_PER_MINUTE) {
+        res.setHeader(
+          'Retry-After',
+          String(Math.max(1, Math.ceil((seen.resetAt - Date.now()) / 1000))),
+        );
+        refuseUnread(req, res, 429, 'Too many requests');
+        return;
+      }
+    }
+    const fail = (status: number, message: string): void => {
+      if (countsFailures) ipCounters.hit(failureKey);
+      refuseUnread(req, res, status, message);
+    };
+
+    const sessionId = req.headers['x-session-id'];
+    if (typeof sessionId !== 'string' || !sessionId) {
+      fail(400, 'Missing X-Session-Id header');
       return;
     }
-
     const session = sessions.get(sessionId);
-    if (!session) {
-      res.status(401).send('Unknown or expired session');
+    if (!session || pendingHandshakes.has(sessionId)) {
+      fail(401, 'Unknown or expired session');
       return;
     }
 
-    // Rate limit check
     if (!checkRateLimit(session, rateLimitPerMinute)) {
       auditLog(sessionId, 'rate_limited', { caller: session.callerAlias });
       res.set('Retry-After', String(retryAfterSeconds(session)));
-      res.status(429).send('Rate limit exceeded');
+      refuseUnread(req, res, 429, 'Rate limit exceeded');
       return;
     }
+    next();
+  };
 
-    session.lastActivity = Date.now();
-    session.requestCount++;
-
-    // Aborts when the client goes away before we respond, so long-held tools
-    // (wait_for_events) release their waiter instead of holding until timeout.
-    // `res` 'close' rather than `req` 'close': the latter fires as soon as the
-    // request body has been consumed.
-    const disconnect = new AbortController();
-    res.on('close', () => {
-      if (!res.writableFinished) disconnect.abort();
-    });
-
-    try {
-      // Decrypt the request
-      const encryptedBody = Buffer.from(req.body);
-      const request = session.channel.decryptJSON<ProxyRequest>(encryptedBody);
-
-      auditLog(sessionId, 'request', {
-        caller: session.callerAlias,
-        toolName: request.toolName,
-        requestId: request.id,
-      });
-
-      // Dispatch to handler
-      const handler = toolHandlers[request.toolName];
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- runtime validation for untrusted input
-      if (!handler) {
-        throw new Error(`Unknown tool: ${request.toolName}`);
-      }
-
-      const context: ToolContext = {
-        callerAlias: session.callerAlias,
-        origin: 'agent',
-        ingestorManager: app.locals.ingestorManager as IngestorManager,
-        refreshRoutes: () => refreshCallerSessions(session.callerAlias),
-        sessionId,
-        signal: disconnect.signal,
-        // Absent on requests from older local proxies — that means "no clamp",
-        // i.e. the pre-existing behavior, not a zero budget.
-        ...(request.outboundBudgetMs !== undefined && {
-          outboundBudgetMs: request.outboundBudgetMs,
-        }),
-      };
-      const result = await handler(request.toolInput, session.resolvedRoutes, context);
-
-      // Build and encrypt response
-      const response: ProxyResponse = {
-        type: 'proxy_response',
-        id: request.id,
-        success: true,
-        result,
-        timestamp: Date.now(),
-      };
-
-      const encrypted = session.channel.encryptJSON(response);
-
-      auditLog(sessionId, 'response', {
-        caller: session.callerAlias,
-        toolName: request.toolName,
-        requestId: request.id,
-        success: true,
-      });
-
-      res.set('Content-Type', 'application/octet-stream');
-      res.send(encrypted);
-    } catch (err) {
-      if (disconnect.signal.aborted) {
-        // Nobody is listening; there is no response to send.
-        auditLog(sessionId, 'client_disconnected', { caller: session.callerAlias });
+  app.post(
+    '/request',
+    requireRequestSession,
+    admitRequest,
+    readBody({
+      limit: REQUEST_BODY_MAX_BYTES,
+      deadlineMs: REQUEST_BODY_DEADLINE_MS,
+      idleMs: REQUEST_BODY_IDLE_MS,
+      minBytesPerSec: REQUEST_BODY_MIN_BYTES_PER_SEC,
+      type: 'application/octet-stream',
+    }),
+    async (req, res) => {
+      const sessionId = req.headers['x-session-id'] as string;
+      // Re-checked: the caller may have been removed while the body arrived.
+      const session = sessions.get(sessionId);
+      if (!session) {
+        res.status(401).send('Unknown or expired session');
         return;
       }
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`[remote] Request error (${sessionId}):`, message);
+
+      session.lastActivity = Date.now();
+      session.requestCount++;
+
+      // Aborts when the client goes away before we respond, so long-held tools
+      // (wait_for_events) release their waiter instead of holding until timeout.
+      // `res` 'close' rather than `req` 'close': the latter fires as soon as the
+      // request body has been consumed.
+      const disconnect = new AbortController();
+      res.on('close', () => {
+        if (!res.writableFinished) disconnect.abort();
+      });
 
       try {
-        // Try to send an encrypted error response
-        const errorResponse: ProxyResponse = {
+        // Decrypt the request
+        const encryptedBody = Buffer.from(req.body);
+        const request = session.channel.decryptJSON<ProxyRequest>(encryptedBody);
+
+        auditLog(sessionId, 'request', {
+          caller: session.callerAlias,
+          toolName: request.toolName,
+          requestId: request.id,
+        });
+
+        // Dispatch to handler
+        const handler = toolHandlers[request.toolName];
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- runtime validation for untrusted input
+        if (!handler) {
+          throw new Error(`Unknown tool: ${request.toolName}`);
+        }
+
+        const context: ToolContext = {
+          callerAlias: session.callerAlias,
+          origin: 'agent',
+          ingestorManager: app.locals.ingestorManager as IngestorManager,
+          refreshRoutes: () => refreshCallerSessions(session.callerAlias),
+          sessionId,
+          signal: disconnect.signal,
+          // Absent on requests from older local proxies — that means "no clamp",
+          // i.e. the pre-existing behavior, not a zero budget.
+          ...(request.outboundBudgetMs !== undefined && {
+            outboundBudgetMs: request.outboundBudgetMs,
+          }),
+        };
+        const result = await handler(request.toolInput, session.resolvedRoutes, context);
+
+        // Build and encrypt response
+        const response: ProxyResponse = {
           type: 'proxy_response',
-          id: 'error',
-          success: false,
-          error: message,
+          id: request.id,
+          success: true,
+          result,
           timestamp: Date.now(),
         };
-        const encrypted = session.channel.encryptJSON(errorResponse);
+
+        const encrypted = session.channel.encryptJSON(response);
+
+        auditLog(sessionId, 'response', {
+          caller: session.callerAlias,
+          toolName: request.toolName,
+          requestId: request.id,
+          success: true,
+        });
+
         res.set('Content-Type', 'application/octet-stream');
         res.send(encrypted);
-      } catch {
-        // If encryption fails, the session is broken
-        sessions.delete(sessionId);
-        res.status(500).send('Session error');
+      } catch (err) {
+        if (disconnect.signal.aborted) {
+          // Nobody is listening; there is no response to send.
+          auditLog(sessionId, 'client_disconnected', { caller: session.callerAlias });
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`[remote] Request error (${sessionId}):`, message);
+
+        try {
+          // Try to send an encrypted error response
+          const errorResponse: ProxyResponse = {
+            type: 'proxy_response',
+            id: 'error',
+            success: false,
+            error: message,
+            timestamp: Date.now(),
+          };
+          const encrypted = session.channel.encryptJSON(errorResponse);
+          res.set('Content-Type', 'application/octet-stream');
+          res.send(encrypted);
+        } catch {
+          // If encryption fails, the session is broken
+          sessions.delete(sessionId);
+          res.status(500).send('Session error');
+        }
       }
-    }
-  });
+    },
+  );
 
   // ── Health check (unencrypted, no secrets exposed) ─────────────────────
 
@@ -881,25 +1004,39 @@ export function createApp(options: CreateAppOptions = {}) {
   // Two rate limiters (same config as the former drawlatch-ui backend):
   //   - 3/min for the auth-mutating endpoints (login + change-password)
   //   - 20/min for the cheap, polling-friendly endpoints (check + logout)
-  const loginLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 3,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'Too many attempts. Try again in a minute.' },
-  });
-  const checkLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 20,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'Too many requests. Try again in a minute.' },
-  });
+  //
+  // Both keep their counts in bounded, expiring stores and key on clientKey()
+  // (so tunnelled clients don't share one loopback bucket). They run before
+  // the body is read, and the 429 closes the connection rather than draining
+  // a large body.
+  const authLimiter = (max: number, error: string) =>
+    rateLimit({
+      windowMs: 60 * 1000,
+      max,
+      standardHeaders: true,
+      legacyHeaders: false,
+      store: new BoundedRateLimitStore(new WindowCounterStore({ windowMs: 60 * 1000 })),
+      keyGenerator: (req) => clientKey(req),
+      handler: (req, res, _next, opts) => {
+        refuseUnread(req, res, opts.statusCode, opts.message as Record<string, unknown>);
+      },
+      message: { error },
+    });
+  const loginLimiter = authLimiter(3, 'Too many attempts. Try again in a minute.');
+  const checkLimiter = authLimiter(20, 'Too many requests. Try again in a minute.');
+  const authGate = admit(authGateSlots, (req) => clientKey(req), skipLocal);
 
-  app.post('/api/auth/login', loginLimiter, loginHandler);
-  app.post('/api/auth/logout', checkLimiter, logoutHandler);
+  app.post('/api/auth/login', loginLimiter, authGate, authBody, loginHandler);
+  app.post('/api/auth/logout', checkLimiter, authGate, authBody, logoutHandler);
   app.get('/api/auth/check', checkLimiter, checkAuthHandler);
-  app.post('/api/auth/change-password', loginLimiter, requireAuth, changePasswordHandler);
+  app.post(
+    '/api/auth/change-password',
+    loginLimiter,
+    requireAuth,
+    authGate,
+    authBody,
+    changePasswordHandler,
+  );
 
   // ── Admin API (password-gated) ────────────────────────────────────────
   // Powers the merged dashboard at /api/admin/* (the path the frontend uses).
@@ -956,11 +1093,11 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // JSON body parsing for the mutating admin endpoints (cookie-parser for /api
   // is already installed above; the daemon keeps its per-route parser pattern).
-  app.use('/api/admin', express.json({ limit: '1mb' }));
-
+  // requireAuth runs first: an unauthenticated request never has its body read.
   app.use(
     '/api/admin',
     requireAuth,
+    express.json({ limit: '1mb' }),
     createAdminRouter({
       getSessionsSnapshot,
       ingestorManager: () => app.locals.ingestorManager as IngestorManager,
@@ -994,42 +1131,77 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/webhooks/:path', (req, res) => {
-    const webhookPath = req.params.path;
+  // Webhooks are public by design: before the body is read, the path must
+  // belong to a registered ingestor and carry a plausible signature header
+  // for one of them, and the delivery must get a slot (admitWebhook). The
+  // body is capped at 1 MiB, decompressed or not.
+  const requireWebhookIngestor: express.RequestHandler = (req, res, next) => {
+    const webhookPath = req.params.path as string;
     const mgr = app.locals.ingestorManager as IngestorManager;
-
-    // Find all ingestor instances matching this webhook path
     const ingestors = mgr.getWebhookIngestors(webhookPath);
-
     if (ingestors.length === 0) {
-      res.status(404).json({ error: `No webhook ingestor registered for path: ${webhookPath}` });
+      refuseUnread(req, res, 404, {
+        error: `No webhook ingestor registered for path: ${webhookPath}`,
+      });
       return;
     }
-
-    // Ensure we have a raw Buffer for signature verification
-    const rawBody = Buffer.isBuffer(req.body)
-      ? req.body
-      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
-
-    // Fan out to all matching ingestors (multiple callers may share a webhook path)
-    let anyAccepted = false;
-    const results: { connection: string; accepted: boolean; reason?: string }[] = [];
-
-    for (const ingestor of ingestors) {
-      const result = ingestor.handleWebhook(req.headers, rawBody);
-      results.push({ connection: ingestor.webhookPath, ...result });
-      if (result.accepted) anyAccepted = true;
+    // No listener on the path could accept a delivery without a signature
+    // header: refuse it unread, with the same answer as a failed signature.
+    if (!ingestors.some((ingestor) => ingestor.mayHaveValidSignature(req.headers))) {
+      refuseUnread(req, res, 403, { error: 'Webhook rejected' });
+      return;
     }
+    next();
+  };
 
-    // Return 200 if any ingestor accepted (GitHub retries on non-2xx)
-    if (anyAccepted) {
-      res.status(200).json({ received: true });
-    } else {
-      // Log details server-side for debugging; never expose ingestor internals to callers
-      console.error('[remote] Webhook rejected by all ingestors:', JSON.stringify(results));
-      res.status(403).json({ error: 'Webhook rejected' });
-    }
-  });
+  app.post(
+    '/webhooks/:path',
+    requireWebhookIngestor,
+    admitWebhook,
+    readBody({
+      limit: WEBHOOK_BODY_MAX_BYTES,
+      type: 'application/json',
+      decompress: true,
+      ...smallBody,
+    }),
+    (req, res) => {
+      const webhookPath = req.params.path as string;
+      const mgr = app.locals.ingestorManager as IngestorManager;
+
+      // Find all ingestor instances matching this webhook path (again: one may
+      // have stopped while the body arrived).
+      const ingestors = mgr.getWebhookIngestors(webhookPath);
+
+      if (ingestors.length === 0) {
+        res.status(404).json({ error: `No webhook ingestor registered for path: ${webhookPath}` });
+        return;
+      }
+
+      // Ensure we have a raw Buffer for signature verification
+      const rawBody = Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
+
+      // Fan out to all matching ingestors (multiple callers may share a webhook path)
+      let anyAccepted = false;
+      const results: { connection: string; accepted: boolean; reason?: string }[] = [];
+
+      for (const ingestor of ingestors) {
+        const result = ingestor.handleWebhook(req.headers, rawBody);
+        results.push({ connection: ingestor.webhookPath, ...result });
+        if (result.accepted) anyAccepted = true;
+      }
+
+      // Return 200 if any ingestor accepted (GitHub retries on non-2xx)
+      if (anyAccepted) {
+        res.status(200).json({ received: true });
+      } else {
+        // Log details server-side for debugging; never expose ingestor internals to callers
+        console.error('[remote] Webhook rejected by all ingestors:', JSON.stringify(results));
+        res.status(403).json({ error: 'Webhook rejected' });
+      }
+    },
+  );
 
   // ── SPA serving ───────────────────────────────────────────────────────────
   // Mounted LAST, after every API and protocol route. Static assets are served

@@ -16,7 +16,12 @@ import { z } from 'zod';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { loadProxyConfig, MAX_OUTBOUND_TIMEOUT_MS } from '../shared/config.js';
+import {
+  loadProxyConfig,
+  MAX_OUTBOUND_TIMEOUT_MS,
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_TOTAL_BYTES,
+} from '../shared/config.js';
 import { createChannelClient } from './client.js';
 
 // ── Encrypted channel ──────────────────────────────────────────────────────
@@ -71,7 +76,7 @@ server.tool(
       )
       .optional()
       .describe(
-        'File attachments for multipart/form-data uploads. When present, the request is sent as multipart with the JSON body as "payload_json". Use bodyFieldName to change the JSON part name.',
+        'File attachments for multipart/form-data uploads (25 MB in total). When present, the request is sent as multipart with the JSON body as "payload_json". Use bodyFieldName to change the JSON part name.',
       ),
     bodyFieldName: z
       .string()
@@ -110,23 +115,34 @@ server.tool(
       // Read and base64-encode files from the local filesystem before sending
       // through the encrypted channel (remote server can't access local files)
       if (files?.length) {
-        const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25 MB per file
-        const encodedFiles = await Promise.all(
-          files.map(async ({ field, path: filePath, filename, contentType }) => {
-            if (!path.isAbsolute(filePath)) {
-              throw new Error(`File path must be absolute: ${filePath}`);
+        const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
+        const sized = await Promise.all(
+          files.map(async (file) => {
+            if (!path.isAbsolute(file.path)) {
+              throw new Error(`File path must be absolute: ${file.path}`);
             }
             let stat;
             try {
-              stat = await fs.stat(filePath);
+              stat = await fs.stat(file.path);
             } catch {
-              throw new Error(`File not found: ${filePath}`);
+              throw new Error(`File not found: ${file.path}`);
             }
-            if (stat.size > MAX_FILE_SIZE) {
+            if (stat.size > MAX_UPLOAD_FILE_BYTES) {
               throw new Error(
-                `File too large (${(stat.size / 1024 / 1024).toFixed(1)} MB): ${filePath} — max ${MAX_FILE_SIZE / 1024 / 1024} MB`,
+                `File too large (${mb(stat.size)} MB): ${file.path} — max ${mb(MAX_UPLOAD_FILE_BYTES)} MB`,
               );
             }
+            return { file, size: stat.size };
+          }),
+        );
+        const total = sized.reduce((sum, { size }) => sum + size, 0);
+        if (total > MAX_UPLOAD_TOTAL_BYTES) {
+          throw new Error(
+            `Files too large together (${mb(total)} MB) — max ${mb(MAX_UPLOAD_TOTAL_BYTES)} MB per request`,
+          );
+        }
+        const encodedFiles = await Promise.all(
+          sized.map(async ({ file: { field, path: filePath, filename, contentType } }) => {
             const buffer = await fs.readFile(filePath);
             return { field, data: buffer.toString('base64'), filename, contentType };
           }),
