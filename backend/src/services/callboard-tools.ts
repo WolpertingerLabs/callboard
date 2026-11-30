@@ -14,6 +14,7 @@ import { descriptiveMimeForPath, mediaTypeForPath } from "../utils/media-types.j
 import type { RenderFileMediaType } from "shared/types/callboard-ui-tools.js";
 import { RENDER_FILE_DESCRIPTION } from "./render-file-description.js";
 import { createCanvas, updateCanvas, readCanvas } from "./canvas-service.js";
+import { permissionsOfRecord } from "./live-permissions.js";
 import { chatFileService } from "./chat-file-service.js";
 import { sessionRegistry } from "./session-registry.js";
 import { getActiveSession } from "./claude.js";
@@ -1106,9 +1107,20 @@ export function buildCallboardToolsSpec(
             //    policy its record and UI don't show, and the target's work may
             //    simply need what it was granted. The caller is told which
             //    categories, so it can ask the user instead.
+            //    A target whose stored permissions cannot be read is refused:
+            //    what it would run under is not known, so it cannot be checked.
+            const targetPermissions = permissionsOfRecord(chat, args.chatId);
+            if (!targetPermissions.ok) {
+              return jsonResult({
+                ok: false,
+                error: "permissions_unreadable",
+                chatId: args.chatId,
+                message: `Chat "${args.chatId}" cannot be continued from here: ${targetPermissions.reason}.`,
+              });
+            }
             const targetMeta = parseChatMetadata(chat.metadata);
             const callerPermissions = opts?.getPermissions?.() ?? null;
-            const looser = axesAboveCeiling(targetMeta.defaultPermissions ?? null, callerPermissions);
+            const looser = axesAboveCeiling(targetPermissions.permissions, callerPermissions);
             if (looser.length > 0) {
               return jsonResult({
                 ok: false,

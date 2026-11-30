@@ -102,13 +102,25 @@ const index = new Map<string, IndexEntry>();
  * third of the cost the index exists to avoid.
  */
 export function listChatsSnapshot(): Chat[] {
+  return listChatsSnapshotChecked().chats;
+}
+
+/**
+ * {@link listChatsSnapshot}, and whether it is complete: false when the
+ * directory could not be listed or any record in it could not be read or
+ * parsed. A caller about to CREATE a record for an id the snapshot lacks
+ * needs this — an unreadable file might be that id's record (see
+ * `insertChat`'s `knownAbsent`).
+ */
+export function listChatsSnapshotChecked(): { chats: Chat[]; complete: boolean } {
   let files: string[];
   try {
     files = readdirSync(chatsDir).filter((file) => file.endsWith(".json"));
   } catch (error) {
     log.error(`Error reading chats directory: ${error}`);
-    return [];
+    return { chats: [], complete: false };
   }
+  let complete = true;
 
   const chats: Chat[] = [];
   const present = new Set<string>();
@@ -147,6 +159,7 @@ export function listChatsSnapshot(): Chat[] {
       // long as nothing happens to touch it.
       log.error(`Error reading chat file ${file}: ${error}`);
       index.delete(file);
+      complete = false;
       continue;
     }
 
@@ -157,7 +170,7 @@ export function listChatsSnapshot(): Chat[] {
 
   for (const file of index.keys()) if (!present.has(file)) index.delete(file);
 
-  return chats;
+  return { chats, complete };
 }
 
 /** Drop everything cached. For tests; production never needs it (see header). */

@@ -67,6 +67,12 @@ export class ToolPermissionPolicy {
     private readonly categorize: (toolName: string) => PermissionCategory | null,
     private readonly getDefaultPermissions: () => DefaultPermissions | null,
     private readonly resolveGate?: CallboardGateResolver,
+    /**
+     * Why the policy `getDefaultPermissions` just returned is a fail-closed
+     * stand-in rather than the stored one (live-permissions.ts), or
+     * `undefined`. Read right after it, and returned as `failClosed`.
+     */
+    private readonly failureNote?: () => string | undefined,
   ) {}
 
   /** Get the category the adapter would assign to this tool name. */
@@ -80,18 +86,23 @@ export class ToolPermissionPolicy {
    *
    * `callboardTool` is true when the Callboard table decided; `pending` then
    * lists every axis that asked — what an approver must itself hold.
+   * `failClosed` is set when the stored policy could not be read and the
+   * decision was made with the fail-closed stand-in: why, for the chat.
    */
   decide(
     toolName: string,
     input?: Record<string, unknown>,
-  ): { decision: PermissionDecision; category: PermissionCategory | null; callboardTool?: true; pending?: PermissionCategory[] } {
+  ): { decision: PermissionDecision; category: PermissionCategory | null; callboardTool?: true; pending?: PermissionCategory[]; failClosed?: string } {
     const gate = this.resolveGate?.(toolName, input);
+    const permissions = this.getDefaultPermissions();
+    const failClosed = this.failureNote?.();
+    const note = failClosed !== undefined ? { failClosed } : {};
     if (gate !== undefined) {
-      const decided = decideGate(gate, this.getDefaultPermissions());
-      return { decision: decided.decision, category: decided.category, callboardTool: true, pending: decided.pending };
+      const decided = decideGate(gate, permissions);
+      return { decision: decided.decision, category: decided.category, callboardTool: true, pending: decided.pending, ...note };
     }
     const category = this.categorize(toolName);
-    const decision = decidePermission(category, this.getDefaultPermissions());
-    return { decision, category };
+    const decision = decidePermission(category, permissions);
+    return { decision, category, ...note };
   }
 }

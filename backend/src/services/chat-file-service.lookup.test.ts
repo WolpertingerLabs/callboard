@@ -21,7 +21,7 @@
  * before the service is imported.
  */
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -146,9 +146,9 @@ describe("getChat keeps its fallback", () => {
 
 /**
  * `insertChat` skips upsertChat's lookup (a getChat miss is a full scan) on the
- * strength of a snapshot that said "no record". A snapshot can be wrong about
- * one file, so the method checks the target path itself — one stat — and never
- * overwrites what is there.
+ * strength of a complete snapshot that said "no record" (`knownAbsent`).
+ * Without one it looks the id up across every file. Either way it checks the
+ * target path itself and never overwrites what is there.
  */
 describe("insertChat", () => {
   const record = (sessionId: string, metadata = '{"title":"new"}') => ({
@@ -160,17 +160,29 @@ describe("insertChat", () => {
     updated_at: "2026-01-01T00:00:00.000Z",
   });
 
-  it("writes a new record with the caller's timestamps, without scanning the directory", () => {
+  it("writes a new record with the caller's timestamps, without scanning the directory, when its snapshot was complete", () => {
     for (let i = 0; i < 5; i++) chatFileService.createChat("/repo", randomUUID());
     probe.readdirCalls = 0;
     const sessionId = randomUUID();
 
-    const { chat, created } = chatFileService.insertChat(record(sessionId));
+    const { chat, created } = chatFileService.insertChat(record(sessionId), { knownAbsent: true });
 
     expect(created).toBe(true);
     expect(chat.session_log_path).toBeNull();
     expect(chatFileService.getChatBySessionId(sessionId)?.updated_at).toBe("2026-01-01T00:00:00.000Z");
     expect(probe.readdirCalls).toBe(0);
+  });
+
+  it("without a complete snapshot, finds the id under any filename and refuses while a file might be it", () => {
+    const id = randomUUID();
+    chatFileService.upsertChat(id, "/repo", id, {});
+    const later = randomUUID();
+    chatFileService.upsertChat(id, "/repo", later, {});
+    expect(chatFileService.insertChat(record(id)).created).toBe(false);
+    writeFileSync(join(chatsDir, `${later}.json`), "{ not json");
+    expect(() => chatFileService.insertChat(record(id))).toThrow(/could not be read/);
+    expect(existsSync(join(chatsDir, `${id}.json`))).toBe(false);
+    unlinkSync(join(chatsDir, `${later}.json`));
   });
 
   it("returns a readable record already filed there untouched, and says it did not create it", () => {

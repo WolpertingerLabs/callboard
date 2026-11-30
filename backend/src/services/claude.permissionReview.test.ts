@@ -249,7 +249,7 @@ describe("review settings are live during a new chat's first run", () => {
     let trackingId = "new-123";
     let stored = JSON.stringify({ modelReview: true });
     const store = { getChat: vi.fn(() => null), getChatBySessionId: vi.fn((id: string) => (id === "sess-1" ? ({ metadata: stored } as never) : null)) };
-    const read = liveChatMetadataReader({ isNewChat: true, getTrackingId: () => trackingId, initialMetadata: { modelReview: true }, store });
+    const read = liveChatMetadataReader({ isNewChat: true, getTrackingId: () => trackingId, hasRecord: () => trackingId !== "new-123", initialMetadata: { modelReview: true }, store });
 
     expect(read()).toEqual({ modelReview: true });
     expect(store.getChatBySessionId).not.toHaveBeenCalled(); // temp id: no lookup at all
@@ -263,12 +263,12 @@ describe("review settings are live during a new chat's first run", () => {
   it("an existing chat reads its record; a failed read falls back", async () => {
     const { liveChatMetadataReader } = await import("./claude.js");
     const store = { getChat: vi.fn(() => ({ metadata: JSON.stringify({ parentAnswers: true }) }) as never), getChatBySessionId: vi.fn() };
-    expect(liveChatMetadataReader({ isNewChat: false, chatId: "c1", getTrackingId: () => "c1", initialMetadata: {}, store })()).toEqual({
+    expect(liveChatMetadataReader({ isNewChat: false, hasRecord: () => true, chatId: "c1", getTrackingId: () => "c1", initialMetadata: {}, store })()).toEqual({
       parentAnswers: true,
     });
     const broken = { getChat: vi.fn(() => ({ metadata: "{not json" }) as never), getChatBySessionId: vi.fn() };
     expect(
-      liveChatMetadataReader({ isNewChat: false, chatId: "c1", getTrackingId: () => "c1", initialMetadata: { modelReview: true }, store: broken })(),
+      liveChatMetadataReader({ isNewChat: false, hasRecord: () => true, chatId: "c1", getTrackingId: () => "c1", initialMetadata: { modelReview: true }, store: broken })(),
     ).toEqual({ modelReview: true });
   });
 });
@@ -366,7 +366,7 @@ describe("settings re-read and strict fallback", () => {
     const { liveChatMetadataReader } = await import("./claude.js");
     const store = { getChat: vi.fn(() => null), getChatBySessionId: vi.fn(() => null) };
     const read = liveChatMetadataReader({
-      isNewChat: false,
+      isNewChat: false, hasRecord: () => true,
       chatId: "gone",
       getTrackingId: () => "gone",
       initialMetadata: { modelReview: false },
@@ -374,7 +374,7 @@ describe("settings re-read and strict fallback", () => {
       strict: true,
     });
     expect(() => read()).toThrow();
-    const lenient = liveChatMetadataReader({ isNewChat: false, chatId: "gone", getTrackingId: () => "gone", initialMetadata: { modelReview: false }, store });
+    const lenient = liveChatMetadataReader({ isNewChat: false, hasRecord: () => true, chatId: "gone", getTrackingId: () => "gone", initialMetadata: { modelReview: false }, store });
     expect(lenient()).toEqual({ modelReview: false });
   });
 });
@@ -399,6 +399,7 @@ describe("oversized input and the strict reader on a temp id", () => {
     const read = liveChatMetadataReader({
       isNewChat: true,
       getTrackingId: () => "new-abc",
+      hasRecord: () => false,
       initialMetadata: { modelReview: true, parentAnswers: true },
       store,
       strict: true,

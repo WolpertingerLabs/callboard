@@ -231,6 +231,12 @@ export interface PiPermissionContext {
    */
   getPermissions?: () => DefaultPermissions | null;
   /**
+   * Why the policy `getPermissions` just returned is the fail-closed stand-in
+   * for a stored one that could not be read (live-permissions.ts), or
+   * `undefined`. A deny then says so instead of naming a policy nobody set.
+   */
+  getPermissionFailure?: () => string | undefined;
+  /**
    * Session facts a Callboard tool's gate may depend on (canvas ownership).
    * Pass 2 (`ToolPermissionPolicy` in claude.ts) is bound to the same object.
    */
@@ -357,6 +363,8 @@ export async function decidePiToolCall(ctx: PiPermissionContext, event: ToolCall
   // "no opinion" shape.
   if (decision === "allow") return undefined;
   if (decision === "deny") {
+    const failClosed = ctx.getPermissionFailure?.();
+    if (failClosed !== undefined) return { block: true, reason: `Auto-denied: ${failClosed}` };
     return {
       block: true,
       reason:

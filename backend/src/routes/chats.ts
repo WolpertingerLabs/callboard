@@ -1,6 +1,6 @@
 import { collectContentMatches } from "../services/chat-content-search.js";
 import { deleteSandboxChatData } from "../services/sandbox-desktop.js";
-import { listChatsSnapshot } from "../services/chats-snapshot.js";
+import { listChatsSnapshot, listChatsSnapshotChecked } from "../services/chats-snapshot.js";
 import { createCardMembership, isNativeRecord } from "../services/card-membership.js";
 import { bindChatView, ChatViewError, chatViews } from "../services/chat-view.js";
 import { resolveAsidePermissions } from "../services/aside.js";
@@ -3537,7 +3537,9 @@ chatsRouter.post("/bulk-archive", (req, res) => {
     const seenRoots = new Set<string>();
     const failed: { id: string; error: string }[] = [];
     // One snapshot for lineage, for session-id resolution and for the pins.
-    const stored = listChatsSnapshot();
+    // Complete = every record read: then a root the snapshot lacks has no
+    // record under any filename, and materialising one needs no by-id scan.
+    const { chats: stored, complete: storedComplete } = listChatsSnapshotChecked();
     const context = createCardContext(stored);
     /**
      * Stored records by every session id they own — a record's own
@@ -3613,14 +3615,17 @@ chatsRouter.post("/bulk-archive", (req, res) => {
           // session so the by-session map named neither — nothing is
           // written over it. A readable one is the real thing this id meant,
           // so the decision is remade from it below.
-          const { chat: record, created } = chatFileService.insertChat({
-            id: chat.id,
-            folder: chat.folder,
-            session_id: chat.session_id,
-            metadata: chat.metadata,
-            created_at: chat.created_at,
-            updated_at: chat.updated_at,
-          });
+          const { chat: record, created } = chatFileService.insertChat(
+            {
+              id: chat.id,
+              folder: chat.folder,
+              session_id: chat.session_id,
+              metadata: chat.metadata,
+              created_at: chat.created_at,
+              updated_at: chat.updated_at,
+            },
+            { knownAbsent: storedComplete },
+          );
           if (!created) {
             // The card-or-flag call above was made from the session log, not
             // from this record, and the record may sit under a parent. Walk
