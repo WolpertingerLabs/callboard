@@ -248,14 +248,10 @@ export function respondAsParent(args: {
  * unreadable reads as `null`, i.e. ask on every axis, so it can never look
  * more able than it is.
  *
- * Known gap: `respond_to_request` checks the parent's LIVE session getter
- * (`getDefaultPermissions`), which during the parent's own FIRST run reads its
- * creation options rather than the record (permission-ceiling.ts, "What is
- * NOT covered"). The two differ only if the parent's permissions were edited
- * mid-way through that first run, and then this decides only whether to WAKE
- * the parent: at worst a needless wake (the parent's allow is then refused)
- * or a missed one (the parent can still list the prompt). The authority check
- * itself always uses the live getter, and the human can answer either way.
+ * `respond_to_request` checks the parent's LIVE session getter, which reads
+ * the same record (and fails closed when it cannot), so the two agree. This
+ * only decides whether to WAKE the parent; the authority check itself always
+ * uses the live getter, and the human can answer either way.
  */
 function parentPermissions(parentChatId: string): DefaultPermissions | null {
   // getChat tries the session-id filename first, so this is a direct read.

@@ -120,7 +120,11 @@ function request(to: Listening, method: string, path: string, opts: { headers?: 
 
 const cookieOf = (res: Res) => (res.headers["set-cookie"] ?? []).find((c) => c.startsWith("callboard_session=")) ?? "";
 const tokenOf = (res: Res) => /callboard_session=([^;]+)/.exec(cookieOf(res))?.[1] ?? "";
-const withSession = (token: string, extra: Record<string, string> = {}) => ({ headers: { cookie: `callboard_session=${token}`, ...extra } });
+/** `host:port` as http.request writes the Host header for `to`. */
+const authorityOf = (to: Listening) => `${to.host.includes(":") ? `[${to.host}]` : to.host}:${to.port}`;
+/** The Origin a page this server served would send: every cookie-session write needs it (utils/same-origin.ts). */
+const ownOrigin = (to: Listening = server, scheme: "http" | "https" = "http") => `${scheme}://${authorityOf(to)}`;
+const withSession = (token: string, extra: Record<string, string> = {}) => ({ headers: { cookie: `callboard_session=${token}`, origin: ownOrigin(), ...extra } });
 
 let server: Listening;
 let token: string;
@@ -255,7 +259,8 @@ class BrowserJar {
 
   headers(https: boolean): Record<string, string> {
     const sent = [...this.cookies].filter(([, c]) => https || !c.secure).map(([name, c]) => `${name}=${c.value}`);
-    return { ...(sent.length ? { cookie: sent.join("; ") } : {}), ...(https ? { "x-forwarded-proto": "https" } : {}) };
+    const origin = ownOrigin(server, https ? "https" : "http");
+    return { ...(sent.length ? { cookie: sent.join("; ") } : {}), origin, ...(https ? { "x-forwarded-proto": "https" } : {}) };
   }
 
   receive(res: Res, https: boolean): void {
@@ -346,7 +351,8 @@ describe("session cookie per scheme", () => {
 
   it("logout clears both names", async () => {
     const t = createSession(Date.now() + DAY);
-    const res = await request(server, "POST", "/api/auth/logout", { headers: { cookie: `${SECURE_NAME}=${t}`, "x-forwarded-proto": "https" } });
+    const headers = { cookie: `${SECURE_NAME}=${t}`, origin: ownOrigin(server, "https"), "x-forwarded-proto": "https" };
+    const res = await request(server, "POST", "/api/auth/logout", { headers });
     expect(isSecure(setCookieFor(res, SECURE_NAME))).toBe(true);
     expect(setCookieFor(res, SECURE_NAME)).toMatch(/Expires=Thu, 01 Jan 1970/);
     expect(setCookieFor(res, "callboard_session")).toMatch(/Expires=Thu, 01 Jan 1970/);

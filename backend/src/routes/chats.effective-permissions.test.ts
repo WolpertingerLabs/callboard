@@ -13,7 +13,7 @@
  * pulled off the router stack and driven with a fake req/res.
  */
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Request, Response } from "express";
@@ -210,5 +210,25 @@ describe("GET /api/chats/:id/permissions", () => {
     chatFileService.updateChatMetadata(childChatId, { defaultPermissions: { ...capped, fileWrite: "allow" } });
     expect((await get(childChatId)).body.defaultPermissions.fileWrite).toBe("allow");
     expect(textOf(await del.handler({ key: "k", confirm: true }))).not.toContain("permission_policy");
+  });
+
+  // The artifact bridge caps a render by this answer and refuses when it cannot
+  // be had, so an unreadable policy must be an error — never null (ask), which
+  // still lets an approved write through.
+  it("500 when the record, its metadata or its permissions cannot be read; 404 for an unknown id meanwhile", async () => {
+    const broken = ["eff-bad-file", "eff-bad-meta", "eff-bad-perms"];
+    chatFileService.upsertChat("eff-bad-meta", workDir, "eff-bad-meta", { metadata: "{}" });
+    const meta = JSON.parse(readFileSync(join(dataDir, "chats", "eff-bad-meta.json"), "utf8"));
+    writeFileSync(join(dataDir, "chats", "eff-bad-meta.json"), JSON.stringify({ ...meta, metadata: "{ not json" }));
+    chatFileService.upsertChat("eff-bad-perms", workDir, "eff-bad-perms", { metadata: JSON.stringify({ defaultPermissions: "allow" }) });
+    writeFileSync(join(dataDir, "chats", "eff-bad-file.json"), "{ not json");
+    try {
+      for (const id of broken) expect((await get(id)).code).toBe(500);
+      // An id no readable record has is still a 404 while another file is
+      // unreadable: the bridge gives a chat it cannot find no access at all.
+      expect(await get("no-such-chat")).toEqual({ code: 404, body: { error: "Chat not found" } });
+    } finally {
+      for (const id of broken) rmSync(join(dataDir, "chats", `${id}.json`), { force: true });
+    }
   });
 });

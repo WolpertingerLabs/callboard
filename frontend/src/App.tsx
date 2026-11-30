@@ -13,6 +13,7 @@ import { clearGitRequestCache } from "./components/git/useGitRequest";
 import { clearGitPageCache } from "./pages/Git";
 import { checkClaudeStatus, type ClaudeAuthStatus } from "./api";
 import { getThemeMode, getCustomThemeName } from "./utils/localStorage";
+import { performLogout } from "./utils/logout";
 import { getTheme } from "./api";
 import type { ThemeMode } from "./utils/localStorage";
 import type { CustomTheme } from "./api";
@@ -190,7 +191,12 @@ export default function App() {
       clearGitPageCache();
       setAuthed(false);
     };
-    fetch("/api/auth/logout", { method: "POST", credentials: "include" }).then(signedOut).catch(signedOut);
+    // A refused logout leaves the session valid, so the tab stays signed in
+    // and says why rather than showing the login page. See utils/logout.ts.
+    void performLogout().then((result) => {
+      if (result.signedOut) signedOut();
+      else window.alert(result.error);
+    });
   };
 
   return (

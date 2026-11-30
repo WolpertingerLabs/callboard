@@ -1178,3 +1178,58 @@ describe('PollIngestor — resolved URL checks', () => {
     await ingestor.stop();
   });
 });
+
+describe('PollIngestor — a stop during the initial poll', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('wins: no interval is installed and the state stays stopped', async () => {
+    vi.useFakeTimers();
+    let release!: (r: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((r) => {
+          release = r;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const ingestor = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ intervalMs: 1000 }),
+      defaultRouteHeaders,
+    );
+
+    const started = ingestor.start();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await ingestor.stop();
+    release(mockResponse([]));
+    await started;
+
+    expect(ingestor.getStatus().state).toBe('stopped');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a start after the stop polls again (positive control)', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(() => Promise.resolve(mockResponse([])));
+    vi.stubGlobal('fetch', fetchMock);
+    const ingestor = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ intervalMs: 1000 }),
+      defaultRouteHeaders,
+    );
+    await ingestor.start();
+    await ingestor.stop();
+    await ingestor.start();
+    expect(ingestor.getStatus().state).toBe('connected');
+    // Intervals are clamped to a minimum: wait well past it.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(3);
+    await ingestor.stop();
+  });
+});

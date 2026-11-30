@@ -69,6 +69,7 @@ import type {
   AdminConnectionAuth,
 } from './admin-types.js';
 import { callerChildPath } from '../shared/caller-paths.js';
+import { listenerDisabled } from './ingestors/listener-disabled.js';
 
 interface AdminRouterDeps extends AdminMutationDeps {
   /** Sanitized session snapshot — see Session in server.ts. */
@@ -340,7 +341,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
               : undefined;
           return {
             instanceId,
-            enabled: ov.disabled !== true,
+            enabled: !listenerDisabled(
+              ov.disabled,
+              `${req.params.alias}:${connectionAlias}:${instanceId}`,
+            ),
             params: {
               ...(ov.intents !== undefined && { intents: ov.intents }),
               ...(ov.eventFilter !== undefined && { eventFilter: ov.eventFilter }),
@@ -359,7 +363,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
 
       // `enabled`: a connection is enabled by default; explicit disabled
       // override (single-instance) toggles it off.
-      const overrideDisabled = caller.ingestorOverrides?.[connectionAlias]?.disabled === true;
+      const overrideDisabled = listenerDisabled(
+        caller.ingestorOverrides?.[connectionAlias]?.disabled,
+        `${req.params.alias}:${connectionAlias}`,
+      );
 
       return {
         connectionAlias,

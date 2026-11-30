@@ -93,6 +93,8 @@ export interface PiAdapterOptions extends PiRunOptions {
    * ./permissionAdapter.ts.
    */
   getPermissions?: () => DefaultPermissions | null;
+  /** Why `getPermissions` is failing closed, or `undefined` — see ./permissionAdapter.ts. */
+  getPermissionFailure?: () => string | undefined;
   /** Session facts for Callboard tool gates — the same object pass 2 is bound to. */
   gateContext?: GateContext;
 }
@@ -195,6 +197,7 @@ export class PiAdapter implements AgentProvider {
       prompt: req.prompt,
       permissions: {
         ...(pi.getPermissions && { getPermissions: pi.getPermissions }),
+        ...(pi.getPermissionFailure && { getPermissionFailure: pi.getPermissionFailure }),
         ...(pi.gateContext && { gateContext: pi.gateContext }),
         ...(canUseTool && { canUseTool }),
       },

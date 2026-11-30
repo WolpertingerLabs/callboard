@@ -114,7 +114,8 @@ function request(method: string, path: string, opts: { headers?: Record<string, 
   });
 }
 
-const asSession = (extra: Record<string, string> = {}) => ({ cookie: `callboard_session=${session}`, ...extra });
+// The Origin this server's own page sends: every cookie-session write needs it (utils/same-origin.ts).
+const asSession = (extra: Record<string, string> = {}) => ({ cookie: `callboard_session=${session}`, origin: `http://127.0.0.1:${port}`, ...extra });
 const asBearer = (extra: Record<string, string> = {}) => ({ authorization: `Bearer ${bearer}`, ...extra });
 /** A remote client behind a loopback reverse proxy: the appended X-Forwarded-For entry names the bucket. */
 const fromClient = (ip: string) => ({ "x-forwarded-for": ip });

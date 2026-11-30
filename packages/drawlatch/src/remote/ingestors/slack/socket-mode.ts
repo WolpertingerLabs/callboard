@@ -168,6 +168,7 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       }
       wsUrl = body.url;
     } catch (err) {
+      if (this.state === 'stopped') return;
       this.state = 'error';
       this.errorMessage = scrubSecrets(
         `Failed to call apps.connections.open: ${err instanceof Error ? err.message : String(err)}`,
@@ -177,6 +178,9 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       return;
     }
 
+    // Stopped while apps.connections.open was in flight (at start or on a
+    // reconnect): don't open a socket nobody will close.
+    if (this.state === 'stopped') return;
     this.connectWebSocket(wsUrl);
   }
 
