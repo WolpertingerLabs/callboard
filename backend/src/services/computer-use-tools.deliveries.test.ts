@@ -11,6 +11,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputerUseService, type Driver } from "@wolpertingerlabs/computer-use";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const DATA = mkdtempSync(join(tmpdir(), "cb-cu-deliveries-"));
 process.env.CALLBOARD_DATA_DIR = DATA;
@@ -50,7 +51,7 @@ it("cu_stop lists the files delivered from ~/outbox with their host paths; cu_st
       close: async () => {},
       releaseInput: async () => {},
       act: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
     })),
   });
   const endpoint = Object.assign(base("native-desktop", "deliveries-tools:sandbox"), {

@@ -33,6 +33,8 @@ export type ErrorCode =
   | "queue_full"
   | "driver_error"
   | "disposed";
+/** The message of the `stale_frame` refused because the frame is older than `verifiedFrameMaxAgeMs`. */
+export const FRAME_EXPIRED = "frame_expired";
 export class ComputerUseError extends Error {
   constructor(
     public readonly code: ErrorCode,
@@ -65,6 +67,31 @@ export interface Frame {
   /** Driver coordinates equal screenshot pixels; no implicit scaling. */
   capturedAt: number;
   url?: string;
+  /**
+   * The driver's opaque identity of what is on screen — for the browser, the
+   * document tree, focused element and scroll position; for X11, the focused
+   * window — as a digest. Service-internal: the service compares it before an
+   * approved action ({@link ActionRequest.verifyScreen}) and never forwards it
+   * in an observation, a result, an event or a log. At most 256 characters.
+   */
+  fingerprint?: string;
+  /**
+   * The driver's own reference to what it kept of this capture (the browser's
+   * layout, the X11 window stack), which {@link DriverSession.hitTest} checks
+   * against. Service-internal like `fingerprint`. At most 128 characters.
+   */
+  captureId?: string;
+}
+/** What {@link DriverSession.hitTest} found under each point. */
+export interface HitTestResult {
+  /** Per point: an opaque identity of what input there would reach now (the same element or window ⇒ the same string). */
+  ids: string[];
+  /**
+   * Per point: what is under it now was there, in the same place, in the
+   * capture `captureId` names. Unknown capture ⇒ false. Omitted when no
+   * `captureId` was given: the caller only wants the identities.
+   */
+  placed?: boolean[];
 }
 export type Action =
   | { type: "click"; x: number; y: number; button?: "left" | "middle" | "right" }
@@ -76,10 +103,25 @@ export type Action =
   | { type: "navigate"; url: string }
   | { type: "wait"; durationMs: number };
 export interface DriverSession {
-  observe(signal: AbortSignal): Promise<Frame>;
+  /**
+   * With `identity`, also attach what a screen check needs (`fingerprint`,
+   * `captureId`); without it, a driver should skip that work, which can be
+   * costly (a DOM snapshot of a large page). See `ServiceOptions.verifiableCaptures`.
+   * `transient` marks a screen check's own capture: it is compared and
+   * dropped, never acted on, so it needs the fingerprint but no `captureId`
+   * (and must not displace what an actionable frame's `captureId` refers to).
+   */
+  observe(signal: AbortSignal, options?: { identity?: boolean; transient?: boolean }): Promise<Frame>;
   act(action: Action, signal: AbortSignal): Promise<void>;
   /** MUST release owned input on abort; must not kill pre-existing native apps. */
   releaseInput(): Promise<void>;
+  /**
+   * Optional: what input at each point would reach now — the element (with
+   * its frame) in a browser, the window on a desktop — without moving the
+   * pointer or sending input. Used by `verifyScreen` to tell apart controls
+   * that look alike. A driver without it is compared by pixels alone.
+   */
+  hitTest?(points: readonly { x: number; y: number }[], captureId: string | undefined, signal: AbortSignal): Promise<HitTestResult>;
   close(): Promise<void>;
 }
 export interface Driver {
@@ -145,6 +187,22 @@ export interface ServiceOptions {
   maxSessions?: number;
   /** How long a stopped/failed/revoked session stays listed in status after cleanup. Default 60s. */
   terminalRetentionMs?: number;
+  /**
+   * Operator setting: the oldest frame an action with
+   * {@link ActionRequest.verifyScreen} may be aimed at, from 1 second to 1
+   * hour. Default 5 minutes. Older is `stale_frame` with the message
+   * {@link FRAME_EXPIRED}.
+   */
+  verifiedFrameMaxAgeMs?: number;
+  /**
+   * Host decision, per observation: will an action aimed at this frame be
+   * approved later and run with `verifyScreen`? If so the driver attaches its
+   * fingerprint and keeps what its hit test needs (for the browser, a DOM
+   * snapshot: about a second on a page of ~150k nodes). Otherwise none of that
+   * is done, and a `verifyScreen` action aimed at the frame fails closed. A
+   * screen check's own captures always take it. Default: never. A throw is false.
+   */
+  verifiableCaptures?: (request: Readonly<AuthorizationRequest>) => boolean;
 }
 /** Per-session options of `ComputerUseService.open`, set by the host, never by a model. */
 export interface OpenOptions {
@@ -172,6 +230,30 @@ export interface ActionRequest extends LeaseRef {
   frameId: string;
   actionId: string;
   action: Action;
+  /**
+   * Re-check the screen immediately before dispatch, for an action a human
+   * approved some time after the frame was captured. Inside the session's
+   * serialized queue the service captures twice (a moment apart, to see what
+   * is moving) and refuses (`stale_frame`, frame consumed, nothing dispatched)
+   * unless the screen still matches the approved frame: the same driver
+   * fingerprint; under every input point the same element or window, placed
+   * where it was in that frame (and, after {@link ComputerUseService.pinAction},
+   * the very one recorded then); the region around every point nearly
+   * pixel-identical unless it is moving; and the rest of the screen, outside
+   * what is moving, within a small tolerance. Anything it cannot compare fails
+   * closed. Every action, `wait` and `navigate` included, also needs the frame
+   * to be younger than `verifiedFrameMaxAgeMs`; those two put no input on a
+   * control and are not otherwise compared. See the README for the limits.
+   */
+  verifyScreen?: boolean;
+  /**
+   * The id {@link ComputerUseService.pinAction} returned when the host asked a
+   * human about this action. With it the action must find exactly that pin on
+   * its frame, for exactly this action, or it is refused (`stale_frame`); a
+   * host that always pins should always pass it, so a lost pin cannot quietly
+   * weaken the check.
+   */
+  pinId?: string;
 }
 export type SessionState = "starting" | "ready" | "stopped" | "revoked" | "failed";
 export interface SessionStatus extends SessionRef {

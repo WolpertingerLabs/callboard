@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { SessionProvider } from "../agents/ports/SessionProvider.js";
 import { ComputerUseService, type Driver } from "@wolpertingerlabs/computer-use";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const dir = mkdtempSync(join(tmpdir(), "computer-provenance-"));
 process.env.CALLBOARD_DATA_DIR = dir;
@@ -73,7 +74,7 @@ it("uses inferred provenance, rejects ambiguous evidence, and invalidates grants
 
 it("blocks capture when a previously root-owned chat gains current native-child evidence, but still permits safety stop", async () => {
   const f = fixture();
-  const observe = vi.fn(async () => ({ data: "AA==", mimeType: "image/png" as const, width: 10, height: 10, capturedAt: Date.now() }));
+  const observe = vi.fn(async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 10, height: 10, capturedAt: Date.now() }));
   const driver: Driver = {
     kind: "browser",
     probe: async () => ({ kind: "browser", available: true, capabilities: ["screenshot"] }),
