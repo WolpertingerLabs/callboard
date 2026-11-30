@@ -52,7 +52,7 @@ import {
 } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
 import { findEgressBlocked, PUBLIC_ONLY, type EgressPolicy } from '../../shared/egress-policy.js';
-import { safeFetch } from '../safe-fetch.js';
+import { readTextCapped, ResponseTooLargeError, safeFetch } from '../safe-fetch.js';
 import {
   INVALID_SERVICE_ACCOUNT_KEY_MESSAGE,
   JWT_BEARER_GRANT_TYPE,
@@ -712,31 +712,14 @@ export class TokenManager {
   /** Read at most OAUTH2_TOKEN_RESPONSE_MAX_BYTES of the body as text. */
   private async readCapped(resp: Response, connection: string): Promise<string> {
     const max = OAUTH2_TOKEN_RESPONSE_MAX_BYTES;
-    const declared = Number(resp.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > max) {
-      await resp.body?.cancel().catch(() => undefined);
-      throw new OAuth2RefreshError(connection, resp.status, `response exceeds ${max} bytes`);
-    }
-    if (!resp.body) return '';
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > max) {
-          await reader.cancel().catch(() => undefined);
-          throw new OAuth2RefreshError(connection, resp.status, `response exceeds ${max} bytes`);
-        }
-        chunks.push(value);
-      }
+      return await readTextCapped(resp, max);
     } catch (err) {
-      if (err instanceof OAuth2Error) throw err;
+      if (err instanceof ResponseTooLargeError) {
+        throw new OAuth2RefreshError(connection, resp.status, `response exceeds ${max} bytes`);
+      }
       throw new OAuth2RefreshError(connection, resp.status, 'response body could not be read');
     }
-    return Buffer.concat(chunks).toString('utf8');
   }
 
   /**

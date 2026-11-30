@@ -41,9 +41,17 @@ type Method = "get" | "post" | "patch" | "delete";
 const handler = (router: any, path: string, method: Method) =>
   router.stack.find((l: any) => l.route?.path === path && l.route.methods[method]).route.stack[0].handle as (req: Request, res: Response) => void;
 
-function call(router: any, method: Method, path: string, req: Partial<Request>): Promise<{ status: number; body: any }> {
+/** `auth`: how the request was authenticated (routes check it for plugin-scope changes); a logged-in session unless a test says otherwise. */
+function call(
+  router: any,
+  method: Method,
+  path: string,
+  req: Partial<Request>,
+  auth: "session" | "bearer" = "session",
+): Promise<{ status: number; body: any }> {
   return new Promise((resolve) => {
     const res = {
+      locals: { authMethod: auth },
       statusCode: 200,
       status(code: number) {
         this.statusCode = code;
@@ -313,5 +321,48 @@ describe("PATCH /api/cards/:id with spaceId is all-or-nothing", () => {
     const res = await cards("patch", "/:id", { params: { id: root.id }, body: { spaceId: "sp_nope", title: "New title" } });
     expect(res.status).toBe(400);
     expect(JSON.parse(chatFileService.getChat(root.id)!.metadata).card).toBeUndefined();
+  });
+});
+
+describe("plugin scope changes are a logged-in session's (an API key can't take a plugin's hooks away)", () => {
+  const bearer = (router: any, method: Method, path: string, req: Partial<Request> = {}) => call(router, method, path, req, "bearer");
+
+  it("creating a space with a plugin scope or folder rules, or patching either, needs a session", async () => {
+    for (const body of [
+      { name: "S", agentScope: { plugins: [] } },
+      { name: "S", folderRules: ["/repos/**"] },
+    ])
+      expect((await bearer(spacesRouter, "post", "/", { body })).status, JSON.stringify(body)).toBe(403);
+    const id = (await spaces("post", "/", { body: { name: "Work" } })).body.space.id;
+    for (const body of [
+      { agentScope: { plugins: [] } },
+      { agentScope: null },
+      { agentScopeAdd: { plugins: ["p"] } },
+      { agentScopeRemove: { plugins: ["p"] } },
+      { folderRules: ["/repos/**"] },
+      { folderRulesAdd: ["/repos/**"] },
+    ])
+      expect((await bearer(spacesRouter, "patch", "/:id", { params: { id }, body })).status, JSON.stringify(body)).toBe(403);
+    expect((await spaces("get", "/:id", { params: { id } })).body.space.agentScope).toBeUndefined();
+    // Controls: a session may; an API key may still change anything else.
+    expect((await spaces("patch", "/:id", { params: { id }, body: { agentScope: { plugins: [] } } })).status).toBe(200);
+    expect((await bearer(spacesRouter, "patch", "/:id", { params: { id }, body: { instructions: "x" } })).status).toBe(200);
+    expect((await bearer(spacesRouter, "post", "/", { body: { name: "Plain" } })).status).toBe(201);
+  });
+
+  it("moving chats into a space that leaves a plugin out needs a session; into one that keeps every plugin, it doesn't", async () => {
+    const narrow = (await spaces("post", "/", { body: { name: "Narrow", agentScope: { plugins: ["only"] } } })).body.space;
+    const wide = (await spaces("post", "/", { body: { name: "Wide" } })).body.space;
+    const chat = makeChat("/repos/x");
+    expect((await bearer(spacesRouter, "post", "/:id/move", { params: { id: narrow.id }, body: { chatIds: [chat.id] } })).status).toBe(403);
+    expect((await bearer(cardsRouter, "patch", "/:id", { params: { id: chat.id }, body: { spaceId: narrow.id } })).status).toBe(403);
+    expect(stampOf(chat.id)).toBeUndefined();
+    expect((await bearer(spacesRouter, "post", "/:id/move", { params: { id: wide.id }, body: { chatIds: [chat.id] } })).status).toBe(200);
+    expect(stampOf(chat.id)).toBe(wide.id);
+    // Deleting a wide space into a narrow one moves its chats there: the same rule.
+    expect((await bearer(spacesRouter, "delete", "/:id", { params: { id: wide.id }, query: { moveTo: narrow.id } as any })).status).toBe(403);
+    // Control: a session moves it.
+    expect((await spaces("post", "/:id/move", { params: { id: narrow.id }, body: { chatIds: [chat.id] } })).status).toBe(200);
+    expect(stampOf(chat.id)).toBe(narrow.id);
   });
 });

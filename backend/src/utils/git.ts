@@ -1452,6 +1452,14 @@ async function ensureWorktreeAt(
 export async function discardCreatedWorktree(repoDir: string, worktreePath: string, branch?: string): Promise<void> {
   try {
     const target = resolve(worktreePath);
+    // Never move a directory holding (or inside) a protected entry, an app plugin or marketplace say.
+    // Imported here: protected-paths reaches the services this module is below.
+    const { protectedContainedRefusal } = await import("../services/protected-paths.js");
+    const refused = protectedContainedRefusal([target]);
+    if (refused) {
+      log.warn(`Not discarding ${target}: ${refused}`);
+      return;
+    }
     // Read while the `.git` file is still here (absent if git was killed before writing it).
     const adminDir = resolveWorktreeToMainRepo(target).adminDir;
     const manifest = { workspaceId: "", originalPath: target, repoPath: repoDir, ...(branch && { branch }) };

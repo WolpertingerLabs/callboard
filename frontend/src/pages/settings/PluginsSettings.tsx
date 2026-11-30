@@ -247,7 +247,8 @@ export default function PluginsSettings() {
           <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Plugins & MCP Servers</span>
         </div>
         <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 16 }}>
-          Configure app-wide plugins and MCP servers available across all agent sessions. Add directories to scan for marketplace plugins.
+          Configure app-wide plugins and MCP servers available across all agent sessions. Add directories to scan for marketplace plugins. Newly found plugins
+          start disabled: Callboard runs their hooks and MCP servers, so turn on only the ones you trust.
         </div>
 
         {/* Error message */}
@@ -491,6 +492,17 @@ export default function PluginsSettings() {
                     )}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>{plugin.manifest.description}</div>
+                  {plugin.protectionProblem && (
+                    <div role="alert" style={{ fontSize: 12, color: "var(--danger)", marginTop: 4 }}>
+                      {`Left out of every session: Callboard can't protect this plugin's folder from agent writes (${plugin.protectionProblem}). Its MCP servers don't start and its PreToolUse and PermissionRequest hooks block every tool call.`}
+                    </div>
+                  )}
+                  {!plugin.enabled && plugin.formerMarketplacePaths && plugin.formerMarketplacePaths.length > 0 && (
+                    <div style={{ fontSize: 12, color: "var(--warning)", marginTop: 4 }}>
+                      A rescan found this folder under a different marketplace or name ({plugin.marketplacePath}), so it starts disabled. Check it before
+                      enabling.
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

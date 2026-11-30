@@ -272,8 +272,12 @@ describe('executeProxyRequest body-read timeout', () => {
       status: 200,
       statusText: 'OK',
       headers: new Headers({ 'content-type': contentType }),
-      json: () => Promise.reject(err),
-      text: () => Promise.reject(err),
+      // The body is read as a stream (readBodyCapped); the read fails with `err`.
+      body: new ReadableStream({
+        pull(controller) {
+          controller.error(err);
+        },
+      }),
     } as unknown as Response;
   }
 

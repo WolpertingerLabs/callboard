@@ -1,3 +1,4 @@
+import { protectedContainedRefusal } from "./protected-paths.js";
 import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAgentStoppable } from "./codex-native-agents.js";
 /**
  * Workspace lifecycle — the phase that actually stops using a directory.
@@ -282,6 +283,11 @@ export function evaluateWorktreeRemoval(workspace: Workspace, ctx: RemovalContex
 
   for (const detail of nativeWorkspaceReleaseBlockers(workspace.id, cwd, (ctx.nativeOwnership ??= nativeWorkspaceEvidence())))
     add("session-still-running", detail);
+
+  // A worktree holding one of Callboard's protected entries (an app plugin, a
+  // known marketplace, …) or inside one: moving it would move them too.
+  const refusedProtected = protectedContainedRefusal([cwd]);
+  if (refusedProtected) add("contains-protected", refusedProtected.replace(/^Refused: /, ""));
 
   // ── Reality: does the record still describe what is on disk? ──
   const exists = existsSync(cwd);

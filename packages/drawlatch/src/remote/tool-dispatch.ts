@@ -35,6 +35,7 @@ import {
   DEFAULT_OUTBOUND_TIMEOUT_MS,
   MAX_OUTBOUND_TIMEOUT_MS,
   OAUTH2_TOKEN_TIMEOUT_MS,
+  resolveResponseLimit,
   type CallerConfig,
   type IngestorOverrides,
   type NamedTestConnection,
@@ -76,7 +77,7 @@ import {
   resolveListenerLimits,
 } from './ingestors/listener-limits.js';
 import { egressPolicyFor } from '../shared/egress-policy.js';
-import { endpointPolicy, safeFetch } from './safe-fetch.js';
+import { endpointPolicy, readTextCapped, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
 import { waitForEvents } from './wait-for-events.js';
 import {
@@ -806,20 +807,23 @@ export async function executeProxyRequest(
     // which also decodes `\uXXXX` escapes so the scrub below sees the real
     // characters. A `+json` body that doesn't parse comes back as text, as it
     // did before; invalid `application/json` still throws, as resp.json() did.
+    // The body is read with a byte limit (the route's `maxResponseBytes`, or
+    // DEFAULT_RESPONSE_MAX_BYTES), counted after decompression. Past it the
+    // stream is cancelled and the call fails with ResponseTooLargeError.
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
     const mediaType = contentType.split(';')[0].trim();
+    const text = await readTextCapped(resp, resolveResponseLimit(matched.maxResponseBytes));
     let rawBody: unknown;
     if (contentType.includes('application/json')) {
-      rawBody = JSON.parse(await resp.text());
+      rawBody = JSON.parse(text);
     } else if (mediaType.endsWith('+json')) {
-      const text = await resp.text();
       try {
         rawBody = JSON.parse(text);
       } catch {
         rawBody = text;
       }
     } else {
-      rawBody = await resp.text();
+      rawBody = text;
     }
     // Withheld secrets only. The substitutable ones are the caller's to use by
     // design (Trello's `?token=`, Telegram's bot token, a resolveSecretsInBody

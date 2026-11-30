@@ -14,6 +14,13 @@ import { createIngestor } from '../registry.js';
 import type { PollIngestorConfig, IngestorConfig } from '../types.js';
 import type { OAuth2Route } from '../../oauth/authenticate.js';
 import {
+  MAX_POLL_HEADERS_TIMEOUT_MS,
+  POLL_BODY_ALLOWANCE_MS,
+  POLL_HEADERS_TIMEOUT_MS,
+  POLL_REQUEST_TIMEOUT_MS,
+  resolvePollHeadersTimeout,
+} from '../../../shared/config.js';
+import {
   OAuth2InvalidGrantError,
   OAuth2RefreshError,
   type TokenManager,
@@ -28,12 +35,19 @@ vi.mock('../../egress-guard.js', async (importOriginal) =>
 
 /** Create a mock Response for fetch. */
 function mockResponse(body: unknown, status = 200): Response {
+  // Bodies are read through the capped stream reader, so the mock needs a
+  // real stream: a fresh one per access, since a mock may be reused.
+  const text = JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? 'OK' : 'Error',
-    json: () => Promise.resolve(body),
     headers: new Headers({ 'content-type': 'application/json' }),
+    get body() {
+      return new Response(text).body;
+    },
+    json: () => Promise.resolve(body),
+    text: () => Promise.resolve(text),
   } as unknown as Response;
 }
 
@@ -752,11 +766,7 @@ describe('PollIngestor', () => {
     });
 
     it('should handle invalid JSON response', async () => {
-      fetchMock.mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () => Promise.reject(new SyntaxError('Unexpected token')),
-      });
+      fetchMock.mockResolvedValue(new Response('{not json', { status: 200 }));
 
       const ingestor = new PollIngestor(
         'test',
@@ -1104,6 +1114,48 @@ describe('PollIngestor — OAuth2 token injection', () => {
     expect(createIngestor('fixture', config, {})).toBeNull();
     errSpy.mockRestore();
   });
+
+  /** A poller whose token manager never answers. */
+  function hangingTokenIngestor(requestTimeoutMs: number) {
+    const getToken = vi.fn(() => new Promise<never>(() => undefined));
+    const ingestor = new PollIngestor(
+      'fixture',
+      {},
+      defaultConfig({ url: 'https://api.fixture.com/items' }),
+      {},
+      undefined,
+      undefined,
+      { route: ROUTE, caller: 'alice', tokenManager: { getToken } as unknown as TokenManager },
+      ['https://api.fixture.com/**'],
+      undefined,
+      { requestTimeoutMs },
+    );
+    return { ingestor, getToken };
+  }
+
+  it("a hanging token request is cut off by the poll's overall deadline", async () => {
+    const { ingestor, getToken } = hangingTokenIngestor(3_000);
+    const started = ingestor.start();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await started;
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(ingestor.getStatus().state).toBe('reconnecting');
+    expect(ingestor.getStatus().error).toBe('poll timed out after 3000ms');
+    await ingestor.stop();
+  });
+
+  it('stop() ends a poll waiting on its token at once', async () => {
+    const { ingestor } = hangingTokenIngestor(30_000);
+    const started = ingestor.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await ingestor.stop();
+    await started;
+    expect(ingestor.getStatus().state).toBe('stopped');
+    expect(ingestor.getStatus().error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 // ── Resolved poll URL checks ─────────────────────────────────────────
@@ -1231,5 +1283,116 @@ describe('PollIngestor — a stop during the initial poll', () => {
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(3);
     await ingestor.stop();
+  });
+});
+
+describe('PollIngestor — single-flight scheduling', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('a slow poll delays the next one instead of overlapping it; the deadline ends it', async () => {
+    vi.useFakeTimers();
+    let call = 0;
+    // The first poll answers; every later one hangs until its signal aborts.
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => {
+      call++;
+      if (call === 1) return Promise.resolve(mockResponse([]));
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const ingestor = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ intervalMs: 10_000 }),
+      defaultRouteHeaders,
+      undefined,
+      undefined,
+      undefined,
+      [],
+      undefined,
+      { headersTimeoutMs: 60_000, requestTimeoutMs: 30_000 },
+    );
+    await ingestor.start();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Poll 2 starts at 10s and hangs. Two more intervals pass: no new request.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Its 30s deadline fires at 40s; the next poll is one interval after that.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ingestor.getStatus().state).toBe('reconnecting');
+    expect(ingestor.getStatus().error).toBe('poll timed out after 30000ms');
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await ingestor.stop();
+  });
+
+  it('stop() aborts the hanging poll and nothing runs after it', async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const fetchMock = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          signal = init.signal ?? undefined;
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const ingestor = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ intervalMs: 10_000 }),
+      defaultRouteHeaders,
+    );
+    const started = ingestor.start();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await ingestor.stop();
+    await started;
+    expect(signal?.aborted).toBe(true);
+    expect(ingestor.getStatus().state).toBe('stopped');
+    expect(ingestor.getStatus().error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('poll headersTimeoutMs (template / connector config)', () => {
+  it('resolvePollHeadersTimeout: default, clamp, and fail-closed on malformed values', () => {
+    expect(resolvePollHeadersTimeout(undefined)).toBe(POLL_HEADERS_TIMEOUT_MS);
+    expect(resolvePollHeadersTimeout(60_000)).toBe(60_000);
+    expect(resolvePollHeadersTimeout(10)).toBe(1_000);
+    expect(resolvePollHeadersTimeout(10_000_000)).toBe(MAX_POLL_HEADERS_TIMEOUT_MS);
+    for (const bad of [0, -5, 1.5, NaN, '60000', null]) {
+      expect(resolvePollHeadersTimeout(bad)).toBe(POLL_HEADERS_TIMEOUT_MS);
+    }
+  });
+
+  it('a long-poll headers deadline from config leaves room for the body overall', () => {
+    const long = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ headersTimeoutMs: 60_000 }),
+      defaultRouteHeaders,
+    ) as unknown as { headersTimeoutMs: number; requestTimeoutMs: number };
+    expect(long.headersTimeoutMs).toBe(60_000);
+    expect(long.requestTimeoutMs).toBe(60_000 + POLL_BODY_ALLOWANCE_MS);
+
+    const plain = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig(),
+      defaultRouteHeaders,
+    ) as unknown as { headersTimeoutMs: number; requestTimeoutMs: number };
+    expect(plain.headersTimeoutMs).toBe(POLL_HEADERS_TIMEOUT_MS);
+    expect(plain.requestTimeoutMs).toBe(POLL_REQUEST_TIMEOUT_MS);
   });
 });
