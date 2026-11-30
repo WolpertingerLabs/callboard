@@ -78,23 +78,21 @@ async function resolveSpawnRootChatId(ctx: JobToolsContext): Promise<{ rootChatI
 }
 
 /**
- * Why an agent may not file runs into `spaceId`, or null when it may: when
- * that space leaves out an app plugin (and so its hooks, guards included)
- * that the calling chat's own space has. The same rule the spaces and cards
- * routes apply to an API key (routes/spaces.ts); the operator sets such a
- * space in Settings → Jobs. Imported lazily, like {@link resolveSpawnRootChatId}.
+ * Why an agent may not write or spawn `def`, or null when it may: a run with
+ * no root card would land (by `defaults.spaceId` or a step's folder rules) in
+ * a space that leaves out an app plugin, and so its hooks, that the calling
+ * chat's own space has, or `defaults.spaceId` names no live space
+ * (job-space-scope.ts). `existing`: the job as stored, whose landing spaces
+ * stand. The operator sets such a job in Settings → Jobs. Imported lazily,
+ * like {@link resolveSpawnRootChatId}.
  */
-async function narrowingSpaceRefusal(ctx: JobToolsContext, spaceId: unknown): Promise<string | null> {
-  if (typeof spaceId !== "string" || !spaceId) return null;
-  const [{ spaceOfChat }, { getSpace }, { narrowsPluginScope }] = await Promise.all([
-    import("./space-service.js"),
-    import("./space-store.js"),
-    import("./space-agent-scope.js"),
-  ]);
+async function jobSpaceToolRefusal(ctx: JobToolsContext, def: unknown, existing?: unknown): Promise<string | null> {
+  const { jobSpaceRefusal } = await import("./job-space-scope.js");
   const chatId = ctx.getChatId?.();
-  const callerSpace = chatId ? spaceOfChat(chatId) : "default";
-  if (!narrowsPluginScope(getSpace(callerSpace)?.agentScope, getSpace(spaceId)?.agentScope)) return null;
-  return `Refused: space "${spaceId}" leaves out app plugins this chat's space has (and their hooks). Only the user can file a job's runs there, in Settings → Jobs.`;
+  // space-service reaches claude.ts (which registers the runner's deps at load): only loaded when there is a chat to look up.
+  const baseline = chatId ? (await import("./space-service.js")).spaceOfChat(chatId) : "default";
+  const why = jobSpaceRefusal(def, baseline, existing);
+  return why ? `Refused: ${why} Only the user can file a job's runs there, in Settings → Jobs.` : null;
 }
 
 // ─── Jobs: schema documentation embedded in tool descriptions ────────
@@ -269,7 +267,7 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
-          const refusal = await narrowingSpaceRefusal(ctx, input?.defaults?.spaceId);
+          const refusal = await jobSpaceToolRefusal(ctx, input);
           if (refusal) return error(refusal);
           const job = createJob(
             {
@@ -310,12 +308,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
-          // A space the job already had is the operator's (or was checked when written); a new one is checked.
-          const spaceId = input?.defaults?.spaceId;
-          if (spaceId !== getJob(args.jobId)?.defaults?.spaceId) {
-            const refusal = await narrowingSpaceRefusal(ctx, spaceId);
-            if (refusal) return error(refusal);
-          }
+          // Where the job already landed is the operator's (or was checked when written); anything new is checked.
+          const refusal = await jobSpaceToolRefusal(ctx, input, getJob(args.jobId) ?? undefined);
+          if (refusal) return error(refusal);
           // The writer's principal replaces the job's: an agent rewriting an
           // operator job does not inherit the operator's authority.
           // Nor its gate routes: only the user's own save lets a gate time out onward.
@@ -359,7 +354,8 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
           const root = await resolveSpawnRootChatId(ctx);
           // With no root card the run is filed into the job's space: from this chat, only if that drops no plugin.
           if (!root.rootChatId) {
-            const refusal = await narrowingSpaceRefusal(ctx, getJob(args.jobId)?.defaults?.spaceId);
+            const job = getJob(args.jobId);
+            const refusal = job ? await jobSpaceToolRefusal(ctx, job) : null;
             if (refusal) return error(refusal);
           }
           const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...root, spawner: ctx.getPrincipal?.() });

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, readdirSync, realpathSync, statSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "fs";
 import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
@@ -362,7 +362,7 @@ interface Candidate {
  * where the walk didn't reach it (a root crowded past its bounds). Otherwise
  * the first marketplace found wins.
  */
-function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new Map()): { plugins: AppPlugin[] } {
+function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new Map()): { plugins: AppPlugin[]; unreadable: Set<string> } {
   const resolvedRoot = resolve(rootDir);
 
   if (!existsSync(resolvedRoot)) {
@@ -376,7 +376,18 @@ function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new
 
   const marketplaces = findMarketplaceFiles(resolvedRoot);
   const found = new Set(marketplaces.map((m) => m.marketplacePath));
-  const knownFiles = [...new Set(known.values())].filter((m) => !found.has(m) && existsSync(m));
+  // A known marketplace that is still there but can't be read: its folders keep their records (rescanRoot).
+  const unreadable = new Set<string>();
+  const knownFiles = [...new Set(known.values())].filter((m) => {
+    if (found.has(m)) return false;
+    try {
+      lstatSync(m);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadable.add(m);
+      return false;
+    }
+  });
   const all = [...marketplaces, ...knownFiles.map((m) => ({ marketplacePath: m, marketplaceDir: resolve(m, "..", "..") }))];
 
   // Every entry of every marketplace, before any is chosen.
@@ -384,7 +395,10 @@ function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new
   for (const { marketplacePath, marketplaceDir } of all) {
     try {
       const marketplace = JSON.parse(readFileSync(marketplacePath, "utf-8"));
-      if (!Array.isArray(marketplace.plugins)) continue;
+      if (!Array.isArray(marketplace?.plugins)) {
+        unreadable.add(marketplacePath);
+        continue;
+      }
       for (const p of marketplace.plugins) {
         // Skip entries missing required fields or with non-local sources (e.g. GitHub refs)
         if (!p.name || !p.source || !p.description || typeof p.source !== "string") continue;
@@ -392,15 +406,22 @@ function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new
         candidates.push({ marketplacePath, marketplaceDir, entry: p, pluginPath, key: pluginFolderKey(pluginPath) });
       }
     } catch (error) {
-      log.warn(`Failed to parse marketplace.json at ${marketplacePath}: ${error}`);
+      unreadable.add(marketplacePath);
+      // Not `${error}`: a JSON parse error quotes the file's text around the fault.
+      log.warn(
+        `Failed to read marketplace.json at ${marketplacePath} (${error instanceof SyntaxError ? "invalid JSON" : ((error as NodeJS.ErrnoException).code ?? "unreadable")})`,
+      );
     }
   }
 
-  // Each known folder's owner, by real path: kept when it still lists the folder.
+  // Each known folder's owner, by real path: kept when it still lists the
+  // folder, or when it can't be read this time (fail closed: nobody else may
+  // claim the folder, and rescanRoot keeps the plugin's record as it was).
   const owners = new Map<string, { pluginPath: string; marketplacePath: string }>();
   for (const [pluginPath, marketplacePath] of known) {
     const key = pluginFolderKey(pluginPath);
-    if (candidates.some((c) => c.key === key && c.marketplacePath === marketplacePath)) owners.set(key, { pluginPath, marketplacePath });
+    if (unreadable.has(marketplacePath) || candidates.some((c) => c.key === key && c.marketplacePath === marketplacePath))
+      owners.set(key, { pluginPath, marketplacePath });
   }
 
   const plugins: AppPlugin[] = [];
@@ -455,7 +476,7 @@ function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new
     plugins.push(plugin);
   }
 
-  return { plugins };
+  return { plugins, unreadable };
 }
 
 // ─── Public API ────────────────────────────────────────────────────────────
@@ -559,7 +580,13 @@ export function rescanRoot(directory: string): ScanResult {
   data.plugins = data.plugins.filter((p) => p.scanRoot !== resolvedDir);
 
   // Re-scan, preferring each known plugin's own marketplace
-  const { plugins } = scanDirectory(resolvedDir, new Map([...previous].map(([path, p]) => [path, p.marketplacePath])));
+  const { plugins, unreadable } = scanDirectory(resolvedDir, new Map([...previous].map(([path, p]) => [path, p.marketplacePath])));
+  // A known marketplace that couldn't be read: its plugins stay exactly as they were for this rescan.
+  for (const prev of previous.values()) {
+    if (!unreadable.has(prev.marketplacePath)) continue;
+    log.warn(`Rescan of ${resolvedDir}: ${prev.marketplacePath} can't be read; keeping plugin ${prev.manifest?.name} (${prev.pluginPath}) as it was`);
+    plugins.push(prev);
+  }
 
   // Restore enabled states and user-set env values for plugins and their embedded MCP servers
   for (const plugin of plugins) {

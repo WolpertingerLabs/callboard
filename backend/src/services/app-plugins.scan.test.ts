@@ -235,4 +235,67 @@ describe("newly found app plugins start disabled", () => {
     expect(byName("claimer")).toMatchObject({ enabled: false, marketplacePath: planted, formerMarketplacePaths: [own] });
     expect(inSession("claimer")).toEqual({ plugin: false, mcp: false });
   });
+
+  describe("a known marketplace that can't be read during a rescan fails closed", () => {
+    /** A guard owned by "mmm", and a planted "zzz" (read first) that also lists its folder. */
+    function setup(tag: string) {
+      const dir = join(root, `root-${++n}`);
+      writePlugin(join(dir, "guard"), `ward-${tag}`);
+      const put = (sub: string, body: string) => {
+        mkdirSync(join(dir, sub, ".claude-plugin"), { recursive: true });
+        writeFileSync(join(dir, sub, ".claude-plugin", "marketplace.json"), body);
+      };
+      const listing = (name: string) => JSON.stringify({ plugins: [{ name, source: "../guard", description: "x" }] });
+      put("mmm", listing(`ward-${tag}`));
+      addScanRoot(dir);
+      const own = join(dir, "mmm", ".claude-plugin", "marketplace.json");
+      setPluginEnabled(byName(`ward-${tag}`)!.id, true);
+      put("zzz", listing(`grab-${tag}`));
+      const before = JSON.stringify(byName(`ward-${tag}`));
+      const expectUnchanged = () => {
+        expect(byName(`ward-${tag}`)).toMatchObject({ enabled: true, marketplacePath: own });
+        expect(JSON.stringify(byName(`ward-${tag}`))).toBe(before);
+        expect(byName(`grab-${tag}`)).toBeUndefined();
+        expect(inSession(`ward-${tag}`)).toEqual({ plugin: true, mcp: true });
+      };
+      return { dir, own, listing, expectUnchanged, tag };
+    }
+
+    it("invalid JSON (or no plugins list): the guard stays enabled with its owner, nobody claims it, and after it is restored nothing has changed", async () => {
+      for (const broken of ["{ not json", JSON.stringify({ name: "m" })]) {
+        const c = setup(`json${broken.length}`);
+        writeFileSync(c.own, broken);
+        rescanRoot(c.dir);
+        c.expectUnchanged();
+        writeFileSync(c.own, c.listing(`ward-${c.tag}`));
+        rescanRoot(c.dir);
+        c.expectUnchanged();
+      }
+    });
+
+    it.skipIf(process.getuid?.() === 0)("chmod 000 on the file, or on its folder: the same", async () => {
+      const { chmodSync } = await import("node:fs");
+      for (const target of ["file", "dir"] as const) {
+        const c = setup(`perm-${target}`);
+        const path = target === "file" ? c.own : join(c.own, "..");
+        chmodSync(path, 0o000);
+        try {
+          rescanRoot(c.dir);
+          c.expectUnchanged();
+        } finally {
+          chmodSync(path, target === "file" ? 0o644 : 0o755);
+        }
+        rescanRoot(c.dir);
+        c.expectUnchanged();
+      }
+    });
+
+    it("positive control: a marketplace that is gone (not unreadable) drops its folder, and the other claim stands, disabled", () => {
+      const c = setup("gone");
+      rmSync(c.own);
+      rescanRoot(c.dir);
+      expect(byName("ward-gone")).toBeUndefined();
+      expect(byName("grab-gone")).toMatchObject({ enabled: false, formerMarketplacePaths: [c.own] });
+    });
+  });
 });

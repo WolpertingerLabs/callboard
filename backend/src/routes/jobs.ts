@@ -31,8 +31,7 @@ import { issueApprovalToken, verifyApprovalToken } from "../services/job-approva
 import { controlOriginError } from "../auth.js";
 import { createLogger } from "../utils/logger.js";
 import { DEFAULT_SPACE_ID } from "shared";
-import { getSpace } from "../services/space-store.js";
-import { narrowsPluginScope } from "../services/space-agent-scope.js";
+import { jobSpaceRefusal } from "../services/job-space-scope.js";
 
 const log = createLogger("jobs-route");
 
@@ -40,19 +39,18 @@ const log = createLogger("jobs-route");
 const isOperatorSession = (res: Response) => res.locals.authMethod === "session";
 
 /**
- * A job's `defaults.spaceId` files its runs (with no root card) into that
- * space: one that leaves out an app plugin, and so its hooks, is the
- * operator's to set, as on the spaces routes (routes/spaces.ts). An API key
- * may keep the space a job already has. True when the request must be refused.
+ * Why an API key may not write or spawn `def`, or null: a run with no root
+ * card would land (by `defaults.spaceId` or a step's folder rules) in a
+ * space that leaves out an app plugin, and so its hooks, that the default
+ * space has, or `defaults.spaceId` names no live space (job-space-scope.ts).
+ * As on the spaces routes (routes/spaces.ts), a logged-in session may.
+ * `existing`: the job as stored, whose landing spaces stand.
  */
-function narrowsJobSpace(res: Response, body: unknown, existing?: string): boolean {
-  if (isOperatorSession(res)) return false;
-  const b = body as { defaults?: { spaceId?: unknown }; job?: { defaults?: { spaceId?: unknown } } } | null;
-  const spaceId = b?.defaults?.spaceId ?? b?.job?.defaults?.spaceId;
-  if (typeof spaceId !== "string" || !spaceId || spaceId === existing) return false;
-  return narrowsPluginScope(getSpace(DEFAULT_SPACE_ID)?.agentScope, getSpace(spaceId)?.agentScope);
+function jobSpaceApiRefusal(res: Response, def: unknown, existing?: unknown): string | null {
+  if (isOperatorSession(res)) return null;
+  return jobSpaceRefusal(def, DEFAULT_SPACE_ID, existing);
 }
-const NARROW_SPACE_ERROR = "Filing a job's runs into a space that leaves out an app plugin needs a logged-in session, not an API key.";
+const refuseSpace = (res: Response, why: string) => res.status(403).json({ error: `Refused for an API key: ${why} A logged-in session can.` });
 
 /**
  * A run as this caller may see it: a logged-in browser session waiting on a
@@ -246,8 +244,9 @@ jobsRouter.post("/", async (req: Request, res: Response): Promise<void> => {
   // #swagger.summary = 'Create a job definition'
   try {
     await assertJobReasoningEfforts(req.body);
-    if (narrowsJobSpace(res, req.body)) {
-      res.status(403).json({ error: NARROW_SPACE_ERROR });
+    const why = jobSpaceApiRefusal(res, req.body);
+    if (why) {
+      refuseSpace(res, why);
       return;
     }
     const job = createJob({ ...req.body, createdBy: { kind: "ui" } }, { gateRoutesByOperator: isOperatorSession(res) });
@@ -265,8 +264,9 @@ jobsRouter.post("/import", async (req: Request, res: Response): Promise<void> =>
   try {
     const { mode, ...rest } = req.body ?? {};
     await assertJobReasoningEfforts(rest.job ?? rest);
-    if (narrowsJobSpace(res, rest)) {
-      res.status(403).json({ error: NARROW_SPACE_ERROR });
+    const why = jobSpaceApiRefusal(res, rest.job ?? rest);
+    if (why) {
+      refuseSpace(res, why);
       return;
     }
     const job = importJobDefinition(rest, { mode, createdBy: { kind: "api" }, gateRoutesByOperator: isOperatorSession(res) });
@@ -288,8 +288,9 @@ jobsRouter.put("/:id", async (req, res): Promise<void> => {
   // #swagger.summary = 'Update a job definition (full replacement, bumps version)'
   try {
     await assertJobReasoningEfforts(req.body);
-    if (narrowsJobSpace(res, req.body, getJob(req.params.id)?.defaults?.spaceId)) {
-      res.status(403).json({ error: NARROW_SPACE_ERROR });
+    const why = jobSpaceApiRefusal(res, req.body, getJob(req.params.id) ?? undefined);
+    if (why) {
+      refuseSpace(res, why);
       return;
     }
     // The operator rewrote it: the job runs under the operator's authority again.
@@ -315,6 +316,13 @@ jobsRouter.post("/:id/spawn", (req, res): void => {
   // #swagger.summary = 'Spawn a run of a job'
   try {
     const inputs = req.body?.inputs && typeof req.body.inputs === "object" ? req.body.inputs : {};
+    // No root card: the run lands where the job says (job-space-scope.ts).
+    const job = getJob(req.params.id);
+    const why = job && jobSpaceApiRefusal(res, job);
+    if (why) {
+      refuseSpace(res, why);
+      return;
+    }
     // A run spawned here has no chat context (the jobs page is not a
     // conversation), so it carries no rootChatId — matching the old model,
     // where it only had a cardId when one was explicitly attached. The old
