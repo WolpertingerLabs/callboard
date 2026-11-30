@@ -10,21 +10,21 @@ Listeners run per caller. Each caller gets its own instance for every enabled co
 
 ## Built-in listeners
 
-| Connection    | Type       | Event type                                               | Needs                                                                                                                                                                                                                                               |
-| ------------- | ---------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `discord-bot` | WebSocket  | Gateway dispatch name (`MESSAGE_CREATE`, …)              | `DISCORD_BOT_TOKEN`; privileged intents enabled in the Discord developer portal (see [Discord](#discord))                                                                                                                                           |
-| `slack`       | WebSocket  | `event.type`, the slash command, or the interaction type | `SLACK_APP_TOKEN` (`xapp-…`, `connections:write`), Socket Mode enabled in the app                                                                                                                                                                   |
-| `github`      | Webhook    | `X-GitHub-Event` header                                  | `GITHUB_WEBHOOK_SECRET`; for auto-registration also `GITHUB_WEBHOOK_URL` and a `repoFilter` or `orgFilter` param. Multi-instance.                                                                                                                   |
-| `stripe`      | Webhook    | `type` field                                             | `STRIPE_WEBHOOK_SECRET` (`whsec_…`)                                                                                                                                                                                                                 |
-| `trello`      | Webhook    | `action.type`                                            | `TRELLO_API_KEY`, `TRELLO_TOKEN`, `TRELLO_API_SECRET`, `TRELLO_CALLBACK_URL`, and a `boardId` param. Multi-instance.                                                                                                                                |
-| `notion`      | Poll, 60 s | `page_updated`                                           | `NOTION_API_KEY` (`POST /v1/search`, latest edits)                                                                                                                                                                                                  |
-| `linear`      | Poll, 60 s | `issue_updated`                                          | `LINEAR_API_KEY` (50 most recently updated issues)                                                                                                                                                                                                  |
-| `reddit`      | Poll, 60 s | `new_post`                                               | `REDDIT_ACCESS_TOKEN`, `REDDIT_USER_AGENT`, and a subreddit: the `subreddit` param or `REDDIT_SUBREDDIT`. Multi-instance.                                                                                                                           |
-| `x`           | Poll, 60 s | `tweet`                                                  | `X_BEARER_TOKEN`, `X_SEARCH_QUERY` (inserted into the URL as-is, not URL-encoded)                                                                                                                                                                   |
-| `bluesky`     | Poll, 60 s | `notification`                                           | `BLUESKY_ACCESS_TOKEN`                                                                                                                                                                                                                              |
-| `mastodon`    | Poll, 60 s | `status`                                                 | `MASTODON_ACCESS_TOKEN` (polls `mastodon.social` only)                                                                                                                                                                                              |
-| `telegram`    | Poll, 30 s | `update`                                                 | `TELEGRAM_BOT_TOKEN` (`getUpdates`; doesn't work if the bot has a webhook set). **Known issue:** no `offset` is sent, so updates are never confirmed. Once 25 are pending, every poll returns the same 25 and the listener stops emitting new ones. |
-| `twitch`      | Poll, 60 s | `stream_online`                                          | `TWITCH_ACCESS_TOKEN`, `TWITCH_CLIENT_ID`, `TWITCH_USER_ID`, and a _user_ access token                                                                                                                                                              |
+| Connection | Type | Event type | Needs |
+| --- | --- | --- | --- |
+| `discord-bot` | WebSocket | Gateway dispatch name (`MESSAGE_CREATE`, …) | `DISCORD_BOT_TOKEN`; privileged intents enabled in the Discord developer portal (see [Discord](#discord)) |
+| `slack` | WebSocket | `event.type`, the slash command, or the interaction type | `SLACK_APP_TOKEN` (`xapp-…`, `connections:write`), Socket Mode enabled in the app |
+| `github` | Webhook | `X-GitHub-Event` header | `GITHUB_WEBHOOK_SECRET`; for auto-registration also `GITHUB_WEBHOOK_URL` and a `repoFilter` or `orgFilter` param. Multi-instance. |
+| `stripe` | Webhook | `type` field | `STRIPE_WEBHOOK_SECRET` (`whsec_…`) |
+| `trello` | Webhook | `action.type` | `TRELLO_API_KEY`, `TRELLO_TOKEN`, `TRELLO_API_SECRET`, `TRELLO_CALLBACK_URL`, and a `boardId` param. Multi-instance. |
+| `notion` | Poll, 60 s | `page_updated` | `NOTION_API_KEY` (`POST /v1/search`, latest edits) |
+| `linear` | Poll, 60 s | `issue_updated` | `LINEAR_API_KEY` (50 most recently updated issues) |
+| `reddit` | Poll, 60 s | `new_post` | `REDDIT_ACCESS_TOKEN`, `REDDIT_USER_AGENT`, and a subreddit: the `subreddit` param or `REDDIT_SUBREDDIT`. Multi-instance. |
+| `x` | Poll, 60 s | `tweet` | `X_BEARER_TOKEN`, `X_SEARCH_QUERY` (inserted into the URL as-is, not URL-encoded) |
+| `bluesky` | Poll, 60 s | `notification` | `BLUESKY_ACCESS_TOKEN` |
+| `mastodon` | Poll, 60 s | `status` | `MASTODON_ACCESS_TOKEN` (polls `mastodon.social` only) |
+| `telegram` | Poll, 30 s | `update` | `TELEGRAM_BOT_TOKEN` (`getUpdates`; doesn't work if the bot has a webhook set). **Known issue:** no `offset` is sent, so updates are never confirmed. Once 25 are pending, every poll returns the same 25 and the listener stops emitting new ones. |
+| `twitch` | Poll, 60 s | `stream_online` | `TWITCH_ACCESS_TOKEN`, `TWITCH_CLIENT_ID`, `TWITCH_USER_ID`, and a *user* access token |
 
 Secrets resolve per caller like any other secret (`<ALIAS>_<NAME>`; see [README → Secrets](README.md#secrets)). [Vault](README.md#vault) placeholders (`${vault:…}`) don't resolve in listener configs or params: they're sent as written. A listener with missing secrets still starts and then fails:
 
@@ -78,14 +78,14 @@ The connection's [withheld secrets](README.md#header-only-secrets) are replaced 
 
 Listeners start when the daemon starts, for every caller connection that has an ingestor and isn't `disabled`. The MCP tools below act on the calling caller's listeners. The dashboard's Connections page does the same for any caller.
 
-| Tool                                                   | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `control_listener`                                     | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running (or already starting) returns its status, so a listener never gets a second consumer. A stop that lands while a start is still in progress wins: the start reports that the listener was stopped, and nothing keeps running. An agent can start or restart only what the config defines and doesn't mark `disabled`: an `instance_id` must be an entry in `listenerInstances`, and a disabled instance is refused until the operator removes `disabled`. A connection-level `disabled` (in `ingestorOverrides`) refuses every instance of that connection, named or default. Starting all instances skips disabled ones. The dashboard can also start a disabled or unlisted instance. |
-| `list_listener_configs`                                | The configurable fields for each connection, and whether it supports multiple instances.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `get_listener_params` / `set_listener_params`          | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below).                                                                                                     |
-| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `resolve_listener_options`                             | Live choices for fields with dynamic options: Discord `guildIds` and Trello `boardId`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `test_ingestor`                                        | GitHub and Stripe: checks that the signing secret is set. The others, Trello included, make a test request to the service. (Slack's test currently always fails with a header conflict.)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Tool | Behaviour |
+| --- | --- |
+| `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running (or already starting) returns its status, so a listener never gets a second consumer. A stop that lands while a start is still in progress wins: the start reports that the listener was stopped, and nothing keeps running. An agent can start or restart only what the config defines and doesn't mark `disabled`: an `instance_id` must be an entry in `listenerInstances`, and a disabled instance is refused until the operator removes `disabled`. A connection-level `disabled` (in `ingestorOverrides`) refuses every instance of that connection, named or default. Starting all instances skips disabled ones. The dashboard can also start a disabled or unlisted instance. |
+| `list_listener_configs` | The configurable fields for each connection, and whether it supports multiple instances. |
+| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
+| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. |
+| `resolve_listener_options` | Live choices for fields with dynamic options: Discord `guildIds` and Trello `boardId`. |
+| `test_ingestor` | GitHub and Stripe: checks that the signing secret is set. The others, Trello included, make a test request to the service. (Slack's test currently always fails with a header conflict.) |
 
 ### Secret-typed params are write-only
 
@@ -121,26 +121,26 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 }
 ```
 
-| Field                               | Applies to                               | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ----------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled`                          | all                                      | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). In `ingestorOverrides` it covers the whole connection: every instance in `listenerInstances` too, and an agent can't create new ones. Only the dashboard can still start it. Anything other than `false` or absent counts as disabled; a non-boolean value (`"true"`, `1`) is logged once as a warning. |
-| `bufferSize`                        | all                                      | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Use 10–1000; the daemon doesn't enforce limits, and 0 breaks the buffer.                                                                                                                                                                                                                                                                                               |
-| `intervalMs`                        | poll                                     | Poll interval. Minimum 5000.                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `eventFilter`                       | WebSocket                                | Keep only these event types. Empty means all.                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `guildIds`, `channelIds`, `userIds` | Discord (Slack: `channelIds`, `userIds`) | Keep only events from these IDs. Filters are ANDed together, and an event that lacks the field passes. Discord reads the user ID from `author.id`, `user.id`, or `user_id`; Slack from `user`, `user_id`, or `user.id`.                                                                                                                                                                                                                                  |
-| `intents`                           | Discord                                  | Gateway intents bitmask.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `params`                            | listener fields                          | Values for the connection's listener fields (see below).                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Field | Applies to | Effect |
+| --- | --- | --- |
+| `disabled` | all | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). In `ingestorOverrides` it covers the whole connection: every instance in `listenerInstances` too, and an agent can't create new ones. Only the dashboard can still start it. Anything other than `false` or absent counts as disabled; a non-boolean value (`"true"`, `1`) is logged once as a warning. |
+| `bufferSize` | all | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Use 10–1000; the daemon doesn't enforce limits, and 0 breaks the buffer. |
+| `intervalMs` | poll | Poll interval. Minimum 5000. |
+| `eventFilter` | WebSocket | Keep only these event types. Empty means all. |
+| `guildIds`, `channelIds`, `userIds` | Discord (Slack: `channelIds`, `userIds`) | Keep only events from these IDs. Filters are ANDed together, and an event that lacks the field passes. Discord reads the user ID from `author.id`, `user.id`, or `user_id`; Slack from `user`, `user_id`, or `user.id`. |
+| `intents` | Discord | Gateway intents bitmask. |
+| `params` | listener fields | Values for the connection's listener fields (see below). |
 
 `listenerInstances` runs several copies of a multi-instance listener (`github`, `reddit`, `trello`), keyed by instance ID. Instance IDs must match `^[a-zA-Z0-9_-]+$` and can't be `__proto__`, `constructor`, or `prototype`; the listener tools reject anything else. Each value takes the same fields as `ingestorOverrides`. If a connection has any instances, its `ingestorOverrides` entry is ignored.
 
 **Which `params` take effect.** Only these change listener behaviour:
 
-| Connection | Param        | Effect                                                                        |
-| ---------- | ------------ | ----------------------------------------------------------------------------- |
-| `reddit`   | `subreddit`  | The subreddit to poll; takes priority over `REDDIT_SUBREDDIT`.                |
-| `trello`   | `boardId`    | Board to register a webhook for and filter on.                                |
-| `github`   | `repoFilter` | Repos to filter on, as `owner/repo`; webhook registration uses the first one. |
-| `github`   | `orgFilter`  | Organization to register an org webhook for.                                  |
+| Connection | Param | Effect |
+| --- | --- | --- |
+| `reddit` | `subreddit` | The subreddit to poll; takes priority over `REDDIT_SUBREDDIT`. |
+| `trello` | `boardId` | Board to register a webhook for and filter on. |
+| `github` | `repoFilter` | Repos to filter on, as `owner/repo`; webhook registration uses the first one. |
+| `github` | `orgFilter` | Organization to register an org webhook for. |
 
 The dashboard and `set_listener_params` also accept `intervalMs`, `bufferSize`, `eventFilter`, `guildIds`, `channelIds`, `userIds`, and `intents` as params. Those are saved but **currently have no effect**, so set them as top-level `ingestorOverrides` fields instead. `eventFilter` also has no effect on webhook listeners.
 
@@ -155,18 +155,18 @@ The template requests intents `3276799`, which is every intent including the pri
 - `3243773`: every non-privileged intent.
 - `4609`: `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES`, the default when `intents` is unset.
 
-| Intent                         | Bit | Intent                          | Bit     |
-| ------------------------------ | --- | ------------------------------- | ------- |
-| `GUILDS`                       | 1   | `GUILD_MESSAGE_REACTIONS`       | 1024    |
-| `GUILD_MEMBERS` (privileged)   | 2   | `GUILD_MESSAGE_TYPING`          | 2048    |
-| `GUILD_MODERATION`             | 4   | `DIRECT_MESSAGES`               | 4096    |
-| `GUILD_EXPRESSIONS`            | 8   | `DIRECT_MESSAGE_REACTIONS`      | 8192    |
-| `GUILD_INTEGRATIONS`           | 16  | `DIRECT_MESSAGE_TYPING`         | 16384   |
-| `GUILD_WEBHOOKS`               | 32  | `MESSAGE_CONTENT` (privileged)  | 32768   |
-| `GUILD_INVITES`                | 64  | `GUILD_SCHEDULED_EVENTS`        | 65536   |
-| `GUILD_VOICE_STATES`           | 128 | `AUTO_MODERATION_CONFIGURATION` | 1048576 |
-| `GUILD_PRESENCES` (privileged) | 256 | `AUTO_MODERATION_EXECUTION`     | 2097152 |
-| `GUILD_MESSAGES`               | 512 |                                 |         |
+| Intent | Bit | Intent | Bit |
+| --- | --- | --- | --- |
+| `GUILDS` | 1 | `GUILD_MESSAGE_REACTIONS` | 1024 |
+| `GUILD_MEMBERS` (privileged) | 2 | `GUILD_MESSAGE_TYPING` | 2048 |
+| `GUILD_MODERATION` | 4 | `DIRECT_MESSAGES` | 4096 |
+| `GUILD_EXPRESSIONS` | 8 | `DIRECT_MESSAGE_REACTIONS` | 8192 |
+| `GUILD_INTEGRATIONS` | 16 | `DIRECT_MESSAGE_TYPING` | 16384 |
+| `GUILD_WEBHOOKS` | 32 | `MESSAGE_CONTENT` (privileged) | 32768 |
+| `GUILD_INVITES` | 64 | `GUILD_SCHEDULED_EVENTS` | 65536 |
+| `GUILD_VOICE_STATES` | 128 | `AUTO_MODERATION_CONFIGURATION` | 1048576 |
+| `GUILD_PRESENCES` (privileged) | 256 | `AUTO_MODERATION_EXECUTION` | 2097152 |
+| `GUILD_MESSAGES` | 512 | | |
 
 The listener heartbeats and resumes sessions after disconnects. It reconnects with exponential backoff (capped at 30 s, up to 10 attempts). Close codes 4004 and 4010–4014 are fatal. The gateway URL must be `wss:`. The `resume_gateway_url` Discord sends in `READY` is used only when it is a `wss:` URL on the configured gateway's host or under it, or, for a gateway configured under `discord.gg` (the template), anywhere under `discord.gg`; an IP-literal host must match exactly. Otherwise reconnects go to the configured gateway.
 
@@ -214,7 +214,7 @@ Each cycle makes the configured request with the connection's headers, reads the
 - **Redirects:** followed only to a URL on the poll URL's own origin (same scheme, host, and port) that also matches the connection's `allowedEndpoints`, exclusions included, and has no `.`/`..` path segment (`..%2F` and `..%5C` included), checked on every hop as for a proxied request; never from `https` to `http`, and at most 5 hops. A redirect anywhere else isn't requested, so the connection's headers never reach another host or a path the allowlist leaves out. It counts as an error, reported as `redirect not followed` with the origin and path of its `Location` (query dropped, secrets shown as `${NAME}`). Webhook auto-registration requests and Slack's Socket Mode connect follow the same rule.
 - **Logs and errors:** the startup line shows the poll URL as the template wrote it (`/bot${TELEGRAM_BOT_TOKEN}/…`), never the resolved URL. A failed request's error names the failure (`request failed: TypeError: fetch failed ← Error: connect ECONNREFUSED …`) with the request URL, any other URL, and every request header value and body cut out, and any remaining secret shown as `${NAME}`. Webhook auto-registration errors and logs are handled the same way.
 - **Scheduling:** one poll at a time. The next starts `intervalMs` after the previous one finished, so a slow upstream delays polls rather than stacking them up. Stopping or restarting the listener cancels the poll in flight; nothing from it is emitted.
-- **Deadlines:** the connection gets 10 s to open, the response headers 15 s, and the whole poll (token, request and body) 30 s. A poll that runs out is cancelled and counts as an error: `poll timed out waiting for response headers after 15000ms` or `poll timed out after 30000ms`. Webhook auto-registration requests and Slack's `apps.connections.open` each get 15 s.
+- **Deadlines:** the connection gets 10 s to open, the response headers 15 s (the template's or connector's `headersTimeoutMs`, for long-poll APIs), and the whole poll 30 s, or the headers deadline plus 15 s if that is longer. The whole poll includes minting an OAuth2 token. A poll that runs out is cancelled and counts as an error: `poll timed out waiting for response headers after <n>ms` or `poll timed out after <n>ms`. Webhook auto-registration requests and Slack's `apps.connections.open` each get 15 s, and trigger dispatches 30 s.
 - **Response size:** a poll response is read up to 4 MiB, counted after decompression; a bigger one is cancelled and counts as an error (`response too large …`). See [Response size limits](README.md#response-size-limits).
 - **Errors:** an error sets the state to `reconnecting`. After 10 consecutive errors (non-2xx, or no array at `responsePath`) the listener stops in `error`. A success resets the count.
 - **OAuth2 connections:** on a connection with an [`oauth2`](README.md#oauth2-token-minting) block, each poll gets a managed token from the same token manager (and cache) as `secure_request`, minted for the caller that owns the listener. It replaces any `Authorization` in the poll config's `headers`. A `401` mints a fresh token and polls again once; a second `401` counts as one ordinary error. A terminal token failure (`invalid_grant`, refused scopes, and the other codes listed in the README) stops the listener in `error` at once rather than retrying ten times. Fix the credential, then restart the listener. The listener's own secrets don't include the OAuth2 credentials, so `${VAR}` in a poll `url`, `body`, or `headers` can't reference them, and the token is scrubbed from buffered events and error messages like any withheld secret. A `401` on a token under 30 s old doesn't re-mint and counts as an ordinary error. Only poll listeners get managed tokens: an `oauth2` connection with any other listener type is refused when it loads. No built-in template combines `oauth2` with a listener yet.
@@ -224,36 +224,27 @@ Each cycle makes the configured request with the connection's headers, reads the
 These fields go in a connection template's `ingestor` block, or in a custom connector. See `src/connections/` for complete examples.
 
 ```json
-{
-  "ingestor": {
-    "type": "poll",
-    "poll": {
-      "url": "https://api.example.com/items",
-      "intervalMs": 60000,
-      "responsePath": "data.items",
-      "deduplicateBy": "id"
-    }
-  }
-}
+{ "ingestor": { "type": "poll", "poll": { "url": "https://api.example.com/items", "intervalMs": 60000, "responsePath": "data.items", "deduplicateBy": "id" } } }
 ```
 
-| `type`      | Field                                                         | Description                                                                                                                                                                                                 |
-| ----------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `websocket` | `gatewayUrl`                                                  | Gateway URL (Discord) or the `apps.connections.open` URL (Slack).                                                                                                                                           |
-|             | `protocol`                                                    | `discord` or `slack`.                                                                                                                                                                                       |
-|             | `intents`, `eventFilter`, `guildIds`, `channelIds`, `userIds` | Defaults for the per-caller fields above.                                                                                                                                                                   |
-| `webhook`   | `path`                                                        | Serves `/webhooks/<path>`.                                                                                                                                                                                  |
-|             | `protocol`                                                    | `stripe`, `trello`, or omitted (GitHub-style).                                                                                                                                                              |
-|             | `signatureHeader`, `signatureSecret`                          | Enable verification. `signatureSecret` names a secret, which requests can't reference ([header-only secrets](README.md#header-only-secrets)).                                                               |
-|             | `callbackUrl`                                                 | Public URL, usually `${SOME_URL_VAR}`. Trello signs with it; lifecycle registration uses it.                                                                                                                |
-|             | `lifecycle`                                                   | `list` / `register` / `unregister` request templates for auto-registration.                                                                                                                                 |
-| `poll`      | `url`, `intervalMs`                                           | Required. `${VAR}` placeholders in `url` and `body` resolve from secrets (not URL-encoded).                                                                                                                 |
-|             | `method`, `body`                                              | Default `GET`. The body is sent as JSON for non-GET requests.                                                                                                                                               |
-|             | `responsePath`                                                | Dot path to the item array. Omit if the response is an array.                                                                                                                                               |
-|             | `deduplicateBy`                                               | Item field (dot path) for dedup. Omit to emit every item each cycle.                                                                                                                                        |
-|             | `eventType`                                                   | Default `poll`.                                                                                                                                                                                             |
-|             | `headers`                                                     | Extra headers; `${VAR}` placeholders resolve from secrets. These override the connection's headers with the same name, except `Authorization` on an `oauth2` connection, which is always the managed token. |
-|             | `etag`                                                        | Send `If-None-Match`; a `304` counts as an empty success.                                                                                                                                                   |
+| `type` | Field | Description |
+| --- | --- | --- |
+| `websocket` | `gatewayUrl` | Gateway URL (Discord) or the `apps.connections.open` URL (Slack). |
+| | `protocol` | `discord` or `slack`. |
+| | `intents`, `eventFilter`, `guildIds`, `channelIds`, `userIds` | Defaults for the per-caller fields above. |
+| `webhook` | `path` | Serves `/webhooks/<path>`. |
+| | `protocol` | `stripe`, `trello`, or omitted (GitHub-style). |
+| | `signatureHeader`, `signatureSecret` | Enable verification. `signatureSecret` names a secret, which requests can't reference ([header-only secrets](README.md#header-only-secrets)). |
+| | `callbackUrl` | Public URL, usually `${SOME_URL_VAR}`. Trello signs with it; lifecycle registration uses it. |
+| | `lifecycle` | `list` / `register` / `unregister` request templates for auto-registration. |
+| `poll` | `url`, `intervalMs` | Required. `${VAR}` placeholders in `url` and `body` resolve from secrets (not URL-encoded). |
+| | `method`, `body` | Default `GET`. The body is sent as JSON for non-GET requests. |
+| | `responsePath` | Dot path to the item array. Omit if the response is an array. |
+| | `deduplicateBy` | Item field (dot path) for dedup. Omit to emit every item each cycle. |
+| | `eventType` | Default `poll`. |
+| | `headers` | Extra headers; `${VAR}` placeholders resolve from secrets. These override the connection's headers with the same name, except `Authorization` on an `oauth2` connection, which is always the managed token. |
+| | `etag` | Send `If-None-Match`; a `304` counts as an empty success. |
+| | `headersTimeoutMs` | How long to wait for response headers, for long-poll APIs. Default 15000, clamped to 1000–120000. Template or connector config only; per-caller overrides don't set it. |
 
 Listener fields shown in the dashboard come from the template's `listenerConfig`, and `testIngestor` defines what `test_ingestor` does.
 

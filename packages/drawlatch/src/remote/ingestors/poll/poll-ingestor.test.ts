@@ -14,6 +14,13 @@ import { createIngestor } from '../registry.js';
 import type { PollIngestorConfig, IngestorConfig } from '../types.js';
 import type { OAuth2Route } from '../../oauth/authenticate.js';
 import {
+  MAX_POLL_HEADERS_TIMEOUT_MS,
+  POLL_BODY_ALLOWANCE_MS,
+  POLL_HEADERS_TIMEOUT_MS,
+  POLL_REQUEST_TIMEOUT_MS,
+  resolvePollHeadersTimeout,
+} from '../../../shared/config.js';
+import {
   OAuth2InvalidGrantError,
   OAuth2RefreshError,
   type TokenManager,
@@ -1107,6 +1114,48 @@ describe('PollIngestor — OAuth2 token injection', () => {
     expect(createIngestor('fixture', config, {})).toBeNull();
     errSpy.mockRestore();
   });
+
+  /** A poller whose token manager never answers. */
+  function hangingTokenIngestor(requestTimeoutMs: number) {
+    const getToken = vi.fn(() => new Promise<never>(() => undefined));
+    const ingestor = new PollIngestor(
+      'fixture',
+      {},
+      defaultConfig({ url: 'https://api.fixture.com/items' }),
+      {},
+      undefined,
+      undefined,
+      { route: ROUTE, caller: 'alice', tokenManager: { getToken } as unknown as TokenManager },
+      ['https://api.fixture.com/**'],
+      undefined,
+      { requestTimeoutMs },
+    );
+    return { ingestor, getToken };
+  }
+
+  it("a hanging token request is cut off by the poll's overall deadline", async () => {
+    const { ingestor, getToken } = hangingTokenIngestor(3_000);
+    const started = ingestor.start();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await started;
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(ingestor.getStatus().state).toBe('reconnecting');
+    expect(ingestor.getStatus().error).toBe('poll timed out after 3000ms');
+    await ingestor.stop();
+  });
+
+  it('stop() ends a poll waiting on its token at once', async () => {
+    const { ingestor } = hangingTokenIngestor(30_000);
+    const started = ingestor.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await ingestor.stop();
+    await started;
+    expect(ingestor.getStatus().state).toBe('stopped');
+    expect(ingestor.getStatus().error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 // ── Resolved poll URL checks ─────────────────────────────────────────
@@ -1313,5 +1362,37 @@ describe('PollIngestor — single-flight scheduling', () => {
     expect(ingestor.getStatus().error).toBeUndefined();
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('poll headersTimeoutMs (template / connector config)', () => {
+  it('resolvePollHeadersTimeout: default, clamp, and fail-closed on malformed values', () => {
+    expect(resolvePollHeadersTimeout(undefined)).toBe(POLL_HEADERS_TIMEOUT_MS);
+    expect(resolvePollHeadersTimeout(60_000)).toBe(60_000);
+    expect(resolvePollHeadersTimeout(10)).toBe(1_000);
+    expect(resolvePollHeadersTimeout(10_000_000)).toBe(MAX_POLL_HEADERS_TIMEOUT_MS);
+    for (const bad of [0, -5, 1.5, NaN, '60000', null]) {
+      expect(resolvePollHeadersTimeout(bad)).toBe(POLL_HEADERS_TIMEOUT_MS);
+    }
+  });
+
+  it('a long-poll headers deadline from config leaves room for the body overall', () => {
+    const long = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig({ headersTimeoutMs: 60_000 }),
+      defaultRouteHeaders,
+    ) as unknown as { headersTimeoutMs: number; requestTimeoutMs: number };
+    expect(long.headersTimeoutMs).toBe(60_000);
+    expect(long.requestTimeoutMs).toBe(60_000 + POLL_BODY_ALLOWANCE_MS);
+
+    const plain = new PollIngestor(
+      'test',
+      defaultSecrets,
+      defaultConfig(),
+      defaultRouteHeaders,
+    ) as unknown as { headersTimeoutMs: number; requestTimeoutMs: number };
+    expect(plain.headersTimeoutMs).toBe(POLL_HEADERS_TIMEOUT_MS);
+    expect(plain.requestTimeoutMs).toBe(POLL_REQUEST_TIMEOUT_MS);
   });
 });

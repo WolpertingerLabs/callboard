@@ -15,7 +15,11 @@
 
 import type { IngestedEvent } from '../ingestors/types.js';
 import type { TriggerRule, TriggerDispatchResult } from './types.js';
-import { ERROR_BODY_MAX_BYTES, scrubSecrets } from '../../shared/config.js';
+import {
+  ERROR_BODY_MAX_BYTES,
+  TRIGGER_DISPATCH_TIMEOUT_MS,
+  scrubSecrets,
+} from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
 import { readErrorText, safeFetch, sameOriginAs } from '../safe-fetch.js';
 
@@ -219,6 +223,8 @@ export class TriggerRuleEngine {
         isAllowed: sameOriginAs(url),
         // The API key is a header; undici can quote a bad header value.
         redactErrors: true,
+        // One deadline for the call and its (capped) error body.
+        signal: AbortSignal.timeout(TRIGGER_DISPATCH_TIMEOUT_MS),
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,

@@ -560,10 +560,36 @@ export const ERROR_BODY_MAX_BYTES = 64 * 1024;
 // Listener WebSocket messages: WEBSOCKET_MESSAGE_MAX_BYTES in
 // remote/egress-guard.ts.
 
-/** Deadline for one poll request: connect, headers and body together. */
+/** Deadline for one poll: token, connect, headers and body together. */
 export const POLL_REQUEST_TIMEOUT_MS = 30_000;
+/** How long a poll waits for response headers, unless the template or
+ *  connector's `ingestor.poll.headersTimeoutMs` says otherwise. */
+export const POLL_HEADERS_TIMEOUT_MS = 15_000;
+/** Largest `headersTimeoutMs` a poll config may set (long-poll APIs). */
+export const MAX_POLL_HEADERS_TIMEOUT_MS = 120_000;
+/** What a poll keeps for the body after its headers deadline: a poll whose
+ *  headers deadline is raised gets at least this much more overall. */
+export const POLL_BODY_ALLOWANCE_MS = 15_000;
+
+/**
+ * A poll's headers deadline from its config's `headersTimeoutMs`: a positive
+ * integer, clamped to [1000, MAX_POLL_HEADERS_TIMEOUT_MS]. Absent or
+ * malformed falls back to POLL_HEADERS_TIMEOUT_MS.
+ */
+export function resolvePollHeadersTimeout(headersTimeoutMs: unknown): number {
+  if (
+    typeof headersTimeoutMs !== 'number' ||
+    !Number.isSafeInteger(headersTimeoutMs) ||
+    headersTimeoutMs <= 0
+  ) {
+    return POLL_HEADERS_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(headersTimeoutMs, 1_000), MAX_POLL_HEADERS_TIMEOUT_MS);
+}
 /** Deadline for one webhook lifecycle or Slack connect request. */
 export const LISTENER_CONTROL_TIMEOUT_MS = 15_000;
+/** Deadline for one trigger dispatch: request, headers and error body. */
+export const TRIGGER_DISPATCH_TIMEOUT_MS = 30_000;
 
 /**
  * The response limit for a route: its `maxResponseBytes`, clamped to

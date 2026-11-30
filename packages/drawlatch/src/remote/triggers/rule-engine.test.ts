@@ -272,6 +272,18 @@ describe('TriggerRuleEngine', () => {
       expect(body.event.eventType).toBe('pull_request');
     });
 
+    it('gives each dispatch a deadline signal', async () => {
+      const engine = new TriggerRuleEngine(
+        [makeRule({ target: { type: 'remote_trigger', triggerId: 'trg_xyz' } })],
+        TEST_SECRETS,
+      );
+      engine.handleEvent(makeEvent());
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      const init = fetchSpy.mock.calls[0][1] as RequestInit;
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      expect(init.signal?.aborted).toBe(false);
+    });
+
     it('should log error when ANTHROPIC_API_KEY is missing', async () => {
       const engine = new TriggerRuleEngine([makeRule()], {});
       engine.handleEvent(makeEvent());

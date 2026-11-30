@@ -273,24 +273,51 @@ export function guardedWebSocket(
   // A dispatcher of its own, so a refusal can be reported: undici's WebSocket
   // fires a bare `error` event and drops the connect error. A listener holds
   // one socket at a time, so this costs one connection pool per socket.
-  const refusal: { error?: EgressBlockedError } = {};
-  const agent = webSocketAgent(policy, maxMessageBytes, refusal);
+  const notes: SocketNotes = {};
+  const agent = webSocketAgent(policy, maxMessageBytes, notes);
   const ws = new UndiciWebSocket(url, { dispatcher: agent }) as unknown as WebSocket;
   ws.addEventListener('close', () => void agent.close().catch(() => undefined));
-  refusals.set(ws, refusal);
+  socketNotes.set(ws, notes);
   return ws;
 }
 
-const refusals = new WeakMap<WebSocket, { error?: EgressBlockedError }>();
+/** What the dispatcher saw that undici's events don't report. */
+export interface SocketNotes {
+  /** The egress guard refused the connection. */
+  error?: EgressBlockedError;
+  /** The socket was failed for a message over this many bytes. */
+  tooLarge?: number;
+}
+
+const socketNotes = new WeakMap<WebSocket, SocketNotes>();
+
+/** RFC 6455 close code 1009, Message Too Big. */
+const CLOSE_MESSAGE_TOO_BIG = 1009;
+
+/**
+ * Whether `chunk` is a client close frame with code 1009. Client frames are
+ * masked: FIN+close opcode, a masked payload of at least 2 bytes, then the
+ * 4-byte mask and the masked code.
+ */
+function isTooBigCloseFrame(chunk: unknown): boolean {
+  if (!(chunk instanceof Uint8Array) || chunk.length < 8) return false;
+  if (chunk[0] !== 0x88 || (chunk[1] & 0x80) === 0 || (chunk[1] & 0x7f) < 2) return false;
+  const code = ((chunk[6] ^ chunk[2]) << 8) | (chunk[7] ^ chunk[3]);
+  return code === CLOSE_MESSAGE_TOO_BIG;
+}
 
 /**
  * The dispatcher guardedWebSocket gives each socket: the egress guard, and a
  * message size limit. Exported for tests, which run plain `ws:` servers.
+ *
+ * undici reports an oversize message only as close code 1006, so the socket's
+ * writes are watched for the 1009 close frame undici sends when it fails the
+ * connection for one; `notes.tooLarge` records it.
  */
 export function webSocketAgent(
   policy: EgressPolicy,
   maxMessageBytes: number,
-  refusal: { error?: EgressBlockedError } = {},
+  notes: SocketNotes = {},
 ): Agent {
   const base = guardedConnector(checkFor(policy));
   return new Agent({
@@ -301,8 +328,16 @@ export function webSocketAgent(
     webSocket: { maxPayloadSize: maxMessageBytes },
     connect: (opts, callback) =>
       base(opts, (...args) => {
-        const blocked = args[0] ? findEgressBlocked(args[0]) : undefined;
-        if (blocked) refusal.error = blocked;
+        const [err, socket] = args;
+        const blocked = err ? findEgressBlocked(err) : undefined;
+        if (blocked) notes.error = blocked;
+        if (socket) {
+          const write = socket.write.bind(socket) as (...a: unknown[]) => boolean;
+          socket.write = (...a: unknown[]) => {
+            if (isTooBigCloseFrame(a[0])) notes.tooLarge = maxMessageBytes;
+            return write(...a);
+          };
+        }
         callback(...args);
       }),
   });
@@ -313,7 +348,15 @@ export function webSocketAgent(
  * Read it in the socket's `error` or `close` handler.
  */
 export function egressRefusal(ws: WebSocket): EgressBlockedError | undefined {
-  return refusals.get(ws)?.error;
+  return socketNotes.get(ws)?.error;
+}
+
+/**
+ * The message limit, if a socket from guardedWebSocket was failed for a
+ * message over it. Read it in the socket's `error` or `close` handler.
+ */
+export function messageTooLarge(ws: WebSocket): number | undefined {
+  return socketNotes.get(ws)?.tooLarge;
 }
 
 // ── Startup check ───────────────────────────────────────────────────────────

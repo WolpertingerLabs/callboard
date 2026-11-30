@@ -23,8 +23,10 @@ import type { PollIngestorConfig } from '../types.js';
 import { registerIngestorFactory } from '../registry.js';
 import {
   OAUTH2_TOKEN_TIMEOUT_MS,
+  POLL_BODY_ALLOWANCE_MS,
   POLL_REQUEST_TIMEOUT_MS,
   POLL_RESPONSE_MAX_BYTES,
+  resolvePollHeadersTimeout,
   scrubSecrets,
 } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
@@ -48,16 +50,16 @@ const MIN_INTERVAL_MS = 5_000; // 5 seconds
 /** Maximum consecutive errors before transitioning to 'error' state. */
 const MAX_CONSECUTIVE_ERRORS = 10;
 
-/** How long a poll waits for response headers before it is abandoned. The
- *  connection itself has undici's 10s connect timeout (the egress dispatcher). */
-const POLL_HEADERS_TIMEOUT_MS = 15_000;
-
-/** Deadlines for one poll. Constructor-overridable for tests. */
+/** Deadlines for one poll, overriding the config-derived ones. For tests.
+ *  The connection itself has undici's 10s connect timeout (the egress
+ *  dispatcher). */
 export interface PollTimings {
-  /** Headers must arrive within this (ms). Default POLL_HEADERS_TIMEOUT_MS. */
+  /** Headers must arrive within this (ms). Default: the poll config's
+   *  `headersTimeoutMs` (resolvePollHeadersTimeout). */
   headersTimeoutMs?: number;
   /** The whole poll — token, request, headers and body — within this (ms).
-   *  Default POLL_REQUEST_TIMEOUT_MS. */
+   *  Default: POLL_REQUEST_TIMEOUT_MS, or the headers deadline plus
+   *  POLL_BODY_ALLOWANCE_MS if that is longer. */
   requestTimeoutMs?: number;
 }
 
@@ -138,8 +140,11 @@ export class PollIngestor extends BaseIngestor {
   ) {
     super(connectionAlias, 'poll', secrets, bufferSize, instanceId);
     this.egress = egress;
-    this.headersTimeoutMs = timings.headersTimeoutMs ?? POLL_HEADERS_TIMEOUT_MS;
-    this.requestTimeoutMs = timings.requestTimeoutMs ?? POLL_REQUEST_TIMEOUT_MS;
+    this.headersTimeoutMs =
+      timings.headersTimeoutMs ?? resolvePollHeadersTimeout(pollConfig.headersTimeoutMs);
+    this.requestTimeoutMs =
+      timings.requestTimeoutMs ??
+      Math.max(POLL_REQUEST_TIMEOUT_MS, this.headersTimeoutMs + POLL_BODY_ALLOWANCE_MS);
     this.oauth2 = oauth2;
 
     // Resolve ${VAR} placeholders in URL
@@ -259,10 +264,11 @@ export class PollIngestor extends BaseIngestor {
     }
     const controller = new AbortController();
     this.pollAbort = controller;
+    const deadline = Date.now() + this.requestTimeoutMs;
     const overall = setTimeout(() => {
       controller.abort(new Error(`poll timed out after ${this.requestTimeoutMs}ms`));
     }, this.requestTimeoutMs);
-    const run = this.pollOnce(generation, controller).finally(() => {
+    const run = this.pollOnce(generation, controller, deadline).finally(() => {
       clearTimeout(overall);
       if (this.pollAbort === controller) this.pollAbort = null;
       this.inFlight = null;
@@ -284,7 +290,12 @@ export class PollIngestor extends BaseIngestor {
     return this.runPoll(this.generation);
   }
 
-  private async pollOnce(generation: number, controller: AbortController): Promise<void> {
+  private async pollOnce(
+    generation: number,
+    controller: AbortController,
+    /** The overall deadline (epoch ms); the token request must fit in it. */
+    deadline: number,
+  ): Promise<void> {
     const { signal } = controller;
     try {
       // Build headers: route headers (from connection template) merged with poll-specific headers
@@ -321,7 +332,7 @@ export class PollIngestor extends BaseIngestor {
       // OAuth2 routes: put a managed token on the request. The route itself
       // can't set Authorization (validation), but a template's poll headers
       // could; the minted token wins.
-      if (this.oauth2) await this.applyToken(headers, false);
+      if (this.oauth2) await this.applyToken(headers, false, signal, deadline);
       signal.throwIfAborted();
 
       // Route headers carry the connection's credentials, so a redirect is
@@ -356,7 +367,11 @@ export class PollIngestor extends BaseIngestor {
       // A 401 on an oauth2 route: mint a fresh token and poll again, once. A
       // second 401 falls through to the normal error handling below.
       // Skipped when the token manager declines to re-mint (token too new).
-      if (this.oauth2 && response.status === 401 && (await this.applyToken(headers, true))) {
+      if (
+        this.oauth2 &&
+        response.status === 401 &&
+        (await this.applyToken(headers, true, signal, deadline))
+      ) {
         await response.body?.cancel().catch(() => undefined);
         signal.throwIfAborted();
         ({ response } = await send());
@@ -595,19 +610,29 @@ export class PollIngestor extends BaseIngestor {
     return scrubSecrets(text, { ...this.secrets, ...this.extraScrubValues() });
   }
 
-  /** Mint (or reuse) the token and set it; returns whether it changed. */
+  /**
+   * Mint (or reuse) the token and set it; returns whether it changed. The
+   * token request is part of the poll: its timeout is what is left of the
+   * poll's deadline (at most OAUTH2_TOKEN_TIMEOUT_MS), and an abort (stop, or
+   * a deadline) ends the wait at once. A mint already sent still completes in
+   * the token manager and is cached for the next poll.
+   */
   private async applyToken(
     headers: Record<string, string>,
     forceRefresh: boolean,
+    signal: AbortSignal,
+    deadline: number,
   ): Promise<boolean> {
     const opts = this.oauth2!;
     const previous = this.currentToken;
-    const auth = await oauth2Authorize(opts.route, opts.caller, {
-      timeoutMs: OAUTH2_TOKEN_TIMEOUT_MS,
+    signal.throwIfAborted();
+    const minting = oauth2Authorize(opts.route, opts.caller, {
+      timeoutMs: Math.max(1, Math.min(OAUTH2_TOKEN_TIMEOUT_MS, deadline - Date.now())),
       forceRefresh,
       ...(forceRefresh && previous !== undefined && { rejectedToken: previous }),
       ...(opts.tokenManager && { tokenManager: opts.tokenManager }),
     });
+    const auth = await untilAborted(minting, signal);
     this.currentToken = auth.accessToken;
     for (const token of Object.values(auth.scrub)) {
       if (this.recentTokens.includes(token)) continue;
@@ -632,6 +657,31 @@ export class PollIngestor extends BaseIngestor {
       return match;
     });
   }
+}
+
+/** `promise`, or a rejection with the signal's reason as soon as it aborts.
+ *  A rejection of `promise` after the abort is swallowed. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason as Error);
+    if (signal.aborted) {
+      promise.catch(() => undefined);
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- passes the original rejection through
+        reject(err);
+      },
+    );
+  });
 }
 
 /** What a poller on an oauth2 route needs to mint tokens. */

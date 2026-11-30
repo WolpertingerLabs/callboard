@@ -25,7 +25,7 @@ import {
   ResponseTooLargeError,
   safeFetch,
 } from './safe-fetch.js';
-import { webSocketAgent } from './egress-guard.js';
+import { webSocketAgent, type SocketNotes } from './egress-guard.js';
 import { executeProxyRequest } from './tool-dispatch.js';
 import { PollIngestor } from './ingestors/poll/poll-ingestor.js';
 import {
@@ -412,14 +412,15 @@ describe('listener WebSocket message limit', () => {
   });
 
   function receive(maxMessageBytes: number) {
-    const agent = webSocketAgent(PUBLIC_ONLY, maxMessageBytes);
+    const notes: SocketNotes = {};
+    const agent = webSocketAgent(PUBLIC_ONLY, maxMessageBytes, notes);
     const ws = new UndiciWebSocket(wsUrl, { dispatcher: agent });
     const messages: number[] = [];
     ws.addEventListener('message', (e) => messages.push(String(e.data).length));
     const closed = new Promise<number>((resolve) =>
       ws.addEventListener('close', (e) => resolve(e.code)),
     );
-    return { ws, messages, closed, agent };
+    return { ws, messages, closed, agent, notes };
   }
 
   it('delivers a message under the limit (positive control)', async () => {
@@ -433,21 +434,26 @@ describe('listener WebSocket message limit', () => {
 
   it('delivers the same 2 MiB message under a 4 MiB limit (control for the next test)', async () => {
     frames = [100, 2 * 1024 * 1024];
-    const { ws, messages, agent } = receive(4 * 1024 * 1024);
+    const { ws, messages, agent, notes } = receive(4 * 1024 * 1024);
     await until(() => messages.length === 2);
     expect(messages).toEqual([100, 2 * 1024 * 1024]);
     ws.close();
+    // A normal close (1000) is not a too-large close.
+    await sleep(50);
+    expect(notes.tooLarge).toBeUndefined();
     await agent.close();
   });
 
   it('refuses a message over the limit and closes the socket', async () => {
     frames = [100, 2 * 1024 * 1024];
     serverSockets = [];
-    const { messages, closed, agent } = receive(1024 * 1024);
+    const { messages, closed, agent, notes } = receive(1024 * 1024);
     // undici fails the connection (it sends close 1009, Message Too Big, and
     // drops the socket without waiting for the server's reply).
     await closed;
     expect(messages).toEqual([100]);
+    // undici's close event says 1006; the dispatcher recorded why.
+    expect(notes.tooLarge).toBe(1024 * 1024);
     await until(() => serverSockets[0].destroyed || serverSockets[0].readableEnded);
     await agent.close();
   });
