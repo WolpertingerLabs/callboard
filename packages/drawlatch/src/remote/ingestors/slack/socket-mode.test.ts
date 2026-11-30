@@ -268,6 +268,32 @@ describe('SlackSocketModeIngestor', () => {
     });
   });
 
+  describe('stop() during start()', () => {
+    it('opens no socket when stopped while apps.connections.open is in flight', async () => {
+      let release!: () => void;
+      mockFetch.mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            release = () =>
+              r({
+                ok: true,
+                status: 200,
+                json: () => Promise.resolve({ ok: true, url: 'wss://wss.slack.com/link/?t=1' }),
+              });
+          }),
+      );
+      const ingestor = createTestIngestor();
+      const started = ingestor.start();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+      await ingestor.stop();
+      release();
+      await started;
+
+      expect(latestMockWs).toBeNull();
+      expect(ingestor.getStatus().state).toBe('stopped');
+    });
+  });
+
   // ── Envelope acknowledgment ───────────────────────────────────────
 
   describe('envelope acknowledgment', () => {

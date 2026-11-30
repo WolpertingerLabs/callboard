@@ -62,7 +62,7 @@ function patch(
 ): Promise<{ code: number; body: any }> {
   return new Promise((resolve) => {
     const headers: Record<string, string> = {};
-    if (actor.origin !== null) headers.origin = actor.origin ?? "https://callboard.local";
+    if (actor.origin !== null) headers.origin = actor.origin ?? "http://callboard.local";
     headers.host = actor.host ?? "callboard.local";
     if (actor.secFetchSite) headers["sec-fetch-site"] = actor.secFetchSite;
     const req = {

@@ -51,7 +51,15 @@ export default defineConfig(({ command }) => {
       // other port on this machine — the same hole the backend closed.
       cors: false,
       proxy: {
-        "/api": `http://localhost:${devPortServer}`,
+        // The object form, with `changeOrigin: false`. The string shorthand
+        // turns `changeOrigin` on, which rewrites `Host` to the backend's port;
+        // the backend refuses every cookie-session write whose Origin does not
+        // match `Host` (backend/src/utils/same-origin.ts), so under `npm run
+        // dev` every change failed. Keeping `Host` as the UI's own host and
+        // port makes the page's Origin match. No `xfwd`: X-Forwarded-* headers
+        // mark a proxy hop in backend/src/utils/client-ip.ts and would change
+        // how the dev client is classified. Pinned by backend/src/vite-dev-proxy.test.ts.
+        "/api": { target: `http://localhost:${devPortServer}`, changeOrigin: false },
       },
     },
   };

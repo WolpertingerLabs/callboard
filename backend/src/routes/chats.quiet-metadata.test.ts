@@ -89,7 +89,7 @@ function handlerFor(path: string): (req: Request, res: Response) => void {
 function call(path: string, body: unknown): Promise<{ code: number; body: any }> {
   const handler = handlerFor(path);
   return new Promise((resolve) => {
-    const headers: Record<string, string> = { origin: "https://callboard.local", host: "callboard.local" };
+    const headers: Record<string, string> = { origin: "http://callboard.local", host: "callboard.local" };
     const req = { params: { id: "chat-1" }, body, get: (name: string) => headers[name.toLowerCase()] } as unknown as Request;
     const res = {
       statusCode: 200,

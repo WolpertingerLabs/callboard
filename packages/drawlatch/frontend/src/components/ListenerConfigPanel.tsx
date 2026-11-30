@@ -416,11 +416,18 @@ export default function ListenerConfigPanel({
     setSaving(false);
     if (res.ok) {
       if (ticket === paramsRequest.current) setOriginalValues({ ...formValues });
-      toast.show(
-        editingInstanceId
-          ? `Saved ${editingInstanceId}'s parameters. The listener restarts with them.`
-          : `Saved ${connectionName} listener parameters. The listener restarts with them.`,
-      );
+      // Saved, but the restart was refused or failed: the warning says so
+      // ("Params saved but …"), instead of "restarts with them".
+      const warning = res.data.warning;
+      if (typeof warning === "string" && warning !== "") {
+        toast.show(warning, { kind: "error" });
+      } else {
+        toast.show(
+          editingInstanceId
+            ? `Saved ${editingInstanceId}'s parameters. The listener restarts with them.`
+            : `Saved ${connectionName} listener parameters. The listener restarts with them.`,
+        );
+      }
       onChanged();
       void fetchIngestors();
       if (isMulti) void fetchInstances();

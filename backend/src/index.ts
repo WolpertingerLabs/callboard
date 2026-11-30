@@ -18,6 +18,7 @@ const __pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 // the global ~/.callboard config (e.g. different ports, passwords, log levels).
 import { ENV_FILE, ensureDataDir, ensureEnvFile, ensureInstanceName, isValidIgnoredPrefix } from "./utils/paths.js";
 import { loadCheckedEnvFile } from "./utils/env-loader.js";
+import { operatorChildEnv } from "./utils/operator-env.js";
 ensureDataDir();
 const __isFirstRun = ensureEnvFile();
 migrateDrawlatchDirs();
@@ -42,6 +43,7 @@ loadCheckedEnvFile(ENV_FILE);
 ensureInstanceName();
 
 import { warnIfControlPathsUnprotected } from "./services/protected-paths.js";
+import { reportTrustedOrigins } from "./utils/same-origin.js";
 import { recordProtectedRoots } from "./services/protected-root-identity.js";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
@@ -433,7 +435,9 @@ app.post(
         const child = spawn(process.execPath, [bin, "restart"], {
           detached: true,
           stdio: "ignore",
-          env: process.env,
+          // The operator's own values for the env-only keys, never a `.env`'s:
+          // the CLI passes this on to the next daemon. See utils/operator-env.ts.
+          env: operatorChildEnv(),
         });
         child.unref();
         log.info(`Spawned 'callboard restart' (PID ${child.pid})`);
@@ -519,6 +523,7 @@ server.once("listening", () => {
   log.info(`Log level: ${process.env.LOG_LEVEL || "info"}`);
   log.info(`Config: ${ENV_FILE}`);
   warnIfControlPathsUnprotected();
+  reportTrustedOrigins(log);
   // Where the protected roots are now: every confined spawn checks they haven't moved.
   recordProtectedRoots();
 

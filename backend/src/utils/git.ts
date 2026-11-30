@@ -1,12 +1,26 @@
 import { execFile, execFileSync, spawn } from "child_process";
 import { randomBytes } from "crypto";
-import { existsSync, statSync, lstatSync, readFileSync } from "fs";
-import { readdir, rm, stat } from "fs/promises";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  statSync,
+} from "fs";
+import { readdir, stat } from "fs/promises";
 import { join, dirname, basename, resolve, extname, relative } from "path";
 import { promisify } from "util";
 import { worktreeDirName, WORKTREE_CREATE_TIMEOUT_MS } from "shared/types/index.js";
 import { DETACHED_SPAWN_OPTIONS, killProcessTree } from "./tree-kill.js";
 import { inertInvocation, inertInvocationSync, isUnsafeRepoConfigError } from "./git-inert.js";
+import { createLogger } from "./logger.js";
+import { createTrashEntry, quarantineDirectory, SAVED_GIT_ADMIN_DIR } from "./worktree-trash.js";
 import type { DiffFileEntry, DiffFileType, WorkspaceCleanliness } from "shared/types/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -65,8 +79,7 @@ async function gitAsync(directory: string, args: string[], opts: { timeout?: num
 /** How long a killed git gets to exit on SIGTERM before it is sent SIGKILL. */
 const GIT_KILL_GRACE_MS = 2000;
 
-/** Budget for undoing a worktree — a `remove` of a half checkout, nowhere near a full one. */
-const WORKTREE_DISCARD_TIMEOUT_MS = 10_000;
+const log = createLogger("git");
 
 /** The error a cancelled {@link gitCancellable} rejects with — the same shape `fetch` and `execFile` use. */
 function abortError(): Error {
@@ -1402,8 +1415,8 @@ async function ensureWorktreeAt(
     await gitCancellable(repoDir, args, { timeout: WORKTREE_CREATE_TIMEOUT_MS, signal });
   } catch (err) {
     // A checkout we killed leaves a half-populated directory registered as a
-    // *locked* worktree ("initializing"), which `git worktree prune` will not
-    // touch — and with `-b`, a branch nobody asked to keep. Both are this
+    // *locked* worktree ("initializing"), which git will not unregister
+    // while locked — and with `-b`, a branch nobody asked to keep. Both are this
     // call's: the directory did not exist and the branch was absent when it
     // started, so removing them takes nothing that was there before.
     //
@@ -1424,22 +1437,44 @@ async function ensureWorktreeAt(
  *
  * For a worktree that was cancelled mid-checkout, or that finished just as the
  * request it was for went away. Only ever pass what the caller itself created
- * ({@link EnsuredWorktree.created} / `branchCreated`); this is a `--force` and
- * a `branch -D`, and a reused directory or branch is someone else's work.
+ * ({@link EnsuredWorktree.created} / `branchCreated`); this is a `branch -D`,
+ * and a reused directory or branch is someone else's work.
+ *
+ * Nothing is deleted. The directory is moved into the trash (as an archive
+ * does, swept after the retention window), and its admin dir moved in with it
+ * by {@link detachMissingWorktree}. No `git worktree remove`: git would re-find
+ * the entry by path under its own matching rules and could act on another
+ * worktree's. When the trash is on another filesystem the directory and its
+ * registration are left in place and a warning is logged.
  *
  * Never throws: it runs on failure paths whose own error is the one to report.
  */
 export async function discardCreatedWorktree(repoDir: string, worktreePath: string, branch?: string): Promise<void> {
   try {
-    // Twice-forced: once for uncommitted (half-checked-out) files, once for the
-    // "initializing" lock a killed `worktree add` leaves behind.
-    await gitAsync(repoDir, ["worktree", "remove", "--force", "--force", worktreePath], { timeout: WORKTREE_DISCARD_TIMEOUT_MS });
-  } catch {
-    // Not registered (git failed before writing its admin dir), or remove
-    // itself refused. Take the directory and the registration apart by hand.
-    await gitAsync(repoDir, ["worktree", "unlock", worktreePath], { timeout: 5000 }).catch(() => {});
-    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
-    await gitAsync(repoDir, ["worktree", "prune"], { timeout: 30000 }).catch(() => {});
+    const target = resolve(worktreePath);
+    // Read while the `.git` file is still here (absent if git was killed before writing it).
+    const adminDir = resolveWorktreeToMainRepo(target).adminDir;
+    const manifest = { workspaceId: "", originalPath: target, repoPath: repoDir, ...(branch && { branch }) };
+    let entry: string | undefined;
+    if (lstatSync(target, { throwIfNoEntry: false })) {
+      const moved = quarantineDirectory(target, { entryPrefix: "discarded-worktree", manifest });
+      if (!moved.ok) {
+        log.warn(`Could not move discarded worktree ${target} into the trash (${moved.code}): ${moved.error} — left in place`);
+        return;
+      }
+      entry = moved.trashPath;
+    }
+    const detached = detachMissingWorktree(
+      repoDir,
+      target,
+      () => join(entry ?? createTrashEntry({ entryPrefix: "discarded-worktree", manifest }), SAVED_GIT_ADMIN_DIR),
+      {
+        ...(adminDir && { expectedAdminDir: adminDir }),
+      },
+    );
+    if (!detached.ok) log.warn(`Could not unregister discarded worktree ${target}: ${detached.error}`);
+  } catch (err: any) {
+    log.warn(`Discarding worktree ${worktreePath} failed: ${err?.message ?? err}`);
   }
   if (branch) {
     await gitAsync(repoDir, ["branch", "-D", branch], { timeout: 5000 }).catch(() => {});
@@ -1694,10 +1729,10 @@ export function listIgnoredEntries(directory: string): IgnoredEntries {
  *
  * The second is the one that matters, and it is why quarantining a worktree
  * with submodules is unsafe even though `mv` itself is indifferent to them:
- * `git worktree prune` deletes the admin dir, and with it those object
- * databases. Measured — a commit made inside a worktree's submodule lives
+ * unregistering the worktree after the move deletes its admin dir, and with
+ * it those object databases. Measured — a commit made inside a worktree's submodule lives
  * *only* in `<mainRepo>/.git/worktrees/<slug>/modules/<path>`; after the
- * quarantine + prune the submodule's working files survive in the trash but its
+ * quarantine + unregistration the submodule's working files survive in the trash but its
  * history is unreachable. (`git worktree remove` refuses on submodules outright
  * for the same family of reasons: "fatal: working trees containing submodules
  * cannot be moved or removed".)
@@ -1708,23 +1743,235 @@ export function worktreeContainsSubmodules(worktreePath: string, adminDir?: stri
   return false;
 }
 
-export type PruneWorktreesResult = { ok: true } | { ok: false; error: string };
+export type DetachWorktreeResult = { ok: true; detached: false } | { ok: true; detached: true; savedAdminDir: string } | { ok: false; error: string };
 
 /**
- * `git worktree prune` — unregister worktrees whose directories are gone.
+ * Unregister **one** worktree whose directory is gone — and nothing else — by
+ * moving its admin dir (`<common dir>/worktrees/<id>`) to `destination`.
  *
- * Run after a worktree has been moved into the trash: it drops the registration
- * and deletes the admin dir (taking our identity token with it). Metadata only
- * — prune never touches a directory that still exists, and the branch survives.
+ * Run after a worktree has been moved into the trash. `destination` is inside
+ * that trash entry, so the admin dir travels with the checkout: its reflogs,
+ * `refs/worktree/*`, a submodule's object database and our identity token are
+ * kept for as long as the files are. The branch survives.
+ *
+ * **No git command removes or prunes here.** `git worktree prune` is
+ * repository-wide: it unregisters every worktree whose directory is absent at
+ * that moment (an unmounted volume, a rename in progress) and deletes its
+ * admin dir. `git worktree remove <path>` re-finds the entry by path under
+ * git's own rules — unique-suffix match, `..` taken after symlinks, case
+ * folding under `core.ignorecase` (which the repository's own config sets),
+ * first match in directory order — so it can act on a different entry than
+ * the one checked, deleting a sibling checkout or emptying a symlinked entry's
+ * target. So git chooses nothing: the entry is identified here and moved with
+ * one `rename(2)`, which follows no symlink in its last component and touches
+ * no checkout.
+ *
+ * Refused unless:
+ *
+ *  - nothing is at `worktreePath`;
+ *  - `<common dir>/worktrees` is a real directory (opened `O_DIRECTORY |
+ *    O_NOFOLLOW`; on Linux the rename goes through that handle, elsewhere the
+ *    handle's identity is re-checked against the path first);
+ *  - exactly one entry claims `worktreePath`, and it is a real directory —
+ *    re-checked with `lstat` immediately before the rename — with a regular
+ *    `gitdir` file;
+ *  - when `expectedAdminDir` is given (read from the worktree's `.git` file
+ *    before it moved), that entry is it;
+ *  - nothing is at `destination`.
+ *
+ * Afterwards `git worktree list` must no longer list `worktreePath` and must
+ * list every other worktree exactly as before, or the result is a failure
+ * (the admin dir stays at `destination`, which the error names).
+ * `detached: false` means no entry claimed the path: nothing was registered.
+ *
+ * Known limit: on platforms without `/proc/self/fd`, the entry is renamed by
+ * path after its parent's identity is re-checked, so a swap inside that window
+ * is not covered.
  */
-export function pruneWorktrees(mainRepoPath: string): PruneWorktreesResult {
-  if (!existsSync(mainRepoPath)) return { ok: false, error: `Main repo does not exist: ${mainRepoPath}` };
+export function detachMissingWorktree(
+  mainRepoPath: string,
+  worktreePath: string,
+  destination: string | (() => string),
+  opts: { expectedAdminDir?: string } = {},
+): DetachWorktreeResult {
+  const fail = (error: string): DetachWorktreeResult => ({ ok: false, error });
+  const target = resolve(worktreePath);
+  if (lstatOrNull(target)) return fail(`${target} still exists; refusing to unregister a worktree that is still on disk`);
+
+  const commonDir = gitCommonDir(mainRepoPath);
+  if (!commonDir) return fail(`Could not resolve the git common dir of ${mainRepoPath}`);
+  let worktreesDir: string;
   try {
-    git(mainRepoPath, ["worktree", "prune"], { timeout: 30000 });
-    return { ok: true };
+    worktreesDir = join(realpathSync(commonDir), "worktrees");
   } catch (err: any) {
-    const stderr = typeof err?.stderr === "string" ? err.stderr : (err?.stderr?.toString?.() ?? "");
-    return { ok: false, error: (stderr || err?.message || String(err)).trim() };
+    return fail(`Could not resolve ${commonDir}: ${err?.message ?? err}`);
+  }
+  const worktreesStat = lstatOrNull(worktreesDir);
+  if (!worktreesStat) return { ok: true, detached: false };
+  if (!worktreesStat.isDirectory()) return fail(`${worktreesDir} is not a plain directory`);
+
+  const wanted = canonicalPath(target);
+  const claims: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(worktreesDir);
+  } catch (err: any) {
+    return fail(`Could not list ${worktreesDir}: ${err?.message ?? err}`);
+  }
+  for (const name of names) {
+    // Read through a symlinked entry on purpose: one that claims this path
+    // must be seen in order to be refused.
+    const gitdir = readGitdirFile(join(worktreesDir, name));
+    if (gitdir && canonicalPath(gitdir.worktree) === wanted) claims.push(name);
+  }
+
+  if (claims.length === 0) return { ok: true, detached: false };
+  if (claims.length > 1) return fail(`${claims.length} worktree admin entries claim ${target} (${claims.join(", ")}); refusing to pick one`);
+
+  const name = claims[0];
+  const adminDir = join(worktreesDir, name);
+  const adminStat = lstatOrNull(adminDir);
+  if (!adminStat?.isDirectory()) return fail(`The admin entry ${adminDir} for ${target} is not a plain directory`);
+  if (!lstatOrNull(join(adminDir, "gitdir"))?.isFile()) return fail(`${join(adminDir, "gitdir")} is not a regular file`);
+  if (opts.expectedAdminDir !== undefined && canonicalPath(opts.expectedAdminDir) !== adminDir) {
+    return fail(`The admin entry claiming ${target} is ${adminDir}, not ${opts.expectedAdminDir} as its .git file said`);
+  }
+
+  let before: string[];
+  try {
+    before = worktreeListing(mainRepoPath);
+  } catch (err: any) {
+    return fail(`git worktree list failed before unregistering ${target}: ${gitErrorText(err)}`);
+  }
+
+  let dest: string;
+  try {
+    dest = typeof destination === "function" ? destination() : destination;
+  } catch (err: any) {
+    return fail(`No place to keep ${adminDir}: ${err?.message ?? err}`);
+  }
+  const destParent = lstatOrNull(dirname(dest));
+  if (!destParent?.isDirectory()) return fail(`${dirname(dest)} is not a plain directory`);
+  if (lstatOrNull(dest)) return fail(`${dest} already exists`);
+
+  let fd: number;
+  try {
+    fd = openSync(worktreesDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  } catch (err: any) {
+    return fail(`Could not open ${worktreesDir}: ${err?.message ?? err}`);
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== worktreesStat.dev || opened.ino !== worktreesStat.ino) return fail(`${worktreesDir} changed while it was being checked`);
+    const viaHandle = process.platform === "linux" && existsSync(`/proc/self/fd/${fd}`);
+    const base = viaHandle ? `/proc/self/fd/${fd}` : worktreesDir;
+    if (!viaHandle) {
+      const again = lstatOrNull(worktreesDir);
+      if (!again?.isDirectory() || again.dev !== opened.dev || again.ino !== opened.ino) return fail(`${worktreesDir} changed while it was being checked`);
+    }
+    const source = join(base, name);
+    const now = lstatOrNull(source);
+    if (!now?.isDirectory() || now.dev !== adminStat.dev || now.ino !== adminStat.ino) {
+      return fail(`The admin entry ${adminDir} changed while it was being checked`);
+    }
+    try {
+      renameSync(source, dest);
+    } catch (err: any) {
+      return fail(`Could not move ${adminDir} to ${dest}: ${err?.message ?? err}`);
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  // Did exactly this one registration go, and nothing else move?
+  let after: string[];
+  try {
+    after = worktreeListing(mainRepoPath);
+  } catch (err: any) {
+    return fail(`Moved ${adminDir} to ${dest}, but git worktree list failed afterwards: ${gitErrorText(err)}`);
+  }
+  const others = before.filter((block) => canonicalPath(listingPath(block)) !== wanted);
+  const stillListed = after.some((block) => canonicalPath(listingPath(block)) === wanted);
+  if (stillListed || after.length !== others.length || after.some((block, i) => block !== others[i])) {
+    return fail(
+      `Moved ${adminDir} to ${dest}, but git's worktree list afterwards is not the one before minus ${target}` +
+        (stillListed ? ` (${target} is still listed)` : ""),
+    );
+  }
+  return { ok: true, detached: true, savedAdminDir: dest };
+}
+
+/** The common dir git uses for `dir` — the main repository's `.git`, wherever it really lives (a separate git dir included). */
+function gitCommonDir(dir: string): string | null {
+  if (!dir || !existsSync(dir)) return null;
+  for (const extra of [["--path-format=absolute"], []]) {
+    try {
+      const out = git(dir, ["rev-parse", ...extra, "--git-common-dir"], { timeout: 5000 }).trim();
+      if (out) return resolve(dir, out);
+    } catch {
+      // older git without --path-format: retry without it
+    }
+  }
+  return null;
+}
+
+/** `gitdir` of an admin entry, and the worktree path it names; null when absent or empty. */
+function readGitdirFile(entry: string): { worktree: string } | null {
+  let raw: string;
+  try {
+    raw = readFileSync(join(entry, "gitdir"), "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  // Relative under `worktree.useRelativePaths`: relative to the admin dir.
+  const gitdir = resolve(entry, raw);
+  return { worktree: basename(gitdir) === ".git" ? dirname(gitdir) : gitdir };
+}
+
+/** `git worktree list --porcelain`, one block per worktree, in git's order. */
+function worktreeListing(mainRepoPath: string): string[] {
+  return git(mainRepoPath, ["worktree", "list", "--porcelain"], { timeout: 10000 })
+    .split(/\n\n+/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+}
+
+function listingPath(block: string): string {
+  const first = block.split("\n", 1)[0];
+  return first.startsWith("worktree ") ? first.slice("worktree ".length) : first;
+}
+
+function gitErrorText(err: any): string {
+  const stderr = typeof err?.stderr === "string" ? err.stderr : (err?.stderr?.toString?.() ?? "");
+  return (stderr || err?.message || String(err)).trim();
+}
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `path` with its longest existing ancestor replaced by that ancestor's real
+ * path — git's own reading of a path whose tail may not exist
+ * (`strbuf_realpath(…, die_on_error = 0)`).
+ */
+function canonicalPath(path: string): string {
+  let head = resolve(path);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...tail.reverse());
+    } catch {
+      const parent = dirname(head);
+      if (parent === head) return resolve(path);
+      tail.push(basename(head));
+      head = parent;
+    }
   }
 }
 

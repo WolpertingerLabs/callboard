@@ -41,6 +41,7 @@ import type {
 } from './types.js';
 import type { BaseIngestor } from './base-ingestor.js';
 import { createIngestor } from './registry.js';
+import { listenerDisabled } from './listener-disabled.js';
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
 
@@ -89,11 +90,32 @@ interface LifecycleResult {
   error?: string;
 }
 
+/** A start in progress (IngestorManager.starting). */
+interface StartAttempt {
+  result: Promise<LifecycleResult>;
+  /** Set by a stop of the same key: the attempt must not leave anything running. */
+  cancelled: boolean;
+}
+
+/** Options for startOne / restartOne. */
+export interface LifecycleOptions {
+  /**
+   * The operator (the admin dashboard), not an agent. Only the operator may
+   * start an instance the config doesn't define or marks `disabled`; an
+   * agent's start of one is refused. Defaults to false.
+   */
+  operator?: boolean;
+}
+
 // ── Manager ────────────────────────────────────────────────────────────────
 
 export class IngestorManager {
   /** Active ingestor instances, keyed by `callerAlias:connectionAlias:instanceId`. */
   private ingestors = new Map<string, BaseIngestor>();
+
+  /** Starts in progress, by key: a second start of the same key joins the
+   *  first, unless a stop cancelled it meanwhile. */
+  private starting = new Map<string, StartAttempt>();
 
   /** Trigger rule engines per caller. Created during startAll() for callers with triggerRules. */
   private triggerEngines = new Map<string, TriggerRuleEngine>();
@@ -156,13 +178,26 @@ export class IngestorManager {
         // Skip connections without an ingestor config
         if (!rawRoute.ingestor) continue;
 
+        // A connection-level disable covers every instance, named or default.
+        if (
+          IngestorManager.connectionListenerDisabled(callerAlias, callerConfig, connectionAlias)
+        ) {
+          log.info(`Skipping disabled ingestor for ${callerAlias}:${connectionAlias}`);
+          continue;
+        }
+
         // Check if this connection has multi-instance definitions
         const instances = ownEntry(callerConfig.listenerInstances, connectionAlias);
 
         if (instances && Object.keys(instances).length > 0) {
           // Multi-instance: spawn one ingestor per instanceId
           for (const [instanceId, instanceOverrides] of Object.entries(instances)) {
-            if (instanceOverrides.disabled) {
+            if (
+              listenerDisabled(
+                instanceOverrides.disabled,
+                `${callerAlias}:${connectionAlias}:${instanceId}`,
+              )
+            ) {
               log.info(
                 `Skipping disabled instance ${callerAlias}:${connectionAlias}:${instanceId}`,
               );
@@ -184,12 +219,6 @@ export class IngestorManager {
         } else {
           // Single-instance (backward compatible)
           const overrides = ownEntry(callerConfig.ingestorOverrides, connectionAlias);
-
-          if (overrides?.disabled) {
-            log.info(`Skipping disabled ingestor for ${callerAlias}:${connectionAlias}`);
-            continue;
-          }
-
           const key = makeKey(callerAlias, connectionAlias);
           if (this.ingestors.has(key)) continue;
 
@@ -372,6 +401,8 @@ export class IngestorManager {
    * Stop all running ingestors. Called during graceful shutdown.
    */
   async stopAll(): Promise<void> {
+    // Starts still in progress must not leave anything running.
+    for (const attempt of this.starting.values()) attempt.cancelled = true;
     const stops = Array.from(this.ingestors.entries()).map(async ([key, ingestor]) => {
       log.info(`Stopping ${key}`);
       try {
@@ -536,6 +567,7 @@ export class IngestorManager {
     callerAlias: string,
     connectionAlias: string,
     instanceId?: string,
+    options?: LifecycleOptions,
   ): Promise<LifecycleResult | LifecycleResult[]> {
     // Get fresh config (from disk in production, or constructor snapshot in tests)
     // so we pick up changes made by tool handlers (e.g. set_connection_enabled,
@@ -594,7 +626,6 @@ export class IngestorManager {
       };
     }
 
-    // If a specific instanceId is given, start just that one
     if (instanceId) {
       try {
         assertSafeInstanceId(instanceId);
@@ -605,6 +636,29 @@ export class IngestorManager {
           error: err instanceof Error ? err.message : String(err),
         };
       }
+    }
+
+    // Only the operator may start a listener the config doesn't define, or
+    // one it marks disabled (see agentStartRefusal).
+    if (!options?.operator) {
+      const refusal = IngestorManager.agentStartRefusal(
+        callerAlias,
+        callerConfig,
+        connectionAlias,
+        instanceId,
+      );
+      if (refusal) {
+        return {
+          success: false,
+          connection: connectionAlias,
+          ...(instanceId && { instanceId }),
+          error: refusal,
+        };
+      }
+    }
+
+    // If a specific instanceId is given, start just that one
+    if (instanceId) {
       return this.startOneInstance(
         callerAlias,
         connectionAlias,
@@ -620,7 +674,11 @@ export class IngestorManager {
     if (instances && Object.keys(instances).length > 0) {
       const results: LifecycleResult[] = [];
       for (const [instId, instOverrides] of Object.entries(instances)) {
-        if (instOverrides.disabled) continue;
+        if (
+          listenerDisabled(instOverrides.disabled, `${callerAlias}:${connectionAlias}:${instId}`)
+        ) {
+          continue;
+        }
         results.push(
           await this.startOneInstance(
             callerAlias,
@@ -646,8 +704,69 @@ export class IngestorManager {
     );
   }
 
-  /** Internal: start a single specific instance. */
-  private async startOneInstance(
+  /**
+   * Why an agent (not the operator) may not start this listener, or undefined
+   * if it may. An agent may start only what the operator's config defines and
+   * hasn't disabled:
+   *  - a named instance must be an entry in `listenerInstances`, and not
+   *    `disabled` (an ID the config doesn't name would be an ad-hoc consumer);
+   *  - the connection's listener must not be `disabled` in
+   *    `ingestorOverrides`: that disables every instance of it, named or not.
+   * Starting every instance (no ID on a multi-instance connection) already
+   * skips disabled ones.
+   */
+  static agentStartRefusal(
+    callerAlias: string,
+    callerConfig: CallerConfig,
+    connectionAlias: string,
+    instanceId: string | undefined,
+  ): string | undefined {
+    if (IngestorManager.connectionListenerDisabled(callerAlias, callerConfig, connectionAlias)) {
+      return (
+        `The listener for connection "${connectionAlias}" is disabled by the operator. ` +
+        'The operator must enable it before it, or any instance of it, can be started.'
+      );
+    }
+    const instances = ownEntry(callerConfig.listenerInstances, connectionAlias);
+    if (instanceId !== undefined) {
+      const entry = ownEntry(instances, instanceId);
+      if (!entry) {
+        return (
+          `Listener instance "${instanceId}" is not configured for connection ` +
+          `"${connectionAlias}". Only configured instances can be started ` +
+          '(list_listener_instances lists them).'
+        );
+      }
+      if (listenerDisabled(entry.disabled, `${callerAlias}:${connectionAlias}:${instanceId}`)) {
+        return (
+          `Listener instance "${instanceId}" of connection "${connectionAlias}" is disabled ` +
+          'by the operator. The operator must enable it before it can be started.'
+        );
+      }
+      return undefined;
+    }
+    return undefined;
+  }
+
+  /** Whether the operator disabled this connection's listener as a whole
+   *  (`ingestorOverrides[connection].disabled`), which covers every instance.
+   *  Fails closed on a non-boolean value (listenerDisabled). */
+  static connectionListenerDisabled(
+    callerAlias: string,
+    callerConfig: CallerConfig,
+    connectionAlias: string,
+  ): boolean {
+    return listenerDisabled(
+      ownEntry(callerConfig.ingestorOverrides, connectionAlias)?.disabled,
+      `${callerAlias}:${connectionAlias}`,
+    );
+  }
+
+  /**
+   * Internal: start a single specific instance. Concurrent starts of one key
+   * share a single attempt, so they can't create two consumers.
+   */
+  private startOneInstance(
     callerAlias: string,
     connectionAlias: string,
     instanceId: string | undefined,
@@ -656,7 +775,37 @@ export class IngestorManager {
     config: RemoteServerConfig,
   ): Promise<LifecycleResult> {
     const key = makeKey(callerAlias, connectionAlias, instanceId ?? DEFAULT_INSTANCE_ID);
+    const inFlight = this.starting.get(key);
+    // A cancelled attempt (stopped mid-start) is not joined: its result
+    // would report a listener that is no longer running.
+    if (inFlight && !inFlight.cancelled) return inFlight.result;
+    const attempt: StartAttempt = { result: Promise.resolve(undefined as never), cancelled: false };
+    attempt.result = this.startOneInstanceNow(
+      attempt,
+      key,
+      callerAlias,
+      connectionAlias,
+      instanceId,
+      rawRoute,
+      resolvedRoute,
+      config,
+    ).finally(() => {
+      if (this.starting.get(key) === attempt) this.starting.delete(key);
+    });
+    this.starting.set(key, attempt);
+    return attempt.result;
+  }
 
+  private async startOneInstanceNow(
+    attempt: StartAttempt,
+    key: string,
+    callerAlias: string,
+    connectionAlias: string,
+    instanceId: string | undefined,
+    rawRoute: Route,
+    resolvedRoute: ResolvedRoute,
+    config: RemoteServerConfig,
+  ): Promise<LifecycleResult> {
     // If already running, return current status
     const existing = this.ingestors.get(key);
     if (existing) {
@@ -668,8 +817,25 @@ export class IngestorManager {
       ) {
         return { success: true, connection: connectionAlias, instanceId, state: status.state };
       }
-      // Remove stopped instance to recreate
+      // Stopped or failed: stop it properly (an errored listener can still
+      // hold a timer or socket) before replacing it, so only one remains.
       this.ingestors.delete(key);
+      try {
+        await existing.stop();
+      } catch (err) {
+        log.error(`Error stopping ${key} before restarting it:`, err);
+      }
+      if (attempt.cancelled) return IngestorManager.stoppedMidStart(connectionAlias, instanceId);
+      // Another start may have filled the slot meanwhile.
+      const replaced = this.ingestors.get(key);
+      if (replaced) {
+        return {
+          success: true,
+          connection: connectionAlias,
+          instanceId,
+          state: replaced.getStatus().state,
+        };
+      }
     }
 
     const callerCfg = config.callers[callerAlias];
@@ -737,6 +903,15 @@ export class IngestorManager {
 
     try {
       await ingestor.start();
+      // Stopped while starting: the stop removed it from the map, and the
+      // ingestor itself honours a stop that lands mid-start. Stop it again
+      // anyway, so nothing untracked keeps running, and say it isn't running.
+      if (attempt.cancelled || this.ingestors.get(key) !== ingestor) {
+        await ingestor.stop().catch((err: unknown) => {
+          log.error(`Error stopping ${key} after it was stopped mid-start:`, err);
+        });
+        return IngestorManager.stoppedMidStart(connectionAlias, instanceId);
+      }
       return {
         success: true,
         connection: connectionAlias,
@@ -796,6 +971,20 @@ export class IngestorManager {
     return results;
   }
 
+  /** The result of a start that a stop overtook. */
+  private static stoppedMidStart(
+    connectionAlias: string,
+    instanceId: string | undefined,
+  ): LifecycleResult {
+    return {
+      success: false,
+      connection: connectionAlias,
+      instanceId,
+      state: 'stopped',
+      error: 'The listener was stopped while it was starting.',
+    };
+  }
+
   /** Internal: stop a single specific instance. */
   private async stopOneInstance(
     callerAlias: string,
@@ -804,9 +993,16 @@ export class IngestorManager {
     options?: { permanent?: boolean },
   ): Promise<LifecycleResult> {
     const key = makeKey(callerAlias, connectionAlias, instanceId ?? DEFAULT_INSTANCE_ID);
+    // A start in progress is cancelled: it must not leave a listener running
+    // after this stop, and a later start must not join it.
+    const inFlight = this.starting.get(key);
+    if (inFlight) inFlight.cancelled = true;
     const ingestor = this.ingestors.get(key);
 
     if (!ingestor) {
+      if (inFlight) {
+        return { success: true, connection: connectionAlias, instanceId, state: 'stopped' };
+      }
       return {
         success: false,
         connection: connectionAlias,
@@ -818,7 +1014,8 @@ export class IngestorManager {
     log.info(`Stopping ${key}`);
     try {
       await ingestor.stop(options?.permanent);
-      this.ingestors.delete(key);
+      // A start after this stop began may already have put a new one here.
+      if (this.ingestors.get(key) === ingestor) this.ingestors.delete(key);
       return { success: true, connection: connectionAlias, instanceId, state: 'stopped' };
     } catch (err) {
       log.error(`Error stopping ${key}:`, err);
@@ -838,7 +1035,28 @@ export class IngestorManager {
     callerAlias: string,
     connectionAlias: string,
     instanceId?: string,
+    options?: LifecycleOptions,
   ): Promise<LifecycleResult | LifecycleResult[]> {
+    const config = this.getConfig();
+    // An agent restart of a listener it may not start is refused up front,
+    // before anything is stopped. (It can still stop one with action "stop".)
+    if (!options?.operator && Object.hasOwn(config.callers, callerAlias)) {
+      const refusal = IngestorManager.agentStartRefusal(
+        callerAlias,
+        config.callers[callerAlias],
+        connectionAlias,
+        instanceId,
+      );
+      if (refusal) {
+        return {
+          success: false,
+          connection: connectionAlias,
+          ...(instanceId && { instanceId }),
+          error: refusal,
+        };
+      }
+    }
+
     // Stop all matching instances
     const prefix = instanceId
       ? makeKey(callerAlias, connectionAlias, instanceId)
@@ -852,8 +1070,8 @@ export class IngestorManager {
       }
     }
 
-    // Start fresh
-    return this.startOne(callerAlias, connectionAlias, instanceId);
+    // Start fresh, from config re-read after the stops (and checked again).
+    return this.startOne(callerAlias, connectionAlias, instanceId, options);
   }
 
   /**

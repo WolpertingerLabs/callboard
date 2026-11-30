@@ -263,6 +263,72 @@ describe('WebhookIngestor — lifecycle integration', () => {
 
   // ── stop() with permanent flag ──────────────────────────────────────
 
+  describe('stop() during start()', () => {
+    /** List answers at once; register waits until released. */
+    function holdRegistration(): () => void {
+      let release!: () => void;
+      const registered = new Promise<Response>((r) => {
+        release = () => r(mockFetchResponse({ id: WEBHOOK_ID }));
+      });
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse([]));
+      fetchSpy.mockReturnValueOnce(registered);
+      return () => release();
+    }
+
+    it('a permanent stop during registration unregisters once it finishes', async () => {
+      const release = holdRegistration();
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse({}));
+      const ingestor = new TestWebhookIngestor(
+        'test-conn',
+        { ...TEST_SECRETS },
+        makeWebhookConfig(makeLifecycleConfig()),
+      );
+      const started = ingestor.start();
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+      await ingestor.stop(true);
+      release();
+      await started;
+
+      expect(ingestor.getStatus().state).toBe('stopped');
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      const [url, init] = fetchSpy.mock.calls[2] as [unknown, { method?: string } | undefined];
+      expect(init?.method).toBe('DELETE');
+      expect(String(url)).toContain(WEBHOOK_ID);
+    });
+
+    it('a plain stop during registration leaves it stopped, still registered', async () => {
+      const release = holdRegistration();
+      const ingestor = new TestWebhookIngestor(
+        'test-conn',
+        { ...TEST_SECRETS },
+        makeWebhookConfig(makeLifecycleConfig()),
+      );
+      const started = ingestor.start();
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+      await ingestor.stop();
+      release();
+      await started;
+
+      expect(ingestor.getStatus().state).toBe('stopped');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('a start after a stop connects (positive control)', async () => {
+      fetchSpy.mockResolvedValue(
+        mockFetchResponse([{ id: WEBHOOK_ID, callbackURL: CALLBACK_URL }]),
+      );
+      const ingestor = new TestWebhookIngestor(
+        'test-conn',
+        { ...TEST_SECRETS },
+        makeWebhookConfig(makeLifecycleConfig()),
+      );
+      await ingestor.start();
+      await ingestor.stop();
+      await ingestor.start();
+      expect(ingestor.getStatus().state).toBe('connected');
+    });
+  });
+
   describe('stop() permanent flag', () => {
     it('should NOT unregister webhook on stop() without permanent', async () => {
       // Setup: register successfully
