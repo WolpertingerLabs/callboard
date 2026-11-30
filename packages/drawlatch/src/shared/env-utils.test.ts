@@ -107,8 +107,9 @@ describe('setEnvVars deletion and file handling', () => {
     expect(fs.readdirSync(dir)).toEqual(['.env']);
   });
 
-  it('keeps the mode of an existing file', () => {
-    fs.writeFileSync(envFile(), 'DL_TEST_A=x\n', { mode: 0o600 });
+  it('ends a rewrite of a loose existing file at 0600', () => {
+    fs.writeFileSync(envFile(), 'DL_TEST_A=x\n');
+    fs.chmodSync(envFile(), 0o644);
     setEnvVars({ DL_TEST_B: 'y' });
     expect(fs.statSync(envFile()).mode & 0o777).toBe(0o600);
     expect(parsed()).toEqual({ DL_TEST_A: 'x', DL_TEST_B: 'y' });

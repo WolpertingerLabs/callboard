@@ -35,7 +35,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, stat
 import { join } from "path";
 import { CALLER_ALIAS_REGEX } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { DATA_DIR } from "../utils/paths.js";
-import { atomicWriteFileSync } from "../utils/atomic-write.js";
+import { writeSecretFileSync } from "../utils/secret-file.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("caller-grants");
@@ -253,7 +253,7 @@ function sealingKey(): Buffer {
   if (!pinnedKey) pinnedKey = onDisk ?? randomBytes(KEY_BYTES);
   if (!onDisk || !pinnedKey.equals(onDisk)) {
     if (onDisk || existsSync(KEY_FILE)) log.warn(`${KEY_FILE} did not hold this process's seal key — rewriting it`);
-    atomicWriteFileSync(KEY_FILE, pinnedKey, { mode: 0o600 });
+    writeSecretFileSync(KEY_FILE, pinnedKey);
   }
   chmodSync(KEY_FILE, 0o600);
   return pinnedKey;
@@ -265,7 +265,7 @@ function writeGrants(grants: CallerGrants): void {
   for (const alias of Object.keys(grants).sort()) sorted[alias] = grants[alias];
   const gen = highestGen + 1;
   const file: SealedFile = { v: 1, gen, grants: sorted, mac: macOf(key, gen, sorted).toString("hex") };
-  atomicWriteFileSync(GRANTS_FILE, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
+  writeSecretFileSync(GRANTS_FILE, `${JSON.stringify(file, null, 2)}\n`);
   chmodSync(GRANTS_FILE, 0o600);
   highestGen = gen;
   cache = null;

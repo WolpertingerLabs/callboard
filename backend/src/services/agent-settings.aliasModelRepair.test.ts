@@ -320,11 +320,10 @@ describe("a repair that cannot be written", () => {
 describe("saving settings", () => {
   const leftovers = () => readdirSync(DATA_DIR).filter((f) => f.startsWith(".agent-settings.json.") && f.endsWith(".tmp"));
 
-  it("keeps the file's exact mode, even where the umask would strip bits from it", () => {
+  it("ends a loose file at 0600, whatever the umask: it holds API keys", () => {
     writeSettings({ codexModel: "a" });
     chmodSync(SETTINGS_FILE, 0o664);
-    // pm2's and systemd's default; it alone would turn a new 0664 into 0644.
-    const previous = process.umask(0o022);
+    const previous = process.umask(0o002);
     try {
       updateAgentSettings({ codexModel: "b" });
     } finally {
@@ -332,7 +331,18 @@ describe("saving settings", () => {
     }
 
     expect(onDisk().codexModel).toBe("b");
-    expect(statSync(SETTINGS_FILE).mode & 0o777).toBe(0o664);
+    expect(statSync(SETTINGS_FILE).mode & 0o777).toBe(0o600);
+  });
+
+  it("creates the file 0600 on the first save, whatever the umask", () => {
+    const previous = process.umask(0o002);
+    try {
+      updateAgentSettings({ codexModel: "first" });
+    } finally {
+      process.umask(previous);
+    }
+
+    expect(statSync(SETTINGS_FILE).mode & 0o777).toBe(0o600);
   });
 
   it("gives the new file the original's owner and group", () => {

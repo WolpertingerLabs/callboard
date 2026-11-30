@@ -64,6 +64,7 @@ import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { releaseAllWaits, resumeWaits } from './wait-for-events.js';
 import { setTunnelUrl, getTunnelUrl } from './tunnel-state.js';
 import { migrateConfigDir } from '../shared/migrations.js';
+import { repairConfigDirSecretModes } from './secret-inventory.js';
 import { callerChildPath } from '../shared/caller-paths.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
@@ -1345,6 +1346,8 @@ export function main(): void {
   // Own our on-disk layout: migrate any legacy key directories before loading
   // keys/config (item G). Idempotent and safe on every startup.
   migrateConfigDir();
+  // Tighten any credential file or directory left group/world-readable.
+  repairConfigDirSecretModes();
 
   // Pre-flight validation: check for common setup issues before starting
   const remoteConfigPath = getRemoteConfigPath();
