@@ -32,6 +32,7 @@ import { DATA_DIR } from "../utils/paths.js";
 import { diskBytes, unlinkKnownFile } from "../utils/safe-unlink.js";
 import { diskQuotas, DISK_QUOTA_ENV, formatQuotaBytes } from "../utils/disk-quotas.js";
 import { createLogger } from "../utils/logger.js";
+import { ensureSecretDirSync, SECRET_FILE_MODE } from "../utils/secret-file.js";
 
 const log = createLogger("upload-quota");
 
@@ -264,7 +265,7 @@ class BoundedDiskStorage implements multer.StorageEngine {
       return cb(new UploadRefusal(400, "upload_closed", "The upload was closed before this file arrived."));
     }
     try {
-      mkdirSync(UPLOAD_TMP_DIR, { recursive: true, mode: 0o700 });
+      ensureSecretDirSync(UPLOAD_TMP_DIR);
     } catch (err) {
       file.stream.resume();
       return cb(err);
@@ -289,7 +290,7 @@ class BoundedDiskStorage implements multer.StorageEngine {
         done(null, chunk);
       },
     });
-    const out = createWriteStream(tempPath, { flags: "wx", mode: 0o600 });
+    const out = createWriteStream(tempPath, { flags: "wx", mode: SECRET_FILE_MODE });
     pipeline(file.stream, meter, out).then(
       () => cb(null, { path: tempPath, size, sha256: hash.digest("hex"), tempName } as Partial<Express.Multer.File>),
       (err: unknown) => {

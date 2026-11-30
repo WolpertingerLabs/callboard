@@ -37,7 +37,7 @@
 import { appendFileSync, lstatSync, readdirSync, readFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_DIR } from "../utils/paths.js";
-import { atomicWriteFileSync } from "../utils/atomic-write.js";
+import { SECRET_FILE_MODE, writeSecretFileSync } from "../utils/secret-file.js";
 import { diskQuotas } from "../utils/disk-quotas.js";
 import { createLogger } from "../utils/logger.js";
 import { IMAGES_DIR, IMAGES_DIR_NAME, noteUploadRemoved, recountUploadStore, sweepUploadTemp } from "./upload-quota.js";
@@ -83,8 +83,8 @@ let ledgerProblem = "";
 /** Test seams: replace a filesystem step to inject a failure. */
 export const retentionIo = {
   readLedger: (path: string) => readFileSync(path, "utf-8"),
-  appendLedger: (path: string, data: string) => appendFileSync(path, data, { mode: 0o600 }),
-  writeLedger: (path: string, data: string) => atomicWriteFileSync(path, data, { mode: 0o600 }),
+  appendLedger: (path: string, data: string) => appendFileSync(path, data, { mode: SECRET_FILE_MODE }),
+  writeLedger: (path: string, data: string) => writeSecretFileSync(path, data),
   listImages: () => readdirSync(IMAGES_DIR, { withFileTypes: true }),
   readDir: (dir: string) => readdirSync(dir),
   readFile: (path: string) => readFileSync(path, "utf-8"),
