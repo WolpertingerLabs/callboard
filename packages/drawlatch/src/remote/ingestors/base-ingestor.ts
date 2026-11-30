@@ -279,16 +279,22 @@ export abstract class BaseIngestor extends EventEmitter implements PoolMember {
    * @param idempotencyKey  Optional service-specific unique key for deduplication.
    *                        When provided, duplicate events with the same key are silently dropped.
    *                        When omitted, a fallback key is generated from `${source}:${uuid-v4}`.
+   * @returns What became of it: `buffered` (and emitted), `duplicate` (its key
+   *          was recently seen), or `dropped` (over the rate budget).
    */
-  protected pushEvent(eventType: string, data: unknown, idempotencyKey?: string): void {
+  protected pushEvent(
+    eventType: string,
+    data: unknown,
+    idempotencyKey?: string,
+  ): 'buffered' | 'duplicate' | 'dropped' {
     // When an explicit key is provided, reject duplicates
     if (idempotencyKey && this.seenKeys.has(idempotencyKey)) {
       log.debug(`${this.connectionAlias} duplicate event skipped (key: ${idempotencyKey})`);
-      return;
+      return 'duplicate';
     }
 
     const now = new Date();
-    if (!this.withinRate(now.getTime())) return;
+    if (!this.withinRate(now.getTime())) return 'dropped';
 
     let payload = this.scrubEventData(data);
     let bytes = serializedBytes(payload);
@@ -337,6 +343,7 @@ export abstract class BaseIngestor extends EventEmitter implements PoolMember {
     log.info(`${this.connectionAlias} event #${event.id}: ${eventType}`);
     log.debug(`${this.connectionAlias} event #${event.id} payload size:`, bytes);
     this.emit('event', event);
+    return 'buffered';
   }
 
   /**

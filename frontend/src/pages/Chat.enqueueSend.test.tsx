@@ -183,7 +183,8 @@ beforeEach(() => {
         state.held = [...state.held, item];
         return json(201, { heldMessage: item, heldMessages: state.held });
       }
-      if (url === "/api/images/upload" && method === "POST") {
+      // Both upload routes answer as the daemon does: every file stored.
+      if ((url === "/api/images/upload" || url === "/api/chats/original/images") && method === "POST") {
         const files = (init!.body as FormData).getAll("images") as File[];
         return json(200, { success: true, images: files.map((f, i) => ({ id: `img-${i}`, originalName: f.name })) });
       }

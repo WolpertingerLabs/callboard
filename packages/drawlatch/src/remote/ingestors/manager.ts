@@ -46,6 +46,8 @@ import { listenerDisabled } from './listener-disabled.js';
 import { resolveListenerLimits, type ListenerLimits } from './listener-limits.js';
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
+import { ReplayStore, webhookReplayFile } from './webhook/replay-store.js';
+import { applyConnectionFloor, effectiveOverrides, unmappedFields } from './listener-fields.js';
 
 // Import providers so they self-register their factories.
 // Each provider calls registerIngestorFactory() at module load time.
@@ -139,7 +141,10 @@ export class IngestorManager {
 
   /** Why a configured instance isn't running, by key, when the manager
    *  declined to start it (the global cap). Cleared when it starts. */
-  private readonly notStarted = new Map<string, string>();
+  private readonly notStarted = new Map<string, { reason: string; type: IngestorConfig['type'] }>();
+
+  /** Each webhook listener key's replay store, kept across its restarts. */
+  private readonly replayStores = new Map<string, ReplayStore>();
 
   constructor(
     private readonly config: RemoteServerConfig,
@@ -161,7 +166,7 @@ export class IngestorManager {
     connectionAlias: string,
     instanceId: string,
   ): string | undefined {
-    return this.notStarted.get(makeKey(callerAlias, connectionAlias, instanceId));
+    return this.notStarted.get(makeKey(callerAlias, connectionAlias, instanceId))?.reason;
   }
 
   /**
@@ -271,7 +276,7 @@ export class IngestorManager {
             const capped = this.globalCapRefusal(key, instanceId, limits);
             if (capped) {
               overCap++;
-              this.notStarted.set(key, capped);
+              this.notStarted.set(key, { reason: capped, type: rawRoute.ingestor.type });
               log.warn(`Not starting ${key}: ${capped}`);
               continue;
             }
@@ -283,6 +288,8 @@ export class IngestorManager {
               resolvedRoute,
               instanceOverrides,
               instanceId,
+              // The operator's connection-level filters bind every instance.
+              ownEntry(callerConfig.ingestorOverrides, connectionAlias),
             );
           }
         } else {
@@ -328,9 +335,24 @@ export class IngestorManager {
     resolvedRoute: ResolvedRoute,
     overrides: IngestorOverrides | undefined,
     instanceId: string | undefined,
+    connectionOverrides?: IngestorOverrides,
   ): Promise<void> {
-    // Merge caller overrides into a copy of the template config
-    const effectiveConfig = IngestorManager.mergeIngestorConfig(rawRoute.ingestor!, overrides);
+    // Merge caller overrides (typed listener params promoted) into a copy of
+    // the template config. A param that can't take effect refuses the start.
+    const prepared = IngestorManager.prepareOverrides(
+      key,
+      rawRoute,
+      overrides,
+      connectionOverrides,
+    );
+    if ('error' in prepared) {
+      log.error(`Not starting ${key}: ${prepared.error}`);
+      // Shown by ingestor_status and list_listener_instances.
+      this.notStarted.set(key, { reason: prepared.error, type: rawRoute.ingestor!.type });
+      return;
+    }
+    const effective = prepared.overrides;
+    const effectiveConfig = IngestorManager.mergeIngestorConfig(rawRoute.ingestor!, effective);
 
     // Apply instance params to config and secrets
     // Listener configs are template-authored, so they get header-only secrets
@@ -361,11 +383,12 @@ export class IngestorManager {
       connectionAlias,
       effectiveConfig,
       instanceSecrets,
-      overrides?.bufferSize,
+      effective?.bufferSize,
       instanceId,
     );
 
     if (ingestor) {
+      this.attachReplayStore(key, ingestor);
       const { caller } = parseKey(key);
       ingestor.callerAlias = caller;
       ingestor.setWithheldSecrets({
@@ -572,7 +595,35 @@ export class IngestorManager {
         statuses.push(ingestor.getStatus());
       }
     }
+    for (const status of this.notStartedStatuses()) {
+      if (status.callerAlias === callerAlias) {
+        const { callerAlias: _caller, ...rest } = status;
+        statuses.push(rest);
+      }
+    }
     return statuses;
+  }
+
+  /** A status for each configured listener the manager declined to start
+   *  (and that isn't running), with the reason as its error. */
+  private notStartedStatuses(): (IngestorStatus & { callerAlias: string })[] {
+    const out: (IngestorStatus & { callerAlias: string })[] = [];
+    for (const [key, { reason, type }] of this.notStarted) {
+      if (this.ingestors.has(key)) continue;
+      const { caller, connection, instance } = parseKey(key);
+      out.push({
+        callerAlias: caller,
+        connection,
+        ...(instance !== DEFAULT_INSTANCE_ID && { instanceId: instance }),
+        type,
+        state: 'stopped',
+        bufferedEvents: 0,
+        totalEventsReceived: 0,
+        lastEventAt: null,
+        error: `Not started: ${reason}`,
+      });
+    }
+    return out;
   }
 
   /**
@@ -898,7 +949,9 @@ export class IngestorManager {
     // concurrent starts can't overshoot the cap. The operator is held to it too.
     const capped = this.globalCapRefusal(key, instanceId, resolveListenerLimits(config));
     if (capped) {
-      if (instanceId !== undefined) this.notStarted.set(key, capped);
+      if (instanceId !== undefined) {
+        this.notStarted.set(key, { reason: capped, type: rawRoute.ingestor!.type });
+      }
       return Promise.resolve({
         success: false,
         connection: connectionAlias,
@@ -972,7 +1025,21 @@ export class IngestorManager {
       ? ownEntry(ownEntry(callerCfg.listenerInstances, connectionAlias), instanceId)
       : ownEntry(callerCfg.ingestorOverrides, connectionAlias);
 
-    const effectiveConfig = IngestorManager.mergeIngestorConfig(rawRoute.ingestor!, overrides);
+    const connectionOverrides = instanceId
+      ? ownEntry(callerCfg.ingestorOverrides, connectionAlias)
+      : undefined;
+    const prepared = IngestorManager.prepareOverrides(
+      key,
+      rawRoute,
+      overrides,
+      connectionOverrides,
+    );
+    if ('error' in prepared) {
+      this.notStarted.set(key, { reason: prepared.error, type: rawRoute.ingestor!.type });
+      return { success: false, connection: connectionAlias, instanceId, error: prepared.error };
+    }
+    const effective = prepared.overrides;
+    const effectiveConfig = IngestorManager.mergeIngestorConfig(rawRoute.ingestor!, effective);
 
     // Apply instance params
     // Listener configs are template-authored, so they get header-only secrets
@@ -1001,7 +1068,7 @@ export class IngestorManager {
       connectionAlias,
       effectiveConfig,
       instanceSecrets,
-      overrides?.bufferSize,
+      effective?.bufferSize,
       instanceId,
     );
 
@@ -1013,6 +1080,7 @@ export class IngestorManager {
         error: 'Failed to create ingestor.',
       };
     }
+    this.attachReplayStore(key, ingestor);
 
     ingestor.callerAlias = callerAlias;
     ingestor.setWithheldSecrets({
@@ -1150,6 +1218,9 @@ export class IngestorManager {
       if (options?.permanent) {
         this.rateWindows.delete(key);
         this.notStarted.delete(key);
+        // The instance is deleted: its replay bindings go with it.
+        this.replayStores.get(key)?.destroy();
+        this.replayStores.delete(key);
       }
       return { success: true, connection: connectionAlias, instanceId, state: 'stopped' };
     } catch (err) {
@@ -1226,6 +1297,58 @@ export class IngestorManager {
   }
 
   /**
+   * A listener's effective overrides: the top-level ones, with typed listener
+   * params promoted (listener-fields.ts). An error when a param that should
+   * take effect can't (a hand-edited value of the wrong type): starting
+   * without it would silently drop it, and for a filter, fail open. Fields
+   * that map to nothing are logged.
+   */
+  private static prepareOverrides(
+    key: string,
+    rawRoute: Route,
+    overrides: IngestorOverrides | undefined,
+    connectionOverrides?: IngestorOverrides,
+  ): { overrides: IngestorOverrides | undefined } | { error: string } {
+    const ingestor = rawRoute.ingestor!;
+    const fields = rawRoute.listenerConfig?.fields;
+    const unmapped = fields ? unmappedFields(fields, ingestor) : [];
+    const unmappedSet = unmapped.filter(
+      (k) => overrides?.params && Object.hasOwn(overrides.params, k),
+    );
+    if (unmappedSet.length > 0) {
+      log.warn(
+        `${key}: listener param(s) ${unmappedSet.join(', ')} have no effect on a ` +
+          `${ingestor.type} listener (the template maps them to nothing)`,
+      );
+    }
+    const {
+      overrides: own,
+      problems,
+      warnings,
+    } = effectiveOverrides(overrides, fields, ingestor.type);
+    for (const w of warnings) log.warn(`${key}: ${w}`);
+    if (problems.length > 0) {
+      return { error: `Invalid listener params: ${problems.join('; ')}.` };
+    }
+    // An instance is held to the operator's connection-level filters.
+    const floored = applyConnectionFloor(own, connectionOverrides);
+    if ('error' in floored) return { error: floored.error };
+    return { overrides: floored.overrides };
+  }
+
+  /** Give a webhook listener this key's replay store, persisted under the
+   *  config directory (one file per key) and kept across restarts. */
+  private attachReplayStore(key: string, ingestor: BaseIngestor): void {
+    if (!(ingestor instanceof WebhookIngestor)) return;
+    let store = this.replayStores.get(key);
+    if (!store) {
+      store = new ReplayStore({ file: webhookReplayFile(key) });
+      this.replayStores.set(key, store);
+    }
+    ingestor.attachReplayStore(store);
+  }
+
+  /**
    * Merge caller-level ingestor overrides into a copy of the template config.
    * Override fields replace template values; omitted fields inherit the template defaults.
    */
@@ -1261,6 +1384,11 @@ export class IngestorManager {
       if (overrides.userIds !== undefined) ws.userIds = overrides.userIds;
     }
 
+    // Apply webhook-specific overrides
+    if (merged.webhook) {
+      if (overrides.eventFilter !== undefined) merged.webhook.eventFilter = overrides.eventFilter;
+    }
+
     // Apply poll-specific overrides
     if (merged.poll) {
       if (overrides.intervalMs !== undefined) merged.poll.intervalMs = overrides.intervalMs;
@@ -1277,7 +1405,8 @@ export class IngestorManager {
    *     (used by poll ingestors for URL template resolution, e.g., REDDIT_SUBREDDIT).
    *   - If the field has `instanceKey` and the config is a webhook, attaches
    *     the value to the webhook config for payload discrimination (e.g., _boardId for Trello).
-   *   - Otherwise, attaches the value as a generic `_instanceParams` bag on the config.
+   * Params that map to a typed override (eventFilter, intervalMs, bufferSize…)
+   * were already promoted by prepareOverrides; listener-fields.ts lists every route.
    */
   static applyInstanceParams(
     config: IngestorConfig,

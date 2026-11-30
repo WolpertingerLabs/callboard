@@ -1,14 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { writeFileSync, mkdirSync, existsSync, readFileSync, unlinkSync, readdirSync, statSync } from "fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync, statSync, lstatSync } from "fs";
 import { join, extname } from "path";
 import crypto from "crypto";
+import type { Request } from "express";
 import type { StoredImage, ImageUploadResult } from "shared/types/index.js";
 import { isImageAttachmentType, maxAttachmentBytes, safeFileName } from "shared/types/index.js";
 import { DATA_DIR } from "../utils/paths.js";
+import { unlinkKnownFile } from "../utils/safe-unlink.js";
+import {
+  commitUpload,
+  IMAGES_DIR,
+  IMAGES_DIR_NAME,
+  noteUploadRemoved,
+  noteUploadStored,
+  storeFullMessage,
+  uploadStoreHasRoom,
+  type UploadedFile,
+} from "./upload-quota.js";
+import { markUploadsReferenced } from "./upload-retention.js";
 
 export type { StoredImage, ImageUploadResult };
-
-const IMAGES_DIR = join(DATA_DIR, "images");
 
 // Ensure images directory exists
 mkdirSync(IMAGES_DIR, { recursive: true });
@@ -102,21 +113,18 @@ export class ImageStorageService {
         };
       }
 
+      if (!uploadStoreHasRoom(buffer.length)) return { success: false, error: storeFullMessage() };
+
       // Generate SHA256 hash for deduplication
       const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
 
-      // Generate unique filename
-      const id = randomUUID();
-      const storedAs = isImageAttachmentType(mimeType)
-        ? `${id}${extname(originalName) || this.getExtensionFromMimeType(mimeType)}`
-        : `${id}${FILE_NAME_SEPARATOR}${safeFileName(originalName)}`;
+      const { id, storedAs } = this.storedNameFor(originalName, mimeType);
       const storagePath = join(IMAGES_DIR, storedAs);
 
-      // Check for existing file with same hash (optional deduplication)
-      // For now, we'll store each upload separately for simplicity
-
-      // Write file to disk
+      // Each upload is stored separately: the same bytes uploaded twice are two ids.
+      mkdirSync(IMAGES_DIR, { recursive: true });
       writeFileSync(storagePath, buffer);
+      noteUploadStored(buffer.length);
       indexImage(sha256, storedAs);
 
       const image: StoredImage = {
@@ -141,6 +149,48 @@ export class ImageStorageService {
         error: `Failed to store image: ${error instanceof Error ? error.message : "Unknown error"}`,
       };
     }
+  }
+
+  /**
+   * Store a file the upload route streamed to a temporary file
+   * (services/upload-quota.ts): moved into the store, never read back into
+   * memory. The route has already checked its per-type size.
+   */
+  static storeUpload(req: Request, file: UploadedFile): ImageUploadResult {
+    try {
+      const maxBytes = maxAttachmentBytes(file.mimetype);
+      if (file.size > maxBytes) {
+        return { success: false, error: `${file.originalname} exceeds the ${maxBytes / 1024 / 1024}MB limit` };
+      }
+      const { id, storedAs } = this.storedNameFor(file.originalname, file.mimetype);
+      const storagePath = commitUpload(req, file, storedAs);
+      indexImage(file.sha256, storedAs);
+      return {
+        success: true,
+        image: {
+          id,
+          filename: storedAs,
+          originalName: file.originalname,
+          storedAs,
+          mimeType: file.mimetype,
+          size: file.size,
+          sha256: file.sha256,
+          uploadedAt: new Date().toISOString(),
+          storagePath,
+        },
+      };
+    } catch (error) {
+      return { success: false, error: `Failed to store ${file.originalname}: ${error instanceof Error ? error.message : "Unknown error"}` };
+    }
+  }
+
+  /** A fresh id and the name its file is stored under. */
+  private static storedNameFor(originalName: string, mimeType: string): { id: string; storedAs: string } {
+    const id = randomUUID();
+    const storedAs = isImageAttachmentType(mimeType)
+      ? `${id}${extname(originalName) || this.getExtensionFromMimeType(mimeType)}`
+      : `${id}${FILE_NAME_SEPARATOR}${safeFileName(originalName)}`;
+    return { id, storedAs };
   }
 
   /**
@@ -203,13 +253,7 @@ export class ImageStorageService {
 
       if (!imageFile) return false;
 
-      const imagePath = join(IMAGES_DIR, imageFile);
-      if (existsSync(imagePath)) {
-        unlinkSync(imagePath);
-        unindexImage(imageFile);
-        return true;
-      }
-      return false;
+      return removeStoredFile(imageFile);
     } catch {
       return false;
     }
@@ -220,6 +264,9 @@ export class ImageStorageService {
    * Logs errors for individual failures without throwing.
    */
   static loadImageBuffers(imageIds: string[]): LoadedUpload[] {
+    // Loaded to be sent: from here on a transcript refers to them (by bytes or
+    // by path), so the orphan sweep must never take them.
+    markUploadsReferenced(imageIds.filter((id) => typeof id === "string" && isValidImageId(id)));
     const results: LoadedUpload[] = [];
     for (const imageId of imageIds) {
       try {
@@ -310,6 +357,24 @@ export class ImageStorageService {
   }
 }
 
+/**
+ * Unlink one stored upload by its exact file name (never through a symlink,
+ * never a directory), and drop it from the hash index and the accounting.
+ */
+export function removeStoredFile(storedAs: string): boolean {
+  let size = 0;
+  try {
+    const st = lstatSync(join(IMAGES_DIR, storedAs));
+    size = st.isFile() ? st.size : 0;
+  } catch {
+    return false;
+  }
+  if (unlinkKnownFile(DATA_DIR, [IMAGES_DIR_NAME], storedAs) !== "removed") return false;
+  unindexImage(storedAs);
+  noteUploadRemoved(size);
+  return true;
+}
+
 // sha256 → files in IMAGES_DIR with those bytes, in readdir order (then write
 // order). Built on the first storeBase64Image call — one read+hash of every
 // file — and kept current by every write and delete in this module, so later
@@ -344,7 +409,13 @@ function buildHashIndex(): Map<string, string[]> {
       // indexed by storeImage, and skipped on lookup.
       if (attachmentNameOf(file) !== null) continue;
       try {
-        indexImage(crypto.createHash("sha256").update(readFileSync(join(IMAGES_DIR, file))).digest("hex"), file);
+        indexImage(
+          crypto
+            .createHash("sha256")
+            .update(readFileSync(join(IMAGES_DIR, file)))
+            .digest("hex"),
+          file,
+        );
       } catch {}
     }
   }
@@ -376,7 +447,11 @@ export function storeBase64Image(base64Data: string, mimeType: string): string |
     const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
 
     const existing = findImageByHash(sha256);
-    if (existing) return existing.split(".")[0];
+    if (existing) {
+      const id = existing.slice(0, UUID_LENGTH);
+      markUploadsReferenced([id]); // a transcript holds these bytes
+      return id;
+    }
 
     // Not found — store it
     const id = randomUUID();
@@ -384,7 +459,10 @@ export function storeBase64Image(base64Data: string, mimeType: string): string |
     const storedAs = `${id}${ext}`;
     mkdirSync(IMAGES_DIR, { recursive: true });
     writeFileSync(join(IMAGES_DIR, storedAs), buffer);
+    noteUploadStored(buffer.length);
     indexImage(sha256, storedAs);
+    // Recovered from a transcript, so referenced by it.
+    markUploadsReferenced([id]);
     return id;
   } catch {
     return null;

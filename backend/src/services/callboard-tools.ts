@@ -399,7 +399,7 @@ export function buildCallboardToolsSpec(
 
       defineTool(
         "update_canvas",
-        "Update an existing canvas with new content, creating a new versioned snapshot. The previous version is preserved — earlier renders in the chat will continue showing their original state. Provide the full replacement content (not a diff). Provide either content or file_path, not both.",
+        "Update an existing canvas with new content, creating a new versioned snapshot. Earlier versions are kept, up to a limit (the oldest are pruned beyond it), so earlier renders in the chat keep showing their original state. Provide the full replacement content (not a diff). Provide either content or file_path, not both.",
         {
           canvas_id: z.string().describe("The canvas ID returned by create_canvas"),
           content: z.string().optional().describe("Full replacement string content (HTML or SVG)"),
