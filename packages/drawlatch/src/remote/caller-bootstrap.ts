@@ -26,8 +26,9 @@ import {
   callerCollisionMessage,
   callerEnvPrefix,
   collidingCallerAlias,
-  shadowedCallerAliases,
+  samePrefixCallerAlias,
   newCallerEnvKeyCollision,
+  envKeyBlockedFor,
   newEnvKeyConflicts,
   envKeyConflictError,
   envKeyOwnership,
@@ -106,11 +107,13 @@ function assertValidAlias(alias: string): void {
 }
 
 /**
- * Refuse a NEW alias that shares its env prefix (and, on a case-insensitive
- * filesystem, its key directory) with an existing caller: see "Caller alias
- * collisions" in shared/config.ts. Re-issuing an existing caller is refused
- * only for the later of a colliding pair: its keys may be the earlier one's
- * key directory, so issuing them would replace the other caller's key.
+ * Refuse a NEW alias whose env vars an existing caller could reach (equal or
+ * overlapping prefixes: see "Caller alias collisions" in shared/config.ts),
+ * checked against configured callers and against the names already under
+ * keys/callers (a case variant there is the same directory on a
+ * case-insensitive filesystem). Re-issuing an existing caller is refused when
+ * another caller has the very same prefix (its key directory may be that
+ * caller's), or when changed connections would contest an env var.
  */
 function assertNoAliasCollision(
   alias: string,
@@ -118,14 +121,13 @@ function assertNoAliasCollision(
   connections: string[],
 ): void {
   if (alias in config.callers) {
-    const owner = shadowedCallerAliases(config.callers).get(alias);
-    if (owner !== undefined) {
+    const twin = samePrefixCallerAlias(alias, config.callers);
+    if (twin !== undefined) {
       throw new Error(
-        `Caller "${alias}" can't be issued credentials: it collides with caller "${owner}" ` +
+        `Caller "${alias}" can't be issued credentials: it collides with caller "${twin}" ` +
           '(the aliases differ only in letter case or "-" versus "_"). Delete or rename one of them.',
       );
     }
-    // A re-issue may change connections: refuse one that would add an env key collision.
     const after: RemoteServerConfig = {
       ...config,
       callers: { ...config.callers, [alias]: { ...config.callers[alias], connections } },
@@ -134,9 +136,15 @@ function assertNoAliasCollision(
     if (added.length > 0) throw envKeyConflictError(added);
     return;
   }
-  const existing = collidingCallerAlias(alias, config.callers);
+  const known: Record<string, true> = Object.create(null) as Record<string, true>;
+  for (const a of Object.keys(config.callers)) known[a] = true;
+  try {
+    for (const entry of fs.readdirSync(getCallerKeysDir())) known[entry] = true;
+  } catch {
+    // No keys/callers yet.
+  }
+  const existing = collidingCallerAlias(alias, known);
   if (existing !== undefined) throw new Error(callerCollisionMessage(alias, existing));
-  // Full env keys too: creating `a-b` while `a` has a `B_TOKEN` secret, say.
   const clash = newCallerEnvKeyCollision(config, alias, { connections });
   if (clash !== undefined) throw new Error(clash);
 }
@@ -520,8 +528,8 @@ export function deleteCaller(alias: string): DeleteCallerResult {
   }
 
   // A remaining caller with the same env prefix (a collision made before
-  // creation refused them) shares this caller's prefixed env vars, and on a
-  // case-insensitive filesystem perhaps its key directory: leave those to it.
+  // creation refused them) may share this caller's key directory on a
+  // case-insensitive filesystem: leave that to it.
   const prefix = callerEnvPrefix(alias);
   const sharers = Object.keys(config.callers).filter(
     (a) => a !== alias && callerEnvPrefix(a) === prefix,
@@ -537,7 +545,8 @@ export function deleteCaller(alias: string): DeleteCallerResult {
     for (const mapping of Object.values(caller.env)) {
       const envMatch = /^\$\{(.+)\}$/.exec(mapping);
       if (!envMatch) continue;
-      if (sharers.length > 0 && envMatch[1].startsWith(`${prefix}_`)) continue;
+      // Contested (an overlapping alias could own it) or still claimed: leave it.
+      if (envKeyBlockedFor(config, alias, envMatch[1])) continue;
       if (stillClaimed.has(envMatch[1])) continue;
       envUpdates[envMatch[1]] = ''; // empty string = delete
     }

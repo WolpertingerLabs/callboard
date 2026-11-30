@@ -21,13 +21,13 @@ import {
   getCallerKeysDir,
   getEnvFilePath,
   getServerKeysDir,
-  isCallerEnvShadowed,
+  getRemoteConfigPath,
+  overlappingCallerPairs,
   loadRemoteConfig,
   resolveCallerRoutes,
   resolveRoutes,
   resolveSecrets,
   saveRemoteConfig,
-  shadowedCallerAliases,
   type RemoteServerConfig,
 } from '../shared/config.js';
 import { isSecretSetForCaller, setCallerSecrets } from '../shared/env-utils.js';
@@ -45,7 +45,7 @@ import { SESSION_COOKIE_NAME } from '../auth/auth.js';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const built = fs.existsSync(path.join(repoRoot, 'dist/cli/generate-keys.js'));
 
-const OWNER_TOKEN = 'owner-token-not-for-the-shadowed-caller';
+const SHARED_TOKEN = 'token-both-callers-could-have-written';
 const ENV_KEYS = ['MY_TEAM_GITHUB_TOKEN', 'ALICE_GITHUB_TOKEN', 'BOB_GITHUB_TOKEN'];
 
 let dir: string;
@@ -80,7 +80,7 @@ afterEach(() => {
   for (const k of ENV_KEYS) Reflect.deleteProperty(process.env, k);
   delete process.env.MCP_CONFIG_DIR;
   fs.rmSync(dir, { recursive: true, force: true });
-  loadRemoteConfig(); // reset the shadowed-caller state to a config without collisions
+  loadRemoteConfig(); // reset the current-config state to a config without collisions
 });
 
 describe('alias normalization helpers', () => {
@@ -98,11 +98,17 @@ describe('alias normalization helpers', () => {
     expect(collidingCallerAlias('team', callers)).toBeUndefined();
   });
 
-  it('shadows only later callers, in config order', () => {
-    const shadowed = shadowedCallerAliases({ alice: {}, Alice: {}, ALICE: {}, bob: {} });
-    expect([...shadowed]).toEqual([
-      ['Alice', 'alice'],
-      ['ALICE', 'alice'],
+  it('also finds an overlapping prefix in either direction, but not a mere string prefix', () => {
+    expect(collidingCallerAlias('a-b', { a: {} })).toBe('a');
+    expect(collidingCallerAlias('a', { a_b: {} })).toBe('a_b');
+    expect(collidingCallerAlias('alicework', { alice: {} })).toBeUndefined();
+  });
+
+  it('lists every overlapping pair, in config order', () => {
+    expect(overlappingCallerPairs({ alice: {}, Alice: {}, 'alice-x': {}, bob: {} })).toEqual([
+      ['alice', 'Alice'],
+      ['alice', 'alice-x'],
+      ['Alice', 'alice-x'],
     ]);
   });
 });
@@ -149,7 +155,7 @@ describe('creation refuses a colliding alias', () => {
     expect(issueCallerBundle({ alias: 'my-team', endpointUrl: 'http://x' }).callerAlias).toBe(
       'my-team',
     );
-    expect(createCallerWithKeys('my-team-2').alias).toBe('my-team-2');
+    expect(createCallerWithKeys('other-team').alias).toBe('other-team');
   });
 
   describe('admin API', () => {
@@ -249,89 +255,97 @@ describe('creation refuses a colliding alias', () => {
 
 describe('an existing collision at startup', () => {
   beforeEach(() => {
-    writeConfig({
-      'my-team': { name: 'Owner', connections: ['github'] },
-      my_team: { name: 'Shadowed', connections: ['github'], selfManage: true },
-    });
-    // What setCallerSecrets wrote for "my-team" before; also the pre-fix mapping
-    // "my_team" would have written for itself.
-    process.env.MY_TEAM_GITHUB_TOKEN = OWNER_TOKEN;
-    fs.writeFileSync(getEnvFilePath(), `MY_TEAM_GITHUB_TOKEN=${OWNER_TOKEN}\n`);
-    const config = loadRemoteConfig();
-    config.callers['my-team'].env = { GITHUB_TOKEN: '${MY_TEAM_GITHUB_TOKEN}' };
-    config.callers.my_team.env = { GITHUB_TOKEN: '${MY_TEAM_GITHUB_TOKEN}' };
-    saveRemoteConfig(config);
+    // Written directly: saveRemoteConfig refuses a config with a contested key.
+    // Both callers wrote MY_TEAM_GITHUB_TOKEN before creation refused them, so
+    // nobody can tell whose value it is.
+    fs.writeFileSync(
+      getRemoteConfigPath(),
+      JSON.stringify({
+        host: '127.0.0.1',
+        port: 0,
+        rateLimitPerMinute: 60,
+        callers: {
+          'my-team': {
+            name: 'First',
+            connections: ['github'],
+            env: { GITHUB_TOKEN: '${MY_TEAM_GITHUB_TOKEN}' },
+          },
+          my_team: {
+            name: 'Second',
+            connections: ['github'],
+            selfManage: true,
+            env: { GITHUB_TOKEN: '${MY_TEAM_GITHUB_TOKEN}' },
+          },
+        },
+      }),
+    );
+    process.env.MY_TEAM_GITHUB_TOKEN = SHARED_TOKEN;
+    fs.writeFileSync(getEnvFilePath(), `MY_TEAM_GITHUB_TOKEN=${SHARED_TOKEN}\n`);
     loadRemoteConfig();
   });
 
   it('is reported, naming both callers', () => {
     const problems = callerCollisionProblems(loadRemoteConfig().callers);
     expect(problems).toHaveLength(1);
-    expect(problems[0]).toContain('"my_team" collides with caller "my-team"');
+    expect(problems[0]).toContain('Callers "my-team" and "my_team" differ only in letter case');
+    expect(problems[0]).toContain('Rename one of them');
   });
 
-  it('is logged as an error when the daemon starts', () => {
+  it('is logged as an error, and the daemon still starts', () => {
     const errors: string[] = [];
     const orig = console.error;
     console.error = (...a: unknown[]) => void errors.push(a.map(String).join(' '));
     try {
-      createApp({ ownKeys: generateKeyBundle(), authorizedPeers: [] });
+      expect(createApp({ ownKeys: generateKeyBundle(), authorizedPeers: [] })).toBeTruthy();
     } finally {
       console.error = orig;
     }
-    expect(errors.some((e) => e.includes('ERROR: Caller "my_team" collides'))).toBe(true);
+    expect(errors.some((e) => e.includes('ERROR: Callers "my-team" and "my_team"'))).toBe(true);
   });
 
-  it('gives the first caller its secrets and the second none of them', () => {
-    expect(isCallerEnvShadowed('my_team')).toBe(true);
-    expect(isCallerEnvShadowed('my-team')).toBe(false);
-    expect(githubToken('my-team')).toBe(OWNER_TOKEN);
-    expect(githubToken('my_team')).toBeUndefined();
-    expect(
-      isSecretSetForCaller('GITHUB_TOKEN', 'my-team', loadRemoteConfig().callers['my-team'].env),
-    ).toBe(true);
-    expect(
-      isSecretSetForCaller('GITHUB_TOKEN', 'my_team', loadRemoteConfig().callers.my_team.env),
-    ).toBe(false);
+  it('gives the shared secrets to neither caller', () => {
+    for (const alias of ['my-team', 'my_team']) {
+      expect(githubToken(alias)).toBeUndefined();
+      expect(
+        isSecretSetForCaller('GITHUB_TOKEN', alias, loadRemoteConfig().callers[alias].env),
+      ).toBe(false);
+    }
   });
 
-  it("refuses the second caller's secret writes, leaving the first's intact", () => {
-    const config = loadRemoteConfig();
-    expect(() => setCallerSecrets({ GITHUB_TOKEN: 'attacker' }, 'my_team', config)).toThrow(
-      /belongs to caller "my-team"/,
-    );
-    expect(() => setCallerSecrets({ GITHUB_TOKEN: '' }, 'my_team', config)).toThrow(
-      /can't set secrets/,
-    );
-    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBe(OWNER_TOKEN);
-    expect(envFile()).toContain(OWNER_TOKEN);
-    expect(githubToken('my-team')).toBe(OWNER_TOKEN);
+  it("refuses both callers' secret writes, leaving the value intact", () => {
+    for (const alias of ['my-team', 'my_team']) {
+      for (const value of ['attacker', '']) {
+        expect(() => setCallerSecrets({ GITHUB_TOKEN: value }, alias, loadRemoteConfig())).toThrow(
+          /already used by another caller/,
+        );
+      }
+    }
+    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBe(SHARED_TOKEN);
+    expect(envFile()).toContain(SHARED_TOKEN);
   });
 
-  it('refuses to issue credentials for the second caller, but not the first', () => {
-    expect(() => issueCallerBundle({ alias: 'my_team', endpointUrl: 'http://x' })).toThrow(
-      /can't be issued credentials/,
-    );
+  it('refuses to issue credentials for either caller', () => {
+    for (const alias of ['my-team', 'my_team']) {
+      expect(() => issueCallerBundle({ alias, endpointUrl: 'http://x' })).toThrow(
+        /can't be issued credentials/,
+      );
+    }
     expect(() => issueLocalCaller({ alias: 'my_team', keysDir: path.join(dir, 'cb') })).toThrow(
       /can't be issued credentials/,
     );
     expect(fs.existsSync(path.join(getCallerKeysDir(), 'my_team'))).toBe(false);
-    expect(issueCallerBundle({ alias: 'my-team', endpointUrl: 'http://x' }).callerAlias).toBe(
-      'my-team',
-    );
   });
 
-  it("deleting the second caller keeps the first's env vars", () => {
+  it('deleting either caller keeps the shared env vars', () => {
     deleteCaller('my_team');
-    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBe(OWNER_TOKEN);
-    expect(envFile()).toContain(OWNER_TOKEN);
-    expect(githubToken('my-team')).toBe(OWNER_TOKEN);
+    expect(process.env.MY_TEAM_GITHUB_TOKEN).toBe(SHARED_TOKEN);
+    expect(envFile()).toContain(SHARED_TOKEN);
   });
 
   it('lifts once the collision is gone', () => {
     deleteCaller('my_team');
-    expect(isCallerEnvShadowed('my_team')).toBe(false);
     expect(callerCollisionProblems(loadRemoteConfig().callers)).toEqual([]);
+    expect(githubToken('my-team')).toBe(SHARED_TOKEN);
   });
 });
 
@@ -353,7 +367,6 @@ describe('configs without collisions load unchanged (positive control)', () => {
     expect(githubToken('bob')).toBe('bob-token');
     expect(githubToken('my-team')).toBe('team-token');
     for (const a of ['alice', 'bob', 'my-team']) {
-      expect(isCallerEnvShadowed(a)).toBe(false);
       expect(isSecretSetForCaller('GITHUB_TOKEN', a)).toBe(true);
     }
     const config = loadRemoteConfig();

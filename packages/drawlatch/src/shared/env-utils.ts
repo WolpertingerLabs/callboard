@@ -10,13 +10,11 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import {
   callerEnvPrefix,
+  envKeyBlockedFor,
   envKeyOwnership,
-  envKeyTakenBy,
   getEnvFilePath,
-  isCallerEnvShadowed,
   isEnvKeyBlockedFor,
   SECRET_NAME_REGEX,
-  shadowedCallerAliases,
   writeFileAtomic,
   type RemoteServerConfig,
   type CallerConfig,
@@ -194,8 +192,8 @@ export function loadEnvFile(): Record<string, string> {
 
 /**
  * Apply `updates` (empty string = delete) and `keysToRemove` to the .env
- * file and replace it atomically (0600 for a new file, the existing mode
- * otherwise). Validates the values being set first; entries already in the
+ * file and replace it atomically, mode 0600 (a looser existing mode is not
+ * kept). Validates the values being set first; entries already in the
  * file are carried through unchanged. On any error nothing is written. Does
  * not touch process.env. Returns the keys set and the keys removed.
  */
@@ -271,10 +269,8 @@ export function isSecretSetForCaller(
     const mapping = callerEnv[secretName];
     const envMatch = /^\$\{(.+)\}$/.exec(mapping);
     if (envMatch) {
-      // A shadowed caller (see shared/config.ts) resolves no env references:
-      // the var it names may be the other caller's.
-      if (isCallerEnvShadowed(callerAlias)) return false;
-      // It's an env var reference — check if that var is set
+      // It's an env var reference — check if that var is set, unless another
+      // caller could own it too (see "Caller alias collisions" in shared/config.ts)
       const varName = envMatch[1];
       if (isEnvKeyBlockedFor(callerAlias, varName)) return false;
       return process.env[varName] !== undefined && process.env[varName] !== '';
@@ -283,8 +279,7 @@ export function isSecretSetForCaller(
     return mapping !== '';
   }
 
-  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN), unless the prefix is another caller's
-  if (isCallerEnvShadowed(callerAlias)) return false;
+  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN), on the same terms
   const prefixed = prefixedEnvVar(callerAlias, secretName);
   if (isEnvKeyBlockedFor(callerAlias, prefixed)) return false;
   return process.env[prefixed] !== undefined && process.env[prefixed] !== '';
@@ -307,16 +302,6 @@ export function setCallerSecrets(
   if (!caller) {
     throw new Error(`Unknown caller: ${callerAlias}`);
   }
-  // Never write through a prefix another caller owns (see shared/config.ts).
-  const owner = shadowedCallerAliases(config.callers).get(callerAlias);
-  if (owner !== undefined) {
-    throw new Error(
-      `Caller "${callerAlias}" can't set secrets: its secret prefix ` +
-        `${callerEnvPrefix(callerAlias)}_ belongs to caller "${owner}" (the aliases differ only ` +
-        `in letter case or "-" versus "_"). Delete or rename one of them.`,
-    );
-  }
-
   const envUpdates: Record<string, string> = {};
   const status: Record<string, boolean> = {};
 
@@ -332,23 +317,17 @@ export function setCallerSecrets(
     if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
   }
 
-  // Never create, change or delete a full env key another caller owns or
-  // could resolve (see "Env key claims" in shared/config.ts). Deleting only
-  // checks ownership, so a caller can always drop a key it wrote. The other
-  // caller isn't named: the agent path reaches this too.
+  // Never create, change or delete an env var another caller could own:
+  // one in a namespace shared with an overlapping alias, or one another
+  // caller claims (see "Caller alias collisions" and "Env key claims" in
+  // shared/config.ts). The other caller isn't named: the agent path gets here.
   const { owners } = envKeyOwnership(config);
-  for (const [secretName, value] of Object.entries(secrets)) {
+  for (const secretName of Object.keys(secrets)) {
     const key = prefixedEnvVar(callerAlias, secretName);
-    const owner = owners.get(key);
-    const taken =
-      value === ''
-        ? owner !== undefined && owner !== callerAlias
-        : envKeyTakenBy(config, callerAlias, key, owners) !== undefined;
-    if (taken) {
+    if (envKeyBlockedFor(config, callerAlias, key, owners)) {
       throw new Error(
         `Secret "${secretName}" can't be set or deleted for caller "${callerAlias}": its env ` +
-          `var ${key} is already used by another caller, so the two would share it. ` +
-          'Nothing was changed.',
+          `var ${key} is already used by another caller, or could be. Nothing was changed.`,
       );
     }
   }

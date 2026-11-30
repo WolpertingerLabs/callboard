@@ -1,10 +1,12 @@
 /**
- * Distinct prefixes can still produce one full env key: caller `a` with
+ * Distinct prefixes can still produce one full env var: caller `a` with
  * secret `B_TOKEN` and caller `a-b` with secret `TOKEN` both mean `A_B_TOKEN`.
- * Writes that would create such a shared key are refused (set_secrets, the
- * admin API, enabling a connection, caller creation on every path), and in a
- * config that already has one, the first claimant in `callers` order keeps
- * the key while the other resolves nothing from it and can't set or delete it.
+ * Creating a caller whose prefix overlaps an existing one is refused on every
+ * path, in either direction. In a config that already has such a pair, every
+ * var under the longer prefix belongs to neither caller: neither reads, sets
+ * or deletes it, whether or not anyone claims it yet. Separately, a var two
+ * callers claim (through connections or `env` references) belongs to neither,
+ * and a change that would create one is refused.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
@@ -48,13 +50,15 @@ import { SESSION_COOKIE_NAME } from '../auth/auth.js';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const built = fs.existsSync(path.join(repoRoot, 'dist/cli/generate-keys.js'));
 
-const A_VALUE = 'value-a-wrote-for-its-B_TOKEN';
+const A_VALUE = 'hand-set-for-a-as-B_TOKEN';
 const ENV_KEYS = [
   'A_B_TOKEN',
+  'A_GITHUB_TOKEN',
+  'A_B_GITHUB_TOKEN',
+  'P_TOKEN',
   'ALICE_GITHUB_TOKEN',
-  'ALICE_WORK_GITHUB_TOKEN',
-  'ALICE_WORK_TOKEN',
-  'A_TOKEN',
+  'ALICEWORK_GITHUB_TOKEN',
+  'BOB_GITHUB_TOKEN',
 ];
 
 /** A custom connector whose one secret is `${name}`. */
@@ -82,7 +86,7 @@ function config(callers: Record<string, CallerConfig>): RemoteServerConfig {
   };
 }
 
-/** Write the file directly: saveRemoteConfig would refuse a colliding config. */
+/** Write the file directly, as a hand edit or an older drawlatch would have. */
 function writeRaw(callers: Record<string, CallerConfig>): void {
   fs.writeFileSync(getRemoteConfigPath(), JSON.stringify(config(callers), null, 2));
   loadRemoteConfig();
@@ -126,14 +130,14 @@ afterEach(() => {
 });
 
 describe('claims', () => {
-  it('a connection secret and an env mapping each claim their full key', () => {
+  it('a connection secret and an env reference each claim their full key', () => {
     const cfg = config({
       a: { connections: ['btok'] },
       x: { connections: [], env: { FOO: '${A_B_TOKEN}' } },
     });
     const { owners, conflicts } = envKeyOwnership(cfg);
-    expect(owners.get('A_B_TOKEN')).toBe('a');
-    expect(conflicts).toEqual([{ key: 'A_B_TOKEN', owner: 'a', other: 'x' }]);
+    expect(owners.get('A_B_TOKEN')).not.toBe('a');
+    expect(conflicts).toEqual([{ key: 'A_B_TOKEN', aliases: ['a', 'x'] }]);
   });
 
   it('a literal env value overrides the connection secret and claims nothing', () => {
@@ -142,32 +146,41 @@ describe('claims', () => {
   });
 });
 
-describe("creating a caller whose namespace holds another caller's secret", () => {
-  beforeEach(() => {
-    saveRemoteConfig(config({ default: { connections: [] }, a: { connections: ['btok'] } }));
-  });
-
-  function unchanged(): void {
-    expect(Object.keys(loadRemoteConfig().callers).sort()).toEqual(['a', 'default']);
-    expect(fs.existsSync(path.join(getCallerKeysDir(), 'a-b'))).toBe(false);
+describe('creating a caller whose prefix overlaps an existing one', () => {
+  function unchanged(aliases: string[]): void {
+    expect(Object.keys(loadRemoteConfig().callers).sort()).toEqual(aliases);
   }
 
-  it('createCallerWithKeys, issueCallerBundle and issueLocalCaller refuse a-b', () => {
-    expect(() => createCallerWithKeys('a-b')).toThrow(/can't be created/);
+  it('a-b next to a is refused on every bootstrap path, even with nothing claimed', () => {
+    // The reviewer's read repro: A_B_TOKEN hand-set for `a`, whose btok isn't enabled yet.
+    saveRemoteConfig(config({ default: { connections: [] }, a: { connections: [] } }));
+    process.env.A_B_TOKEN = A_VALUE;
+    expect(() => createCallerWithKeys('a-b', { connections: ['tok'] })).toThrow(
+      /overlapping secret prefix/,
+    );
     expect(() => issueCallerBundle({ alias: 'a-b', endpointUrl: 'http://x' })).toThrow(
-      /can't be created/,
+      /overlapping secret prefix/,
     );
-    expect(() => issueLocalCaller({ alias: 'a_b', keysDir: path.join(dir, 'cb') })).toThrow(
-      /can't be created/,
+    expect(() => issueLocalCaller({ alias: 'A_b', keysDir: path.join(dir, 'cb') })).toThrow(
+      /overlapping secret prefix/,
     );
-    unchanged();
+    unchanged(['a', 'default']);
+    expect(fs.existsSync(path.join(getCallerKeysDir(), 'a-b'))).toBe(false);
   });
 
-  it("the other direction: a new `a` that would use a-b's key", () => {
-    writeRaw({ default: { connections: [] }, 'a-b': { connections: ['tok'] } });
-    expect(() => createCallerWithKeys('a', { connections: ['btok'] })).toThrow(/can't be created/);
-    // Without that secret, `a` is fine: no general block on nested aliases.
-    expect(createCallerWithKeys('a', { connections: [] }).alias).toBe('a');
+  it('a next to a-b is refused too (the other direction)', () => {
+    saveRemoteConfig(config({ default: { connections: [] }, 'a-b': { connections: [] } }));
+    expect(() => createCallerWithKeys('a', { connections: [] })).toThrow(
+      /overlapping secret prefix/,
+    );
+    unchanged(['a-b', 'default']);
+  });
+
+  it('an overlapping key directory name counts, as generate-keys already did', () => {
+    saveRemoteConfig(config({ default: { connections: [] } }));
+    fs.mkdirSync(path.join(getCallerKeysDir(), 'Carol'), { recursive: true });
+    expect(() => createCallerWithKeys('carol')).toThrow(/"Carol" already exists/);
+    unchanged(['default']);
   });
 
   describe.skipIf(!built)('CLI', () => {
@@ -178,67 +191,20 @@ describe("creating a caller whose namespace holds another caller's secret", () =
         timeout: 30_000,
       });
 
-    it('issue-caller and generate-keys refuse a-b', () => {
+    it('issue-caller and generate-keys refuse both directions', () => {
+      saveRemoteConfig(config({ default: { connections: [] }, a: { connections: [] } }));
       let r = cli('issue-caller', 'a-b', '-o', path.join(dir, 'b.json'));
       expect(r.status).toBe(1);
-      expect(r.stderr).toContain("can't be created");
+      expect(r.stderr).toContain('overlapping secret prefix');
       r = cli('generate-keys', 'caller', 'a-b');
       expect(r.status).toBe(1);
-      expect(r.stderr).toContain("can't be created");
-      unchanged();
+      expect(r.stderr).toContain('overlapping secret prefix');
+      saveRemoteConfig(config({ default: { connections: [] }, 'a-b': { connections: [] } }));
+      r = cli('generate-keys', 'caller', 'a');
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('overlapping secret prefix');
+      expect(fs.existsSync(path.join(getCallerKeysDir(), 'a'))).toBe(false);
     });
-  });
-});
-
-describe('writes that would create a shared key', () => {
-  it('a sets B_TOKEN while a-b uses TOKEN (agent path)', () => {
-    saveRemoteConfig(config({ a: { connections: [] }, 'a-b': { connections: ['tok'] } }));
-    expect(() =>
-      toolHandlers.set_secrets({ secrets: { B_TOKEN: 'x' } }, [], agentContext('a')),
-    ).toThrow(/already used by another caller/);
-    expect(process.env.A_B_TOKEN).toBeUndefined();
-    expect(envFile()).not.toContain('A_B_TOKEN');
-  });
-
-  it('a-b sets TOKEN while a uses B_TOKEN, and may not delete it either', () => {
-    saveRemoteConfig(config({ a: { connections: ['btok'] }, 'a-b': { connections: [] } }));
-    for (const value of ['x', '']) {
-      expect(() => setCallerSecrets({ TOKEN: value }, 'a-b', loadRemoteConfig())).toThrow(
-        /already used by another caller/,
-      );
-    }
-    expect(envFile()).not.toContain('A_B_TOKEN');
-  });
-
-  it('a sets B_TOKEN while a-b exists, even before a-b uses TOKEN (it could)', () => {
-    saveRemoteConfig(config({ a: { connections: [] }, 'a-b': { connections: [] } }));
-    expect(() => setCallerSecrets({ B_TOKEN: 'x' }, 'a', loadRemoteConfig())).toThrow(
-      /already used by another caller/,
-    );
-  });
-
-  it("enabling a connection whose secret is another caller's key (agent path)", async () => {
-    saveRemoteConfig(config({ a: { connections: [] }, 'a-b': { connections: [] } }));
-    const cfg = loadRemoteConfig();
-    setCallerSecrets({ TOKEN: 'from-a-b' }, 'a-b', cfg);
-    saveRemoteConfig(cfg);
-    await expect(
-      toolHandlers.set_connection_enabled(
-        { connection: 'btok', enabled: true },
-        [],
-        agentContext('a'),
-      ),
-    ).rejects.toThrow(/already used by another caller/);
-    expect(loadRemoteConfig().callers.a.connections).toEqual([]);
-    expect(resolved('a', 'btok', 'B_TOKEN')).toBeUndefined();
-  });
-
-  it("a hand-off through saveRemoteConfig: an env mapping onto another caller's key", () => {
-    saveRemoteConfig(config({ a: { connections: ['btok'] }, x: { connections: [] } }));
-    const cfg = loadRemoteConfig();
-    cfg.callers.x.env = { STOLEN: '${A_B_TOKEN}' };
-    expect(() => saveRemoteConfig(cfg)).toThrow(/already used by another caller/);
-    expect(loadRemoteConfig().callers.x.env).toBeUndefined();
   });
 
   describe('admin API', () => {
@@ -247,7 +213,7 @@ describe('writes that would create a shared key', () => {
     let cookie: string;
 
     beforeEach(async () => {
-      saveRemoteConfig(config({ a: { connections: [] }, 'a-b': { connections: ['tok'] } }));
+      saveRemoteConfig(config({ default: { connections: [] }, a: { connections: [] } }));
       const salt = generateSalt();
       process.env.AUTH_PASSWORD_HASH = await hashPassword('envkey-pass', salt);
       process.env.AUTH_PASSWORD_SALT = salt;
@@ -282,117 +248,170 @@ describe('writes that would create a shared key', () => {
         body: JSON.stringify(body),
       });
 
-    it('setting secrets is 409', async () => {
-      const res = await send('PUT', '/api/admin/callers/a/connections/btok/secrets', {
-        secrets: { B_TOKEN: 'x' },
+    it('POST /api/admin/callers and …/issue are 409', async () => {
+      expect((await send('POST', '/api/admin/callers', { alias: 'a-b' })).status).toBe(409);
+      expect(
+        (await send('POST', '/api/admin/callers/a_b/issue', { endpointUrl: 'http://x' })).status,
+      ).toBe(409);
+      unchanged(['a', 'default']);
+    });
+
+    it('setting a secret in a shared namespace is 409', async () => {
+      writeRaw({ a: { connections: [] }, 'a-b': { connections: [] } });
+      const res = await send('PUT', '/api/admin/callers/a-b/connections/tok/secrets', {
+        secrets: { TOKEN: 'x' },
       });
       expect(res.status).toBe(409);
       expect(envFile()).not.toContain('A_B_TOKEN');
     });
-
-    it('enabling the connection is 409', async () => {
-      const cfg = loadRemoteConfig();
-      setCallerSecrets({ TOKEN: 'from-a-b' }, 'a-b', cfg);
-      saveRemoteConfig(cfg);
-      const res = await send('POST', '/api/admin/callers/a/connections/btok', { enabled: true });
-      expect(res.status).toBe(409);
-      expect(loadRemoteConfig().callers.a.connections).toEqual([]);
-    });
-
-    it('creating a caller is 409', async () => {
-      saveRemoteConfig(config({ a: { connections: ['btok'] } }));
-      const res = await send('POST', '/api/admin/callers', { alias: 'a-b' });
-      expect(res.status).toBe(409);
-    });
   });
 });
 
-describe('a shared key already in the config', () => {
+describe('an overlapping pair already in the config', () => {
   beforeEach(() => {
     process.env.A_B_TOKEN = A_VALUE;
-    fs.writeFileSync(getEnvFilePath(), `A_B_TOKEN=${A_VALUE}\n`);
+    process.env.A_GITHUB_TOKEN = 'a-github';
+    fs.writeFileSync(getEnvFilePath(), `A_B_TOKEN=${A_VALUE}\nA_GITHUB_TOKEN=a-github\n`);
   });
 
-  it("a first: a keeps it, a-b resolves nothing and can't set or delete it", () => {
+  for (const order of [
+    ['a', 'a-b'],
+    ['a-b', 'a'],
+  ]) {
+    describe(`listed ${order.join(', ')}`, () => {
+      beforeEach(() => {
+        const callers: Record<string, CallerConfig> = {
+          a: { connections: ['btok', 'github'] },
+          'a-b': { connections: ['tok'] },
+        };
+        writeRaw(Object.fromEntries(order.map((k) => [k, callers[k]])));
+      });
+
+      it('neither caller reads the shared var (read repro)', () => {
+        expect(resolved('a-b', 'tok', 'TOKEN')).toBeUndefined();
+        expect(resolved('a', 'btok', 'B_TOKEN')).toBeUndefined();
+        expect(isSecretSetForCaller('TOKEN', 'a-b')).toBe(false);
+        expect(isSecretSetForCaller('B_TOKEN', 'a')).toBe(false);
+      });
+
+      it("a keeps its vars outside a-b's namespace", () => {
+        expect(resolved('a', 'github', 'GITHUB_TOKEN')).toBe('a-github');
+      });
+
+      it('neither caller sets or deletes it (overwrite repro), on any path', () => {
+        for (const [alias, name] of [
+          ['a-b', 'TOKEN'],
+          ['a', 'B_TOKEN'],
+          ['a-b', 'NEW_ONE'],
+          ['a', 'B_NEW_ONE'],
+        ]) {
+          for (const value of ['attacker', '']) {
+            expect(() => setCallerSecrets({ [name]: value }, alias, loadRemoteConfig())).toThrow(
+              /already used by another caller, or could be/,
+            );
+          }
+        }
+        expect(() =>
+          toolHandlers.set_secrets({ secrets: { TOKEN: 'attacker' } }, [], agentContext('a-b')),
+        ).toThrow(/already used by another caller/);
+        expect(process.env.A_B_TOKEN).toBe(A_VALUE);
+        expect(envFile()).toContain(A_VALUE);
+      });
+
+      it('is logged as an error naming both, and the daemon still starts', () => {
+        const errors: string[] = [];
+        const orig = console.error;
+        console.error = (...args: unknown[]) => void errors.push(args.map(String).join(' '));
+        try {
+          expect(createApp({ ownKeys: generateKeyBundle(), authorizedPeers: [] })).toBeTruthy();
+        } finally {
+          console.error = orig;
+        }
+        const line = errors.find((e) => e.includes('have overlapping secret prefixes'));
+        expect(line).toContain(`"${order[0]}" and "${order[1]}"`);
+        expect(line).toContain('A_B_*');
+        expect(line).toContain('Rename one of them');
+      });
+    });
+  }
+
+  it('deleting either one leaves the shared var', () => {
     writeRaw({
       a: { connections: ['btok'], env: { B_TOKEN: '${A_B_TOKEN}' } },
-      'a-b': { connections: ['tok'] },
-    });
-    expect(envKeyConflictProblems(loadRemoteConfig())).toEqual([
-      expect.stringContaining('Callers "a" and "a-b" both use the secret env var A_B_TOKEN'),
-    ]);
-    expect(resolved('a', 'btok', 'B_TOKEN')).toBe(A_VALUE);
-    expect(resolved('a-b', 'tok', 'TOKEN')).toBeUndefined();
-    expect(isSecretSetForCaller('TOKEN', 'a-b')).toBe(false);
-    expect(isSecretSetForCaller('B_TOKEN', 'a', loadRemoteConfig().callers.a.env)).toBe(true);
-    for (const value of ['overwrite', '']) {
-      expect(() => setCallerSecrets({ TOKEN: value }, 'a-b', loadRemoteConfig())).toThrow(
-        /already used by another caller/,
-      );
-    }
-    expect(process.env.A_B_TOKEN).toBe(A_VALUE);
-    expect(envFile()).toContain(A_VALUE);
-  });
-
-  it('a-b first: a-b keeps it, a resolves nothing', () => {
-    writeRaw({
-      'a-b': { connections: ['tok'] },
-      a: { connections: ['btok'] },
-    });
-    expect(resolved('a-b', 'tok', 'TOKEN')).toBe(A_VALUE);
-    expect(resolved('a', 'btok', 'B_TOKEN')).toBeUndefined();
-    expect(isSecretSetForCaller('B_TOKEN', 'a')).toBe(false);
-    expect(() => setCallerSecrets({ B_TOKEN: 'x' }, 'a', loadRemoteConfig())).toThrow(
-      /already used by another caller/,
-    );
-  });
-
-  it('is logged as an error when the daemon starts', () => {
-    writeRaw({ a: { connections: ['btok'] }, 'a-b': { connections: ['tok'] } });
-    const errors: string[] = [];
-    const orig = console.error;
-    console.error = (...args: unknown[]) => void errors.push(args.map(String).join(' '));
-    try {
-      createApp({ ownKeys: generateKeyBundle(), authorizedPeers: [] });
-    } finally {
-      console.error = orig;
-    }
-    expect(errors.some((e) => e.includes('ERROR: Callers "a" and "a-b"'))).toBe(true);
-  });
-
-  it("doesn't block unrelated changes, and deleting the other caller keeps the key", () => {
-    writeRaw({
-      a: { connections: ['btok'] },
       'a-b': { connections: ['tok'], env: { TOKEN: '${A_B_TOKEN}' } },
     });
-    const cfg = loadRemoteConfig();
-    cfg.callers.a.name = 'renamed';
-    saveRemoteConfig(cfg);
     deleteCaller('a-b');
     expect(process.env.A_B_TOKEN).toBe(A_VALUE);
     expect(envFile()).toContain(A_VALUE);
+    // With the overlap gone, `a` gets its secret back.
     expect(resolved('a', 'btok', 'B_TOKEN')).toBe(A_VALUE);
   });
 });
 
-describe('nested aliases without shared keys work (positive control)', () => {
-  it('alice and alice-work, created in either order, each keep their own secrets', () => {
+describe('a var two callers claim', () => {
+  // `q`'s env names P_TOKEN; `p`'s `tok` connection would claim it as TOKEN.
+  beforeEach(() => {
+    process.env.P_TOKEN = 'p-token';
+  });
+
+  it('already in the config: belongs to neither, logged at startup', () => {
+    writeRaw({
+      p: { connections: ['tok'] },
+      q: { connections: [], env: { FOO: '${P_TOKEN}' } },
+    });
+    expect(resolved('p', 'tok', 'TOKEN')).toBeUndefined();
+    expect(isSecretSetForCaller('FOO', 'q', loadRemoteConfig().callers.q.env)).toBe(false);
+    expect(() => setCallerSecrets({ TOKEN: 'x' }, 'p', loadRemoteConfig())).toThrow(
+      /already used by another caller/,
+    );
+    expect(envKeyConflictProblems(loadRemoteConfig())).toEqual([
+      expect.stringContaining('Callers "p", "q" all use the secret env var P_TOKEN'),
+    ]);
+  });
+
+  it('enabling the connection that would claim it is refused (agent path)', async () => {
+    saveRemoteConfig(
+      config({ p: { connections: [] }, q: { connections: [], env: { FOO: '${P_TOKEN}' } } }),
+    );
+    await expect(
+      toolHandlers.set_connection_enabled(
+        { connection: 'tok', enabled: true },
+        [],
+        agentContext('p'),
+      ),
+    ).rejects.toThrow(/already used by another caller/);
+    expect(loadRemoteConfig().callers.p.connections).toEqual([]);
+  });
+
+  it('an env reference onto a var another caller uses is refused on save', () => {
+    saveRemoteConfig(config({ p: { connections: ['tok'] }, q: { connections: [] } }));
+    const cfg = loadRemoteConfig();
+    cfg.callers.q.env = { STOLEN: '${P_TOKEN}' };
+    expect(() => saveRemoteConfig(cfg)).toThrow(/already used by another caller/);
+    expect(loadRemoteConfig().callers.q.env).toBeUndefined();
+    expect(resolved('p', 'tok', 'TOKEN')).toBe('p-token');
+  });
+});
+
+describe('aliases whose prefixes do not overlap are unaffected (positive control)', () => {
+  it('alice, alicework and bob, created in any order, keep their own secrets', () => {
     for (const order of [
-      ['alice', 'alice-work'],
-      ['alice-work', 'alice'],
+      ['alice', 'alicework', 'bob'],
+      ['bob', 'alicework', 'alice'],
     ]) {
       saveRemoteConfig(config({ default: { connections: ['github'] } }));
       for (const alias of order) createCallerWithKeys(alias);
-      let cfg = loadRemoteConfig();
-      setCallerSecrets({ GITHUB_TOKEN: 'alice-token' }, 'alice', cfg);
-      saveRemoteConfig(cfg);
-      cfg = loadRemoteConfig();
-      setCallerSecrets({ GITHUB_TOKEN: 'work-token', TOKEN: 'work-plain' }, 'alice-work', cfg);
-      saveRemoteConfig(cfg);
-      expect(envKeyConflictProblems(loadRemoteConfig())).toEqual([]);
-      expect(resolved('alice', 'github', 'GITHUB_TOKEN')).toBe('alice-token');
-      expect(resolved('alice-work', 'github', 'GITHUB_TOKEN')).toBe('work-token');
-      expect(isSecretSetForCaller('TOKEN', 'alice-work')).toBe(true);
+      for (const alias of order) {
+        const cfg = loadRemoteConfig();
+        setCallerSecrets({ GITHUB_TOKEN: `${alias}-token` }, alias, cfg);
+        saveRemoteConfig(cfg);
+      }
+      const cfg = loadRemoteConfig();
+      expect(envKeyConflictProblems(cfg)).toEqual([]);
+      for (const alias of order) {
+        expect(resolved(alias, 'github', 'GITHUB_TOKEN')).toBe(`${alias}-token`);
+        expect(isSecretSetForCaller('GITHUB_TOKEN', alias, cfg.callers[alias].env)).toBe(true);
+      }
       for (const alias of order) deleteCaller(alias);
       for (const k of ENV_KEYS) Reflect.deleteProperty(process.env, k);
     }

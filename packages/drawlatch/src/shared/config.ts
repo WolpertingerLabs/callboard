@@ -10,7 +10,6 @@
  * Keys directory: ~/.drawlatch/keys/
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +24,7 @@ import {
 import { isSecretSetForCaller } from './env-utils.js';
 import { composeGoogleRoute, validateGoogleSelection } from './google.js';
 import { ownEntry } from './safe-keys.js';
+import { writeSecretFile } from './secret-file.js';
 import { validateAllowPrivateNetwork, type AllowPrivateNetwork } from './egress-policy.js';
 import type { IngestorConfig } from '../remote/ingestors/types.js';
 import type { TriggerRule } from '../remote/triggers/types.js';
@@ -1142,25 +1142,49 @@ export const NO_CALLER_ALIAS = '-no-caller-';
 // ── Caller alias collisions ─────────────────────────────────────────────────
 //
 // A caller's secrets live in env vars named `<PREFIX>_<SECRET>`, where the
-// prefix is the alias uppercased with `-` turned into `_`. That mapping is
-// lossy: `my-team` and `my_team`, or `Alice` and `alice`, get one prefix and
-// would share (and overwrite) each other's secrets. The same pairs name one
-// key or audit directory on a case-insensitive filesystem, since the prefix
-// folds case too. So two aliases with one prefix are refused when a caller is
-// created, and in a config that already has such a pair (a hand edit, or one
-// made before this check), only the first alias in `callers` order keeps the
-// prefix: the later one resolves, reports and writes no prefixed secrets.
+// prefix is the alias uppercased with `-` turned into `_`, and a secret name
+// may itself contain `_`. So two aliases can reach one env var when their
+// prefixes are equal (`my-team` / `my_team`, `Alice` / `alice`) or one
+// extends the other at a `_` (`a` / `a-b`: `A_B_TOKEN` is `a`'s `B_TOKEN` and
+// `a-b`'s `TOKEN`). Such a pair "overlaps". Equal prefixes also name one key
+// or audit directory on a case-insensitive filesystem.
+//
+// - Creating a caller that would overlap an existing one is refused.
+// - In a config that already has an overlapping pair (a hand edit, or one
+//   made before this check), every env var in the longer prefix's namespace
+//   is contested: neither caller of the pair resolves, reports, sets or
+//   deletes it. The daemon still starts, and logs an error naming both.
+//
+// Separately, an `env` mapping can name any env var (see "Env key claims"),
+// so a full key claimed by two callers is contested too.
 
 /** Env var prefix for a caller: "default" → "DEFAULT", "my-agent" → "MY_AGENT". */
 export function callerEnvPrefix(callerAlias: string): string {
   return callerAlias.toUpperCase().replace(/-/g, '_');
 }
 
+/** Whether two env prefixes are equal or one extends the other at a `_`. */
+function prefixesOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}_`) || b.startsWith(`${a}_`);
+}
+
 /**
- * The existing caller, other than `alias` itself, whose env prefix `alias`
- * would share, if any. Used to refuse creating such a caller.
+ * The existing caller, other than `alias` itself, whose env vars `alias`
+ * could reach (equal prefixes, or one extending the other), if any. Used to
+ * refuse creating such a caller.
  */
 export function collidingCallerAlias(
+  alias: string,
+  callers: Record<string, unknown>,
+): string | undefined {
+  const prefix = callerEnvPrefix(alias);
+  return Object.keys(callers).find(
+    (a) => a !== alias && prefixesOverlap(prefix, callerEnvPrefix(a)),
+  );
+}
+
+/** The existing caller with exactly the same env prefix as `alias`, if any. */
+export function samePrefixCallerAlias(
   alias: string,
   callers: Record<string, unknown>,
 ): string | undefined {
@@ -1170,27 +1194,67 @@ export function collidingCallerAlias(
 
 /** The error a caller-creation path throws for {@link collidingCallerAlias}. */
 export function callerCollisionMessage(alias: string, existing: string): string {
+  const [p, q] = [callerEnvPrefix(alias), callerEnvPrefix(existing)];
+  const why =
+    p === q
+      ? `differs only in letter case or "-" versus "_" (both use the ${p}_ prefix)`
+      : `has an overlapping secret prefix (${p}_ and ${q}_), so one caller's secret ` +
+        "names could spell the other's env vars";
   return (
-    `Caller "${alias}" can't be created: caller "${existing}" already exists and differs ` +
-    `only in letter case or "-" versus "_", so the two would share secrets ` +
-    `(both use the ${callerEnvPrefix(alias)}_ prefix). Choose another alias.`
+    `Caller "${alias}" can't be created: caller "${existing}" already exists and ${why}. ` +
+    'Choose another alias.'
   );
 }
 
-/**
- * Callers that lose their env prefix to an earlier caller in `callers` order:
- * shadowed alias → the alias that keeps the prefix.
- */
-export function shadowedCallerAliases(callers: Record<string, unknown>): Map<string, string> {
-  const owners = new Map<string, string>();
-  const shadowed = new Map<string, string>();
-  for (const alias of Object.keys(callers)) {
-    const prefix = callerEnvPrefix(alias);
-    const owner = owners.get(prefix);
-    if (owner === undefined) owners.set(prefix, alias);
-    else shadowed.set(alias, owner);
+/** Every pair of callers whose prefixes overlap, in `callers` order. */
+export function overlappingCallerPairs(callers: Record<string, unknown>): [string, string][] {
+  const aliases = Object.keys(callers);
+  const pairs: [string, string][] = [];
+  for (let i = 0; i < aliases.length; i++) {
+    for (let j = i + 1; j < aliases.length; j++) {
+      if (prefixesOverlap(callerEnvPrefix(aliases[i]), callerEnvPrefix(aliases[j]))) {
+        pairs.push([aliases[i], aliases[j]]);
+      }
+    }
   }
-  return shadowed;
+  return pairs;
+}
+
+/**
+ * Whether `key` lies in a namespace `alias` shares with an overlapping
+ * caller: the longer prefix's `<PREFIX>_` namespace of any overlapping pair
+ * `alias` belongs to (for equal prefixes, the whole prefix).
+ */
+function inContestedNamespace(
+  callers: Record<string, unknown>,
+  alias: string,
+  key: string,
+): boolean {
+  const mine = callerEnvPrefix(alias);
+  for (const other of Object.keys(callers)) {
+    if (other === alias) continue;
+    const theirs = callerEnvPrefix(other);
+    if (!prefixesOverlap(mine, theirs)) continue;
+    const longer = theirs.length >= mine.length ? theirs : mine;
+    if (key.startsWith(`${longer}_`)) return true;
+  }
+  return false;
+}
+
+/** One line per overlapping pair, for the daemon's boot log. */
+export function callerCollisionProblems(callers: Record<string, unknown>): string[] {
+  return overlappingCallerPairs(callers).map(([a, b]) => {
+    const [p, q] = [callerEnvPrefix(a), callerEnvPrefix(b)];
+    const longer = q.length >= p.length ? q : p;
+    const why =
+      p === q
+        ? `differ only in letter case or "-" versus "_" (both use the ${p}_ prefix)`
+        : `have overlapping secret prefixes (${p}_ and ${q}_)`;
+    return (
+      `Callers "${a}" and "${b}" ${why}. Neither resolves, sets or deletes any secret ` +
+      `stored as ${longer}_*, since either could own it. Rename one of them.`
+    );
+  });
 }
 
 /**
@@ -1202,18 +1266,15 @@ export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
 
 // ── Env key claims ──────────────────────────────────────────────────────────
 //
-// Distinct prefixes can still produce one full env key: caller `a` with secret
-// `B_TOKEN` and caller `a-b` with secret `TOKEN` both mean `A_B_TOKEN`. So the
-// unit of ownership is the full key. A caller claims:
+// A caller claims:
 //   - `<PREFIX>_<NAME>` for every `${NAME}` its connections' secrets reference
 //     (unless its `env` gives NAME a literal value, which wins);
 //   - the var named by each `${VAR}` value in its `env` mapping (set_secrets
 //     writes `${<PREFIX>_<NAME>}` there, and deleting the caller deletes it).
-// Listener params never name an env key (they are stored values), so they
-// claim nothing. A key claimed by two callers belongs to the first in
-// `callers` order; the other resolves nothing for it, reports it unset, and
-// can't set or delete it. New claims that would collide are refused when the
-// config is saved, and set_secrets and caller creation check before writing.
+// Listener params never name an env var (they are stored values), so they
+// claim nothing. A key claimed by more than one caller is contested: it
+// belongs to none of them. A save that would add a contested key is refused,
+// and set_secrets and caller creation check before writing.
 
 export interface EnvKeyClaim {
   /** The full env var name. */
@@ -1225,11 +1286,12 @@ export interface EnvKeyClaim {
 
 export interface EnvKeyConflict {
   key: string;
-  /** The caller that keeps the key (first in `callers` order). */
-  owner: string;
-  /** The caller refused it. */
-  other: string;
+  /** Every caller claiming it, in `callers` order. */
+  aliases: string[];
 }
+
+/** Owner marker for a key more than one caller claims. Never a valid alias. */
+const CONTESTED = '\0contested';
 
 const ENV_REF = /^\$\{(.+)\}$/;
 
@@ -1264,140 +1326,110 @@ export function callerEnvKeyClaims(config: RemoteServerConfig, alias: string): E
 }
 
 /**
- * Who owns each claimed env key, and every collision: a key claimed by more
- * than one caller belongs to the first in `callers` order. Callers that lost
- * their whole prefix (shadowedCallerAliases) claim nothing.
+ * Who owns each claimed env key, and every contested key (claimed by more
+ * than one caller, so owned by none: its owner is a marker no alias matches).
  */
 export function envKeyOwnership(config: RemoteServerConfig): {
   owners: Map<string, string>;
   conflicts: EnvKeyConflict[];
 } {
-  const shadowed = shadowedCallerAliases(config.callers);
+  const claimants = new Map<string, string[]>();
+  for (const alias of Object.keys(config.callers)) {
+    for (const { key } of callerEnvKeyClaims(config, alias)) {
+      const list = claimants.get(key);
+      if (!list) claimants.set(key, [alias]);
+      else if (!list.includes(alias)) list.push(alias);
+    }
+  }
   const owners = new Map<string, string>();
   const conflicts: EnvKeyConflict[] = [];
-  const seen = new Set<string>();
-  for (const alias of Object.keys(config.callers)) {
-    if (shadowed.has(alias)) continue;
-    for (const { key } of callerEnvKeyClaims(config, alias)) {
-      const owner = owners.get(key);
-      if (owner === undefined) owners.set(key, alias);
-      else if (owner !== alias && !seen.has(`${key}\0${alias}`)) {
-        seen.add(`${key}\0${alias}`);
-        conflicts.push({ key, owner, other: alias });
-      }
-    }
+  for (const [key, aliases] of claimants) {
+    owners.set(key, aliases.length === 1 ? aliases[0] : CONTESTED);
+    if (aliases.length > 1) conflicts.push({ key, aliases });
   }
   return { owners, conflicts };
 }
 
 /**
- * Whether `alias` writing `key` could reach another caller: `key` is claimed
- * by someone else, or lies in the namespace of a caller with a longer prefix
- * (`A_B_TOKEN` is `a-b`'s `TOKEN` as much as `a`'s `B_TOKEN`). A key `alias`
- * already owns is not refused. Returns the other caller, if any.
+ * Whether `alias` must not read or write the full env key `key`: it lies in
+ * a namespace `alias` shares with an overlapping caller, or another caller
+ * claims it too (or instead). A key only `alias` claims, or nobody claims
+ * outside a shared namespace, is fine.
  */
-export function envKeyTakenBy(
+export function envKeyBlockedFor(
   config: RemoteServerConfig,
   alias: string,
   key: string,
   owners: Map<string, string> = envKeyOwnership(config).owners,
-): string | undefined {
+): boolean {
+  if (inContestedNamespace(config.callers, alias, key)) return true;
   const owner = owners.get(key);
-  if (owner !== undefined) return owner === alias ? undefined : owner;
-  const mine = callerEnvPrefix(alias);
-  const shadowed = shadowedCallerAliases(config.callers);
-  return Object.keys(config.callers).find((other) => {
-    if (other === alias || shadowed.has(other)) return false;
-    const theirs = callerEnvPrefix(other);
-    return (
-      theirs.length > mine.length &&
-      key.startsWith(`${theirs}_`) &&
-      SECRET_NAME_REGEX.test(key.slice(theirs.length + 1))
-    );
-  });
+  return owner !== undefined && owner !== alias;
 }
 
 /**
- * Why creating caller `alias` (with `callerConfig`) would share an env key
- * with an existing caller, or undefined. Refused when an existing caller's
- * claimed key lies in the new caller's namespace (creating `a-b` while `a`
- * has `B_TOKEN`), or the new caller's own claims collide with existing ones.
- * `alice` and `alice-work` with unrelated secrets are fine either way round.
+ * Why adding caller `alias` (with `callerConfig`) would contest an env key
+ * another caller claims, or undefined. Prefix overlaps are checked by
+ * {@link collidingCallerAlias}; this catches an `env` mapping elsewhere that
+ * names one of the new caller's keys.
  */
 export function newCallerEnvKeyCollision(
   config: RemoteServerConfig,
   alias: string,
   callerConfig: CallerConfig,
 ): string | undefined {
-  const prefix = callerEnvPrefix(alias);
-  const { owners } = envKeyOwnership(config);
-  for (const [key, owner] of owners) {
-    if (owner === alias) continue;
-    if (
-      callerEnvPrefix(owner).length < prefix.length &&
-      key.startsWith(`${prefix}_`) &&
-      SECRET_NAME_REGEX.test(key.slice(prefix.length + 1))
-    ) {
-      return envKeyCollisionMessage(alias, owner);
-    }
-  }
   const after: RemoteServerConfig = {
     ...config,
     callers: { ...config.callers, [alias]: callerConfig },
   };
-  const clash = newEnvKeyConflicts(config, after).find(
-    (c) => c.other === alias || c.owner === alias,
-  );
-  if (clash)
-    return envKeyCollisionMessage(alias, clash.owner === alias ? clash.other : clash.owner);
-  return undefined;
-}
-
-function envKeyCollisionMessage(alias: string, existing: string): string {
+  const clash = newEnvKeyConflicts(config, after).find((c) => c.aliases.includes(alias));
+  if (!clash) return undefined;
   return (
-    `Caller "${alias}" can't be created: a secret of caller "${existing}" already exists ` +
-    `under an env var name "${alias}" would also use. Choose another alias.`
-  );
-}
-
-/** Collisions in `after` that `before` doesn't have. */
-export function newEnvKeyConflicts(
-  before: RemoteServerConfig,
-  after: RemoteServerConfig,
-): EnvKeyConflict[] {
-  const old = new Set(
-    envKeyOwnership(before).conflicts.map((c) => `${c.key}\0${c.owner}\0${c.other}`),
-  );
-  return envKeyOwnership(after).conflicts.filter(
-    (c) => !old.has(`${c.key}\0${c.owner}\0${c.other}`),
-  );
-}
-
-/** The error for a save that would add {@link newEnvKeyConflicts}. */
-export function envKeyConflictError(conflicts: EnvKeyConflict[]): Error {
-  const c = conflicts[0];
-  return new Error(
-    `Refused: caller "${c.other}" would use a secret env var that is already used by another ` +
-      `caller ("${c.owner}"), so the two would share it. Nothing was changed.`,
-  );
-}
-
-/** One line per env key collision, for the daemon's boot log. */
-export function envKeyConflictProblems(config: RemoteServerConfig): string[] {
-  return envKeyOwnership(config).conflicts.map(
-    (c) =>
-      `Callers "${c.owner}" and "${c.other}" both use the secret env var ${c.key}. ` +
-      `"${c.owner}" keeps it; "${c.other}" resolves nothing from it and can't set or delete ` +
-      'it until the overlap is removed.',
+    `Caller "${alias}" can't be created: one of its secrets would use an env var that is ` +
+    'already used by another caller. Choose another alias.'
   );
 }
 
 /**
- * State of the most recently loaded or saved config (loadRemoteConfig,
+ * Contested keys in `after` that `before` doesn't have, or has with fewer
+ * claimants. Dropping a claimant (deleting a caller, say) is never "new".
+ */
+export function newEnvKeyConflicts(
+  before: RemoteServerConfig,
+  after: RemoteServerConfig,
+): EnvKeyConflict[] {
+  const old = new Map(envKeyOwnership(before).conflicts.map((c) => [c.key, new Set(c.aliases)]));
+  return envKeyOwnership(after).conflicts.filter((c) => {
+    const had = old.get(c.key);
+    return had === undefined || c.aliases.some((a) => !had.has(a));
+  });
+}
+
+/**
+ * The error for a save that would add {@link newEnvKeyConflicts}. Names no
+ * caller: the agent path (set_connection_enabled) reaches it too.
+ */
+export function envKeyConflictError(_conflicts: EnvKeyConflict[]): Error {
+  return new Error(
+    'Refused: a secret env var this change needs is already used by another caller, ' +
+      'so the two would share it. Nothing was changed.',
+  );
+}
+
+/** One line per contested env key, for the daemon's boot log. */
+export function envKeyConflictProblems(config: RemoteServerConfig): string[] {
+  return envKeyOwnership(config).conflicts.map(
+    (c) =>
+      `Callers ${c.aliases.map((a) => `"${a}"`).join(', ')} all use the secret env var ` +
+      `${c.key}, so none of them resolves, sets or deletes it until only one does.`,
+  );
+}
+
+/**
+ * The most recently loaded or saved config (loadRemoteConfig,
  * saveRemoteConfig, or createApp for a config passed in). resolveSecrets and
  * isSecretSetForCaller have no config to hand, so they consult this.
  */
-let currentShadowedCallers = new Map<string, string>();
 let currentConfig: RemoteServerConfig | undefined;
 let ownersFor: RemoteServerConfig | undefined;
 let ownersSig = '';
@@ -1406,23 +1438,19 @@ let computingOwners = false;
 
 /** Record the current config (see "Caller alias collisions" and "Env key claims"). */
 export function noteRemoteConfig(config: RemoteServerConfig): void {
-  currentShadowedCallers = shadowedCallerAliases(config.callers);
   currentConfig = config;
   ownersFor = undefined;
 }
 
-/** Whether `alias` lost its env prefix to another caller in the current config. */
-export function isCallerEnvShadowed(alias: string): boolean {
-  return currentShadowedCallers.has(alias);
-}
-
 /**
- * Whether the full env key `key` belongs to a caller other than `alias` in
- * the current config, so `alias` must not read it.
+ * {@link envKeyBlockedFor} against the current config: whether `alias` must
+ * not read `key`.
  */
 export function isEnvKeyBlockedFor(alias: string, key: string): boolean {
-  // Route resolution (which computing ownership runs) may ask; it gets no veto.
-  if (currentConfig === undefined || computingOwners) return false;
+  if (currentConfig === undefined) return false;
+  if (inContestedNamespace(currentConfig.callers, alias, key)) return true;
+  // Route resolution (which computing ownership runs) may ask; claims get no veto there.
+  if (computingOwners) return false;
   if (ownersFor !== currentConfig) {
     const sig = JSON.stringify([currentConfig.callers, currentConfig.connectors ?? []]);
     if (sig !== ownersSig) {
@@ -1438,17 +1466,6 @@ export function isEnvKeyBlockedFor(alias: string, key: string): boolean {
   }
   const owner = currentOwners.get(key);
   return owner !== undefined && owner !== alias;
-}
-
-/** One line per shadowed caller, for the daemon's boot log. */
-export function callerCollisionProblems(callers: Record<string, unknown>): string[] {
-  return [...shadowedCallerAliases(callers)].map(
-    ([alias, owner]) =>
-      `Caller "${alias}" collides with caller "${owner}": both use the secret prefix ` +
-      `${callerEnvPrefix(alias)}_ (aliases differ only in letter case or "-" versus "_"). ` +
-      `"${owner}" keeps it; "${alias}" gets no prefixed secrets and can't set any ` +
-      `until one of them is deleted or renamed.`,
-  );
 }
 
 /**
@@ -1518,82 +1535,11 @@ export function saveRemoteConfig(config: RemoteServerConfig): void {
   noteRemoteConfig(config);
 }
 
-/** Directories already warned about (writeFileAtomic's in-place fallback). */
-const nonAtomicWarned = new Set<string>();
-
 /**
- * Replace `file` atomically: write a temp file next to it, then rename it
- * over the target, so a reader (or a crash) never sees a partial file.
- *
- * - A symlinked `file` is written through: the link's real target is
- *   replaced (temp file in the target's directory), the link is kept.
- * - The target's mode is kept; a new file is 0600.
- * - Any failure removes the temp file and leaves the old content in place.
- * - If the temp file can't be created because the directory isn't writable
- *   (EACCES/EPERM) while the file is, it falls back to writing the file in
- *   place, as drawlatch did before, with a one-time warning: that's not
- *   atomic, but a setup that used to work keeps working.
+ * Replace `file` atomically, mode exactly 0600 (temp file + fchmod + rename;
+ * a symlink is written through). See `writeSecretFile` in secret-file.ts.
  */
-export function writeFileAtomic(file: string, data: string): void {
-  let target = file;
-  let mode = 0o600;
-  try {
-    target = fs.realpathSync(file);
-    mode = fs.statSync(target).mode & 0o777;
-  } catch {
-    // New file (or a dangling symlink: written in place below, like before).
-    if (isSymlink(file)) {
-      fs.writeFileSync(file, data, { mode: 0o600 });
-      return;
-    }
-  }
-  const dir = path.dirname(target);
-  const tmp = path.join(
-    dir,
-    `.${path.basename(target)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
-  );
-  let fd: number;
-  try {
-    fd = fs.openSync(tmp, 'wx', 0o600);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if ((code === 'EACCES' || code === 'EPERM') && fs.existsSync(target)) {
-      if (!nonAtomicWarned.has(dir)) {
-        nonAtomicWarned.add(dir);
-        console.warn(
-          `[config] ${dir} is not writable, so ${path.basename(target)} is written in place (not atomic).`,
-        );
-      }
-      fs.writeFileSync(target, data);
-      return;
-    }
-    throw err;
-  }
-  try {
-    try {
-      const buf = Buffer.from(data, 'utf-8');
-      for (let off = 0; off < buf.length; ) {
-        off += fs.writeSync(fd, buf, off, buf.length - off);
-      }
-      fs.fsyncSync(fd);
-      fs.fchmodSync(fd, mode);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, target);
-  } catch (err) {
-    fs.rmSync(tmp, { force: true });
-    throw err;
-  }
-}
-
-function isSymlink(file: string): boolean {
-  try {
-    return fs.lstatSync(file).isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
+export const writeFileAtomic = writeSecretFile;
 
 // ── Per-caller route resolution ──────────────────────────────────────────
 
@@ -2160,10 +2106,9 @@ export function resolveSecrets(
       // 1. Caller's explicit env mapping (pre-resolved values)
       let envVal = envOverrides?.[varName];
       // 2. Prefixed env var (e.g., ALICE_GITHUB_TOKEN for caller "alice" + var "GITHUB_TOKEN").
-      //    Not for a caller whose prefix belongs to another caller: those are its secrets.
-      if (envVal === undefined && callerAlias && !isCallerEnvShadowed(callerAlias)) {
+      //    Not a key another caller could own too (see "Caller alias collisions").
+      if (envVal === undefined && callerAlias) {
         const key = `${callerEnvPrefix(callerAlias)}_${varName}`;
-        // ...nor a full key another caller owns (see "Env key claims").
         if (!isEnvKeyBlockedFor(callerAlias, key)) envVal = process.env[key];
       }
       if (envVal !== undefined) {

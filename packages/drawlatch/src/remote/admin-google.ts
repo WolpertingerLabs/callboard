@@ -143,7 +143,7 @@ class HttpError extends Error {
  * The file is parsed and re-serialised as raw JSON (2-space, as
  * saveRemoteConfig writes, keeping a trailing newline if there was one), so
  * the defaults loadRemoteConfig merges in are never written back. The write
- * is atomic (writeFileAtomic: temp file + rename, mode kept). Returns the
+ * is atomic (writeFileAtomic: temp file + rename, mode 0600). Returns the
  * block that was there before.
  */
 function writeSelection(alias: string, next: GoogleCallerConfig | undefined): unknown {
@@ -174,7 +174,7 @@ function writeSelection(alias: string, next: GoogleCallerConfig | undefined): un
   });
   if (added.length > 0) throw new HttpError(409, envKeyConflictError(added).message);
   const out = JSON.stringify(raw, null, 2) + (text.endsWith('\n') ? '\n' : '');
-  // Temp file + rename, keeping the file's mode (shared with saveRemoteConfig).
+  // Temp file + rename, mode 0600 (shared with saveRemoteConfig).
   writeFileAtomic(file, out);
   return before;
 }

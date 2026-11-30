@@ -19,9 +19,9 @@
  * a crash, a power loss), when its provider subprocesses may have outlived it
  * (provider-process.ts).
  */
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { DATA_DIR } from "../utils/paths.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
 import { atomicWriteFileSync } from "../utils/atomic-write.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -86,7 +86,7 @@ export function writeHeartbeat(opts: { cleanExit?: boolean } = {}): void {
   readPreviousHeartbeat();
   if (opts.cleanExit && !cleanExitAt) cleanExitAt = new Date().toISOString();
   try {
-    if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
+    ensureDataDir();
     const beat: DaemonHeartbeat = {
       pid: process.pid,
       bootedAt: new Date(BOOT_AT).toISOString(),
