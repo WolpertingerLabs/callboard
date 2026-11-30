@@ -145,6 +145,14 @@ export interface ListenerConfigField {
    */
   instanceKey?: boolean;
 
+  /**
+   * The field configures nothing in the listener itself (a note for UIs or
+   * agents). Every other field must map to an effect (see
+   * `listenerFieldEffects` in remote/ingestors/listener-fields.ts); the
+   * manager logs one it can't map.
+   */
+  informational?: boolean;
+
   /** Group label for organizing fields in UIs (e.g., "Filtering", "Connection", "Advanced"). */
   group?: string;
 }
