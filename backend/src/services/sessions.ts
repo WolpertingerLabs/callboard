@@ -1,7 +1,6 @@
 import { randomBytes } from "crypto";
-import { mkdirSync } from "fs";
 import { join } from "path";
-import { DATA_DIR } from "../utils/paths.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
 import { createJsonFileStore } from "../utils/json-file-store.js";
 
 const sessionsFilePath = join(DATA_DIR, "sessions.json");
@@ -21,7 +20,7 @@ interface SessionsFile {
 }
 
 // Ensure data directory exists
-mkdirSync(DATA_DIR, { recursive: true });
+ensureDataDir();
 
 const store = createJsonFileStore<SessionsFile>(sessionsFilePath, () => ({
   sessions: {},

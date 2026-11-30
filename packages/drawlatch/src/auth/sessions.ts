@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import {
   readFileSync,
   writeFileSync,
-  mkdirSync,
   chmodSync,
   renameSync,
   rmSync,
@@ -12,6 +11,7 @@ import {
 import { dirname, join } from 'node:path';
 
 import { getConfigDir } from '../shared/config.js';
+import { ensureSecretDir } from '../shared/secret-file.js';
 
 /** File-backed session store at ~/.drawlatch/data/sessions.json (mode 0o600). */
 function getSessionsFile(): string {
@@ -135,7 +135,7 @@ function removeStaleTemps(dir: string): void {
 function saveSessions(data: SessionsFile): void {
   const file = getSessionsFile();
   const dir = dirname(file);
-  mkdirSync(dir, { recursive: true });
+  ensureSecretDir(dir);
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' });

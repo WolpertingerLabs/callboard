@@ -5,7 +5,7 @@
  * saving the config. A dashboard write that lands in that window (a Google
  * selection save, say) must survive: the tool re-loads and applies its change
  * to the fresh copy. And both writers replace the file atomically (temp file
- * + rename), keeping its mode, so a reader never sees a half-written file.
+ * + rename), mode 0600, so a reader never sees a half-written file.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -103,7 +103,7 @@ describe('set_connection_enabled vs a concurrent config write', () => {
 });
 
 describe('saveRemoteConfig is atomic', () => {
-  it('writes through a temp file and rename, keeping the mode', () => {
+  it('writes through a temp file and rename, tightening a looser mode to 0600', () => {
     fs.chmodSync(getRemoteConfigPath(), 0o640);
     const rename = vi.spyOn(fs, 'renameSync');
     try {
@@ -115,7 +115,7 @@ describe('saveRemoteConfig is atomic', () => {
     } finally {
       rename.mockRestore();
     }
-    expect(fs.statSync(getRemoteConfigPath()).mode & 0o777).toBe(0o640);
+    expect(fs.statSync(getRemoteConfigPath()).mode & 0o777).toBe(0o600);
     expect(loadRemoteConfig().rateLimitPerMinute).toBe(61);
     // No temp file is left behind.
     expect(fs.readdirSync(dir).filter((f) => f.includes('.tmp'))).toEqual([]);
@@ -146,7 +146,7 @@ describe('saveRemoteConfig keeps what worked before', () => {
       expect(
         (JSON.parse(fs.readFileSync(real, 'utf8')) as RemoteServerConfig).rateLimitPerMinute,
       ).toBe(62);
-      expect(fs.statSync(real).mode & 0o777).toBe(0o640);
+      expect(fs.statSync(real).mode & 0o777).toBe(0o600);
       expect(tmps(realDir)).toEqual([]);
       expect(tmps(dir)).toEqual([]);
     } finally {

@@ -1,6 +1,7 @@
-import { statSync, existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from "fs";
+import { statSync, existsSync, writeFileSync, readFileSync, readdirSync } from "fs";
 import dotenv from "dotenv";
 import { formatEnvValue, setEnvAssignments } from "./dotenv-format.js";
+import { ensureSecretDirSync, writeSecretFileSync } from "./secret-file.js";
 import { join } from "path";
 import { homedir } from "os";
 
@@ -112,9 +113,7 @@ export function saveIgnoredProjectDirPrefixes(prefixes: string[]): string[] {
   }
 
   // Ensure data dir exists before writing
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
+  ensureDataDir();
   writeFileSync(IGNORED_DIRS_CONFIG_FILE, JSON.stringify({ prefixes: cleaned }, null, 2));
   _ignoredPrefixesCache = cleaned;
   return cleaned;
@@ -298,11 +297,13 @@ export const LEGACY_MCP_LOCAL_DIR = join(DATA_DIR, ".drawlatch");
 /** @deprecated Old remote directory name, kept for migration only. */
 export const LEGACY_MCP_REMOTE_DIR = join(DATA_DIR, ".drawlatch-remote");
 
-/** Ensure the data directory exists (idempotent, safe to call multiple times). */
+/**
+ * Ensure the data directory exists, created 0700 (idempotent, safe to call
+ * multiple times). An existing directory's mode is left to the startup repair
+ * (`services/secret-inventory.ts`).
+ */
 export function ensureDataDir(): void {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
+  if (!existsSync(DATA_DIR)) ensureSecretDirSync(DATA_DIR);
 }
 
 /** Default .env template scaffolded on first run. */
@@ -331,7 +332,7 @@ const ENV_TEMPLATE = `# Callboard configuration
 export function ensureEnvFile(): boolean {
   ensureDataDir();
   if (existsSync(ENV_FILE)) return false;
-  writeFileSync(ENV_FILE, ENV_TEMPLATE, { mode: 0o600 });
+  writeSecretFileSync(ENV_FILE, ENV_TEMPLATE, { throughSymlink: true });
   return true;
 }
 
@@ -552,7 +553,7 @@ export function writeEnvAssignments(updates: Record<string, string>, keysToRemov
   ensureEnvFile();
   const content = readFileSync(ENV_FILE, "utf-8");
   const updated = setEnvAssignments(content, updates, keysToRemove);
-  writeFileSync(ENV_FILE, updated, { mode: 0o600 });
+  writeSecretFileSync(ENV_FILE, updated, { throughSymlink: true });
 }
 
 function isDirectory(p: string): boolean {
