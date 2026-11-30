@@ -36,7 +36,7 @@ import { listUnmanagedWorktrees } from "./workspace-discovery.js";
 import { archiveWorkspace, listWorkspacesWithRemovability } from "./workspace-service.js";
 import { renameWorkspace } from "./workspace-store.js";
 import { createLogger } from "../utils/logger.js";
-import { protectedFolderRefusal } from "./protected-paths.js";
+import { protectedContainedRefusal, protectedFolderRefusal } from "./protected-paths.js";
 
 const log = createLogger("workspace-tools");
 
@@ -149,7 +149,8 @@ export function buildWorkspaceTools(): AnyToolDefinition[] {
           .describe("Absolute paths of the worktrees to adopt — from list_unmanaged_worktrees. Named explicitly, never inferred."),
       },
       async (args) => {
-        const refusedFolder = protectedFolderRefusal(args.paths);
+        // Adopted, a worktree can be archived (moved to the trash): one holding a protected entry can't be adopted.
+        const refusedFolder = protectedFolderRefusal(args.paths) ?? protectedContainedRefusal(args.paths);
         if (refusedFolder) return jsonError(refusedFolder);
         try {
           return jsonResult({ ...adoptWorktrees(args.paths) });

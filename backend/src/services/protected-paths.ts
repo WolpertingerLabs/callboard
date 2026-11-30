@@ -24,6 +24,12 @@
  * (where agents legitimately work or are handed paths); the source scan in
  * `protected-paths.test.ts` fails on a new data-dir name that is in neither.
  *
+ * Installed app plugins' folders are in it too, wherever they are (class
+ * `plugin`, readable): Callboard runs their hooks and MCP servers without
+ * asking. Unlike every other entry, a Claude Code or pi chat whose Code
+ * execution is Allow may write them ({@link CheckOptions.allowPluginWrites});
+ * see plugin-protection.ts.
+ *
  * ## Where it is enforced
  *
  * - Claude Code: flag-tier `permissions.deny` rules ({@link protectedPathsContributor},
@@ -53,7 +59,7 @@
  * all of it off ({@link CONTROL_PATHS_UNPROTECTED}): for developers who inspect
  * the data directory from chats. Never read from a file or a setting.
  */
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,12 +67,13 @@ import type { AgentSettings } from "shared/types/index.js";
 import { CONTROL_PATHS_UNPROTECTED, DATA_DIR } from "../utils/paths.js";
 import { createLogger } from "../utils/logger.js";
 import { getAgentSettings } from "./agent-settings.js";
+import { pluginProtectedEntries } from "./plugin-protection.js";
 
 const log = createLogger("protected-paths");
 
 export { CONTROL_PATHS_UNPROTECTED };
 
-export type ProtectedClass = "seal" | "drawlatch" | "secrets" | "identity" | "agents" | "injection" | "trust" | "tool-store" | "daemon-state";
+export type ProtectedClass = "seal" | "drawlatch" | "secrets" | "identity" | "agents" | "injection" | "trust" | "tool-store" | "daemon-state" | "plugin";
 
 /** What each class is, as the agent reads it in a refusal. */
 export const PROTECTED_CLASS_LABELS: Readonly<Record<ProtectedClass, string>> = {
@@ -79,6 +86,7 @@ export const PROTECTED_CLASS_LABELS: Readonly<Record<ProtectedClass, string>> = 
   trust: "folder trust, plugins, skills and launch settings",
   "tool-store": "a store Callboard's own tools manage",
   "daemon-state": "Callboard's own state and logs",
+  plugin: "an installed app plugin's code, which Callboard runs",
 };
 
 /** One protected entry, relative to a data directory. `dir` entries cover everything under them. */
@@ -260,6 +268,8 @@ export function protectedEntries(opts: ProtectedEntryOptions = {}): ProtectedEnt
       out.push({ path: join(d, e.name), kind: e.kind, class: e.class, ...(e.readable && { readable: true as const }) });
   out.push({ path: opts.packageRootEnv ?? PACKAGE_ROOT_ENV, kind: "file", class: "secrets" });
   for (const p of extraDirsFor(opts)) out.push({ path: p, kind: "dir", class: "drawlatch" });
+  // Every installed app plugin's code, from each data dir's app-plugins.json (plugin-protection.ts).
+  out.push(...pluginProtectedEntries(dataDirs));
   return out;
 }
 
@@ -436,6 +446,12 @@ export interface CheckOptions extends ProtectedEntryOptions {
    * checks every entry.
    */
   access?: "read" | "write";
+  /**
+   * Leave out the `plugin` entries (plugin-protection.ts): for a Claude Code
+   * or pi call whose chat has Code execution Allow, read at that call, and
+   * for a session folder (a chat may work inside a plugin it develops).
+   */
+  allowPluginWrites?: boolean;
 }
 
 /**
@@ -480,11 +496,71 @@ function entryForms(entries: readonly ProtectedEntry[], access: "read" | "write"
     });
 }
 
+/**
+ * Per-process views of the filesystem: `/proc/self/cwd`, `/proc/<pid>/root`,
+ * `/proc/thread-self/…`, `/dev/fd/N` and the `/dev/std*` links name different
+ * files in different processes. The daemon checks a path the agent's engine
+ * (another process, with another cwd) opens, so the two would read one such
+ * path differently. No file tool needs them; any path that goes through one is
+ * refused as invalid. (Windows device namespaces are refused the same way.)
+ */
+const PROCESS_VIEW_ROOTS: readonly string[] = process.platform === "win32" ? [] : ["/proc", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
+
+const inProcessView = (p: string) => PROCESS_VIEW_ROOTS.some((r) => isWithin(r, p));
+
+/**
+ * Whether `raw` (resolved against `base`) goes through a per-process view
+ * ({@link PROCESS_VIEW_ROOTS}): lexically, at any component of the kernel's
+ * walk, or at any hop of a symlink met on the way (a link to `/proc/self/cwd`
+ * is resolved by the daemon to its own cwd, so only the hop shows it).
+ *
+ * Exported for tests.
+ */
+export function throughProcessView(raw: string, base: string): boolean {
+  if (process.platform === "win32") return /^[\\/]{2}[?.][\\/]/.test(raw) || /^[\\/]{2}[?.][\\/]/.test(base);
+  if (inProcessView(resolve(base, raw)) || inProcessView(resolve(base))) return true;
+  // A relative path is walked from the root through the base, so the base's own symlinks are seen too.
+  const full = isAbsolute(raw) ? raw : `${resolve(base)}${sep}${raw}`;
+  const root = parse(full).root;
+  let cur = resolve(root);
+  for (const part of full.slice(root.length).split(SEPARATORS)) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    cur = join(cur, part);
+    if (inProcessView(cur)) return true;
+    // Follow the links at this component, one hop at a time.
+    let hop = cur;
+    for (let i = 0; i < 40; i++) {
+      let target: string;
+      try {
+        if (!lstatSync(hop).isSymbolicLink()) break;
+        target = resolve(dirname(hop), readlinkSync(hop));
+      } catch {
+        break;
+      }
+      if (inProcessView(target)) return true;
+      hop = target;
+    }
+    try {
+      cur = realpathSync.native(cur);
+    } catch {
+      /* missing: keep the lexical join */
+    }
+    if (inProcessView(cur)) return true;
+  }
+  return false;
+}
+
 function candidateForms(p: string, opts: CheckOptions): string[] | null {
   const home = opts.home ?? homedir();
   const norm = normalizeArg(p, home);
   if (norm === undefined) return null;
   const base = opts.cwd ?? process.cwd();
+  // Read differently by the daemon and by the engine's process: refused (invalid).
+  if (throughProcessView(norm, base)) return null;
   const lexical = resolve(base, norm);
   // Three readings of one argument: as written (normalised), as the kernel
   // walks it, and the realpath of the normalised path (or of its deepest
@@ -510,6 +586,7 @@ export function checkProtectedPathUnconditionally(p: string, opts: CheckOptions 
   const cands = candidateForms(p, opts);
   if (!cands) return { path: p, entry: "", class: "invalid", relation: "invalid" };
   for (const { entry, forms } of formsFor(opts, opts.access)) {
+    if (opts.allowPluginWrites && entry.class === "plugin") continue;
     for (const c of cands)
       for (const f of forms)
         if (isWithin(f, c)) return { path: p, entry: entry.path, class: entry.class, relation: "inside", ...(entry.readable && { readable: true as const }) };
@@ -547,10 +624,24 @@ export function checkProtectedSearchRoot(root: string, opts: SearchRootOptions):
 /**
  * For a session folder or workspace directory: refused when it is inside a
  * protected entry. The data directory itself is allowed; the agent works in it
- * normally and only the protected entries are refused.
+ * normally and only the protected entries are refused. A folder inside an app
+ * plugin is allowed too: its files stay write-protected per call.
  */
 export function checkProtectedWorkingDir(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
-  return checkProtectedPath(dir, { ...opts, cwd: "/" });
+  return checkProtectedPath(dir, { ...opts, cwd: "/", allowPluginWrites: true });
+}
+
+/** The app plugin entry (plugin-protection.ts) `dir` is inside, or null. For Codex's workspace-write turns. */
+export function pluginEntryContaining(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  const cands = candidateForms(dir, { ...opts, cwd: "/" });
+  if (!cands) return null;
+  for (const { entry, forms } of formsFor(opts)) {
+    if (entry.class !== "plugin") continue;
+    for (const c of cands)
+      for (const f of forms) if (isWithin(f, c)) return { path: dir, entry: entry.path, class: entry.class, relation: "inside", readable: true };
+  }
+  return null;
 }
 
 /** The static (glob-free) leading directory of a glob pattern: `a/b/*.ts` → `a/b`, `**` → ``. */
@@ -570,12 +661,18 @@ export function globStaticPrefix(pattern: string): string {
 export function protectedPathMessage(hit: ProtectedHit): string {
   if (hit.relation === "unscannable")
     return `Refused: this call's input is too large or too deeply nested for Callboard to check it for protected control files. Send a smaller input.`;
-  if (hit.relation === "invalid") return `Refused: that path is not a valid file path (a NUL byte, or a file: URL that names no file).`;
+  if (hit.relation === "invalid")
+    return `Refused: that path is not a valid file path (a NUL byte, a file: URL that names no file, or a path through /proc or /dev/fd, which means something different in each process).`;
   const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
   if (hit.relation === "ancestor")
     return (
       `Refused: ${hit.path} contains Callboard's protected control files (${label}, at ${hit.entry}), and this tool would search inside them. ` +
       `Search a narrower folder that doesn't contain the Callboard data directory.`
+    );
+  if (hit.class === "plugin")
+    return (
+      `Refused: ${hit.path} is ${label}. Agents can read it but can't change it with file tools unless the chat's Code execution is Allow; ` +
+      `ask the user to change the plugin, or to allow Code execution for this chat.`
     );
   if (hit.readable)
     return (
@@ -623,6 +720,45 @@ export function protectedFolderRefusal(dirs: readonly (string | undefined | null
     const hit = checkProtectedWorkingDir(d);
     if (hit)
       return `Refused: ${d} is inside Callboard's protected control files (${hit.relation === "invalid" ? "not a valid path" : PROTECTED_CLASS_LABELS[hit.class as ProtectedClass]}), so no session or workspace can use it as its folder.`;
+  }
+  return null;
+}
+
+/**
+ * The protected entry a directory that Callboard would move or remove
+ * (archive a worktree, discard one) contains or lies inside, or null. The
+ * "contains" direction matters here, unlike {@link protectedFolderRefusal}:
+ * moving a directory moves every entry inside it, so a worktree holding an
+ * app plugin or a known marketplace would take it out from under Callboard
+ * (and a rescan would then drop the plugin). Every entry counts, readable
+ * ones (plugins, marketplaces) included, lexically and through real paths.
+ */
+export function protectedContainedHit(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  if (typeof dir !== "string" || !dir || dir.includes("\0")) return { path: String(dir), entry: "", class: "invalid", relation: "invalid" };
+  const lexical = resolve(expandHome(dir, opts.home ?? homedir()));
+  const forms = [...new Set([lexical, realOfPrefix(lexical)])];
+  for (const { entry, forms: entryForms } of formsFor(opts)) {
+    for (const d of forms)
+      for (const f of entryForms) {
+        if (isWithin(d, f)) return { path: dir, entry: entry.path, class: entry.class, relation: "ancestor" };
+        if (isWithin(f, d)) return { path: dir, entry: entry.path, class: entry.class, relation: "inside" };
+      }
+  }
+  return null;
+}
+
+/** For a directory Callboard is asked to move, remove or take over: the refusal, or null. See {@link protectedContainedHit}. */
+export function protectedContainedRefusal(dirs: readonly (string | undefined | null)[]): string | null {
+  for (const d of dirs) {
+    if (typeof d !== "string") continue;
+    const hit = protectedContainedHit(d);
+    if (!hit) continue;
+    if (hit.relation === "invalid") return `Refused: ${d} is not a valid path.`;
+    const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
+    return hit.relation === "ancestor"
+      ? `Refused: ${d} contains ${hit.entry} (${label}), so Callboard won't move or remove it. Move that out first, or ask the user.`
+      : `Refused: ${d} is inside ${hit.entry} (${label}), so Callboard won't move or remove it.`;
   }
   return null;
 }
