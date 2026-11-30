@@ -173,7 +173,8 @@ function parseDocument(text: string): VaultDocument {
 
 // ── Files ──────────────────────────────────────────────────────────────────
 
-function vaultFile(): string {
+/** The vault file's path (exported for the startup permission check, secret-inventory.ts). */
+export function vaultFile(): string {
   return path.join(getConfigDir(), VAULT_FILE);
 }
 

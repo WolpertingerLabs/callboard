@@ -8,11 +8,12 @@
  *
  * The file holds PII, so it's written with 0600 permissions.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import type { ContactChannel, UserContactInfo } from "shared";
 import { createLogger } from "../utils/logger.js";
-import { DATA_DIR } from "../utils/paths.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
+import { writeSecretFileSync } from "../utils/secret-file.js";
 
 const log = createLogger("user-contact");
 
@@ -71,10 +72,8 @@ export function saveUserContact(info: Partial<UserContactInfo>): UserContactInfo
     next[key] = coerceChannel(info[key]);
   }
 
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
-  writeFileSync(CONTACT_CONFIG_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
+  ensureDataDir();
+  writeSecretFileSync(CONTACT_CONFIG_FILE, JSON.stringify(next, null, 2));
   _cache = next;
   log.info("Saved user contact info");
   return next;

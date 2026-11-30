@@ -30,6 +30,7 @@ import type { CallerBundleV1, BundleEncryption } from "@wolpertingerlabs/drawlat
 import { getRemoteMcpConfigDir } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { atomicWriteFileSync } from "../utils/atomic-write.js";
+import { writeSecretFileSync } from "../utils/secret-file.js";
 
 const log = createLogger("bundle-import");
 
@@ -224,8 +225,8 @@ export function importBundle(raw: unknown, passphrase?: string): ImportResult {
 
   atomicWriteFileSync(join(callerDir, "signing.pub.pem"), bundle.caller.signing.pub, { mode: 0o644, fsync: false });
   atomicWriteFileSync(join(callerDir, "exchange.pub.pem"), bundle.caller.exchange.pub, { mode: 0o644, fsync: false });
-  atomicWriteFileSync(join(callerDir, "signing.key.pem"), signingPriv, { mode: 0o600, fsync: false });
-  atomicWriteFileSync(join(callerDir, "exchange.key.pem"), exchangePriv, { mode: 0o600, fsync: false });
+  writeSecretFileSync(join(callerDir, "signing.key.pem"), signingPriv, { fsync: false });
+  writeSecretFileSync(join(callerDir, "exchange.key.pem"), exchangePriv, { fsync: false });
   atomicWriteFileSync(join(serverDir, "signing.pub.pem"), bundle.server.signing.pub, { mode: 0o644, fsync: false });
   atomicWriteFileSync(join(serverDir, "exchange.pub.pem"), bundle.server.exchange.pub, { mode: 0o644, fsync: false });
 
