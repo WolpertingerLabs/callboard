@@ -32,6 +32,8 @@ import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./age
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { scheduleJob, cancelJob } from "./cron-scheduler.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
+import { validateTriggerFilter } from "./automation-schema.js";
+import { resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
 import { getActivity, appendActivity } from "./agent-activity.js";
 import { providerModelSchema, resolveProviderModelArgs } from "./tool-provider-args.js";
 import { themeFileService } from "./theme-file-service.js";
@@ -436,7 +438,7 @@ export function buildAgentToolsSpec(
             }
 
             // Sync scheduler: cancel old schedule, re-schedule if active
-            cancelJob(args.jobId);
+            cancelJob(agentAlias, args.jobId);
             if (updated.status === "active") {
               scheduleJob(agentAlias, updated);
             }
@@ -458,7 +460,7 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // Cancel from scheduler before deleting
-            cancelJob(args.jobId);
+            cancelJob(agentAlias, args.jobId);
 
             const deleted = deleteCronJob(agentAlias, args.jobId);
             if (!deleted) {
@@ -511,15 +513,18 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
+            const filter = {
+              ...(args.source && { source: args.source }),
+              ...(args.eventType && { eventType: args.eventType }),
+              ...(args.conditions?.length && { conditions: args.conditions }),
+            };
+            const filterProblems = validateTriggerFilter(filter);
+            if (filterProblems.length > 0) return textResult(`Error creating trigger: ${filterProblems.join("; ")}`);
             const trigger = createTrigger(agentAlias, {
               name: args.name,
               description: args.description || "",
               status: "active",
-              filter: {
-                ...(args.source && { source: args.source }),
-                ...(args.eventType && { eventType: args.eventType }),
-                ...(args.conditions?.length && { conditions: args.conditions }),
-              },
+              filter,
               action: { type: "start_session", prompt: args.prompt },
               triggerCount: 0,
             });
@@ -575,14 +580,24 @@ export function buildAgentToolsSpec(
               };
             }
 
+            if (updates.filter) {
+              const filterProblems = validateTriggerFilter(updates.filter);
+              if (filterProblems.length > 0) return textResult(`Error updating trigger: ${filterProblems.join("; ")}`);
+            }
+
             if (args.prompt !== undefined) {
               updates.action = { type: "start_session", prompt: args.prompt };
             }
+
+            // Resuming or changing the filter clears an automatic pause.
+            const resetsAutoPause = updates.status === "active" || updates.filter !== undefined;
+            if (resetsAutoPause) updates.pausedReason = undefined;
 
             const updated = updateTrigger(agentAlias, args.triggerId, updates);
             if (!updated) {
               return textResult(`Trigger "${args.triggerId}" not found`);
             }
+            if (resetsAutoPause) resetTriggerRegexTimeouts(agentAlias, args.triggerId);
 
             log.info(`Agent ${agentAlias} updated trigger: ${args.triggerId}`);
             return textResult(JSON.stringify(updated, null, 2));

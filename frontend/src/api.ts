@@ -1739,6 +1739,8 @@ export interface BacktestResult {
   totalScanned: number;
   matchCount: number;
   matches: StoredEvent[];
+  /** The regex time budget ran out partway; later events were counted as not matching. */
+  budgetExhausted?: boolean;
 }
 
 export async function getAgentTriggers(alias: string): Promise<Trigger[]> {

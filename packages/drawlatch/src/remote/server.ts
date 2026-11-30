@@ -29,6 +29,11 @@ import {
   resolveCallerRoutes,
   validateRemoteConfig,
   connectionOverlapWarnings,
+  callerCollisionProblems,
+  callerEnvPrefix,
+  envKeyConflictProblems,
+  isEnvKeyBlockedFor,
+  noteRemoteConfig,
   resolveSecrets,
   getEnvFilePath,
   getRemoteConfigPath,
@@ -66,6 +71,7 @@ import { setTunnelUrl, getTunnelUrl } from './tunnel-state.js';
 import { migrateConfigDir } from '../shared/migrations.js';
 import { repairConfigDirSecretModes } from './secret-inventory.js';
 import { callerChildPath } from '../shared/caller-paths.js';
+import { securityHeaders } from './security-headers.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
 import { createAdminRouter } from './admin.js';
 import {
@@ -321,6 +327,8 @@ export function requireLocalStreamClient(
 function loadCallerPeers(callers: Record<string, CallerConfig>): AuthorizedPeer[] {
   const peers: AuthorizedPeer[] = [];
   const callersDir = getCallerKeysDir();
+  /** Key directory identity (dev:ino) → the alias that loaded it. */
+  const loadedDirs = new Map<string, string>();
 
   for (const [alias, caller] of Object.entries(callers)) {
     let keysDir: string;
@@ -336,6 +344,25 @@ function loadCallerPeers(callers: Record<string, CallerConfig>): AuthorizedPeer[
       console.error(`[remote] Caller keys not found for "${alias}": ${keysDir}`);
       continue;
     }
+    // On a case-insensitive filesystem `Alice` and `alice` name one directory:
+    // the second alias would authenticate with the first one's keys.
+    let dirId: string;
+    try {
+      const st = fs.statSync(keysDir);
+      dirId = `${st.dev}:${st.ino}`;
+    } catch (err) {
+      console.error(`[remote] Failed to load peer ${alias}:`, err);
+      continue;
+    }
+    const sharedWith = loadedDirs.get(dirId);
+    if (sharedWith !== undefined) {
+      console.error(
+        `[remote] Skipping peer "${alias}": its key directory is caller "${sharedWith}"'s ` +
+          '(the aliases differ only in letter case). Delete or rename one of them.',
+      );
+      continue;
+    }
+    loadedDirs.set(dirId, alias);
     try {
       peers.push({ alias, name: caller.name, keys: loadPublicKeys(keysDir) });
       console.log(`[remote] Loaded authorized peer: ${alias}`);
@@ -506,6 +533,9 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
 
+  // Anti-framing and baseline headers on every response, refusals included.
+  app.use(securityHeaders);
+
   // ── Admission (everything before a body is read) ───────────────────────
   // The daemon may be reachable from the network (host-bound or through the
   // Quick Tunnel), so on every route an unauthenticated request can reach, the
@@ -609,6 +639,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api', cookieParser());
 
   const config = options.config ?? loadRemoteConfig();
+  noteRemoteConfig(config);
   const ownKeys = options.ownKeys ?? loadKeyBundle(getServerKeysDir());
   const authorizedPeers = options.authorizedPeers ?? loadCallerPeers(config.callers);
 
@@ -677,6 +708,12 @@ export function createApp(options: CreateAppOptions = {}) {
   // resolveCallerRoutesChecked), so log them up front.
   for (const problem of validateRemoteConfig(config)) {
     console.error(`[remote] ${problem}`);
+  }
+  for (const problem of [
+    ...callerCollisionProblems(config.callers),
+    ...envKeyConflictProblems(config),
+  ]) {
+    console.error(`[remote] ERROR: ${problem}`);
   }
   for (const note of googleBootNotes(config.callers)) {
     console.log(`[remote] Note: ${note}`);
@@ -1473,8 +1510,8 @@ export function main(): void {
                   }
                   // Also set prefixed env var so caller-scoped secret resolution
                   // (which checks PREFIX_VAR, not bare VAR) can find it.
-                  const prefix = callerAlias.toUpperCase().replace(/-/g, '_');
-                  const prefixedEnvVar = `${prefix}_${envVar}`;
+                  const prefixedEnvVar = `${callerEnvPrefix(callerAlias)}_${envVar}`;
+                  if (isEnvKeyBlockedFor(callerAlias, prefixedEnvVar)) continue;
                   if (!process.env[prefixedEnvVar]) {
                     process.env[prefixedEnvVar] = fullUrl;
                     console.log(`[remote] Auto-set ${prefixedEnvVar}=${fullUrl}`);
