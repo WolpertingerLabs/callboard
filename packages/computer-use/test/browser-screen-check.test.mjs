@@ -12,6 +12,17 @@ import { ComputerUseService, createBrowserDriver } from "../dist/index.js";
 const agent = { ownerId: "screen-check", actorId: "agent", role: "agent" };
 const ref = (l) => ({ sessionId: l.sessionId, generation: l.generation });
 let ids = 0;
+/** Chromium sometimes fails its first launch on a loaded host: one retry, in the test harness only. */
+async function openWithRetry(service, principal) {
+  try {
+    return await service.open(principal, "browser");
+  } catch (error) {
+    if (!["driver_error", "unsupported", "timeout"].includes(error?.code)) throw error;
+    await delay(1000);
+    return service.open(principal, "browser");
+  }
+}
+
 const request = (l, frameId, action, verifyScreen = true) => ({ ...ref(l), leaseId: l.leaseId, frameId, actionId: `a${++ids}`, action, verifyScreen });
 
 // The page polls /cmd and applies the change it names, then acknowledges it.
@@ -84,7 +95,7 @@ test("actual Chromium: in-place page changes refuse an approved action; benign m
     await service.dispose();
     if (http.listening) await new Promise((r) => http.close(r));
   });
-  const lease = await service.open(agent, "browser");
+  const lease = await openWithRetry(service, agent);
   let n = 0;
   /** A fresh page, settled, observed; then `change` applied in place and acknowledged by the page. */
   async function scenario(change) {

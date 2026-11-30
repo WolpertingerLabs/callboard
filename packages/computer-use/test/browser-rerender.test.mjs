@@ -13,6 +13,17 @@ import { ComputerUseService, createBrowserDriver } from "../dist/index.js";
 const agent = { ownerId: "screen-check-rerender", actorId: "agent", role: "agent" };
 const ref = (l) => ({ sessionId: l.sessionId, generation: l.generation });
 let ids = 0;
+/** Chromium sometimes fails its first launch on a loaded host: one retry, in the test harness only. */
+async function openWithRetry(service, principal) {
+  try {
+    return await service.open(principal, "browser");
+  } catch (error) {
+    if (!["driver_error", "unsupported", "timeout"].includes(error?.code)) throw error;
+    await delay(1000);
+    return service.open(principal, "browser");
+  }
+}
+
 const req = (l, frameId, action, verifyScreen = true) => ({ ...ref(l), leaseId: l.leaseId, frameId, actionId: `a${++ids}`, action, verifyScreen });
 
 test("actual Chromium: in-place re-renders and relabels are refused, ordinary motion is not", async (t) => {
@@ -99,7 +110,7 @@ test("actual Chromium: in-place re-renders and relabels are refused, ordinary mo
   const driver = createBrowserDriver({ executablePath, network: "unrestricted", viewport: { width: 1280, height: 800 } });
   const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow", verifiableCaptures: () => true });
   t.after(() => service.dispose());
-  const lease = await service.open(agent, "browser");
+  const lease = await openWithRetry(service, agent);
   let n = 0;
   const change = async (name) => {
     const token = `${name}:${++n}`;
@@ -163,4 +174,115 @@ test("actual Chromium: in-place re-renders and relabels are refused, ordinary mo
     assert.deepEqual(events, expected, `${name}: what reached the page`);
   }
   assert.equal(service.status(agent, lease.sessionId)[0].state, "ready", "refusals never fence the session");
+});
+
+test("actual Chromium: rows re-rendered in place are refused in tables, action cells, ARIA grids and long rows", async (t) => {
+  const executablePath = process.env.COMPUTER_USE_TEST_CHROMIUM;
+  if (!executablePath) return t.skip("Live sandboxed Chromium requires explicit COMPUTER_USE_TEST_CHROMIUM");
+  await access(executablePath);
+  if (process.env.COMPUTER_USE_TEST_UNSANDBOXED === "1") {
+    const { chromium } = await import("playwright");
+    const launch = chromium.launchPersistentContext;
+    chromium.launchPersistentContext = (dir, options) => launch.call(chromium, dir, { ...options, chromiumSandbox: false });
+    t.after(() => {
+      chromium.launchPersistentContext = launch;
+    });
+  }
+  const events = [];
+  let cmd = "";
+  const acks = new Set();
+  const NAMES = ["alpha-project", "beta-billing", "gamma-prod-db", "delta-staging"];
+  const LONG = "x".repeat(1100);
+  const PAGE = `<!doctype html><html><head><style>
+   body{margin:0;font:13px sans-serif} button{width:70px;height:26px;border:0;background:#c81e1e;color:#fff}
+   table{position:absolute;left:20px;top:10px;border-collapse:collapse} td{height:34px;padding:0 6px} td.lbl{width:300px}
+   #grid{position:absolute;left:20px;top:200px} [role=row]{display:flex;height:34px;align-items:center} [role=gridcell].lbl{width:312px}
+   #long{position:absolute;left:20px;top:360px;list-style:none;padding:0;margin:0} #long li{height:34px;display:flex;align-items:center;overflow:hidden;white-space:nowrap}
+   #long .lbl{width:312px} #long .desc{display:inline-block;width:0;overflow:hidden}
+   #css{position:absolute;left:20px;top:520px} #css div{height:34px;display:flex;align-items:center} #css .lbl{width:312px} #css .lbl::before{content:attr(data-n)}
+   #vis{position:absolute;left:20px;top:680px} #vis div{height:34px;display:flex;align-items:center} #vis .lbl{width:312px} #vis .off{display:none}
+   #act{position:absolute;left:700px;top:10px} #act tr td{height:34px}
+  </style></head><body>
+  <table id=t>${NAMES.map((n) => `<tr><td class=lbl>${n}</td><td><button onclick="fetch('/clicked?id=t-'+this.closest('tr').querySelector('.lbl').textContent)">Delete</button></td></tr>`).join("")}</table>
+  <table id=act>${NAMES.map((n) => `<tr><td class=lbl>${n}</td><td><div><button style="width:50px">Edit</button><button onclick="fetch('/clicked?id=a-'+this.closest('tr').querySelector('.lbl').textContent)">Delete</button></div></td></tr>`).join("")}</table>
+  <div id=grid role=grid>${NAMES.map((n) => `<div role=row><div role=gridcell class=lbl>${n}</div><div role=gridcell><button onclick="fetch('/clicked?id=g-'+this.closest('[role=row]').querySelector('.lbl').textContent)">Delete</button></div></div>`).join("")}</div>
+  <ul id=long>${NAMES.map((n) => `<li><span class=lbl>${n}</span><span class=desc>${LONG}</span><button onclick="fetch('/clicked?id=l-'+this.closest('li').querySelector('.lbl').textContent)">Delete</button></li>`).join("")}</ul>
+  <div id=css>${NAMES.map((n) => `<div><span class=lbl data-n="${n}"></span><button onclick="fetch('/clicked?id=c-'+this.parentNode.querySelector('.lbl').dataset.n)">Delete</button></div>`).join("")}</div>
+  <div id=vis>${NAMES.map((n, i) => `<div><span class=lbl><span class=on>${n}</span><span class=off>${NAMES[(i + 2) % 4]}</span></span><button onclick="fetch('/clicked?id=v-'+this.parentNode.querySelector('.on').textContent)">Delete</button></div>`).join("")}</div>
+  <script>
+   const sw=(sel)=>{const l=[...document.querySelectorAll(sel)];const a=l[1].textContent;l[1].textContent=l[3].textContent;l[3].textContent=a;};
+   const run={
+    table(){sw('#t .lbl')}, actcell(){sw('#act .lbl')}, grid(){sw('#grid .lbl')}, long(){sw('#long .lbl')},
+    css(){const l=[...document.querySelectorAll('#css .lbl')];const a=l[1].dataset.n;l[1].dataset.n=l[3].dataset.n;l[3].dataset.n=a;},
+    vis(){for(const i of [1,3]){const r=document.querySelectorAll('#vis .lbl')[i];const on=r.querySelector('.on'),off=r.querySelector('.off');on.className='off';off.className='on';}},
+    none(){},
+    keyed(){const t=document.querySelector('#t tbody')||document.getElementById('t');const rows=[...t.querySelectorAll('tr')];t.insertBefore(rows[3],rows[1]);},
+   };
+   let last='';setInterval(()=>fetch('/cmd').then(r=>r.text()).then(c=>{if(c&&c!==last){last=c;run[c.split(':')[0]]();requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/ack?c='+c)))}}),30);
+  </script></body></html>`;
+  const http = createServer((r, res) => {
+    const u = new URL(r.url, "http://l");
+    if (u.pathname === "/cmd") return res.end(cmd);
+    if (u.pathname === "/ack") acks.add(u.searchParams.get("c"));
+    else if (u.pathname === "/clicked") events.push(u.searchParams.get("id"));
+    else if (u.pathname === "/") {
+      res.setHeader("content-type", "text/html");
+      return res.end(PAGE);
+    }
+    res.end("ok");
+  });
+  await new Promise((r) => http.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => http.close(r)));
+  const origin = `http://127.0.0.1:${http.address().port}/`;
+  const driver = createBrowserDriver({ executablePath, network: "unrestricted", viewport: { width: 1280, height: 900 } });
+  const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow", verifiableCaptures: () => true });
+  t.after(() => service.dispose());
+  const lease = await openWithRetry(service, agent);
+  let n = 0;
+  const scenario = async (change, point) => {
+    cmd = "";
+    events.length = 0;
+    const nav = await service.observe(agent, ref(lease));
+    await service.act(agent, req(lease, nav.frameId, { type: "navigate", url: origin }, false));
+    await delay(600);
+    const frame = await service.observe(agent, ref(lease));
+    const action = { type: "click", ...point };
+    const { pinId } = await service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: frame.frameId, action });
+    const token = `${change}:${++n}`;
+    cmd = token;
+    for (let i = 0; i < 150 && !acks.has(token); i++) await delay(20);
+    assert.ok(acks.has(token), `the page applied ${change}`);
+    try {
+      await service.act(agent, { ...req(lease, frame.frameId, action), pinId });
+      await delay(300);
+      return "ran";
+    } catch (error) {
+      assert.equal(error.code, "stale_frame", error.message);
+      await delay(300);
+      return "refused";
+    }
+  };
+  // Row 2's Delete in each layout.
+  const P = {
+    table: { x: 20 + 312 + 6 + 35 + 6, y: 10 + 34 + 17 },
+    act: { x: 700 + 312 + 6 + 50 + 35 + 6, y: 10 + 34 + 17 },
+    grid: { x: 20 + 312 + 35, y: 200 + 34 + 17 },
+    long: { x: 20 + 312 + 35, y: 360 + 34 + 17 },
+    css: { x: 20 + 312 + 35, y: 520 + 34 + 17 },
+    vis: { x: 20 + 312 + 35, y: 680 + 34 + 17 },
+  };
+  for (const [name, change, point, outcome, expected] of [
+    ["unchanged table", "none", P.table, "ran", ["t-beta-billing"]],
+    ["keyed rows reordered (nodes move)", "keyed", P.table, "refused", []],
+    ["button directly in a <td>", "table", P.table, "refused", []],
+    ["Edit/Delete actions cell", "actcell", P.act, "refused", []],
+    ["ARIA grid row › gridcell › button", "grid", P.grid, "refused", []],
+    ["list row longer than 1,024 characters", "long", P.long, "refused", []],
+    // Documented limits (README): a label drawn by CSS `content:` and hidden text toggled on.
+    ["label from CSS content: (limit)", "css", P.css, "ran", ["c-delta-staging"]],
+    ["hidden text toggled visible (limit)", "vis", P.vis, "ran", ["v-delta-staging"]],
+  ]) {
+    assert.equal(await scenario(change, point), outcome, name);
+    assert.deepEqual(events, expected, `${name}: what reached the page`);
+  }
 });

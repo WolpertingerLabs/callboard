@@ -343,7 +343,15 @@ describe("computer-use human grants", () => {
       ...(captureId ? { placed: points.map(() => true) } : {}),
     }));
     const { host, act, observe, person, notices, frame } = fixture("ask", human(), "allow", { hitTest });
-    observe.mockResolvedValue({ data: TEST_PNG_100, mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now(), captureId: "layout-1" } as never);
+    observe.mockResolvedValue({
+      data: TEST_PNG_100,
+      mimeType: "image/png",
+      width: 100,
+      height: 100,
+      capturedAt: Date.now(),
+      captureId: "layout-1",
+      fingerprint: "f".repeat(64),
+    } as never);
     const opened = await enable(host);
     await host.requestAgentAction("a", opened.id, opened.generation, await frame(opened), { type: "click", x: 50, y: 50 }, vi.fn());
     expect(hitTest).toHaveBeenCalled();

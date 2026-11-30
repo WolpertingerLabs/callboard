@@ -129,7 +129,9 @@ test("tolerates a blinking caret and far-away animation, not a changed target or
 const agent = Object.freeze({ ownerId: "owner", actorId: "agent", role: "agent" });
 const ref = (l) => ({ sessionId: l.sessionId, generation: l.generation });
 const SECRET_FINGERPRINT = "f".repeat(64);
-function fixture(t, { options = {}, image = screen(), fingerprint, hitTest } = {}) {
+function fixture(t, { options = {}, image = screen(), fingerprint = undefined, hitTest = undefined } = {}) {
+  // A driver that hit-tests also fingerprints (see the "missing fingerprint" test).
+  if (hitTest && fingerprint === undefined) fingerprint = SECRET_FINGERPRINT;
   const state = { image, fingerprint, acts: 0, observes: 0, changed: undefined, hits: [], captures: 0 };
   const service = new ComputerUseService({
     authorize: () => "allow",
@@ -524,4 +526,20 @@ test("observe asks the driver for identity only when the host will verify the fr
   state.identity.length = 0;
   await service.act(agent, act(lease, frame));
   assert.deepEqual(state.identity, [true, true]);
+});
+
+test("a hit-testing driver's frame without a fingerprint is refused, not compared by pixels alone", async (t) => {
+  const { service, state } = fixture(t, {
+    fingerprint: null,
+    hitTest: (points, captureId) => ({ ids: points.map(() => "x"), ...(captureId ? { placed: points.map(() => true) } : {}) }),
+  });
+  state.fingerprint = undefined;
+  const { lease, observation } = await observed(service);
+  await assert.rejects(
+    service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: observation.frameId, action: { type: "click", x: 60, y: 50 } }),
+    stale(),
+  );
+  const fresh = await service.observe(agent, ref(lease));
+  await assert.rejects(service.act(agent, act(lease, fresh)), stale());
+  assert.equal(state.acts, 0);
 });

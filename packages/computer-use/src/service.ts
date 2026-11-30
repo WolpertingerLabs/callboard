@@ -368,6 +368,10 @@ export class ComputerUseService {
       f.data.length > 0 &&
       f.data.length <= 12 * 1024 * 1024;
     const identity = typeof driver.hitTest === "function";
+    // A driver that can say what is under a point can fingerprint its captures
+    // too: a frame without one was not captured to be verified (or the
+    // fingerprint failed), and pixels alone are not what it promised.
+    if (identity && !approved.fingerprint) refuse();
     /** What is under each point; with `placement`, also that it was there, in place, in the approved frame. */
     const hits = async (placement: boolean): Promise<string[] | undefined> => {
       if (!identity || points.length === 0) return undefined;

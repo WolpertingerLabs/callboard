@@ -47,17 +47,22 @@ interface CdpNode {
 const KEPT_CAPTURES = 2;
 /**
  * What an element means, for the hit test: its own text and labelling
- * attributes, and the text of its nearest row, cell or item — or, failing
- * that, of the nearest ancestor that adds anything to its own text, if that
- * is short. An index-keyed list or a recycled table row re-rendered in place
- * keeps the button's node and box but not this; nor does a button relabelled
- * in place. Bounded: own text to OWN_TEXT characters (longer is cut), the
- * container to CONTAINER_TEXT (longer is no container), at most
- * CONTAINER_DEPTH ancestors.
+ * attributes, and the text of the row it belongs to — the nearest row-level
+ * ancestor (itself included): a table row, a list item, an option, a tree
+ * item, an ARIA row; never a cell, which in a table of actions holds only
+ * "Delete". Failing a row within CONTAINER_DEPTH levels, the nearest ancestor
+ * that adds anything to its own text, if that is at most CONTAINER_TEXT
+ * characters. An index-keyed list or a recycled table row re-rendered in
+ * place keeps the button's node and box but not this; nor does a button
+ * relabelled in place. A row is recorded as its first ROW_PREFIX characters,
+ * its length and a hash of its text up to ROW_TEXT characters, so a long row
+ * still counts. Own text is cut at OWN_TEXT characters.
  */
 const OWN_TEXT = 256;
 const CONTAINER_TEXT = 1024;
 const CONTAINER_DEPTH = 12;
+const ROW_PREFIX = 512;
+const ROW_TEXT = 65536;
 const LABEL_ATTRIBUTES = ["role", "aria-label", "aria-labelledby", "title", "alt", "type", "name", "placeholder", "href"];
 /**
  * State an element carries outside its text: `class`, `style` and every
@@ -66,8 +71,17 @@ const LABEL_ATTRIBUTES = ["role", "aria-label", "aria-labelledby", "title", "alt
  * attribute, without a word of text changing.
  */
 const STATE_TEXT = 512;
-const ROW_TAGS = ["TR", "LI", "TD", "TH", "OPTION", "DT", "DD"];
-const ROW_ROLES = ["row", "listitem", "gridcell", "cell", "option", "treeitem", "menuitem", "tab", "article"];
+const ROW_TAGS = ["TR", "LI", "OPTION", "DT", "DD"];
+const ROW_ROLES = ["row", "listitem", "option", "treeitem", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "article"];
+/** FNV-1a over UTF-16 code units. Also injected (by its source) into the page's isolated world, so both sides hash alike. */
+function fnv(t: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16);
+}
 const SKIP_TEXT = ["STYLE", "SCRIPT", "TEMPLATE", "NOSCRIPT"];
 /** The same reading, run on the live node in an isolated world. Compared only with itself. */
 const MEANING_FUNCTION = `function () {
@@ -95,13 +109,21 @@ const MEANING_FUNCTION = `function () {
     .map((n) => n + "=" + el.getAttribute(n))
     .join("\\n")
     .slice(0, ${STATE_TEXT});
+  const fnv = ${fnv.toString()};
   let container = null;
-  let n = parent(el);
-  for (let d = 0; n && d < DEPTH; d++, n = parent(n)) {
-    const t = text(n, CONTAINER);
-    if (t.length > CONTAINER) break;
-    if (ROW_TAGS.includes(n.nodeName) || ROW_ROLES.includes(n.getAttribute("role") || "") || t !== own) { container = [n.nodeName, t]; break; }
+  for (let n = el, d = 0; n && d <= DEPTH; d++, n = parent(n)) {
+    if (n.nodeType === 1 && (ROW_TAGS.includes(n.nodeName) || ROW_ROLES.includes(n.getAttribute("role") || ""))) {
+      const t = text(n, ${ROW_TEXT / 4}).slice(0, ${ROW_TEXT});
+      container = ["row", n.nodeName, t.slice(0, ${ROW_PREFIX}), t.length, fnv(t)];
+      break;
+    }
   }
+  if (!container)
+    for (let n = parent(el), d = 0; n && d < DEPTH; d++, n = parent(n)) {
+      const t = text(n, CONTAINER);
+      if (t.length > CONTAINER) break;
+      if (t !== own) { container = [n.nodeName, t]; break; }
+    }
   return JSON.stringify([el.nodeName, labels, state, own, container]);
 }`;
 /** A DOM snapshot, kept per capture: each document's nodes, with their boxes. */
@@ -178,13 +200,20 @@ function snapshotMeaning(snap: Snapshot, d: number, node: number): string {
     .map((n) => `${n}=${attribute(el, n)}`)
     .join("\n")
     .slice(0, STATE_TEXT);
-  let container: [string, string] | null = null;
+  let container: unknown[] | null = null;
+  for (let n = el, depth = 0; n >= 0 && depth <= CONTAINER_DEPTH; depth++, n = parentOf(n)) {
+    if (type(n) === 1 && (ROW_TAGS.includes(name(n)) || ROW_ROLES.includes(attribute(n, "role")))) {
+      const t = text(n, ROW_TEXT / 4).slice(0, ROW_TEXT);
+      container = ["row", name(n), t.slice(0, ROW_PREFIX), t.length, fnv(t)];
+      break;
+    }
+  }
   let n = parentOf(el);
-  for (let depth = 0; n >= 0 && depth < CONTAINER_DEPTH; depth++, n = parentOf(n)) {
+  for (let depth = 0; !container && n >= 0 && depth < CONTAINER_DEPTH; depth++, n = parentOf(n)) {
     if (type(n) !== 1) continue;
     const t = text(n, CONTAINER_TEXT);
     if (t.length > CONTAINER_TEXT) break;
-    if (ROW_TAGS.includes(name(n)) || ROW_ROLES.includes(attribute(n, "role")) || t !== own) {
+    if (t !== own) {
       container = [name(n), t];
       break;
     }

@@ -14,6 +14,17 @@ import { ComputerUseService, createBrowserDriver } from "../dist/index.js";
 const agent = { ownerId: "screen-check-review", actorId: "agent", role: "agent" };
 const ref = (l) => ({ sessionId: l.sessionId, generation: l.generation });
 let ids = 0;
+/** Chromium sometimes fails its first launch on a loaded host: one retry, in the test harness only. */
+async function openWithRetry(service, principal) {
+  try {
+    return await service.open(principal, "browser");
+  } catch (error) {
+    if (!["driver_error", "unsupported", "timeout"].includes(error?.code)) throw error;
+    await delay(1000);
+    return service.open(principal, "browser");
+  }
+}
+
 const req = (l, frameId, action, verifyScreen = true) => ({ ...ref(l), leaseId: l.leaseId, frameId, actionId: `a${++ids}`, action, verifyScreen });
 const VW = 1280,
   VH = 800;
@@ -140,7 +151,7 @@ test("actual Chromium: the review's in-place changes are refused, a playing vide
     await new Promise((r) => http.close(r));
     await new Promise((r) => frameSrv.close(r));
   });
-  const lease = await service.open(agent, "browser");
+  const lease = await openWithRetry(service, agent);
   let n = 0;
   const change = async (name) => {
     const token = `${name}:${++n}`;
