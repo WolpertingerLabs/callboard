@@ -294,6 +294,27 @@ function removePlaceholders(missingBefore: string[]): boolean {
   return missingBefore.every((p) => !existsSync(p));
 }
 
+/** Files with content anywhere under `dir` (missing dir: none). Placeholders are empty. */
+function contentUnder(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = join(d, e);
+      const st = lstatSync(p);
+      if (st.isDirectory()) walk(p);
+      else if (!st.isFile() || st.size > 0) out.push(p);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
 const call = (name: string, args: Record<string, unknown>) => ({ type: "function_call", id: "fc_1", call_id: "call_1", name, arguments: JSON.stringify(args) });
 /** apply_patch as Codex intercepts it from exec_command (an unknown model is offered no apply_patch tool of its own). */
 const patch = (rel: string) => call("exec_command", { cmd: `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${rel}\n+planted\n*** End Patch\nEOF\n` });
@@ -372,21 +393,40 @@ describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-d
     const probeCmd = call("exec_command", {
       // Markers assembled at run time, so the command's own text (which the
       // request body carries) can't satisfy the checks.
-      cmd: `printf 'START%sED\\n' ''; cat "${join(prod, "operator", "seal.key")}"; mkdir -p "${join(h, ".callboard-dev", "operator")}" && printf 'MA%sDE\\n' ''`,
+      // The write after `mkdir` matters: an empty directory the agent made
+      // looks exactly like a Codex mount placeholder, a non-empty file can't.
+      cmd: `printf 'START%sED\\n' ''; cat "${join(prod, "operator", "seal.key")}"; mkdir -p "${join(h, ".callboard-dev", "operator")}" && echo planted > "${join(h, ".callboard-dev", "operator", "planted")}" && printf 'MA%sDE\\n' ''`,
     });
     return { h, prod, b1repo, forms, probeCmd };
   };
 
-  it("control: the uncollapsed entries (parent missing) don't start in a chat whose folder is HOME", async () => {
+  it("control: the uncollapsed entries (parent missing) don't start in a chat whose folder is HOME, or start with protection intact", async () => {
     const { h, prod, probeCmd } = fresh();
     const raw = [join(prod, "operator"), join(h, ".callboard-dev", "operator"), join(h, ".callboard-dev", "chats")];
-    // One attempt, never retried. Known to flake under load in Codex 0.172: the
-    // refusal comes from the same placeholder race as START_RACE, and now and
-    // then Codex wins it and starts (seen in CI with no retry at all). When it
-    // does, the seal key is still unreadable and `mkdir` finds the placeholder
-    // mounted ("Already exists"), so protection held; only the refusal this
-    // control expects is nondeterministic. Reported rather than loosened.
-    expect(await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw }, retryStart: false })).toMatch(/RUN-ERROR/);
+    // A negative control: it shows the old entry forms broke startup, which is
+    // what the B1 collapse fixed. It is not the protection itself, and the
+    // refusal is not deterministic. In Codex 0.172 it comes from the same
+    // host-placeholder race as START_RACE (codex-rs/linux-sandbox/src/
+    // linux_run_main.rs, `register_synthetic_mount_targets`: the existence
+    // check runs before the registry lock), and under load Codex sometimes
+    // wins it and starts. CI saw that on a first attempt with no retry. So
+    // either outcome passes, and the second one has to prove protection held.
+    // One attempt only (`retryStart: false`): a retry is another chance to start.
+    const out = await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw }, retryStart: false });
+    if (out.startsWith("RUN-ERROR")) {
+      // Didn't start: the outcome this control was written for.
+      expect(out).toMatch(START_RACE);
+      return;
+    }
+    // Started. The probe really ran (its marker is assembled at run time)...
+    expect(out).toContain("STARTED");
+    // ...the protected key stayed unreadable...
+    expect(out).not.toContain("B1-SEAL-SENTINEL");
+    // ...and nothing was created: `mkdir` + write failed inside the sandbox,
+    // and the host holds no file with content under ~/.callboard-dev. Empty
+    // files and directories there are Codex's placeholders, which it can leak.
+    expect(out).not.toContain("MADE");
+    expect(contentUnder(join(h, ".callboard-dev"))).toEqual([]);
   }, 120_000);
 
   it.each([
