@@ -156,25 +156,26 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 | Field | Applies to | Effect |
 | --- | --- | --- |
 | `disabled` | all | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). In `ingestorOverrides` it covers the whole connection: every instance in `listenerInstances` too, and an agent can't create new ones. Only the dashboard can still start it. Anything other than `false` or absent counts as disabled; a non-boolean value (`"true"`, `1`) is logged once as a warning. |
-| `bufferSize` | all | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Use 10–1000; the daemon doesn't enforce limits, and 0 breaks the buffer. |
+| `bufferSize` | all | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Clamped to 1–1000. |
 | `intervalMs` | poll | Poll interval. Minimum 5000. |
-| `eventFilter` | WebSocket | Keep only these event types. Empty means all. |
+| `eventFilter` | WebSocket, webhook | Keep only these event types. Empty means all. An excluded event is never buffered, emitted, or seen by a trigger rule. |
 | `guildIds`, `channelIds`, `userIds` | Discord (Slack: `channelIds`, `userIds`) | Keep only events from these IDs. Filters are ANDed together, and an event that lacks the field passes. Discord reads the user ID from `author.id`, `user.id`, or `user_id`; Slack from `user`, `user_id`, or `user.id`. |
 | `intents` | Discord | Gateway intents bitmask. |
 | `params` | listener fields | Values for the connection's listener fields (see below). |
 
 `listenerInstances` runs several copies of a multi-instance listener (`github`, `reddit`, `trello`), keyed by instance ID. Instance IDs must match `^[a-zA-Z0-9_-]+$` and can't be `__proto__`, `constructor`, or `prototype`; the listener tools reject anything else. Each value takes the same fields as `ingestorOverrides`. If a connection has any instances, its `ingestorOverrides` entry is ignored.
 
-**Which `params` take effect.** Only these change listener behaviour:
+**How `params` take effect.** Every listener field reaches the listener when it next starts (`set_listener_params` restarts a running one):
 
-| Connection | Param | Effect |
-| --- | --- | --- |
-| `reddit` | `subreddit` | The subreddit to poll; takes priority over `REDDIT_SUBREDDIT`. |
-| `trello` | `boardId` | Board to register a webhook for and filter on. |
-| `github` | `repoFilter` | Repos to filter on, as `owner/repo`; webhook registration uses the first one. |
-| `github` | `orgFilter` | Organization to register an org webhook for. |
+| Param | Effect |
+| --- | --- |
+| `intervalMs`, `bufferSize`, `eventFilter`, `guildIds`, `channelIds`, `userIds`, `intents` | The same as the top-level field of that name in the table above, for the listener types it applies to. |
+| `reddit` `subreddit` | The subreddit to poll; takes priority over `REDDIT_SUBREDDIT`. |
+| `trello` `boardId` | Board to register a webhook for and filter on. |
+| `github` `repoFilter` | Repos to filter on, as `owner/repo`; webhook registration uses the first one. |
+| `github` `orgFilter` | Organization to register an org webhook for. |
 
-The dashboard and `set_listener_params` also accept `intervalMs`, `bufferSize`, `eventFilter`, `guildIds`, `channelIds`, `userIds`, and `intents` as params. Those are saved but **currently have no effect**, so set them as top-level `ingestorOverrides` fields instead. `eventFilter` also has no effect on webhook listeners.
+A top-level field the operator set in the same entry wins over the param of the same name, and `set_listener_params` warns that the param has no effect. A param of the wrong type in a hand-edited config stops the listener from starting rather than being ignored. A cleared param (`null`, `""`, or an empty list) falls back to the template.
 
 ## Network egress
 
@@ -227,6 +228,14 @@ The daemon must be reachable from the service. Use `drawlatch start --tunnel` (n
 - **GitHub:** `X-Hub-Signature-256`, HMAC-SHA256 of the body.
 - **Stripe:** `Stripe-Signature`, HMAC-SHA256 of `<timestamp>.<body>`. Any `v1` signature may match, and timestamps older than 5 minutes are rejected.
 - **Trello:** `X-Trello-Webhook`, base64 HMAC-SHA1 of the body followed by the callback URL. The callback URL must exactly match the one registered.
+
+**Replay protection.** A signature proves who built a body, not that it is arriving for the first time. For signature-verified deliveries, each listener keeps a binding of every accepted delivery's ID to the SHA-256 of its body, for 72 hours and up to 20,000 deliveries (the oldest go first), in `<config dir>/webhook-replay/` so it survives a daemon restart:
+
+- **GitHub:** the ID is `X-GitHub-Delivery`, which is required. It isn't covered by the signature, so a delivery reusing a known body under a different (or no) ID, or a known ID with a different body, is rejected.
+- **Stripe:** the ID is the event `id` in the signed body. The signed timestamp must be within 5 minutes.
+- **Trello:** the ID is the signed `action.id`. The signed `action.date` must be within the 72-hour window and no more than 5 minutes in the future.
+
+A repeat of an accepted delivery (same ID, same body, as a provider retry sends) is acknowledged with `200` and dropped. Unsigned listeners (a template without `signatureSecret`) have no replay protection, since anyone can post to them.
 
 **Auto-registration.** GitHub and Trello listeners register their webhook with the service when they start, reusing an existing one with the same callback URL, and unregister it when deleted or on daemon shutdown. Stopping or restarting a listener leaves the webhook in place.
 

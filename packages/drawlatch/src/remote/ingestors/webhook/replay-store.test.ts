@@ -1,0 +1,94 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { ReplayStore, bodyHash } from './replay-store.js';
+
+const dirs: string[] = [];
+function tempFile(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-replay-'));
+  dirs.push(dir);
+  return path.join(dir, 'sub', 'store.jsonl');
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const h = (s: string) => bodyHash(Buffer.from(s));
+
+describe('ReplayStore', () => {
+  it('classifies new, duplicate and conflicting deliveries', () => {
+    const store = new ReplayStore();
+    expect(store.check('a', h('one'))).toBe('new');
+    store.record('a', h('one'));
+    expect(store.check('a', h('one'))).toBe('duplicate');
+    // Same ID, different body.
+    expect(store.check('a', h('two'))).toBe('conflict');
+    // Same body, different ID.
+    expect(store.check('b', h('one'))).toBe('conflict');
+    expect(store.check('b', h('two'))).toBe('new');
+  });
+
+  it('forgets bindings after the retention window', () => {
+    let now = 1_000_000;
+    const store = new ReplayStore({ retentionMs: 1000, now: () => now });
+    store.record('a', h('one'));
+    now += 999;
+    expect(store.check('a', h('one'))).toBe('duplicate');
+    now += 2;
+    expect(store.check('a', h('one'))).toBe('new');
+    expect(store.size).toBe(0);
+  });
+
+  it('stays bounded in memory and on disk', () => {
+    const file = tempFile();
+    const store = new ReplayStore({ file, maxEntries: 50 });
+    for (let i = 0; i < 1000; i++) store.record(`id-${i}`, h(`body-${i}`));
+    expect(store.size).toBe(50);
+    // The oldest went first.
+    expect(store.check('id-0', h('body-0'))).toBe('new');
+    expect(store.check('id-999', h('body-999'))).toBe('duplicate');
+    const lines = fs.readFileSync(file, 'utf-8').split('\n').filter(Boolean);
+    expect(lines.length).toBeLessThanOrEqual(2 * 50 + 1);
+  });
+
+  it('keeps bindings across a restart (a new store on the same file)', () => {
+    const file = tempFile();
+    const first = new ReplayStore({ file });
+    first.record('a', h('one'));
+    first.record('b', h('two'));
+
+    const second = new ReplayStore({ file });
+    expect(second.check('a', h('one'))).toBe('duplicate');
+    expect(second.check('c', h('two'))).toBe('conflict');
+    expect(second.check('c', h('three'))).toBe('new');
+    expect((fs.statSync(file).mode & 0o777).toString(8)).toBe('600');
+  });
+
+  it('skips a torn line and drops expired entries when loading', () => {
+    const file = tempFile();
+    let now = 5_000_000;
+    const first = new ReplayStore({ file, retentionMs: 1000, now: () => now });
+    first.record('old', h('old'));
+    now += 5000;
+    first.record('new', h('new'));
+    fs.appendFileSync(file, '{"i":"torn","h":');
+
+    const second = new ReplayStore({ file, retentionMs: 1000, now: () => now });
+    expect(second.size).toBe(1);
+    expect(second.check('new', h('new'))).toBe('duplicate');
+    // Compacted on load.
+    expect(fs.readFileSync(file, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
+  });
+
+  it('destroy() removes the file', () => {
+    const file = tempFile();
+    const store = new ReplayStore({ file });
+    store.record('a', h('one'));
+    store.destroy();
+    expect(fs.existsSync(file)).toBe(false);
+    expect(store.check('a', h('one'))).toBe('new');
+  });
+});
