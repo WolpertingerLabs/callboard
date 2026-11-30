@@ -28,7 +28,8 @@ import type { Request, Response } from "express";
 import type { CardPatch, CardSummary } from "shared";
 import { createPinnedMemberLookup } from "../services/card-archive-unpin.js";
 import { cardSpaceScope, createCardContext } from "../services/card-context.js";
-import { moveChatsToSpace, SpaceMoveError } from "../services/space-service.js";
+import { moveChatsToSpace, spaceOfChat, SpaceMoveError } from "../services/space-service.js";
+import { narrowsPluginScope } from "../services/space-agent-scope.js";
 import { getSpace } from "../services/space-store.js";
 import { patchCardFields, clearCardFieldsOn, CardFieldError } from "../services/card-fields.js";
 import { CARD_CATEGORY_MAX } from "shared";
@@ -190,6 +191,9 @@ cardsRouter.patch("/:id", (req, res) => {
       const target = getSpace(body.spaceId);
       if (!target) return res.status(400).json({ error: `Space "${body.spaceId}" not found` });
       if (target.archived) return res.status(400).json({ error: `Space "${target.name}" is archived — unarchive it before moving chats into it` });
+      // A move that takes an app plugin (and its hooks) away from the tree is the operator's (routes/spaces.ts).
+      if (res.locals?.authMethod !== "session" && narrowsPluginScope(getSpace(spaceOfChat(root.rootChatId))?.agentScope, target.agentScope))
+        return res.status(403).json({ error: "Moving chats into a space that leaves out an app plugin needs a logged-in session, not an API key." });
     }
     const card = Object.keys(patch).length
       ? patchCardFields(root.rootChatId, patch as CardPatch, { pinnedMembers: createPinnedMemberLookup(stored) })

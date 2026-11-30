@@ -30,11 +30,27 @@ import {
 import { issueApprovalToken, verifyApprovalToken } from "../services/job-approval-token.js";
 import { controlOriginError } from "../auth.js";
 import { createLogger } from "../utils/logger.js";
+import { DEFAULT_SPACE_ID } from "shared";
+import { jobSpaceRefusal } from "../services/job-space-scope.js";
 
 const log = createLogger("jobs-route");
 
 /** Did a logged-in operator, rather than a bearer API key, send this request? */
 const isOperatorSession = (res: Response) => res.locals.authMethod === "session";
+
+/**
+ * Why an API key may not write or spawn `def`, or null: a run with no root
+ * card would land (by `defaults.spaceId` or a step's folder rules) in a
+ * space that leaves out an app plugin, and so its hooks, that the default
+ * space has, or `defaults.spaceId` names no live space (job-space-scope.ts).
+ * As on the spaces routes (routes/spaces.ts), a logged-in session may.
+ * `existing`: the job as stored, whose landing spaces stand.
+ */
+function jobSpaceApiRefusal(res: Response, def: unknown, existing?: unknown): string | null {
+  if (isOperatorSession(res)) return null;
+  return jobSpaceRefusal(def, DEFAULT_SPACE_ID, existing);
+}
+const refuseSpace = (res: Response, why: string) => res.status(403).json({ error: `Refused for an API key: ${why} A logged-in session can.` });
 
 /**
  * A run as this caller may see it: a logged-in browser session waiting on a
@@ -228,6 +244,11 @@ jobsRouter.post("/", async (req: Request, res: Response): Promise<void> => {
   // #swagger.summary = 'Create a job definition'
   try {
     await assertJobReasoningEfforts(req.body);
+    const why = jobSpaceApiRefusal(res, req.body);
+    if (why) {
+      refuseSpace(res, why);
+      return;
+    }
     const job = createJob({ ...req.body, createdBy: { kind: "ui" } }, { gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
@@ -243,6 +264,11 @@ jobsRouter.post("/import", async (req: Request, res: Response): Promise<void> =>
   try {
     const { mode, ...rest } = req.body ?? {};
     await assertJobReasoningEfforts(rest.job ?? rest);
+    const why = jobSpaceApiRefusal(res, rest.job ?? rest);
+    if (why) {
+      refuseSpace(res, why);
+      return;
+    }
     const job = importJobDefinition(rest, { mode, createdBy: { kind: "api" }, gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
@@ -262,6 +288,11 @@ jobsRouter.put("/:id", async (req, res): Promise<void> => {
   // #swagger.summary = 'Update a job definition (full replacement, bumps version)'
   try {
     await assertJobReasoningEfforts(req.body);
+    const why = jobSpaceApiRefusal(res, req.body, getJob(req.params.id) ?? undefined);
+    if (why) {
+      refuseSpace(res, why);
+      return;
+    }
     // The operator rewrote it: the job runs under the operator's authority again.
     // Only a logged-in operator's save lets its approval steps time out onward.
     res.json({ job: updateJob(req.params.id, req.body, { principal: null, gateRoutesByOperator: isOperatorSession(res) }) });
@@ -285,6 +316,13 @@ jobsRouter.post("/:id/spawn", (req, res): void => {
   // #swagger.summary = 'Spawn a run of a job'
   try {
     const inputs = req.body?.inputs && typeof req.body.inputs === "object" ? req.body.inputs : {};
+    // No root card: the run lands where the job says (job-space-scope.ts).
+    const job = getJob(req.params.id);
+    const why = job && jobSpaceApiRefusal(res, job);
+    if (why) {
+      refuseSpace(res, why);
+      return;
+    }
     // A run spawned here has no chat context (the jobs page is not a
     // conversation), so it carries no rootChatId — matching the old model,
     // where it only had a cardId when one was explicitly attached. The old

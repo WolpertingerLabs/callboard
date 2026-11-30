@@ -150,6 +150,7 @@ Each key directory holds `signing.{pub,key}.pem` and `exchange.{pub,key}.pem`. P
 | `callers` | `{}` | Caller aliases and what each may use (see below). |
 | `connectors` | `[]` | Custom connector definitions (see below). |
 | `tunnel` | `false` | Start a Cloudflare quick tunnel at boot. Env override: `DRAWLATCH_TUNNEL=1`, or `--tunnel`. |
+| `listenerLimits` | see [INGESTORS.md](INGESTORS.md#limits) | Ceilings on listener instances, limits on listener param values, and event budgets (per instance, per caller and daemon-wide). Operator only: no tool writes it. |
 
 `LOG_LEVEL` in `.env` or the environment sets daemon log verbosity: `error`, `warn`, `info` (default), or `debug`.
 
@@ -253,6 +254,7 @@ With this connector, caller `default` reads `ADMIN_KEY` from `DEFAULT_ADMIN_KEY`
 | `placeholderSecrets` | Header secrets that requests may also reference as `${NAME}`, for an API that needs the same credential in a header and the URL or body. The upstream can echo these back. Releases only header-only secrets, not a `signatureSecret`, a `withheldSecrets` entry, or SigV4 signing keys. |
 | `resolveSecretsInBody` | Resolve `${VAR}` in request bodies. Default `false`, which stops an agent from writing a placeholder into a resource and reading the secret back. |
 | `requestTimeoutMs` | Default outbound timeout for this API, and the most a caller may request (see [Request timeouts](#request-timeouts)). |
+| `maxResponseBytes` | Largest response body `secure_request` returns for this connector, in bytes after decompression. Default 10 MiB (10485760), at most 256 MiB. See [Response size limits](#response-size-limits). |
 | `allowPrivateNetwork` | Let this connector reach internal addresses: `true`, or a list of CIDRs. Default: public addresses only. See [Private network access](#private-network-access). |
 | `name`, `description`, `docsUrl`, `openApiUrl` | Shown to agents by `list_routes`. |
 | `testConnection`, `ingestor`, `listenerConfig`, `testIngestor` | Credential test and event listener definitions. Built-in templates in `src/connections/` are the reference. |
@@ -412,6 +414,20 @@ A proxied call has three nested deadlines. The innermost fires first, because on
 - The 290 s outbound maximum sits below undici's internal 300 s headers timeout, which would otherwise fire first with an opaque error.
 - A timed-out call is cancelled at the socket and reported as `Upstream request timed out after <n>ms`. If the local budget was the binding limit, the error names the setting to raise. A host that never accepts the connection is reported as `Upstream never accepted the connection`.
 - The MCP server accepts `timeoutMs` only as a positive integer up to 290000. The daemon treats invalid values from other clients as unset. A malformed `requestTimeoutMs` on a connection falls back to 25 s; it doesn't remove the ceiling.
+
+### Response size limits
+
+Every upstream response body the daemon reads is counted as it arrives, after `gzip`/`br`/`deflate` decoding, so a small compressed body that inflates past the limit is stopped at the limit. A body over the limit is cancelled, which closes the upstream connection, and the call fails with `response too large: the upstream body exceeds the <n>-byte limit`. An uncompressed response whose `Content-Length` is already over the limit is refused before any of it is read.
+
+| Request | Limit |
+| --- | --- |
+| `secure_request` / `test_connection` | the connector's `maxResponseBytes`, else 10 MiB. A malformed value falls back to 10 MiB; larger than 256 MiB is clamped. Only operator config (`remote.config.json`) sets it. |
+| Poll listener | 4 MiB |
+| Webhook auto-registration | 1 MiB |
+| Slack `apps.connections.open` | 64 KiB |
+| OAuth2 token endpoint | 64 KiB |
+| Trigger dispatch error body | 64 KiB |
+| Listener WebSocket message (Discord, Slack) | 8 MiB after permessage-deflate; a bigger one closes the socket, the listener's error says `message too large`, and it reconnects |
 
 ### Redirects
 

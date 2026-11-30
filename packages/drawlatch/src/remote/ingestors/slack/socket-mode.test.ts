@@ -77,19 +77,11 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 function mockConnectionsOpen(url = 'wss://wss.slack.com/link/?ticket=test-123'): void {
-  mockFetch.mockResolvedValueOnce({
-    ok: true,
-    status: 200,
-    json: () => Promise.resolve({ ok: true, url }),
-  });
+  mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, url })));
 }
 
 function mockConnectionsOpenError(error = 'invalid_auth'): void {
-  mockFetch.mockResolvedValueOnce({
-    ok: true,
-    status: 200,
-    json: () => Promise.resolve({ ok: false, error }),
-  });
+  mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, error })));
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -275,11 +267,7 @@ describe('SlackSocketModeIngestor', () => {
         () =>
           new Promise((r) => {
             release = () =>
-              r({
-                ok: true,
-                status: 200,
-                json: () => Promise.resolve({ ok: true, url: 'wss://wss.slack.com/link/?t=1' }),
-              });
+              r(new Response(JSON.stringify({ ok: true, url: 'wss://wss.slack.com/link/?t=1' })));
           }),
       );
       const ingestor = createTestIngestor();
