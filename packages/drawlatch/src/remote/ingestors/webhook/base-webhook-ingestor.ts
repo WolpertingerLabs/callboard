@@ -28,6 +28,7 @@ import type { WebhookRegistrationState } from './lifecycle-types.js';
 import { LifecycleUrlError, WebhookLifecycleManager } from './webhook-lifecycle-manager.js';
 import { resolvePlaceholders, scrubSecrets } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
+import { ReplayStore, bodyHash } from './replay-store.js';
 
 const log = createLogger('webhook');
 
@@ -43,8 +44,13 @@ export abstract class WebhookIngestor extends BaseIngestor {
   /** The header name containing the webhook signature. */
   protected readonly signatureHeader: string | undefined;
 
-  /** Event type filter (empty = capture all). */
+  /** Event types to buffer (empty = all). From the template, or the caller's
+   *  `eventFilter` override / listener param (IngestorManager.mergeIngestorConfig). */
   protected readonly eventFilter: string[];
+
+  /** Delivery bindings of accepted signed deliveries (replay-store.ts). Memory
+   *  only until the manager attaches its persistent store for this listener. */
+  private replayStore: ReplayStore = new ReplayStore();
 
   /** Resolved callback URL (with ${VAR} placeholders replaced). */
   protected readonly resolvedCallbackUrl: string | undefined;
@@ -70,7 +76,9 @@ export abstract class WebhookIngestor extends BaseIngestor {
     this.webhookPath = webhookConfig.path;
     this.signatureHeader = webhookConfig.signatureHeader;
     this.signatureSecretName = webhookConfig.signatureSecret;
-    this.eventFilter = [];
+    this.eventFilter = Array.isArray(webhookConfig.eventFilter)
+      ? webhookConfig.eventFilter.filter((t): t is string => typeof t === 'string')
+      : [];
 
     // Resolve callbackUrl from secrets if it contains ${VAR} placeholders
     if (webhookConfig.callbackUrl) {
@@ -340,6 +348,64 @@ export abstract class WebhookIngestor extends BaseIngestor {
     return undefined;
   }
 
+  /**
+   * The delivery's identity for replay protection, read once the signature
+   * has been verified and the body parsed:
+   *  - `{ id }`: the provider's delivery or event ID, bound to the body hash;
+   *  - `{ refuse }`: refuse the delivery (e.g. a required ID is missing);
+   *  - `undefined`: no natural ID, so the body hash alone is the identity.
+   *
+   * Only consulted when signature verification is configured: an unsigned
+   * endpoint accepts forged bodies anyway, and providers without signatures
+   * may legitimately send identical bodies.
+   */
+  protected deliveryIdentity(
+    _headers: Record<string, string | string[] | undefined>,
+    _body: unknown,
+  ): { id: string } | { refuse: string } | undefined {
+    return undefined;
+  }
+
+  /**
+   * Why a signed delivery is too old (or too far in the future) to accept,
+   * judged from a timestamp the signature covers; undefined if it is fresh
+   * or the provider signs no timestamp. Default: undefined.
+   */
+  protected staleReason(
+    _headers: Record<string, string | string[] | undefined>,
+    _body: unknown,
+  ): string | undefined {
+    return undefined;
+  }
+
+  /**
+   * Whether the delivery ID is inside the signed body (Stripe's event ID,
+   * Trello's action ID). Then only the provider can produce the same ID with
+   * a different body (a re-serialised retry), so such a conflict is
+   * acknowledged and dropped rather than refused: repeated 4xx answers can
+   * get an endpoint disabled. GitHub's ID is an unsigned header, so a
+   * conflict there is a replay and is refused. Default: false.
+   */
+  protected readonly deliveryIdIsSigned: boolean = false;
+
+  /** Whether deliveries are signature-verified, so replay protection applies. */
+  protected get verifiesSignatures(): boolean {
+    return Boolean(this.signatureSecretName && this.signatureHeader);
+  }
+
+  /**
+   * Use this store for replay bindings. The manager passes one per listener
+   * key, persisted under the config directory and kept across restarts.
+   */
+  attachReplayStore(store: ReplayStore): void {
+    this.replayStore = store;
+  }
+
+  /** How long a replay binding is kept, for subclasses' staleness windows. */
+  protected get replayRetentionMs(): number {
+    return this.replayStore.retentionMs;
+  }
+
   // ── Webhook handling ──────────────────────────────────────────────────
 
   /**
@@ -348,7 +414,9 @@ export abstract class WebhookIngestor extends BaseIngestor {
    * Called by the Express route handler when a POST arrives at
    * `/webhooks/:path` that matches this ingestor's `webhookPath`.
    *
-   * Orchestrates the full pipeline: verify → parse → extract → filter → buffer.
+   * Orchestrates the full pipeline: verify → parse → replay check → filter →
+   * extract → buffer. A delivery refused or filtered at any step is neither
+   * buffered nor emitted (so no trigger sees it).
    *
    * @param headers - The raw HTTP request headers.
    * @param rawBody - The raw request body as a Buffer (needed for signature verification).
@@ -375,28 +443,74 @@ export abstract class WebhookIngestor extends BaseIngestor {
       return { accepted: false, reason: 'Invalid JSON body' };
     }
 
-    // 2.5. Instance-level content filter (for multi-instance discrimination)
+    // 3. Replay protection, for signed deliveries: a stale signed timestamp,
+    //    a missing required ID, or a body/ID pair that contradicts an earlier
+    //    delivery is refused; an exact repeat is acknowledged and dropped.
+    let replay: { id: string; hash: string } | undefined;
+    if (this.verifiesSignatures) {
+      const stale = this.staleReason(headers, body);
+      if (stale) {
+        log.warn(`${this.connectionAlias} webhook refused: ${stale}`);
+        return { accepted: false, reason: stale };
+      }
+      const identity = this.deliveryIdentity(headers, body);
+      if (identity && 'refuse' in identity) {
+        log.warn(`${this.connectionAlias} webhook refused: ${identity.refuse}`);
+        return { accepted: false, reason: identity.refuse };
+      }
+      const hash = bodyHash(rawBody);
+      const id = identity?.id ?? `body:${hash}`;
+      const verdict = this.replayStore.check(id, hash);
+      if (verdict === 'duplicate') {
+        log.debug(`${this.connectionAlias} duplicate delivery dropped`);
+        return { accepted: true, reason: 'Duplicate delivery' };
+      }
+      if (verdict === 'conflict' && this.deliveryIdIsSigned) {
+        log.warn(
+          `${this.connectionAlias} delivery dropped: its signed ID was already seen with ` +
+            'a different body',
+        );
+        return { accepted: true, reason: 'Conflicting delivery dropped' };
+      }
+      if (verdict === 'conflict') {
+        log.warn(
+          `${this.connectionAlias} webhook refused: its body or delivery ID was already ` +
+            'seen with a different counterpart (a replay)',
+        );
+        return { accepted: false, reason: 'Replayed delivery' };
+      }
+      replay = { id, hash };
+    }
+
+    // 4. Instance-level content filter (for multi-instance discrimination)
     if (!this.shouldAcceptPayload(body)) {
+      if (replay) this.replayStore.record(replay.id, replay.hash);
       return { accepted: true, reason: 'Not for this instance' };
     }
 
-    // 3. Determine event type (delegated to subclass)
+    // 5. Determine event type (delegated to subclass)
     const eventType = this.extractEventType(headers, body);
 
-    // 4. Apply event filter (if any — reserved for future caller overrides)
+    // 6. Event filter: an excluded type is never buffered or emitted.
     if (this.eventFilter.length > 0 && !this.eventFilter.includes(eventType)) {
+      if (replay) this.replayStore.record(replay.id, replay.hash);
       return { accepted: true, reason: 'Filtered out' };
     }
 
-    // 5. Extract event data (delegated to subclass)
+    // 7. Extract event data (delegated to subclass)
     const data = this.extractEventData(headers, body);
 
-    // 6. Extract idempotency key (delegated to subclass, fallback in pushEvent)
+    // 8. Extract idempotency key (delegated to subclass, fallback in pushEvent)
     const idempotencyKey = this.extractIdempotencyKey(headers, body);
 
-    // 7. Push event into ring buffer (dedup handled by base class)
+    // 9. Push event into ring buffer (dedup handled by base class)
     log.debug(`${this.connectionAlias} dispatching webhook event: ${eventType}`);
-    this.pushEvent(eventType, data, idempotencyKey);
+    const outcome = this.pushEvent(eventType, data, idempotencyKey);
+
+    // Bound only once the event is in (or already was): one dropped over the
+    // rate budget stays unbound, so a manual redelivery of it is accepted.
+    if (replay && outcome !== 'dropped') this.replayStore.record(replay.id, replay.hash);
+    if (outcome === 'dropped') return { accepted: true, reason: 'Dropped over the rate budget' };
 
     return { accepted: true };
   }
