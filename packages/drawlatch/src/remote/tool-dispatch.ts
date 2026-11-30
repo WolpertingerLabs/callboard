@@ -1935,6 +1935,14 @@ export const toolHandlers: Record<string, ToolHandler> = {
               'Instances can be created only once the operator enables it.',
           };
         }
+        // The manager keys the single-instance listener as `_default`.
+        if (instance_id === '_default') {
+          return {
+            success: false,
+            connection,
+            error: 'instance_id "_default" is reserved. Choose another.',
+          };
+        }
         if (instance_id.length > limits.maxInstanceIdLength) {
           return {
             success: false,
@@ -2068,14 +2076,23 @@ export const toolHandlers: Record<string, ToolHandler> = {
     }
 
     const instanceMap = ownEntry(callerConfig.listenerInstances, connection) ?? {};
-    const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => ({
-      instanceId,
-      disabled: listenerDisabled(
-        overrides.disabled,
-        `${context.callerAlias}:${connection}:${instanceId}`,
-      ),
-      params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
-    }));
+    const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => {
+      // Why it isn't running, when the manager declined to start it.
+      const notStarted = context.ingestorManager.notStartedReason(
+        context.callerAlias,
+        connection,
+        instanceId,
+      );
+      return {
+        instanceId,
+        disabled: listenerDisabled(
+          overrides.disabled,
+          `${context.callerAlias}:${connection}:${instanceId}`,
+        ),
+        params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
+        ...(notStarted && { notStarted }),
+      };
+    });
 
     return Promise.resolve({
       success: true,

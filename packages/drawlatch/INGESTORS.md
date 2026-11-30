@@ -89,7 +89,7 @@ Listeners start when the daemon starts, for every caller connection that has an 
 
 ### Limits
 
-Set by the operator as `listenerLimits` in `remote.config.json`; every setting is optional, and one that isn't a non-negative integer is ignored with a warning. No tool writes it.
+Set by the operator as `listenerLimits` in `remote.config.json`. Every setting is optional and is a positive integer. Anything else, `0` included, falls back to the default with a warning. No setting means "unlimited": to loosen one, set it high. No tool writes `listenerLimits`.
 
 ```json
 { "listenerLimits": { "maxInstancesPerConnection": 20, "maxInstancesGlobal": 200 } }
@@ -99,15 +99,21 @@ Set by the operator as `listenerLimits` in `remote.config.json`; every setting i
 | --- | --- | --- |
 | `maxInstancesPerConnection` | `10` | Named instances (`listenerInstances` entries) an agent may create on one connection, per caller. |
 | `maxInstancesPerCaller` | `25` | Named instances an agent may create across one caller's connections. |
-| `maxInstancesGlobal` | `100` | Named instances across every caller. Applies to the dashboard too, and to running them: at boot, a config holding more starts only this many (in config order) and logs a warning, and a further start is refused until one stops. Default (single-instance) listeners don't count. |
+| `maxInstancesGlobal` | `100` | Named instances across every caller. Applies to the dashboard too, and to running them: at boot, a config holding more starts only this many (in config order) and logs a warning for each one it skips, and a further start is refused until one stops. `list_listener_instances` gives the reason as `notStarted` on each instance it declined to start. Default (single-instance) listeners don't count. |
 | `maxInstanceIdLength` | `64` | Longest new instance ID. |
 | `maxParamStringLength` | `1024` | Longest string param, or string in a list param. |
 | `maxParamArrayLength` | `100` | Most entries in a `text[]` or `multiselect` param. |
 | `maxParamsBytes` | `16384` | Largest serialized `params` of one listener, after the merge. |
 | `minPollIntervalMs` | `5000` | Smallest `intervalMs` param accepted, whatever the field's own `min`. |
-| `maxEventsPerMinute` | `6000` | Events one instance buffers per minute; the rest are dropped, with a warning in the log. `0`: no limit. |
-| `maxEventBytes` | `1048576` | Largest event payload buffered as is. A bigger one is buffered as `{"_drawlatch": {"dropped": …, "bytes": …, "limit": …}}`. `0`: no limit. |
-| `maxBufferBytes` | `33554432` | Payload bytes one instance's buffer holds; the oldest events are evicted to stay under it. `0`: no limit. |
+| `maxEventsPerMinute` | `6000` | Events one instance buffers per fixed one-minute window; the rest are dropped, with a warning in the log. The window carries over when the listener restarts. |
+| `maxEventBytes` | `1048576` | Largest event payload buffered as is (or the per-instance, per-caller or pool budget, if smaller). A bigger one is buffered as `{"_drawlatch": {"dropped": …, "bytes": …, "limit": …}}`. |
+| `maxBufferBytes` | `4194304` | Payload bytes one instance's buffer holds; its oldest events are evicted to stay under it. |
+| `maxCallerEventBytes` | `67108864` | Payload bytes all of one caller's listeners hold together. Over it, that caller's oldest events are evicted. |
+| `maxEventPoolBytes` | `268435456` | Payload bytes every listener holds together. Over it, the oldest events of the caller holding the most are evicted, so a caller filling the pool loses its own events, not another caller's (an operator's default listener, say). |
+
+Event budgets never refuse an event: they make room by evicting. Every buffered copy counts, so one webhook delivered to several matching instances counts once per instance. A stopped or deleted listener gives its bytes back.
+
+`_default` can't be an instance ID (it names the single-instance listener): `set_listener_params` refuses it, and an instance by that name in a hand-edited config isn't started.
 
 The instance ceilings are checked before anything is saved, so a refused `create_instance` leaves the config as it was. The dashboard may exceed the per-connection and per-caller ceilings, not the global one.
 

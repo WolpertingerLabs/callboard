@@ -900,7 +900,7 @@ export interface RemoteServerConfig {
   listenerLimits?: Partial<ListenerLimitsConfig>;
 }
 
-/** The settings of `listenerLimits` (all non-negative integers). */
+/** The settings of `listenerLimits` (all positive integers). */
 export interface ListenerLimitsConfig {
   maxInstancesPerConnection: number;
   maxInstancesPerCaller: number;
@@ -913,6 +913,8 @@ export interface ListenerLimitsConfig {
   maxEventsPerMinute: number;
   maxEventBytes: number;
   maxBufferBytes: number;
+  maxCallerEventBytes: number;
+  maxEventPoolBytes: number;
 }
 
 // ── Nested request deadlines ─────────────────────────────────────────────────

@@ -52,6 +52,12 @@ export class RingBuffer<T> {
     });
   }
 
+  /** The oldest item, or undefined when empty. */
+  oldest(): T | undefined {
+    if (this.count === 0) return undefined;
+    return this.buffer[(this.head - this.count + this.capacity) % this.capacity];
+  }
+
   /** Whether the next push will evict the oldest item. */
   get full(): boolean {
     return this.count === this.capacity;

@@ -39,7 +39,8 @@ import type {
   IngestorStatus,
   WebSocketIngestorConfig,
 } from './types.js';
-import type { BaseIngestor, EventBudget } from './base-ingestor.js';
+import type { BaseIngestor, EventBudget, RateWindow } from './base-ingestor.js';
+import { EventBytePool } from './event-pool.js';
 import { createIngestor } from './registry.js';
 import { listenerDisabled } from './listener-disabled.js';
 import { resolveListenerLimits, type ListenerLimits } from './listener-limits.js';
@@ -130,11 +131,57 @@ export class IngestorManager {
    */
   private configLoader: (() => RemoteServerConfig) | undefined;
 
+  /** The daemon-wide budget on buffered event bytes (event-pool.ts). */
+  private readonly eventPool: EventBytePool;
+
+  /** Each listener key's rate window, kept across its restarts. */
+  private readonly rateWindows = new Map<string, RateWindow>();
+
+  /** Why a configured instance isn't running, by key, when the manager
+   *  declined to start it (the global cap). Cleared when it starts. */
+  private readonly notStarted = new Map<string, string>();
+
   constructor(
     private readonly config: RemoteServerConfig,
     configLoader?: () => RemoteServerConfig,
   ) {
     this.configLoader = configLoader;
+    const limits = resolveListenerLimits(config);
+    this.eventPool = new EventBytePool(limits.maxEventPoolBytes, limits.maxCallerEventBytes);
+  }
+
+  /** Bytes of event payload buffered, in total or for one caller. */
+  eventBytes(callerAlias?: string): number {
+    return this.eventPool.usage(callerAlias);
+  }
+
+  /** Why a configured instance isn't running, if the manager declined to start it. */
+  notStartedReason(
+    callerAlias: string,
+    connectionAlias: string,
+    instanceId: string,
+  ): string | undefined {
+    return this.notStarted.get(makeKey(callerAlias, connectionAlias, instanceId));
+  }
+
+  /**
+   * Budgets and pool for a new ingestor, from the limits in force. The pool's
+   * limits follow the config too.
+   */
+  private applyBudgets(key: string, ingestor: BaseIngestor, limits: ListenerLimits): void {
+    this.eventPool.configure(limits.maxEventPoolBytes, limits.maxCallerEventBytes);
+    let window = this.rateWindows.get(key);
+    if (!window) {
+      window = { start: 0, count: 0, dropped: 0 };
+      this.rateWindows.set(key, window);
+    }
+    ingestor.setBudget(IngestorManager.eventBudget(limits), window);
+    ingestor.attachEventPool(this.eventPool);
+  }
+
+  /** Forget an ingestor that is no longer tracked: its events, and their bytes. */
+  private discard(ingestor: BaseIngestor): void {
+    ingestor.releaseEvents();
   }
 
   /** Return fresh config if a loader is available, otherwise the constructor snapshot. */
@@ -207,12 +254,25 @@ export class IngestorManager {
               continue;
             }
 
+            // `_default` names the single-instance listener's key; an
+            // instance by that name would be mistaken for it.
+            if (instanceId === DEFAULT_INSTANCE_ID) {
+              log.warn(
+                `Not starting instance ${callerAlias}:${connectionAlias}:${instanceId}: ` +
+                  `"${DEFAULT_INSTANCE_ID}" is reserved. Rename it.`,
+              );
+              continue;
+            }
+
             const key = makeKey(callerAlias, connectionAlias, instanceId);
             if (this.ingestors.has(key)) continue;
             // A config holding more instances than the global cap (written
             // by hand, or before the cap existed) starts only up to it.
-            if (this.globalCapRefusal(key, instanceId, limits)) {
+            const capped = this.globalCapRefusal(key, instanceId, limits);
+            if (capped) {
               overCap++;
+              this.notStarted.set(key, capped);
+              log.warn(`Not starting ${key}: ${capped}`);
               continue;
             }
 
@@ -314,8 +374,9 @@ export class IngestorManager {
         // an upstream echoing one must not hand it to the agent in an event.
         ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
       });
-      ingestor.setBudget(IngestorManager.eventBudget(resolveListenerLimits(this.config)));
+      this.applyBudgets(key, ingestor, resolveListenerLimits(this.config));
       this.ingestors.set(key, ingestor);
+      this.notStarted.delete(key);
 
       // Forward events to global listeners (SSE streams, etc.)
       // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-explicit-any -- BaseIngestor extends EventEmitter; .on() is inherited
@@ -428,6 +489,7 @@ export class IngestorManager {
       }
     });
     await Promise.all(stops);
+    for (const ingestor of this.ingestors.values()) this.discard(ingestor);
     this.ingestors.clear();
   }
 
@@ -645,6 +707,9 @@ export class IngestorManager {
     if (instanceId) {
       try {
         assertSafeInstanceId(instanceId);
+        if (instanceId === DEFAULT_INSTANCE_ID) {
+          throw new Error(`Instance ID "${DEFAULT_INSTANCE_ID}" is reserved.`);
+        }
       } catch (err) {
         return {
           success: false,
@@ -833,6 +898,7 @@ export class IngestorManager {
     // concurrent starts can't overshoot the cap. The operator is held to it too.
     const capped = this.globalCapRefusal(key, instanceId, resolveListenerLimits(config));
     if (capped) {
+      if (instanceId !== undefined) this.notStarted.set(key, capped);
       return Promise.resolve({
         success: false,
         connection: connectionAlias,
@@ -881,6 +947,7 @@ export class IngestorManager {
       // Stopped or failed: stop it properly (an errored listener can still
       // hold a timer or socket) before replacing it, so only one remains.
       this.ingestors.delete(key);
+      this.discard(existing);
       try {
         await existing.stop();
       } catch (err) {
@@ -952,8 +1019,9 @@ export class IngestorManager {
       ...withheldSecretValues(resolvedRoute),
       ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
     });
-    ingestor.setBudget(IngestorManager.eventBudget(resolveListenerLimits(config)));
+    this.applyBudgets(key, ingestor, resolveListenerLimits(config));
     this.ingestors.set(key, ingestor);
+    this.notStarted.delete(key);
 
     // Forward events to global listeners (SSE streams, etc.)
     // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-explicit-any -- BaseIngestor extends EventEmitter; .on() is inherited
@@ -1078,6 +1146,11 @@ export class IngestorManager {
       await ingestor.stop(options?.permanent);
       // A start after this stop began may already have put a new one here.
       if (this.ingestors.get(key) === ingestor) this.ingestors.delete(key);
+      this.discard(ingestor);
+      if (options?.permanent) {
+        this.rateWindows.delete(key);
+        this.notStarted.delete(key);
+      }
       return { success: true, connection: connectionAlias, instanceId, state: 'stopped' };
     } catch (err) {
       log.error(`Error stopping ${key}:`, err);

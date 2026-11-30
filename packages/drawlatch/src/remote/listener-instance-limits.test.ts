@@ -368,6 +368,14 @@ describe('the global cap when running instances', () => {
       expect(result.error).toMatch(/global limit is 4/);
     }
     expect(runs('d', 'b', 'y1')).toBe(false);
+    // The reason is on the instance listing.
+    const listed = (await call('agent', 'list_listener_instances', { connection: 'b' }, 'd')) as {
+      instances?: { instanceId: string; notStarted?: string }[];
+    };
+    expect(listed.instances?.find((i) => i.instanceId === 'y2')?.notStarted).toMatch(
+      /global limit is 4/,
+    );
+    expect(listed.instances?.find((i) => i.instanceId === 'y0')?.notStarted).toBeUndefined();
     // Restarting a running one is not a new one.
     await expect(manager.restartOne('c', 'a', 'x0')).resolves.toMatchObject({ success: true });
     // Stopping one frees a slot.
@@ -422,6 +430,7 @@ describe('delete_listener_instance on what the operator disabled', () => {
 
 describe('per-instance event budgets', () => {
   const fake = () => new LimitFake('conn', 'websocket', {}, 100, 'i');
+  const roomy = { maxEventsPerMinute: 1e6, maxEventBytes: 1e6, maxBufferBytes: 1e6 };
 
   it('has no budget until one is set', () => {
     const f = fake();
@@ -431,14 +440,14 @@ describe('per-instance event budgets', () => {
 
   it('drops events over the per-minute rate', () => {
     const f = fake();
-    f.setBudget({ maxEventsPerMinute: 3, maxEventBytes: 0, maxBufferBytes: 0 });
+    f.setBudget({ ...roomy, maxEventsPerMinute: 3 });
     for (let i = 0; i < 10; i++) f.emitEvent('e', { i });
     expect(f.getEvents().map((e) => (e.data as { i: number }).i)).toEqual([0, 1, 2]);
   });
 
   it('replaces an oversized payload with a stub', () => {
     const f = fake();
-    f.setBudget({ maxEventsPerMinute: 0, maxEventBytes: 100, maxBufferBytes: 0 });
+    f.setBudget({ ...roomy, maxEventBytes: 100 });
     f.emitEvent('big', { blob: 'z'.repeat(500) });
     f.emitEvent('small', { ok: true });
     const [big, small] = f.getEvents();
@@ -449,7 +458,7 @@ describe('per-instance event budgets', () => {
   it('evicts the oldest events to keep the buffer under its byte budget', () => {
     const f = fake();
     // Each payload is {"s":"<90 chars>"} = 98 bytes; three fit in 300.
-    f.setBudget({ maxEventsPerMinute: 0, maxEventBytes: 0, maxBufferBytes: 300 });
+    f.setBudget({ ...roomy, maxBufferBytes: 300 });
     for (let i = 0; i < 6; i++) f.emitEvent('e', { s: String(i).repeat(90) });
     const kept = f.getEvents().map((e) => (e.data as { s: string }).s[0]);
     expect(kept).toEqual(['3', '4', '5']);
@@ -458,10 +467,22 @@ describe('per-instance event budgets', () => {
 
   it('keeps byte accounting right across ring-buffer evictions', () => {
     const f = new LimitFake('conn', 'websocket', {}, 2, 'i');
-    f.setBudget({ maxEventsPerMinute: 0, maxEventBytes: 0, maxBufferBytes: 300 });
+    f.setBudget({ ...roomy, maxBufferBytes: 300 });
     for (let i = 0; i < 10; i++) f.emitEvent('e', { s: String(i).repeat(90) });
     // Capacity 2 evicts first; the byte budget (3 events) never has to.
     expect(f.getEvents().map((e) => (e.data as { s: string }).s[0])).toEqual(['8', '9']);
+  });
+
+  it('treats 0 like any invalid setting: the default, with a warning', () => {
+    expect(
+      resolveListenerLimits({
+        listenerLimits: { maxEventsPerMinute: 0, maxInstancesGlobal: 0, maxEventPoolBytes: 0 },
+      }),
+    ).toMatchObject({
+      maxEventsPerMinute: DEFAULT_LISTENER_LIMITS.maxEventsPerMinute,
+      maxInstancesGlobal: DEFAULT_LISTENER_LIMITS.maxInstancesGlobal,
+      maxEventPoolBytes: DEFAULT_LISTENER_LIMITS.maxEventPoolBytes,
+    });
   });
 
   it('the manager gives started instances the configured budget', async () => {
@@ -470,10 +491,180 @@ describe('per-instance event budgets', () => {
       { maxEventsPerMinute: 2 },
     );
     await manager.startOne('c', 'a', 'x');
-    const ingestor = (manager as unknown as { ingestors: Map<string, LimitFake> }).ingestors.get(
-      'c:a:x',
-    )!;
+    const ingestor = running(manager, 'c:a:x');
     for (let i = 0; i < 5; i++) ingestor.emitEvent('e', { i });
     expect(ingestor.getEvents()).toHaveLength(2);
+  });
+
+  it('keeps the rate window across a restart', async () => {
+    const { manager } = setup(
+      { c: { listenerInstances: { a: { x: {} } } } },
+      { maxEventsPerMinute: 2 },
+    );
+    await manager.startOne('c', 'a', 'x');
+    running(manager, 'c:a:x').emitEvent('e', { i: 0 });
+    running(manager, 'c:a:x').emitEvent('e', { i: 1 });
+    await manager.restartOne('c', 'a', 'x');
+    const after = running(manager, 'c:a:x');
+    after.emitEvent('e', { i: 2 });
+    expect(after.getEvents()).toHaveLength(0);
+  });
+});
+
+/** The running ingestor for a key (test access to the manager's map). */
+function running(manager: IngestorManager, key: string): LimitFake {
+  const ingestor = (manager as unknown as { ingestors: Map<string, LimitFake> }).ingestors.get(key);
+  if (!ingestor) throw new Error(`${key} is not running`);
+  return ingestor;
+}
+
+/** Every running ingestor, with its caller. */
+function allRunning(manager: IngestorManager): [string, LimitFake][] {
+  return [...(manager as unknown as { ingestors: Map<string, LimitFake> }).ingestors.entries()];
+}
+
+/** Serialized bytes of every event actually buffered, optionally for one caller. */
+function bufferedBytes(manager: IngestorManager, caller?: string): number {
+  let total = 0;
+  for (const [key, ingestor] of allRunning(manager)) {
+    if (caller !== undefined && !key.startsWith(`${caller}:`)) continue;
+    for (const e of ingestor.getEvents()) total += Buffer.byteLength(JSON.stringify(e.data));
+  }
+  return total;
+}
+
+describe('the daemon-wide event byte pool', () => {
+  // Small budgets so a handful of events reach them. A payload here is
+  // {"s":"<n chars>"}, n + 8 bytes.
+  const limits = {
+    maxEventPoolBytes: 10_000,
+    maxCallerEventBytes: 4_000,
+    maxBufferBytes: 2_000,
+    maxEventBytes: 1_000,
+  };
+  const payload = (n: number, tag = 'x') => ({ s: tag.repeat(n) });
+
+  it('one delivery to many identical instances counts every copy, within pool and shares', async () => {
+    const { manager } = setup(
+      {
+        c: { listenerInstances: { a: many('x', 10) } },
+        d: { listenerInstances: { a: many('y', 10) } },
+        e: { listenerInstances: { a: many('z', 10) } },
+      },
+      limits,
+    );
+    await manager.startAll();
+    const instances = allRunning(manager).filter(([key]) => !key.endsWith(':_default'));
+    expect(instances).toHaveLength(30);
+    for (let round = 0; round < 8; round++) {
+      // The same large webhook, delivered to every matching instance.
+      for (const [, ingestor] of instances) ingestor.emitEvent('push', payload(892));
+      expect(manager.eventBytes()).toBeLessThanOrEqual(limits.maxEventPoolBytes);
+      for (const caller of ['c', 'd', 'e']) {
+        expect(manager.eventBytes(caller)).toBeLessThanOrEqual(limits.maxCallerEventBytes);
+        // The accounting matches what is really buffered.
+        expect(manager.eventBytes(caller)).toBe(bufferedBytes(manager, caller));
+      }
+    }
+    expect(manager.eventBytes()).toBe(bufferedBytes(manager));
+    // Each caller's latest deliveries are what's kept.
+    for (const [, ingestor] of instances.slice(0, 1)) {
+      expect(ingestor.getEvents().length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it("an over-share caller loses its own oldest events, not other callers'", async () => {
+    const { manager } = setup(
+      {
+        hog: { listenerInstances: { a: many('h', 5) } },
+        quiet: { listenerInstances: { a: { q: {} } } },
+      },
+      limits,
+    );
+    await manager.startAll();
+    const quiet = running(manager, 'quiet:a:q');
+    quiet.emitEvent('e', payload(100, 'q'));
+    for (let i = 0; i < 50; i++) {
+      for (let h = 0; h < 5; h++) running(manager, `hog:a:h${h}`).emitEvent('e', payload(900));
+    }
+    expect(manager.eventBytes('hog')).toBeLessThanOrEqual(limits.maxCallerEventBytes);
+    expect(quiet.getEvents()).toHaveLength(1);
+  });
+
+  it("keeps the operator's default listener events when agents fill the pool (positive control)", async () => {
+    // Three agent callers at their share would hold 12 000 bytes: the
+    // pool (10 000) binds before their shares do.
+    const { manager } = setup(
+      {
+        ops: {},
+        a1: { listenerInstances: { a: many('p', 5) } },
+        a2: { listenerInstances: { a: many('q', 5) } },
+        a3: { listenerInstances: { a: many('r', 5) } },
+      },
+      limits,
+    );
+    await manager.startAll();
+    const ops = running(manager, 'ops:b:_default');
+    // The operator's listener receives a normal flow, interleaved with the
+    // agents' floods, before and after the pool is full.
+    for (let i = 0; i < 40; i++) {
+      if (i % 4 === 0) ops.emitEvent('msg', { n: i });
+      for (const caller of ['a1', 'a2', 'a3']) {
+        const prefix = { a1: 'p', a2: 'q', a3: 'r' }[caller];
+        running(manager, `${caller}:a:${prefix}${i % 5}`).emitEvent('e', payload(900));
+      }
+      expect(manager.eventBytes()).toBeLessThanOrEqual(limits.maxEventPoolBytes);
+    }
+    expect(ops.getEvents().map((e) => (e.data as { n: number }).n)).toEqual([
+      0, 4, 8, 12, 16, 20, 24, 28, 32, 36,
+    ]);
+    // And the agents still keep their most recent events.
+    for (const caller of ['a1', 'a2', 'a3']) expect(manager.eventBytes(caller)).toBeGreaterThan(0);
+  });
+
+  it('gives the bytes back when an instance stops', async () => {
+    const { manager } = setup({ c: { listenerInstances: { a: { x: {} } } } }, limits);
+    await manager.startOne('c', 'a', 'x');
+    running(manager, 'c:a:x').emitEvent('e', payload(500));
+    expect(manager.eventBytes('c')).toBe(508);
+    await manager.stopOne('c', 'a', 'x');
+    expect(manager.eventBytes()).toBe(0);
+  });
+
+  it('stubs a payload larger than the caller share', async () => {
+    const { manager } = setup(
+      { c: { listenerInstances: { a: { x: {} } } } },
+      { ...limits, maxCallerEventBytes: 500, maxEventBytes: 1_000 },
+    );
+    await manager.startOne('c', 'a', 'x');
+    running(manager, 'c:a:x').emitEvent('e', payload(800));
+    expect(running(manager, 'c:a:x').getEvents()[0].data).toMatchObject({
+      _drawlatch: { limit: 500 },
+    });
+    expect(manager.eventBytes('c')).toBeLessThanOrEqual(500);
+  });
+});
+
+describe('the reserved instance ID "_default"', () => {
+  it.each(['agent', 'admin'] as const)('is refused at create (%s)', async (origin) => {
+    const { create, instances } = setup({ c: {} });
+    const result = await create(origin, 'a', '_default');
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/reserved/);
+    expect(instances('a')).toEqual([]);
+  });
+
+  it('is not started from a hand-edited config, nor by control_listener', async () => {
+    const { manager, call } = setup({ c: { listenerInstances: { a: { _default: {}, ok: {} } } } });
+    await manager.startAll();
+    expect(manager.has('c', 'a', 'ok')).toBe(true);
+    expect(manager.getAllStatuses().filter((st) => st.connection === 'a')).toHaveLength(1);
+    const result = await call('admin', 'control_listener', {
+      connection: 'a',
+      action: 'start',
+      instance_id: '_default',
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/reserved/);
   });
 });

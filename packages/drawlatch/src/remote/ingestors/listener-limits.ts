@@ -1,6 +1,6 @@
 /**
  * Ceilings on listener instances, limits on listener param values, and the
- * per-instance event budgets.
+ * event budgets (per instance, per caller and daemon-wide).
  *
  * Every listener instance costs a socket or a recurring upstream request plus
  * a buffer, and instances persist in the config, so an agent able to create
@@ -15,10 +15,13 @@
  *    many;
  *  - typed param values, checked against each schema field (type, options,
  *    pattern, min/max) plus size limits that hold whatever the template says;
- *  - per-instance event budgets (BaseIngestor.setBudget).
+ *  - event budgets: per instance (BaseIngestor.setBudget), and a daemon-wide
+ *    byte pool with a share per caller (event-pool.ts).
  *
  * Only the operator sets these, as `listenerLimits` in remote.config.json. No
- * tool writes that key.
+ * tool writes that key. Every setting is a positive integer: 0, like any
+ * other invalid value, falls back to the default with a warning. There is no
+ * "unlimited"; to loosen a budget, set it high.
  */
 import type {
   CallerConfig,
@@ -49,14 +52,19 @@ export interface ListenerLimits extends ListenerLimitsConfig {
   maxParamsBytes: number;
   /** Smallest `intervalMs` param accepted, whatever the template's own minimum. */
   minPollIntervalMs: number;
-  /** Events one instance may buffer per minute; the rest are dropped. 0: no limit. */
+  /** Events one instance may buffer per fixed one-minute window; the rest
+   *  are dropped. */
   maxEventsPerMinute: number;
   /** Largest event payload buffered as is; a bigger one is replaced by a
-   *  stub saying so. 0: no limit. */
+   *  stub saying so. */
   maxEventBytes: number;
-  /** Bytes of payload one instance's buffer may hold; the oldest events are
-   *  evicted to stay under it. 0: no limit. */
+  /** Payload bytes one instance's buffer may hold; its oldest events are
+   *  evicted to stay under it. */
   maxBufferBytes: number;
+  /** Payload bytes one caller's listeners may hold together. */
+  maxCallerEventBytes: number;
+  /** Payload bytes every listener of every caller may hold together. */
+  maxEventPoolBytes: number;
 }
 
 export const DEFAULT_LISTENER_LIMITS: Readonly<ListenerLimits> = Object.freeze({
@@ -70,14 +78,16 @@ export const DEFAULT_LISTENER_LIMITS: Readonly<ListenerLimits> = Object.freeze({
   minPollIntervalMs: 5_000,
   maxEventsPerMinute: 6_000,
   maxEventBytes: 1024 * 1024,
-  maxBufferBytes: 32 * 1024 * 1024,
+  maxBufferBytes: 4 * 1024 * 1024,
+  maxCallerEventBytes: 64 * 1024 * 1024,
+  maxEventPoolBytes: 256 * 1024 * 1024,
 });
 
 const warnedSettings = new Set<string>();
 
 /**
  * The effective limits: the operator's `listenerLimits`, each setting falling
- * back to its default when absent or not a non-negative integer (logged once).
+ * back to its default when absent or not a positive integer (logged once).
  */
 export function resolveListenerLimits(
   config: Pick<RemoteServerConfig, 'listenerLimits'>,
@@ -92,12 +102,12 @@ export function resolveListenerLimits(
   for (const name of Object.keys(DEFAULT_LISTENER_LIMITS) as (keyof ListenerLimits)[]) {
     if (!Object.hasOwn(raw, name)) continue;
     const value = (raw as Record<string, unknown>)[name];
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
       limits[name] = value;
     } else {
       warnOnce(
         `listenerLimits.${name}`,
-        `listenerLimits.${name} must be a non-negative integer; using the default ` +
+        `listenerLimits.${name} must be a positive integer; using the default ` +
           `(${DEFAULT_LISTENER_LIMITS[name]}).`,
       );
     }

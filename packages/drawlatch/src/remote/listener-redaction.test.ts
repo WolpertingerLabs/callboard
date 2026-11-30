@@ -59,6 +59,7 @@ function leakyManager(opts: { throwOnRestart?: boolean; throwOnStatus?: boolean 
   const echo = `upstream said token=${SENTINEL} and ${SINGLE_SENTINEL}`;
   return {
     has: () => true,
+    notStartedReason: () => echo,
     startOne: () => Promise.resolve({ success: false, error: echo }),
     stopOne: () => Promise.resolve({ success: true, note: echo }),
     restartOne: () =>
@@ -451,6 +452,7 @@ describe('review follow-ups: markers, numeric secrets, duplicate declarations', 
         manager ??
         ({
           has: () => false,
+          notStartedReason: () => undefined,
           getStatuses: () => [
             {
               connection: 'dup',
