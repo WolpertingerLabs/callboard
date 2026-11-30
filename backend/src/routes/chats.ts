@@ -269,20 +269,20 @@ function scopeOfQuery(raw: unknown): SpaceAgentScope | undefined {
  * Discover sessions across all registered providers.
  * Merges results, sorts globally by mtime DESC, and paginates.
  */
-function discoverSessionsPaginated(limit: number, offset: number): { sessions: DiscoveredSession[]; total: number } {
+async function discoverSessionsPaginated(limit: number, offset: number): Promise<{ sessions: DiscoveredSession[]; total: number }> {
   const providers = getSessionProviders();
   if (providers.length === 1 && providers[0].eligibleDiscoveryPages && limit !== Number.MAX_SAFE_INTEGER) {
     // Only a provider contract can certify unreturned rows and total. Claude
     // derives eligible cwd from directories before slicing, and resolves
     // worktree data only for the requested page.
-    const page = providers[0].discoverSessions({ limit, offset });
+    const page = await providers[0].discoverSessions({ limit, offset });
     const expected = Math.min(limit, Math.max(0, page.total - offset));
     if (page.sessions.length === expected && page.sessions.every((s) => s.folder && !isIgnoredProjectFolder(s.folder)))
       return { sessions: page.sessions.map((s) => ({ ...s, providerKind: providers[0].kind })), total: page.total };
     // A capped/violating adapter must not underfill a window. Whole-corpus
     // requests always use the drain below, even for opted-in adapters.
   }
-  const { sessions } = discoverChatCorpus(providers);
+  const { sessions } = await discoverChatCorpus(providers);
   return { sessions: sessions.slice(offset, offset + limit), total: sessions.length };
 }
 
@@ -395,7 +395,7 @@ chatsRouter.get("/search", async (req, res) => {
     }
     const rowIndex = indexStoredChatsBySession(fileChats);
 
-    const discovery = discoverChatCorpus();
+    const discovery = await discoverChatCorpus();
     // Retain the legacy folder endpoint's Claude-only worktree expansion.
     // The tool's `folder` is still an exact cwd intersection in chat-query —
     // matched against the stored record's cwd as well as the browse projection —
@@ -456,7 +456,7 @@ chatsRouter.get("/search", async (req, res) => {
 });
 
 // List all chats (pull from log directories, augment with file storage data)
-chatsRouter.get("/", (req, res) => {
+chatsRouter.get("/", async (req, res) => {
   // #swagger.tags = ['Chats']
   // #swagger.summary = 'List all chats'
   // #swagger.description = 'Returns paginated list of chats from filesystem session logs, augmented with file storage metadata. Sorted by most recently updated.'
@@ -618,6 +618,25 @@ chatsRouter.get("/", (req, res) => {
             : "all";
     const scopedByCardLifecycle = cardLifecycleFilter !== "all";
 
+    const spaceScope = parseSpaceScope(req.query.space);
+    const spaceFiltering = spaceScope !== undefined && spaceScope !== ALL_SPACES;
+
+    // When filtering by bookmarks or excluding triggered chats, we need to fetch
+    // more sessions than requested since we filter after augmentation (the triggered
+    // flag lives in chat file metadata). For bookmarks, fetch all. For excludeTriggered,
+    // over-fetch to ensure we get enough non-triggered results. includeLineage also
+    // needs the full session list so out-of-window tree relatives can be augmented,
+    // and includePinned for the same reason: a pinned chat is appended precisely
+    // when it is NOT in the window, so its session is never in a paged fetch.
+    const needsPostFilter =
+      bookmarkedFilter || excludeTriggered || includeLineage || scopedByCardLifecycle || includePinned || includeFoldered || spaceFiltering;
+    const fetchLimit = needsPostFilter ? Number.MAX_SAFE_INTEGER : limit;
+    const fetchOffset = needsPostFilter ? 0 : offset;
+    //
+    // Discovery runs before the card membership below (and awaits — it is
+    // async and shared, never a blocking walk): it also refreshes the Codex
+    // rollout memo that membership's native-lineage evidence reads synchronously.
+    const { sessions: discoveredSessions, total: rawTotal } = await discoverSessionsPaginated(fetchLimit, fetchOffset);
     // Lineage index over file-storage chats — built for the tree view (row
     // pagination + the lineage-append pass below) and for the card-lifecycle
     // filter, which walks it to pull in the descendants of card members.
@@ -633,8 +652,6 @@ chatsRouter.get("/", (req, res) => {
      * it (see space-membership.ts), so the walk reuses the card lineage index
      * when the request built one and builds a plain one otherwise.
      */
-    const spaceScope = parseSpaceScope(req.query.space);
-    const spaceFiltering = spaceScope !== undefined && spaceScope !== ALL_SPACES;
     let spaceResolver: SpaceResolver | null = null;
     if (spaceScope !== undefined) {
       const index = lineageIndex ?? buildLineageIndex(fileChats);
@@ -807,19 +824,6 @@ chatsRouter.get("/", (req, res) => {
         if (isBookmarked(fileChat)) bookmarkedSessionIds.add(sessionId);
       }
     }
-
-    // When filtering by bookmarks or excluding triggered chats, we need to fetch
-    // more sessions than requested since we filter after augmentation (the triggered
-    // flag lives in chat file metadata). For bookmarks, fetch all. For excludeTriggered,
-    // over-fetch to ensure we get enough non-triggered results. includeLineage also
-    // needs the full session list so out-of-window tree relatives can be augmented,
-    // and includePinned for the same reason: a pinned chat is appended precisely
-    // when it is NOT in the window, so its session is never in a paged fetch.
-    const needsPostFilter =
-      bookmarkedFilter || excludeTriggered || includeLineage || scopedByCardLifecycle || includePinned || includeFoldered || spaceFiltering;
-    const fetchLimit = needsPostFilter ? Number.MAX_SAFE_INTEGER : limit;
-    const fetchOffset = needsPostFilter ? 0 : offset;
-    const { sessions: discoveredSessions, total: rawTotal } = discoverSessionsPaginated(fetchLimit, fetchOffset);
 
     // Root card eligibility comes from stored records; native descendants
     // inherit membership through the enriched lineage index. Filter before

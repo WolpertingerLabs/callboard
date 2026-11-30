@@ -257,7 +257,7 @@ export async function searchChats(input: SearchChatsInput, binding?: ChatViewBin
   const asOf = new Date().toISOString();
   const stored = listChatsSnapshot();
   const membership = createCardMembership(stored);
-  const discovery = discoverChatCorpus();
+  const discovery = await discoverChatCorpus();
   const warnings = [...discovery.warnings];
   warnings.push(...membership.nativeDiscoveryWarnings);
   if (membership.nativeDiscoveryIncomplete) warnings.push("Native lineage discovery incomplete; unverified Codex chats and dependent lineage omitted");

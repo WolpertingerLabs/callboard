@@ -83,23 +83,23 @@ function writeRollout(
 }
 
 describe("discoverSessions", () => {
-  it("returns [] when the sessions root does not exist", () => {
+  it("returns [] when the sessions root does not exist", async () => {
     const provider = new CodexSessionProvider();
-    expect(provider.discoverSessions({ limit: 10, offset: 0 })).toEqual({ sessions: [], total: 0 });
+    expect(await provider.discoverSessions({ limit: 10, offset: 0 })).toEqual({ sessions: [], total: 0 });
   });
 
-  it("walks the dated tree, sorts newest-first, and paginates", () => {
+  it("walks the dated tree, sorts newest-first, and paginates", async () => {
     writeRollout(UUID_A, { cwd: "/p/a", mtime: new Date("2026-06-14T10:00:00Z") });
     writeRollout(UUID_B, { cwd: "/p/b", date: ["2026", "06", "13"], mtime: new Date("2026-06-13T10:00:00Z") });
     const provider = new CodexSessionProvider();
 
-    const all = provider.discoverSessions({ limit: 10, offset: 0 });
+    const all = await provider.discoverSessions({ limit: 10, offset: 0 });
     expect(all.total).toBe(2);
     expect(all.sessions.map((s) => s.sessionId)).toEqual([UUID_A, UUID_B]);
     expect(all.sessions[0]!.folder).toBe("/p/a");
     expect(all.sessions[0]!.filePath).toContain(`-${UUID_A}.jsonl`);
 
-    const page = provider.discoverSessions({ limit: 1, offset: 1 });
+    const page = await provider.discoverSessions({ limit: 1, offset: 1 });
     expect(page.total).toBe(2);
     expect(page.sessions.map((s) => s.sessionId)).toEqual([UUID_B]);
   });
@@ -109,7 +109,7 @@ describe("discoverSessions", () => {
     writeRollout(UUID_B, { cwd: "/tmp/ignored", date: ["2026", "06", "13"] });
     await setIgnoredFolder((f) => f.startsWith("/tmp/"));
     const provider = new CodexSessionProvider();
-    const result = provider.discoverSessions({ limit: 10, offset: 0 });
+    const result = await provider.discoverSessions({ limit: 10, offset: 0 });
     expect(result.total).toBe(1);
     expect(result.sessions[0]!.sessionId).toBe(UUID_A);
   });
@@ -131,14 +131,14 @@ describe("discoverSessions", () => {
     await setIgnoredFolder((f) => f.startsWith("/tmp/"));
     const provider = new CodexSessionProvider();
 
-    const all = provider.discoverSessions({ limit: 10, offset: 0 });
+    const all = await provider.discoverSessions({ limit: 10, offset: 0 });
     expect(all.total).toBe(3);
     expect(all.sessions.map((s) => s.folder)).toEqual(["/p/visible-0", "/p/visible-2", "/p/visible-4"]);
 
     // Pages are cut from the visible list, not from the raw one, so the second
     // page starts where the first ended rather than skipping into the ignored.
-    const first = provider.discoverSessions({ limit: 2, offset: 0 });
-    const second = provider.discoverSessions({ limit: 2, offset: 2 });
+    const first = await provider.discoverSessions({ limit: 2, offset: 0 });
+    const second = await provider.discoverSessions({ limit: 2, offset: 2 });
     expect(first.total).toBe(3);
     expect(second.total).toBe(3);
     expect(first.sessions.map((s) => s.folder)).toEqual(["/p/visible-0", "/p/visible-2"]);
@@ -159,7 +159,7 @@ describe("discoverSessions", () => {
 
     const provider = new CodexSessionProvider();
     for (let i = 0; i < 2; i++) {
-      const result = provider.discoverSessions({ limit: 10, offset: 0 });
+      const result = await provider.discoverSessions({ limit: 10, offset: 0 });
       expect(result.sessions.map((s) => [s.sessionId, s.folder, s.displayFolder]).sort()).toEqual([
         [UUID_A, "/p/aa", "/p/aa"],
         [UUID_B, "/p/bb", "/p/bb"],
@@ -167,13 +167,13 @@ describe("discoverSessions", () => {
     }
   });
 
-  it("ignores non-rollout files and stray dirs", () => {
+  it("ignores non-rollout files and stray dirs", async () => {
     writeRollout(UUID_A);
     const strayDir = join(CODEX_HOME, "sessions", "2026", "06", "14");
     writeFileSync(join(strayDir, "notes.txt"), "hello", "utf-8");
     writeFileSync(join(CODEX_HOME, "sessions", "README"), "x", "utf-8");
     const provider = new CodexSessionProvider();
-    expect(provider.discoverSessions({ limit: 10, offset: 0 }).total).toBe(1);
+    expect((await provider.discoverSessions({ limit: 10, offset: 0 })).total).toBe(1);
   });
 });
 
@@ -403,7 +403,7 @@ describe("rollout listing memo", () => {
       // The six lookups one POST /message performs on a legacy chat, and the
       // one-per-row lookups of the chat list, all land here.
       for (let i = 0; i < 6; i++) expect(provider.resolveSession(UUID_A)?.logPath).toContain(UUID_A);
-      expect(new CodexSessionProvider().discoverSessions({ limit: 10, offset: 0 }).total).toBe(2);
+      expect((await new CodexSessionProvider().discoverSessions({ limit: 10, offset: 0 })).total).toBe(2);
       expect(spy.count()).toBe(0);
     } finally {
       spy.restore();
@@ -421,7 +421,7 @@ describe("rollout listing memo", () => {
     provider.resolveSession(UUID_B); // memoized again
     rmSync(created);
     expect(provider.resolveSession(UUID_B)).toBeNull();
-    expect(provider.discoverSessions({ limit: 10, offset: 0 }).sessions.map((s) => s.sessionId)).toEqual([UUID_A]);
+    expect((await provider.discoverSessions({ limit: 10, offset: 0 })).sessions.map((s) => s.sessionId)).toEqual([UUID_A]);
   });
 
   it.each([0, 900])("never memoizes a walk taken within a second of a directory's mtime (%d ms ago)", async (age) => {
@@ -509,5 +509,58 @@ describe("rollout listing memo", () => {
     } finally {
       spy.restore();
     }
+  });
+});
+
+describe("discovery off the event loop (M-16)", () => {
+  it("the async walk lists exactly what the sync walk does", async () => {
+    const { clearCodexRolloutListingCache } = await import("./CodexSessionProvider.js");
+    const ids = Array.from({ length: 12 }, (_, i) => `019ec7f2-cd5d-7823-b2d1-${String(i).padStart(12, "0")}`);
+    ids.forEach((id, i) =>
+      writeRollout(id, {
+        date: ["2026", String((i % 3) + 4).padStart(2, "0"), String((i % 5) + 10)],
+        mtime: new Date(1_750_000_000_000 + (i % 4) * 1000),
+        cwd: `/repo/${i % 3}`,
+      }),
+    );
+    // Not rollouts: a stray file, a non-dated dir, a bad filename.
+    writeFileSync(join(CODEX_HOME, "sessions", "README"), "x");
+    mkdirSync(join(CODEX_HOME, "sessions", "misc"), { recursive: true });
+    writeFileSync(join(CODEX_HOME, "sessions", "2026", "04", "10", "notes.jsonl"), "{}");
+    const provider = new CodexSessionProvider();
+    clearCodexRolloutListingCache();
+    const sync = provider.discoverSessionsSync({ limit: 100, offset: 0 });
+    clearCodexRolloutListingCache();
+    const async_ = await provider.discoverSessions({ limit: 100, offset: 0 });
+    expect(async_.partial).toBeUndefined();
+    expect(async_).toEqual(sync);
+    expect(async_.total).toBe(12);
+  });
+
+  it("concurrent callers share one walk", async () => {
+    const { clearCodexRolloutListingCache, codexRolloutWalkCount } = await import("./CodexSessionProvider.js");
+    for (let i = 0; i < 5; i++) writeRollout(`019ec7f2-cd5d-7823-b2d1-${String(i).padStart(12, "0")}`);
+    clearCodexRolloutListingCache();
+    const before = codexRolloutWalkCount();
+    const provider = new CodexSessionProvider();
+    const results = await Promise.all(Array.from({ length: 8 }, () => provider.discoverSessions({ limit: 100, offset: 0 })));
+    expect(codexRolloutWalkCount() - before).toBe(1);
+    for (const r of results) expect(r.total).toBe(5);
+  });
+
+  it("a walk past its time budget is partial, and discovery says so", async () => {
+    const { clearCodexRolloutListingCache } = await import("./CodexSessionProvider.js");
+    writeRollout(UUID_A);
+    clearCodexRolloutListingCache();
+    const provider = new CodexSessionProvider({ scanMaxMs: -1 });
+    const result = await provider.discoverSessions({ limit: 100, offset: 0 });
+    expect(result.partial).toBe(true);
+    expect(result.warnings?.[0]).toMatch(/ms/);
+    expect(provider.discoveryIncomplete).toBe(true);
+    // Positive control.
+    clearCodexRolloutListingCache();
+    const ok = new CodexSessionProvider();
+    expect((await ok.discoverSessions({ limit: 100, offset: 0 })).total).toBe(1);
+    expect(ok.discoveryIncomplete).toBe(false);
   });
 });

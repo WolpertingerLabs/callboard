@@ -53,12 +53,15 @@
  * @see plans/pi-spike-findings.md (§5 — the format, round-tripped)
  */
 import { readFileSync, readdirSync, statSync, type Stats } from "node:fs";
+import { open, opendir, stat as statAsync, type FileHandle } from "node:fs/promises";
+import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
 import { parseSessionEntries, type FileEntry, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { ParsedMessage } from "shared/types/index.js";
 import { attachmentPreviewText } from "shared/types/index.js";
 import { createLogger } from "../../../utils/logger.js";
+import { mapLimit, type ScanBudget } from "../../../utils/discovery-scan.js";
 import { storeBase64Image } from "../../../services/image-storage.js";
 import { resolvePiSessionsRoot } from "./paths.js";
 import { formatProviderError } from "shared/types/providerError.js";
@@ -108,9 +111,84 @@ export function readPiSession(filePath: string): PiSessionContents {
   return { header, entries };
 }
 
+/**
+ * `cwd` per session file, keyed by path and validated by mtime and size.
+ *
+ * Discovery needs every file's `cwd` (the ignore list is applied before
+ * pagination) and it lives in the header, not the filename. It used to be
+ * read by parsing the **whole file**, synchronously, twice per listed file, on
+ * every chat-list request. The header is the first `session` line, so the
+ * async reader below stops there, and an unchanged file is not read again.
+ */
+const cwdMemo = new Map<string, { mtimeMs: number; size: number; cwd: string }>();
+
+/** Drop the `cwd` memo. Test seam. */
+export function clearPiCwdMemo(): void {
+  cwdMemo.clear();
+}
+
 /** The `cwd` a session was started in, or `""` when the header is missing. */
 export function readPiSessionCwd(filePath: string): string {
-  return readPiSession(filePath).header?.cwd ?? "";
+  let st: Stats | undefined;
+  try {
+    st = statSync(filePath);
+    const memo = cwdMemo.get(filePath);
+    if (memo && memo.mtimeMs === st.mtimeMs && memo.size === st.size) return memo.cwd;
+  } catch {
+    // Fall through: readPiSession reports the unreadable file.
+  }
+  const cwd = readPiSession(filePath).header?.cwd ?? "";
+  if (st) cwdMemo.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cwd });
+  return cwd;
+}
+
+/**
+ * {@link readPiSessionCwd} without blocking: reads the file in chunks only as
+ * far as its first `session` line, which is the same entry `readPiSession`'s
+ * `find` returns (`parseSessionEntries` keeps file order and skips blank and
+ * malformed lines, as this does). `stat` is the one discovery already holds.
+ */
+export async function readPiSessionCwdAsync(filePath: string, stat: Stats): Promise<string> {
+  const memo = cwdMemo.get(filePath);
+  if (memo && memo.mtimeMs === stat.mtimeMs && memo.size === stat.size) return memo.cwd;
+  let cwd = "";
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, "r");
+    const chunk = Buffer.alloc(64 * 1024);
+    let carry = "";
+    let position = 0;
+    const decoder = new StringDecoder("utf8");
+    scan: for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+      const done = bytesRead === 0;
+      position += bytesRead;
+      const text = carry + (done ? decoder.end() : decoder.write(chunk.subarray(0, bytesRead)));
+      const lines = text.split("\n");
+      carry = done ? "" : (lines.pop() ?? "");
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let entry: { type?: unknown; cwd?: unknown };
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (entry && entry.type === "session") {
+          cwd = (entry.cwd as string | undefined) ?? "";
+          break scan;
+        }
+      }
+      if (done) break;
+    }
+  } catch (err) {
+    log.warn(`Could not read pi session ${filePath}: ${(err as Error).message}`);
+    return "";
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  cwdMemo.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
+  return cwd;
 }
 
 /**
@@ -143,6 +221,52 @@ export function listPiSessions(root: string = resolvePiSessionsRoot()): PiSessio
     if (!stat.isFile()) continue;
     files.push({ sessionId: sessionIdFromFileName(name), filePath, stat });
   }
+
+  return files.sort(
+    (a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime() || a.sessionId.localeCompare(b.sessionId) || a.filePath.localeCompare(b.filePath),
+  );
+}
+
+/**
+ * {@link listPiSessions} without blocking, bounded by `budget` (a walk that hits
+ * it returns what it has and the caller reports `partial`). Same entries, same
+ * order: names ending `.jsonl` whose `stat` (following links, as `statSync`
+ * does) is a regular file.
+ */
+export async function listPiSessionsAsync(budget: ScanBudget, root: string = resolvePiSessionsRoot()): Promise<PiSessionFile[]> {
+  const names: string[] = [];
+  let handle;
+  try {
+    handle = await opendir(root, { bufferSize: 128 });
+  } catch {
+    return [];
+  }
+  try {
+    for (;;) {
+      const entry = await handle.read();
+      if (!entry || !budget.take()) break;
+      names.push(entry.name);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+
+  const files = (
+    await mapLimit(
+      names.filter((name) => name.endsWith(".jsonl")),
+      32,
+      async (name): Promise<PiSessionFile | undefined> => {
+        const filePath = join(root, name);
+        try {
+          const st = await statAsync(filePath);
+          return st.isFile() ? { sessionId: sessionIdFromFileName(name), filePath, stat: st } : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      () => budget.overtime,
+    )
+  ).filter((f): f is PiSessionFile => f !== undefined);
 
   return files.sort(
     (a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime() || a.sessionId.localeCompare(b.sessionId) || a.filePath.localeCompare(b.filePath),

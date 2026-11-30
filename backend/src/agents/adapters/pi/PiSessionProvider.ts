@@ -65,7 +65,22 @@ import type { HandoffTurn } from "../../handoff.js";
 import { createLogger } from "../../../utils/logger.js";
 import { isIgnoredProjectFolder } from "../../../utils/paths.js";
 import { findPiSessionPath, isSafePathSegment, piSessionFileName, resolvePiSessionsRoot } from "./paths.js";
-import { derivePreview, deriveSearchText, listPiSessions, parsePiSession, readPiSession, readPiSessionCwd, sessionIdFromFileName } from "./sessionParser.js";
+import {
+  derivePreview,
+  deriveSearchText,
+  listPiSessions,
+  listPiSessionsAsync,
+  parsePiSession,
+  readPiSession,
+  readPiSessionCwd,
+  readPiSessionCwdAsync,
+  sessionIdFromFileName,
+  type PiSessionFile,
+} from "./sessionParser.js";
+import { DEFAULT_SCAN_LIMITS, mapLimit, ScanBudget, SingleFlight, type ScanLimits } from "../../../utils/discovery-scan.js";
+
+/** One discovery pass per sessions root at a time, shared by concurrent callers. */
+const piDiscoveryFlight = new SingleFlight<{ visible: { entry: PiSessionFile; folder: string }[]; incomplete: string | null }>();
 
 const log = createLogger("pi-session-provider");
 
@@ -84,36 +99,59 @@ export function parentSessionIdOf(filePath: string): string | null {
 
 export class PiSessionProvider implements SessionProvider {
   readonly kind = "pi" as const;
+  private readonly scanLimits: ScanLimits;
+
+  constructor(opts: { scanLimits?: ScanLimits } = {}) {
+    this.scanLimits = opts.scanLimits ?? DEFAULT_SCAN_LIMITS;
+  }
 
   // ── Discovery ───────────────────────────────────────────────────────
 
-  discoverSessions(opts: { limit: number; offset: number }): DiscoverResult {
-    const entries = listPiSessions();
-
-    // The ignore-prefix rule is applied before paginating so `total` counts only
-    // what the user can actually see — the same order the other providers use.
-    // This is the one place discovery must open files, because `cwd` lives in
-    // the header rather than the filename.
-    const visible = entries.filter((e) => {
-      const folder = readPiSessionCwd(e.filePath);
-      return !(folder && isIgnoredProjectFolder(folder));
-    });
-
+  /**
+   * Async and shared: the listing is an `opendir` plus a `stat` per file, and
+   * each file's `cwd` comes from a header-only read memoized on mtime and size
+   * (see `readPiSessionCwdAsync`). Concurrent callers share one pass.
+   */
+  async discoverSessions(opts: { limit: number; offset: number }): Promise<DiscoverResult> {
+    const { visible, incomplete } = await this.visibleSessions();
     const page = visible.slice(opts.offset, opts.offset + opts.limit);
     return {
       total: visible.length,
-      sessions: page.map((e) => {
-        const folder = readPiSessionCwd(e.filePath);
-        return {
-          sessionId: e.sessionId,
-          folder,
-          displayFolder: folder,
-          filePath: e.filePath,
-          createdAt: e.stat.birthtime,
-          updatedAt: e.stat.mtime,
-        };
-      }),
+      sessions: page.map(({ entry: e, folder }) => ({
+        sessionId: e.sessionId,
+        folder,
+        displayFolder: folder,
+        filePath: e.filePath,
+        createdAt: e.stat.birthtime,
+        updatedAt: e.stat.mtime,
+      })),
+      ...(incomplete && { partial: true, warnings: [`session discovery ${incomplete}`] }),
     };
+  }
+
+  private visibleSessions(): Promise<{ visible: { entry: PiSessionFile; folder: string }[]; incomplete: string | null }> {
+    const root = resolvePiSessionsRoot();
+    return piDiscoveryFlight.run(JSON.stringify([root, this.scanLimits]), async () => {
+      const budget = new ScanBudget(this.scanLimits);
+      const entries = await listPiSessionsAsync(budget, root);
+      // The ignore-prefix rule is applied before paginating so `total` counts
+      // only what the user can actually see — the same order the other
+      // providers use. `cwd` lives in the header rather than the filename.
+      const folders = await mapLimit(
+        entries,
+        16,
+        (e) => readPiSessionCwdAsync(e.filePath, e.stat),
+        () => budget.overtime,
+      );
+      const visible: { entry: PiSessionFile; folder: string }[] = [];
+      entries.forEach((entry, i) => {
+        const folder = folders[i];
+        if (folder === undefined) return; // Not reached before the budget ran out.
+        if (folder && isIgnoredProjectFolder(folder)) return;
+        visible.push({ entry, folder });
+      });
+      return { visible, incomplete: budget.reason };
+    });
   }
 
   // ── Resolution ──────────────────────────────────────────────────────
