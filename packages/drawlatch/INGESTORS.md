@@ -180,7 +180,7 @@ To reply to a slash command or interaction, call `chat.postMessage` (or another 
 
 ## Webhooks
 
-The daemon accepts `POST /webhooks/<path>` (`github`, `stripe`, `trello`), with JSON bodies up to 1 MB and 120 requests per minute per IP. Each delivery goes to every caller's listener on that path:
+The daemon accepts `POST /webhooks/<path>` (`github`, `stripe`, `trello`), with JSON bodies (`Content-Type: application/json`) up to 1 MiB and 120 requests per minute per IP. A path with no listener gets `404` before the body is read. At most 8 deliveries per path (32 overall) are read at once; past that, `503` with `Retry-After`, which providers retry. A body must arrive within 10 seconds. Each delivery goes to every caller's listener on that path:
 
 - `200` if any listener accepted it (including one that filtered it out)
 - `403` if all rejected it

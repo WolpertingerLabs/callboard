@@ -21,6 +21,7 @@ import {
   getProxyConfigPath,
   resolveLocalTimeout,
   resolveOutboundBudget,
+  REQUEST_BODY_MAX_BYTES,
 } from '../shared/config.js';
 import {
   loadKeyBundle,
@@ -225,6 +226,12 @@ export function createChannelClient(opts: ChannelClientOptions = {}): ChannelCli
 
     // Encrypt the entire request
     const encrypted = ch.encryptJSON(request);
+    if (encrypted.length > REQUEST_BODY_MAX_BYTES) {
+      throw new Error(
+        `Request too large (${(encrypted.length / 1024 / 1024).toFixed(1)} MB encrypted) — ` +
+          `the daemon accepts up to ${REQUEST_BODY_MAX_BYTES / 1024 / 1024} MB`,
+      );
+    }
 
     let resp: Response;
     try {
