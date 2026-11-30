@@ -36,7 +36,8 @@ describe("computer control origin boundary", () => {
     }
   });
   it("allows same-host HTTPS origins behind a local reverse proxy", () => {
-    expect(run("POST", { host: "callboard.local", origin: "https://callboard.local" }).next).toHaveBeenCalledOnce();
+    // A browser behind a TLS terminator that sends no X-Forwarded-Proto: its Sec-Fetch-Site vouches for the scheme.
+    expect(run("POST", { host: "callboard.local", origin: "https://callboard.local", "sec-fetch-site": "same-origin" }).next).toHaveBeenCalledOnce();
   });
   it("never caches status or frame responses", () => {
     const { res, next } = run("GET", {});

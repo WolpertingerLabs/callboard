@@ -274,6 +274,18 @@ export const WORKSPACES_DIR = process.env.CALLBOARD_WORKSPACES_DIR || join(DATA_
  */
 export const CONTROL_PATHS_UNPROTECTED = process.env.CALLBOARD_UNPROTECTED_CONTROL_PATHS === "1";
 
+/**
+ * `CALLBOARD_TRUSTED_ORIGINS`, raw: extra exact browser origins the same-origin
+ * mutation check (`utils/same-origin.ts`) accepts, for a reverse proxy that
+ * rewrites `Host` and sends no `X-Forwarded-Host`.
+ *
+ * Read once, here, at module load, for the same reason as
+ * {@link CONTROL_PATHS_UNPROTECTED}: this runs before either `.env` is
+ * applied, so an origin an agent writes into one is never trusted. It is also
+ * on `HIGH_RISK_ENV_KEYS`, so such a line is warned about at start.
+ */
+export const TRUSTED_ORIGINS_ENV = process.env.CALLBOARD_TRUSTED_ORIGINS ?? "";
+
 /** Default MCP config directory for local proxy mode. */
 export const DEFAULT_MCP_LOCAL_DIR = join(DATA_DIR, ".drawlatch.local");
 

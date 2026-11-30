@@ -5,7 +5,7 @@ import { isPrivateOrLoopback } from "./ip-allowlist.js";
  * True when an address is a loopback address (IPv4 127.0.0.0/8 or IPv6 ::1).
  * Handles IPv4-mapped IPv6 addresses (e.g. "::ffff:127.0.0.1").
  */
-function isLoopback(addr: string | undefined | null): boolean {
+export function isLoopback(addr: string | undefined | null): boolean {
   if (!addr) return false;
   const ip = addr.replace(/^::ffff:/i, "").trim();
   return ip === "::1" || ip === "127.0.0.1" || ip.startsWith("127.");
