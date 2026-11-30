@@ -23,7 +23,13 @@ describe("agent-facing proxy tools", () => {
     const tools = buildProxyToolsSpec("default").tools;
     for (const tool of tools) {
       // An input that tries to name the tool — every handler must ignore it.
-      await (tool.handler as (input: unknown) => Promise<unknown>)({ toolName: "ingest_logs", tool: "ingest_logs", name: "ingest_logs", method: "GET", url: "https://x" }).catch(() => {});
+      await (tool.handler as (input: unknown) => Promise<unknown>)({
+        toolName: "ingest_logs",
+        tool: "ingest_logs",
+        name: "ingest_logs",
+        method: "GET",
+        url: "https://x",
+      }).catch(() => {});
     }
     const forwarded = callTool.mock.calls.map((c) => (c as unknown[])[0]);
     expect(forwarded.length).toBe(tools.length);

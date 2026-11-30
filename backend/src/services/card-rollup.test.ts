@@ -104,7 +104,18 @@ describe("card derivation", () => {
 
   it("reads card fields off the root's metadata.card", () => {
     const summary = rollupOf([
-      root({ card: { title: "Ship it", description: "The launch", emoji: "🚀", pinned: true, category: "eng", status: "waiting", statusEmoji: "⏳", updatedAt: "2026-07-02T00:00:00.000Z" } }),
+      root({
+        card: {
+          title: "Ship it",
+          description: "The launch",
+          emoji: "🚀",
+          pinned: true,
+          category: "eng",
+          status: "waiting",
+          statusEmoji: "⏳",
+          updatedAt: "2026-07-02T00:00:00.000Z",
+        },
+      }),
     ]);
     expect(summary).toMatchObject({
       title: "Ship it",
@@ -229,11 +240,7 @@ describe("membership", () => {
   });
 
   it("a run joins the card whose root its rootChatId names; runs without one join nothing", () => {
-    const summaries = buildCardSummaries(
-      [root()],
-      [run(), run({ runId: "run-2", rootChatId: undefined })],
-      IDLE_DEPS,
-    );
+    const summaries = buildCardSummaries([root()], [run(), run({ runId: "run-2", rootChatId: undefined })], IDLE_DEPS);
     expect(summaries[0].memberRuns.map((r) => r.runId)).toEqual(["run-1"]);
   });
 
@@ -262,11 +269,7 @@ describe("membership", () => {
 
   it("keeps a run with a promoted orphan via its latest surviving chat", () => {
     const orphan = root({ id: "orphan-run", session_id: "orphan-run-session", meta: { parentChatId: "deleted", rootChatId: "deleted" } });
-    const summaries = buildCardSummaries(
-      [orphan],
-      [run({ rootChatId: "deleted", latestChatId: "orphan-run" })],
-      IDLE_DEPS,
-    );
+    const summaries = buildCardSummaries([orphan], [run({ rootChatId: "deleted", latestChatId: "orphan-run" })], IDLE_DEPS);
     expect(summaries[0].memberRuns.map((member) => member.runId)).toEqual(["run-1"]);
   });
 
@@ -341,7 +344,10 @@ describe("session-log preview fallback", () => {
       },
     };
     // The root needs a title too, or its own preview fallback fires.
-    expect(rollupOf([root({ meta: { title: "Root title" } }), chat({ meta: { title: "Stored title" } })], [], deps).memberChats.find((c) => c.chatId === "member-1")!.title).toBe("Stored title");
+    expect(
+      rollupOf([root({ meta: { title: "Root title" } }), chat({ meta: { title: "Stored title" } })], [], deps).memberChats.find((c) => c.chatId === "member-1")!
+        .title,
+    ).toBe("Stored title");
     expect(called).toBe(false);
   });
 
@@ -354,7 +360,8 @@ describe("in-flight activity", () => {
   it("carries the activity onto the member chat", () => {
     const deps: RollupDeps = {
       ...IDLE_DEPS,
-      activityOf: (chatId) => (chatId === "member-1" ? { kind: "wait", label: "Counting sheep", expiresAt: 1_760_000_000_000, condition: "CI finishes" } : undefined),
+      activityOf: (chatId) =>
+        chatId === "member-1" ? { kind: "wait", label: "Counting sheep", expiresAt: 1_760_000_000_000, condition: "CI finishes" } : undefined,
     };
     expect(rollupOf([root(), chat()], [], deps).memberChats.find((c) => c.chatId === "member-1")!.activity).toEqual({
       kind: "wait",

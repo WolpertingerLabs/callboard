@@ -1,6 +1,6 @@
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
 import { Router } from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { appendActivity } from "../services/agent-activity.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "../services/agent-triggers.js";
@@ -9,7 +9,7 @@ import { resetTriggerRegexTimeouts } from "../services/trigger-regex-timeouts.js
 import { getAllEvents } from "../services/event-log.js";
 import { resolveAgentKeyAlias } from "../services/agent-settings.js";
 import type { Trigger, TriggerDebounce, TriggerFilter, CronAction, QuietHours } from "shared";
-import { validateTriggerFilter } from "../services/automation-schema.js";
+import { TooManyRegexConditionsError, validateTriggerFilter } from "../services/automation-schema.js";
 
 export const agentTriggersRouter = Router({ mergeParams: true });
 
@@ -245,4 +245,13 @@ agentTriggersRouter.delete("/:triggerId", (req: Request, res: Response): void =>
   });
 
   res.json({ ok: true });
+});
+
+/** A create or update that would take the agent past its "matches" condition cap. */
+agentTriggersRouter.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+  if (err instanceof TooManyRegexConditionsError) {
+    res.status(400).json({ error: err.message });
+    return;
+  }
+  next(err);
 });

@@ -51,7 +51,13 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { updateAgentSettings } from "./agent-settings.js";
-import { getClaudeCodeExecutableOverride, getClaudeCodeExecutablePath, resetClaudeBinaryCache, resolveClaudeBinary, wellKnownClaudePaths } from "./claude-binary.js";
+import {
+  getClaudeCodeExecutableOverride,
+  getClaudeCodeExecutablePath,
+  resetClaudeBinaryCache,
+  resolveClaudeBinary,
+  wellKnownClaudePaths,
+} from "./claude-binary.js";
 
 /**
  * Three of the well-known candidates are absolute system paths this suite

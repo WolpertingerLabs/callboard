@@ -14,7 +14,7 @@ import { enqueueEvent } from "./trigger-debounce.js";
 import { appendActivity } from "./agent-activity.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
-import { EVENT_REGEX_BUDGET_MS, MATCH_TIME_BUDGET_MS, boundedRegexMatch, createRegexBudget, type RegexBudget } from "../utils/safe-regex.js";
+import { EVENT_REGEX_BUDGET_MS, SLOW_MATCH_MS, boundedRegexMatch, createRegexBudget, type RegexBudget } from "../utils/safe-regex.js";
 import type { AgentConfig, Trigger, TriggerFilter, FilterCondition } from "shared";
 import type { StoredEvent } from "./event-log.js";
 import { hasTriggerRegexTimeouts, recordTriggerRegexTimeout, resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
@@ -26,16 +26,36 @@ const log = createLogger("trigger-dispatcher");
 // share the trigger filter machinery without being persisted as triggers.
 // The owner is responsible for unregistering (typically inside its callback).
 
-interface EphemeralEventListener {
+export interface EphemeralListenerOptions {
+  /**
+   * Whose regex budget the listener's `matches` conditions spend: see
+   * {@link agentOwner}. Defaults to {@link SYSTEM_OWNER}.
+   */
+  owner?: string;
+  /**
+   * Called (once) when the listener's regex has timed out
+   * {@link TRIGGER_TIMEOUT_LIMIT} times. The listener has already been
+   * unregistered; the owner decides what becomes of whatever was waiting.
+   */
+  onRegexTimeouts?: (reason: string) => void;
+}
+
+interface EphemeralEventListener extends EphemeralListenerOptions {
   id: string;
   filter: TriggerFilter;
   callback: (event: StoredEvent) => void;
+  regexTimeouts: number;
 }
 
 const ephemeralListeners = new Map<string, EphemeralEventListener>();
 
-export function registerEphemeralEventListener(id: string, filter: TriggerFilter, callback: (event: StoredEvent) => void): void {
-  ephemeralListeners.set(id, { id, filter, callback });
+export function registerEphemeralEventListener(
+  id: string,
+  filter: TriggerFilter,
+  callback: (event: StoredEvent) => void,
+  opts: EphemeralListenerOptions = {},
+): void {
+  ephemeralListeners.set(id, { id, filter, callback, regexTimeouts: 0, ...opts });
   log.debug(`Registered ephemeral event listener "${id}"`);
 }
 
@@ -46,11 +66,13 @@ export function unregisterEphemeralEventListener(id: string): void {
 // ── Regex time accounting ───────────────────────────────────────
 // Every regex condition evaluated for one event shares one budget
 // (EVENT_REGEX_BUDGET_MS), so the event loop stalls for at most that long per
-// event however many triggers there are. A trigger whose pattern uses its
-// whole per-match limit is "suspect": it is evaluated after every other
-// trigger, so it cannot spend the budget that legitimate triggers need, and
-// after TRIGGER_TIMEOUT_LIMIT timeouts it is paused, with the reason shown in
-// its trigger list.
+// event however many triggers there are. Within it each owner (an agent, or a
+// job's creator) gets at most OWNER_REGEX_BUDGET_MS, in an order that rotates
+// per event, so one agent's patterns can only starve that agent. A trigger
+// whose pattern uses its whole per-match limit is "suspect": it is evaluated
+// after its owner's other triggers, and after TRIGGER_TIMEOUT_LIMIT timeouts
+// it is paused, with the reason shown in its trigger list. A job listener
+// that does the same is dropped and its run told why.
 
 /** Regex timeouts after which a trigger is paused automatically. */
 export const TRIGGER_TIMEOUT_LIMIT = 3;
@@ -60,7 +82,7 @@ function recordRegexTimeout(agent: AgentConfig, trigger: Trigger): void {
   log.warn(`Trigger "${trigger.name}" (${agent.alias}/${trigger.id}): regex condition timed out (${count}/${TRIGGER_TIMEOUT_LIMIT})`);
   if (count < TRIGGER_TIMEOUT_LIMIT) return;
   resetTriggerRegexTimeouts(agent.alias, trigger.id);
-  const pausedReason = `Paused automatically: a "matches" condition timed out on ${count} events (each over ${MATCH_TIME_BUDGET_MS}ms). Simplify the regular expression, then resume the trigger.`;
+  const pausedReason = `Paused automatically: a "matches" condition timed out on ${count} events (each over ${SLOW_MATCH_MS}ms). Simplify the regular expression, then resume the trigger.`;
   try {
     updateTrigger(agent.alias, trigger.id, { status: "paused", pausedReason });
     log.warn(`Trigger "${trigger.name}" (${agent.alias}/${trigger.id}) paused: its regex timed out ${count} times`);
@@ -82,39 +104,50 @@ interface RegexTally {
 
 // ── Public API ──────────────────────────────────────────────────
 
+/** The regex-budget owner for an agent's triggers, and for jobs that agent created or runs as. */
+export function agentOwner(alias: string): string {
+  return `agent:${alias}`;
+}
+/** Owner for listeners registered without one. */
+export const SYSTEM_OWNER = "system";
+
+/**
+ * Most regex time one owner may spend on one event, out of the event's
+ * {@link EVENT_REGEX_BUDGET_MS}: an agent can only ever starve itself.
+ */
+export const OWNER_REGEX_BUDGET_MS = 50;
+
+/** Rotates which owner goes first, so the global cap never falls on the same owners every event. */
+let dispatchCount = 0;
+
+/** One owner's work for an event: its listeners, then its clean triggers, then its suspect triggers. */
+interface OwnerWork {
+  listeners: EphemeralEventListener[];
+  triggers: [AgentConfig, Trigger][];
+  suspects: [AgentConfig, Trigger][];
+}
+
 /**
  * Dispatch a newly stored event against all active triggers across all agents.
  * Called by event-watcher.ts after each event is appended.
  *
- * Filter matching runs synchronously, bounded by one regex budget for the
- * whole event; executeAgent() is fire-and-forget so the event watcher polling
+ * Filter matching runs synchronously. Regex conditions are bounded twice: by
+ * a budget for the whole event, and within it by a share per owner (an agent,
+ * or whoever created a job), with owners visited in an order that rotates
+ * every event. executeAgent() is fire-and-forget so the event watcher polling
  * loop is not blocked.
  */
 export function dispatchEvent(event: StoredEvent): void {
-  const budget = createRegexBudget();
-
-  // Ephemeral listeners first — snapshot the values so a callback that
-  // registers/unregisters listeners doesn't mutate the live iteration.
-  for (const listener of [...ephemeralListeners.values()]) {
-    if (!matchesFilter(event, listener.filter, budget)) continue;
-    try {
-      listener.callback(event);
-    } catch (err: any) {
-      log.error(`Ephemeral listener "${listener.id}" callback failed: ${err.message}`);
-    }
-  }
-
-  // Clean triggers first, then those whose regex has timed out before.
-  const suspects: [AgentConfig, Trigger][] = [];
-  const skipped: string[] = [];
-  const consider = (agent: AgentConfig, trigger: Trigger) => {
-    // One bad trigger must not stop dispatch to the ones after it.
-    try {
-      considerTrigger(agent, trigger, event, budget, skipped);
-    } catch (err) {
-      log.error(`Trigger ${agent.alias}/${trigger.id} failed on event ${event.source}:${event.eventType}: ${(err as Error).message}`);
-    }
+  const owners = new Map<string, OwnerWork>();
+  const workFor = (owner: string): OwnerWork => {
+    let work = owners.get(owner);
+    if (!work) owners.set(owner, (work = { listeners: [], triggers: [], suspects: [] }));
+    return work;
   };
+
+  // Snapshot the listeners so a callback that registers/unregisters listeners
+  // doesn't mutate the live iteration.
+  for (const listener of [...ephemeralListeners.values()]) workFor(listener.owner ?? SYSTEM_OWNER).listeners.push(listener);
 
   for (const agent of listAgents()) {
     // Skip disabled agents entirely
@@ -128,17 +161,69 @@ export function dispatchEvent(event: StoredEvent): void {
     }
     for (const trigger of triggers) {
       if (trigger.status !== "active") continue;
-      if (hasTriggerRegexTimeouts(agent.alias, trigger.id)) suspects.push([agent, trigger]);
-      else consider(agent, trigger);
+      const work = workFor(agentOwner(agent.alias));
+      // Triggers whose regex timed out before go after the owner's clean ones.
+      (hasTriggerRegexTimeouts(agent.alias, trigger.id) ? work.suspects : work.triggers).push([agent, trigger]);
     }
   }
-  for (const [agent, trigger] of suspects) consider(agent, trigger);
+
+  const global = createRegexBudget();
+  const skipped: string[] = [];
+  const order = [...owners.keys()].sort();
+  const first = order.length > 0 ? dispatchCount++ % order.length : 0;
+  for (let i = 0; i < order.length; i++) {
+    const owner = order[(first + i) % order.length];
+    const work = owners.get(owner)!;
+    const budget = createRegexBudget(Math.max(0, Math.min(OWNER_REGEX_BUDGET_MS, global.remainingMs)));
+    const granted = budget.remainingMs;
+
+    for (const listener of work.listeners) considerListener(listener, event, budget, skipped);
+    for (const [agent, trigger] of [...work.triggers, ...work.suspects]) {
+      // One bad trigger must not stop dispatch to the ones after it.
+      try {
+        considerTrigger(agent, trigger, event, budget, skipped);
+      } catch (err) {
+        log.error(`Trigger ${agent.alias}/${trigger.id} failed on event ${event.source}:${event.eventType}: ${(err as Error).message}`);
+      }
+    }
+    global.remainingMs -= granted - budget.remainingMs;
+  }
 
   if (skipped.length > 0) {
     const shown = skipped.slice(0, 20).join(", ");
     log.warn(
-      `Event ${event.source}:${event.eventType} (${event.id}): regex budget of ${EVENT_REGEX_BUDGET_MS}ms spent; ${skipped.length} trigger(s) not evaluated: ${shown}${skipped.length > 20 ? ", …" : ""}`,
+      `Event ${event.source}:${event.eventType} (${event.id}): regex budget spent (${OWNER_REGEX_BUDGET_MS}ms per owner, ${EVENT_REGEX_BUDGET_MS}ms per event); ` +
+        `${skipped.length} trigger(s)/listener(s) not evaluated: ${shown}${skipped.length > 20 ? ", …" : ""}`,
     );
+  }
+}
+
+/** Match one event against one ephemeral listener, counting its regex timeouts. */
+function considerListener(listener: EphemeralEventListener, event: StoredEvent, budget: RegexBudget, skipped: string[]): void {
+  if (!ephemeralListeners.has(listener.id)) return; // unregistered by an earlier callback this event
+  const tally: RegexTally = { timedOut: false, skipped: false };
+  const matched = matchesFilter(event, listener.filter, budget, tally);
+  if (tally.skipped) skipped.push(`listener "${listener.id}"`);
+  if (tally.timedOut) {
+    listener.regexTimeouts++;
+    log.warn(`Ephemeral listener "${listener.id}": regex condition timed out (${listener.regexTimeouts}/${TRIGGER_TIMEOUT_LIMIT})`);
+    if (listener.regexTimeouts >= TRIGGER_TIMEOUT_LIMIT) {
+      unregisterEphemeralEventListener(listener.id);
+      const reason = `its "matches" condition timed out on ${listener.regexTimeouts} events (each over ${SLOW_MATCH_MS}ms); simplify the regular expression`;
+      log.warn(`Ephemeral listener "${listener.id}" stopped: ${reason}`);
+      try {
+        listener.onRegexTimeouts?.(reason);
+      } catch (err) {
+        log.error(`Ephemeral listener "${listener.id}" timeout handler failed: ${(err as Error).message}`);
+      }
+      return;
+    }
+  }
+  if (!matched) return;
+  try {
+    listener.callback(event);
+  } catch (err) {
+    log.error(`Ephemeral listener "${listener.id}" callback failed: ${(err as Error).message}`);
   }
 }
 

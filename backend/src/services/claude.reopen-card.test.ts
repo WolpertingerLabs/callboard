@@ -299,7 +299,11 @@ describe("sendMessage — a job step respects an archive made after its run star
   // card, closed by the flag (`strandedChildArchiveAt`); its closedAt is the
   // flag's childArchivedAt, so the job-step rule is keyed on that.
   it("reopens a stranded root's card archived BEFORE the run started, clearing the flag", async () => {
-    const root = chatFileService.createChat(workDir, "respect-stranded-1", JSON.stringify({ parentChatId: "deleted", childArchived: true, childArchivedAt: T0 }));
+    const root = chatFileService.createChat(
+      workDir,
+      "respect-stranded-1",
+      JSON.stringify({ parentChatId: "deleted", childArchived: true, childArchivedAt: T0 }),
+    );
     expect(readCardFields(root.id)!.lifecycle).toBe("closed");
     await step(root.id, T1);
     expect(readCardFields(root.id)!.lifecycle).toBe("open");
@@ -307,7 +311,11 @@ describe("sendMessage — a job step respects an archive made after its run star
   });
 
   it("leaves a stranded root's card archived AFTER the run started closed", async () => {
-    const root = chatFileService.createChat(workDir, "respect-stranded-2", JSON.stringify({ parentChatId: "deleted", childArchived: true, childArchivedAt: T2 }));
+    const root = chatFileService.createChat(
+      workDir,
+      "respect-stranded-2",
+      JSON.stringify({ parentChatId: "deleted", childArchived: true, childArchivedAt: T2 }),
+    );
     await step(root.id, T1);
     expect(readCardFields(root.id)).toMatchObject({ lifecycle: "closed", closedAt: T2 });
     expect(metaOf(root.id).childArchived).toBe(true);

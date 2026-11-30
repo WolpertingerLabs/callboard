@@ -445,7 +445,9 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     mockGetAgentSettings.mockReturnValue(orUtility());
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 401, statusText: "Unauthorized", text: async () => "bad key", json: async () => ({}) } as unknown as Response),
+      vi
+        .fn()
+        .mockResolvedValue({ ok: false, status: 401, statusText: "Unauthorized", text: async () => "bad key", json: async () => ({}) } as unknown as Response),
     );
     expect(await generateChatTitle("hello")).toBeNull();
   });

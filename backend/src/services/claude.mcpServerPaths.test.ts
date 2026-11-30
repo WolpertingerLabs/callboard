@@ -47,10 +47,7 @@ function server(overrides: Partial<McpServerConfig>): McpServerConfig {
 describe("resolveServerPaths — command is a program name, args are paths", () => {
   it("leaves a bare interpreter alone so PATH lookup still works", () => {
     // The regression. Before the fix this returned "/home/someone/file-search/node".
-    const { command, args } = resolveServerPaths(
-      server({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/dist/server.js"] }),
-      PLUGIN_DIR,
-    );
+    const { command, args } = resolveServerPaths(server({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/dist/server.js"] }), PLUGIN_DIR);
     expect(command).toBe("node");
     expect(args).toEqual([`${PLUGIN_DIR}/dist/server.js`]);
   });
@@ -61,10 +58,7 @@ describe("resolveServerPaths — command is a program name, args are paths", () 
   });
 
   it("resolves npx args against the plugin dir while npx itself passes through", () => {
-    const { command, args } = resolveServerPaths(
-      server({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"] }),
-      PLUGIN_DIR,
-    );
+    const { command, args } = resolveServerPaths(server({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"] }), PLUGIN_DIR);
     expect(command).toBe("npx");
     // The flag and the package spec cannot be relative paths, so they survive
     // as written; only the path-shaped arg is anchored. Before the fix this
@@ -73,10 +67,7 @@ describe("resolveServerPaths — command is a program name, args are paths", () 
   });
 
   it("leaves a URL arg alone", () => {
-    const { args } = resolveServerPaths(
-      server({ command: "node", args: ["./server.js", "--endpoint", "https://example.com/mcp"] }),
-      PLUGIN_DIR,
-    );
+    const { args } = resolveServerPaths(server({ command: "node", args: ["./server.js", "--endpoint", "https://example.com/mcp"] }), PLUGIN_DIR);
     expect(args).toEqual([`${PLUGIN_DIR}/server.js`, "--endpoint", "https://example.com/mcp"]);
   });
 
@@ -108,10 +99,7 @@ describe("resolveServerPaths — command is a program name, args are paths", () 
   });
 
   it("expands ${CLAUDE_PLUGIN_ROOT} inside a command", () => {
-    const { command } = resolveServerPaths(
-      server({ command: "${CLAUDE_PLUGIN_ROOT}/bin/server", args: [] }),
-      PLUGIN_DIR,
-    );
+    const { command } = resolveServerPaths(server({ command: "${CLAUDE_PLUGIN_ROOT}/bin/server", args: [] }), PLUGIN_DIR);
     expect(command).toBe(`${PLUGIN_DIR}/bin/server`);
   });
 
@@ -136,10 +124,7 @@ describe("resolveServerPaths — command is a program name, args are paths", () 
   });
 
   it("passes everything through when there is no base directory at all", () => {
-    const { command, args } = resolveServerPaths(
-      server({ mcpJsonDir: undefined, command: "node", args: ["./dist/server.js"] }),
-      undefined,
-    );
+    const { command, args } = resolveServerPaths(server({ mcpJsonDir: undefined, command: "node", args: ["./dist/server.js"] }), undefined);
     expect(command).toBe("node");
     expect(args).toEqual(["./dist/server.js"]);
   });

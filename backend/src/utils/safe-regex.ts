@@ -26,6 +26,8 @@ export const MAX_REGEX_LENGTH = 512;
 export const MAX_MATCH_INPUT = 65_536;
 /** Wall-clock limit for one match; past it the condition does not match. */
 export const MATCH_TIME_BUDGET_MS = 50;
+/** A match that runs out of time having had at least this long counts as a timeout against its pattern. */
+export const SLOW_MATCH_MS = MATCH_TIME_BUDGET_MS / 2;
 
 interface Quantifier {
   length: number;
@@ -154,8 +156,8 @@ export function createRegexBudget(ms = EVENT_REGEX_BUDGET_MS): RegexBudget {
 
 /**
  * - `match` / `no-match`: the pattern ran to completion.
- * - `timeout`: it ran for its full per-match limit ({@link MATCH_TIME_BUDGET_MS}): the pattern itself is slow.
- * - `skipped`: it did not run, or was cut short, because `budget` ran out; nothing is known about the pattern.
+ * - `timeout`: it ran out of time having had at least {@link SLOW_MATCH_MS}: the pattern itself is slow.
+ * - `skipped`: it did not run, or was cut short with less than that, because `budget` ran out; nothing is known about the pattern.
  * - `refused`: invalid or refused by {@link unsafeRegexReason}; never run.
  */
 export type RegexOutcome = "match" | "no-match" | "timeout" | "skipped" | "refused";
@@ -186,7 +188,10 @@ export function boundedRegexMatch(pattern: string, value: string, budget?: Regex
   try {
     return matchScript.runInContext(matchContext, { timeout: limit }) === true ? "match" : "no-match";
   } catch {
-    if (limit < MATCH_TIME_BUDGET_MS) {
+    // Ran out of time. With at least half the per-match limit to use, the
+    // pattern itself is slow on this input; with less, the budget was simply
+    // spent and nothing is known about the pattern.
+    if (limit < SLOW_MATCH_MS) {
       if (budget) budget.exhausted = true;
       return "skipped";
     }

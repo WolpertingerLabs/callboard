@@ -134,7 +134,22 @@ async function runInHost(html: string, render: RenderArtifactToolResult) {
     },
   };
   const win: Record<string, unknown> = { parent, addEventListener: () => undefined };
-  const ctx = vm.createContext({ window: win, Promise, Object, JSON, Math, String, Error, TypeError, ArrayBuffer, Uint8Array, btoa, MessageChannel, setTimeout, clearTimeout });
+  const ctx = vm.createContext({
+    window: win,
+    Promise,
+    Object,
+    JSON,
+    Math,
+    String,
+    Error,
+    TypeError,
+    ArrayBuffer,
+    Uint8Array,
+    btoa,
+    MessageChannel,
+    setTimeout,
+    clearTimeout,
+  });
   // Execute every inline script in document order, as the browser would.
   for (const [, code] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
     if (code.includes("ResizeObserver")) continue; // the size reporter needs a DOM; not under test here
@@ -174,7 +189,10 @@ describe("cramhouse = one artifact + one storage key per deck", () => {
       storage_write_approved: true,
     });
 
-    const served = await server.request("GET", `/api/artifacts/${render.artifact_id}/versions/${render.version}/render?bridge=${TOKEN}&sha256=${render.sha256}`);
+    const served = await server.request(
+      "GET",
+      `/api/artifacts/${render.artifact_id}/versions/${render.version}/render?bridge=${TOKEN}&sha256=${render.sha256}`,
+    );
     expect(served.status).toBe(200);
     expect(served.headers["content-security-policy"]).toContain("connect-src 'none'");
     expect(served.headers["content-security-policy"]).toMatch(/^default-src 'none'; script-src 'unsafe-inline';/);

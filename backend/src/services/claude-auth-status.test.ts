@@ -83,7 +83,7 @@ describe("a credential Callboard configured", () => {
     expect(await getClaudeAuthStatus()).toMatchObject({ loggedIn: true, email: "user@example.com", subscriptionType: "max" });
   });
 
-  it("is not fooled by `configured: \"unknown\"`, which is the SDK failing to answer", async () => {
+  it('is not fooled by `configured: "unknown"`, which is the SDK failing to answer', async () => {
     // `"unknown"` is not `true`. Treating it as one is how a card — or a modal
     // — asserts a credential nothing observed.
     mocks.claudeCodeCredentials.mockResolvedValue({ configured: "unknown", note: "Could not read account info." });

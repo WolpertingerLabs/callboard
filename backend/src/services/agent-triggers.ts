@@ -2,7 +2,16 @@ import { writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
-import { CorruptAutomationFileError, serializeAutomationFile, isRunnableTrigger, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
+import {
+  MAX_MATCHES_CONDITIONS_PER_AGENT,
+  TooManyRegexConditionsError,
+  countMatchesConditions,
+  CorruptAutomationFileError,
+  serializeAutomationFile,
+  isRunnableTrigger,
+  loadAutomationFile,
+  type LoadedAutomation,
+} from "./automation-schema.js";
 import type { Trigger } from "shared";
 
 function triggersPath(alias: string): string {
@@ -28,6 +37,17 @@ function loadTriggersForWrite(alias: string): LoadedAutomation<Trigger> {
   return loaded;
 }
 
+/**
+ * Refuse a write that would take the agent past
+ * MAX_MATCHES_CONDITIONS_PER_AGENT. A file already over it (from before the
+ * cap) may still be rewritten with no more than it has, so it can be trimmed.
+ */
+function checkRegexCap(before: unknown[], after: unknown[]): void {
+  const filters = (list: unknown[]) => list.map((t) => (t && typeof t === "object" ? (t as { filter?: unknown }).filter : undefined));
+  const count = countMatchesConditions(filters(after));
+  if (count > MAX_MATCHES_CONDITIONS_PER_AGENT && count > countMatchesConditions(filters(before))) throw new TooManyRegexConditionsError(count);
+}
+
 function writeTriggers(alias: string, triggers: unknown[]): void {
   ensureAgentDir(alias);
   const path = triggersPath(alias);
@@ -49,6 +69,7 @@ export function createTrigger(alias: string, trigger: Omit<Trigger, "id">): Trig
     ...trigger,
     id: randomUUID(),
   };
+  checkRegexCap(raw, [...raw, newTrigger]);
   raw.push(newTrigger);
   writeTriggers(alias, raw);
   return newTrigger;
@@ -62,6 +83,11 @@ export function updateTrigger(alias: string, triggerId: string, updates: Partial
   // Don't allow changing the id
   const { id: _id, ...safeUpdates } = updates;
   const updated: Trigger = { ...existing, ...safeUpdates };
+  if (safeUpdates.filter !== undefined)
+    checkRegexCap(
+      raw,
+      raw.map((t) => (t === existing ? updated : t)),
+    );
   raw[raw.indexOf(existing)] = updated;
   writeTriggers(alias, raw);
   return updated;

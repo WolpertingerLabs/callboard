@@ -259,7 +259,7 @@ describe("credentials", () => {
     expect(engine.credentials).toEqual({ configured: true, source: "ANTHROPIC_AUTH_TOKEN" });
   });
 
-  it("does not read the literal string \"none\" as a credential", async () => {
+  it('does not read the literal string "none" as a credential', async () => {
     // Measured against a daemon booted with an empty HOME: the SDK answers
     // `{ tokenSource: "none" }` rather than omitting the field, and a
     // present-but-"none" string is truthy — so an unauthenticated machine was

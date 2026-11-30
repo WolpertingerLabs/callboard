@@ -127,12 +127,20 @@ describe("storage tools", () => {
     await call("create_storage_key", { key: "k" });
     await call("save_storage_item", { key: "k", name: "deck.json", content: '{"cards":[]}' });
     const text = await call("read_storage_item", { key: "k", name: "deck.json" });
-    expect(text).toMatchObject({ name: "deck.json", encoding: "text", content: '{"cards":[]}', file_path: expect.stringMatching(new RegExp(`^${escapeRe(join(STORAGE_ROOT, "k", "items", "deck.json~"))}[0-9a-f]{16}$`)) });
+    expect(text).toMatchObject({
+      name: "deck.json",
+      encoding: "text",
+      content: '{"cards":[]}',
+      file_path: expect.stringMatching(new RegExp(`^${escapeRe(join(STORAGE_ROOT, "k", "items", "deck.json~"))}[0-9a-f]{16}$`)),
+    });
 
     await call("save_storage_item", { key: "k", name: "img.png", content_base64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64") });
     const blocks = await raw("read_storage_item", { key: "k", name: "img.png" });
     expect(blocks).toHaveLength(2);
-    expect(JSON.parse((blocks[0] as { text: string }).text)).toMatchObject({ name: "img.png", file_path: expect.stringMatching(new RegExp(`^${escapeRe(join(STORAGE_ROOT, "k", "items", "img.png~"))}[0-9a-f]{16}$`)) });
+    expect(JSON.parse((blocks[0] as { text: string }).text)).toMatchObject({
+      name: "img.png",
+      file_path: expect.stringMatching(new RegExp(`^${escapeRe(join(STORAGE_ROOT, "k", "items", "img.png~"))}[0-9a-f]{16}$`)),
+    });
     expect(blocks[1]).toEqual({ type: "image", data: "iVBORw==", mimeType: "image/png" });
 
     await call("save_storage_item", { key: "k", name: "blob.bin", content_base64: "AAEC" });

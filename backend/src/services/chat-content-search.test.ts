@@ -70,7 +70,15 @@ describe("bounded complete content collection", () => {
         JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "own words" }] } }) +
         "\n",
     );
-    const session = { sessionId: child, filePath, folder: "/repo", displayFolder: "/repo", createdAt: new Date(0), updatedAt: new Date(0), providerKind: "codex" };
+    const session = {
+      sessionId: child,
+      filePath,
+      folder: "/repo",
+      displayFolder: "/repo",
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+      providerKind: "codex",
+    };
     const key = JSON.stringify(["codex", child]);
     const byLabel = await collectContentMatches("scoutling", [session]);
     expect(byLabel.keys.has(key)).toBe(true);

@@ -289,7 +289,13 @@ describe("a write never destroys a file it could not fully parse", () => {
   it("copies aside when a duplicate name was shadowed", () => {
     writeFileSync(
       KEYWORDS_FILE,
-      JSON.stringify({ version: 1, keywords: [{ name: "dup", body: "first" }, { name: "dup", body: "second" }] }),
+      JSON.stringify({
+        version: 1,
+        keywords: [
+          { name: "dup", body: "first" },
+          { name: "dup", body: "second" },
+        ],
+      }),
       "utf8",
     );
     keywordsService.deleteKeyword("dup");
@@ -297,10 +303,7 @@ describe("a write never destroys a file it could not fully parse", () => {
   });
 
   it("keeps a copy on update and delete too, not only on create", () => {
-    for (const mutate of [
-      () => keywordsService.updateKeyword("good", { body: "changed" }),
-      () => keywordsService.deleteKeyword("good"),
-    ]) {
+    for (const mutate of [() => keywordsService.updateKeyword("good", { body: "changed" }), () => keywordsService.deleteKeyword("good")]) {
       writeFileSync(KEYWORDS_FILE, JSON.stringify({ version: 1, keywords: [{ name: "good", body: "b" }, null] }), "utf8");
       mutate();
       expect(backups()).toHaveLength(1);
@@ -331,7 +334,9 @@ describe("a write never destroys a file it could not fully parse", () => {
     // Timestamps collide at millisecond resolution; a collision must not make
     // the second backup silently overwrite the first.
     expect(backups()).toHaveLength(2);
-    const contents = backups().map((f) => readFileSync(join(tmpRoot, f), "utf8")).sort();
+    const contents = backups()
+      .map((f) => readFileSync(join(tmpRoot, f), "utf8"))
+      .sort();
     expect(contents).toEqual(["not json at all", "still not json"]);
   });
 
@@ -355,33 +360,21 @@ describe("a write never destroys a file it could not fully parse", () => {
     });
 
     it("preserves unknown top-level keys", () => {
-      writeFileSync(
-        KEYWORDS_FILE,
-        JSON.stringify({ version: 1, comment: "hand-written notes I care about", keywords: [{ name: "kw", body: "b" }] }),
-        "utf8",
-      );
+      writeFileSync(KEYWORDS_FILE, JSON.stringify({ version: 1, comment: "hand-written notes I care about", keywords: [{ name: "kw", body: "b" }] }), "utf8");
       keywordsService.createKeyword({ name: "fresh", body: "c" });
       expect(backups()).toHaveLength(1);
       expect(JSON.parse(readFileSync(join(tmpRoot, backups()[0]), "utf8")).comment).toBe("hand-written notes I care about");
     });
 
     it("preserves unknown per-keyword keys", () => {
-      writeFileSync(
-        KEYWORDS_FILE,
-        JSON.stringify({ version: 1, keywords: [{ name: "kw", body: "b", tags: ["a"], pinned: true }] }),
-        "utf8",
-      );
+      writeFileSync(KEYWORDS_FILE, JSON.stringify({ version: 1, keywords: [{ name: "kw", body: "b", tags: ["a"], pinned: true }] }), "utf8");
       keywordsService.createKeyword({ name: "fresh", body: "c" });
       expect(backups()).toHaveLength(1);
       expect(JSON.parse(readFileSync(join(tmpRoot, backups()[0]), "utf8")).keywords[0].tags).toEqual(["a"]);
     });
 
     it("still reads such a store normally — preserving is not refusing", () => {
-      writeFileSync(
-        KEYWORDS_FILE,
-        JSON.stringify({ version: 2, note: "x", keywords: [{ name: "kw", body: "b", tags: ["a"] }] }),
-        "utf8",
-      );
+      writeFileSync(KEYWORDS_FILE, JSON.stringify({ version: 2, note: "x", keywords: [{ name: "kw", body: "b", tags: ["a"] }] }), "utf8");
       expect(keywordsService.listKeywords().map((k) => k.name)).toEqual(["kw"]);
     });
 

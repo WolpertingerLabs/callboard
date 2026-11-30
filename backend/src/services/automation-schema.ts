@@ -26,6 +26,31 @@ const log = createLogger("automation-schema");
 
 /** Most entries one imported file may carry. */
 export const MAX_IMPORTED_ENTRIES = 500;
+/**
+ * Most `matches` conditions one agent's triggers may hold in total. Each costs
+ * a fixed slice of time per event even when its pattern is fast, and an
+ * agent's triggers share one regex budget per event.
+ */
+export const MAX_MATCHES_CONDITIONS_PER_AGENT = 200;
+
+/** How many `matches` conditions these filters hold. */
+export function countMatchesConditions(filters: Iterable<unknown>): number {
+  let n = 0;
+  for (const filter of filters) {
+    const conditions = isObject(filter) ? filter.conditions : undefined;
+    if (Array.isArray(conditions)) n += conditions.filter((c) => isObject(c) && c.operator === "matches").length;
+  }
+  return n;
+}
+
+/** A trigger write that would take an agent past {@link MAX_MATCHES_CONDITIONS_PER_AGENT}. */
+export class TooManyRegexConditionsError extends Error {
+  constructor(readonly count: number) {
+    super(`this agent's triggers would hold ${count} "matches" conditions; the limit is ${MAX_MATCHES_CONDITIONS_PER_AGENT}`);
+    this.name = "TooManyRegexConditionsError";
+  }
+}
+
 /** Largest an agent's cron-jobs.json or triggers.json may be, imported or written. */
 export const MAX_AUTOMATION_FILE_BYTES = 1024 * 1024;
 /** Longest prompt (template) one imported action may carry, in characters. */
@@ -240,6 +265,12 @@ export function validateImportedCronJobs(raw: unknown): string[] {
 
 /** Every problem with an imported `triggers.json`, or `[]` when it is well formed. */
 export function validateImportedTriggers(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    const regexes = countMatchesConditions(raw.map((t) => (isObject(t) ? t.filter : undefined)));
+    if (regexes > MAX_MATCHES_CONDITIONS_PER_AGENT) {
+      return [`triggers.json has ${regexes} "matches" conditions; the limit is ${MAX_MATCHES_CONDITIONS_PER_AGENT}`];
+    }
+  }
   return checkEntries("triggers.json", raw, (p, trigger) => {
     p.string(trigger, "name", { required: true, nonEmpty: true });
     p.string(trigger, "description", { required: true, max: MAX_LONG_STRING });

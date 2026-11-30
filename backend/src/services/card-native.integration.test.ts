@@ -553,9 +553,7 @@ describe("round-two durable aliases and returned-root replay budgets", () => {
     expect(bytes).toHaveLength(2); // Not a fresh budget per returned card.
     expect(bytes).not.toContain(sizes[4]);
     expect(bytes).not.toContain(sizes[5]);
-    expect(cards.map((c) => c.id).sort()).toEqual(
-      (filter === "all" ? [ROOT, "wanted-one", "wanted-two"] : ["wanted-one", "wanted-two"]).sort(),
-    );
+    expect(cards.map((c) => c.id).sort()).toEqual((filter === "all" ? [ROOT, "wanted-one", "wanted-two"] : ["wanted-one", "wanted-two"]).sort());
     if (filter !== "all") {
       expect(bytes.sort((a, b) => a - b)).toEqual([sizes[2], sizes[3]].sort((a, b) => a - b));
       expect(cards.every((c) => c.rollup === "active" && c.chatCount === 2 && c.lifecycle === wanted)).toBe(true);

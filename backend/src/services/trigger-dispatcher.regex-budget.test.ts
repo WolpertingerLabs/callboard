@@ -22,7 +22,9 @@ const executeAgent = vi.hoisted(() => vi.fn(async (_opts: Record<string, unknown
 vi.mock("./agent-executor.js", () => ({ executeAgent }));
 vi.mock("./reasoning-capabilities.js", () => ({ assertReasoningEffort: vi.fn(async () => {}), assertStoredReasoningEffort: vi.fn(async () => {}) }));
 
-const { dispatchEvent, backtestFilter, TRIGGER_TIMEOUT_LIMIT } = await import("./trigger-dispatcher.js");
+const { dispatchEvent, backtestFilter, TRIGGER_TIMEOUT_LIMIT, agentOwner, registerEphemeralEventListener, unregisterEphemeralEventListener } =
+  await import("./trigger-dispatcher.js");
+const { MAX_MATCHES_CONDITIONS_PER_AGENT } = await import("./automation-schema.js");
 const { createAgent, getAgentDataDir } = await import("./agent-file-service.js");
 const { listTriggers } = await import("./agent-triggers.js");
 const { agentTriggersRouter, MAX_BACKTEST_EVENTS } = await import("../routes/agent-triggers.js");
@@ -110,10 +112,10 @@ describe("dispatch under a per-event regex budget", () => {
     const slow = Array.from({ length: 4 }, (_, i) => trigger(`starve-${i}`, slowPattern(i)));
     agentWithTriggers("starve", [...slow, trigger("starve-fast", "^a+$")]);
 
-    // Slow triggers that timed out are evaluated after clean ones, so the
-    // fast one gets budget by the second event at the latest.
-    dispatchEvent(event());
-    dispatchEvent(event());
+    // Within one owner, triggers that timed out go after clean ones: each
+    // event at most one new slow trigger spends the owner's share, so the
+    // fast one gets budget once every slow one has timed out once.
+    for (let i = 0; i < 5; i++) dispatchEvent(event());
     expect(firedPrompts()).toContain("fired starve-fast");
 
     // Within a bounded number of events every slow trigger is paused.
@@ -188,5 +190,89 @@ describe("backtest", () => {
     expect(performance.now() - started).toBeLessThan(250);
     expect(result).toEqual({ matches: [], budgetExhausted: true });
     expect(backtestFilter(events, trigger("bt", "^a+$").filter)).toEqual({ matches: events, budgetExhausted: false });
+  });
+});
+
+describe("one agent cannot starve another agent's regex triggers", () => {
+  /** Agent B: one legitimate regex trigger that matches every test event. */
+  const victim = () => agentWithTriggers("b-victim", [trigger("victim", "^a+$")]);
+
+  async function expectVictimFiresEveryEvent(events = 6): Promise<void> {
+    for (let i = 0; i < events; i++) {
+      executeAgent.mockClear();
+      const drift = await eventLoopDrift(() => dispatchEvent(event()));
+      expect(drift).toBeLessThan(250);
+      expect(firedPrompts()).toContain("fired victim");
+    }
+  }
+
+  it("A's job listeners with slow patterns", async () => {
+    victim();
+    agentWithTriggers("a-attacker", []);
+    const failed: string[] = [];
+    const ids = Array.from({ length: 10 }, (_, i) => `job-run:attack-${i}`);
+    for (const [i, id] of ids.entries()) {
+      registerEphemeralEventListener(id, trigger(id, slowPattern(i)).filter, () => {}, {
+        owner: agentOwner("a-attacker"),
+        onRegexTimeouts: () => failed.push(id),
+      });
+    }
+    try {
+      await expectVictimFiresEveryEvent();
+    } finally {
+      for (const id of ids) unregisterEphemeralEventListener(id);
+    }
+    // A's listeners that ran out their limit were dropped along the way.
+    expect(failed.length).toBeGreaterThan(0);
+  });
+
+  it("A's triggers that each stay under the per-match limit (never paused)", async () => {
+    victim();
+    // Quadratic: a few milliseconds each on the test input, so none ever
+    // times out, but together far more than the whole event budget.
+    agentWithTriggers(
+      "a-attacker",
+      Array.from({ length: 60 }, (_, i) => trigger(`under-${i}`, `^a*a*b${i}`)),
+    );
+    await expectVictimFiresEveryEvent();
+    expect(listTriggers("a-attacker").every((t) => t.status === "active")).toBe(true);
+  });
+
+  it("A's thousands of fast conditions (a file from before the cap)", async () => {
+    victim();
+    const conditions = Array.from({ length: 100 }, () => ({ field: "body", operator: "matches" as const, value: "^a" }));
+    agentWithTriggers(
+      "a-attacker",
+      Array.from({ length: 30 }, (_, i) => ({
+        ...trigger(`fast-${i}`, "^a"),
+        filter: { source: "hook", conditions: [...conditions, { field: "body", operator: "matches" as const, value: "b$" }] },
+      })),
+    );
+    await expectVictimFiresEveryEvent();
+  });
+});
+
+describe(`at most ${MAX_MATCHES_CONDITIONS_PER_AGENT} "matches" conditions per agent`, () => {
+  const send = (method: string, path: string, body: unknown) =>
+    fetch(`${server.origin}/api/agents/capped/triggers${path}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const filterWith = (n: number) => ({ conditions: Array.from({ length: n }, (_, i) => ({ field: `f${i}`, operator: "matches", value: "^x" })) });
+
+  it("is enforced on create and update, and a file over it may still shrink", async () => {
+    createAgent({ name: "capped", alias: "capped", description: "d", createdAt: 1 });
+    for (let i = 0; i < 2; i++) expect((await send("POST", "", { name: `t${i}`, filter: filterWith(100) })).status).toBe(201);
+    const over = await send("POST", "", { name: "over", filter: filterWith(1) });
+    expect(over.status).toBe(400);
+    expect(((await over.json()) as { error: string }).error).toMatch(/limit is 200/);
+
+    const [first] = listTriggers("capped");
+    expect((await send("PUT", `/${first.id}`, { filter: filterWith(101) })).status).toBe(400);
+    expect((await send("PUT", `/${first.id}`, { filter: filterWith(50) })).status).toBe(200);
+    expect((await send("POST", "", { name: "fits", filter: filterWith(50) })).status).toBe(201);
+
+    // A legacy file over the cap: edits that do not add conditions still work.
+    const legacy = [0, 1, 2].map((i) => ({ ...trigger(`legacy-${i}`, "^x"), filter: filterWith(100) }));
+    writeFileSync(join(getAgentDataDir("capped"), "triggers.json"), JSON.stringify(legacy));
+    expect((await send("PUT", "/legacy-0", { filter: filterWith(50) })).status).toBe(200);
+    expect((await send("PUT", "/legacy-0", { filter: filterWith(60) })).status).toBe(400);
   });
 });

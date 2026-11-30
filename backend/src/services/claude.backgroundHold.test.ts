@@ -401,12 +401,11 @@ describe("background-task hold — query loop wiring", () => {
   it("names tasks abandoned by a provider error, which ends the run without a `done`", async () => {
     const ctrl = controllableProvider();
     const run = startSession(ctrl.provider);
-    ctrl.push(
-      { type: "session_started", sessionId: "bh-err" },
-      started("t1"),
-      started("t2"),
-      { type: "result", status: "error", reason: "the provider fell over" },
-    );
+    ctrl.push({ type: "session_started", sessionId: "bh-err" }, started("t1"), started("t2"), {
+      type: "result",
+      status: "error",
+      reason: "the provider fell over",
+    });
 
     await run.finished;
     const last = run.events.at(-1)!;

@@ -167,7 +167,16 @@ describe("migrateCardsToMetadata", () => {
 
   it("rewrites run.cardId → run.rootChatId through the mapping, without bumping updatedAt", () => {
     chat("root-4", { cardId: "card-4" });
-    legacyCard({ id: "card-4", title: "Run card", description: "", emoji: "🗂️", lifecycle: "open", pinned: false, createdAt: "2026-07-02T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z" });
+    legacyCard({
+      id: "card-4",
+      title: "Run card",
+      description: "",
+      emoji: "🗂️",
+      lifecycle: "open",
+      pinned: false,
+      createdAt: "2026-07-02T00:00:00.000Z",
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
     legacyRun("run-4a", "card-4");
     legacyRun("run-4b"); // never had a card — untouched
 
@@ -182,7 +191,16 @@ describe("migrateCardsToMetadata", () => {
 
   it("is idempotent: the marker short-circuits a second run", () => {
     chat("root-5", { cardId: "card-5" });
-    legacyCard({ id: "card-5", title: "Once", description: "", emoji: "🗂️", lifecycle: "open", pinned: false, createdAt: "2026-07-02T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z" });
+    legacyCard({
+      id: "card-5",
+      title: "Once",
+      description: "",
+      emoji: "🗂️",
+      lifecycle: "open",
+      pinned: false,
+      createdAt: "2026-07-02T00:00:00.000Z",
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
     legacyRun("run-5", "card-5");
 
     const first = migrateCardsToMetadata();
@@ -253,7 +271,16 @@ describe("migrateCardsToMetadata", () => {
   });
 
   it("archives memberless cards untouched and leaves their runs cardless", () => {
-    legacyCard({ id: "card-lonely", title: "Board-modal card", description: "kept for reading", emoji: "🗂️", lifecycle: "open", pinned: false, createdAt: "2026-07-02T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z" });
+    legacyCard({
+      id: "card-lonely",
+      title: "Board-modal card",
+      description: "kept for reading",
+      emoji: "🗂️",
+      lifecycle: "open",
+      pinned: false,
+      createdAt: "2026-07-02T00:00:00.000Z",
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
     legacyRun("run-lonely", "card-lonely");
 
     const result = migrateCardsToMetadata();
@@ -274,7 +301,16 @@ describe("migrateCardsToMetadata", () => {
     chat("tree-a-root", { cardId: "card-x" }, "2026-07-01T00:00:00.000Z");
     chat("tree-a-child", { parentChatId: "tree-a-root", rootChatId: "tree-a-root", cardId: "card-x" }, "2026-07-02T00:00:00.000Z");
     chat("tree-b-root", { cardId: "card-x" }, "2026-07-05T00:00:00.000Z");
-    legacyCard({ id: "card-x", title: "Cross-tree", description: "", emoji: "🗂️", lifecycle: "open", pinned: false, createdAt: "2026-07-02T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z" });
+    legacyCard({
+      id: "card-x",
+      title: "Cross-tree",
+      description: "",
+      emoji: "🗂️",
+      lifecycle: "open",
+      pinned: false,
+      createdAt: "2026-07-02T00:00:00.000Z",
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
 
     const result = migrateCardsToMetadata();
 
@@ -308,7 +344,12 @@ describe("migrateCardsToMetadata", () => {
 
     expect(migrateCardsToMetadata().migrated).toBe(1);
 
-    expect(metaOf("orphan-root").card).toMatchObject({ title: "Reachable at last", status: "phase 1", lifecycle: "closed", closedAt: "2026-07-08T00:00:00.000Z" });
+    expect(metaOf("orphan-root").card).toMatchObject({
+      title: "Reachable at last",
+      status: "phase 1",
+      lifecycle: "closed",
+      closedAt: "2026-07-08T00:00:00.000Z",
+    });
     expect(metaOf("orphan-child").card).toBeUndefined();
   });
 
@@ -317,7 +358,16 @@ describe("migrateCardsToMetadata", () => {
     // the fields for good. Better invisible-where-they-were than deleted.
     chat("triggered-root", { triggered: true }, "2026-07-01T00:00:00.000Z");
     chat("triggered-child", { parentChatId: "triggered-root", rootChatId: "triggered-root", cardId: "card-trig" }, "2026-07-02T00:00:00.000Z");
-    legacyCard({ id: "card-trig", title: "Nowhere to go", description: "", emoji: "🗂️", lifecycle: "open", pinned: false, createdAt: "2026-07-02T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z" });
+    legacyCard({
+      id: "card-trig",
+      title: "Nowhere to go",
+      description: "",
+      emoji: "🗂️",
+      lifecycle: "open",
+      pinned: false,
+      createdAt: "2026-07-02T00:00:00.000Z",
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
 
     expect(migrateCardsToMetadata().migrated).toBe(1);
     expect(metaOf("triggered-child").card).toMatchObject({ title: "Nowhere to go" });

@@ -73,7 +73,14 @@ function fixture(computerControl: PermissionLevel) {
     service,
     { browser: driver, desktop: { ...driver, kind: "native-desktop" } },
     () => ({
-      policy: readComputerUsePolicy({ browserControl: level, computerControl: level, webAccess: "allow", fileRead: "allow", fileWrite: "allow", codeExecution: "allow" }),
+      policy: readComputerUsePolicy({
+        browserControl: level,
+        computerControl: level,
+        webAccess: "allow",
+        fileRead: "allow",
+        fileWrite: "allow",
+        codeExecution: "allow",
+      }),
       signature: "pinned",
     }),
     undefined,

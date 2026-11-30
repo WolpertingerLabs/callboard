@@ -20,9 +20,8 @@ process.env.CALLBOARD_DATA_DIR = mkdtempSync(join(tmpdir(), "callboard-wait-"));
 vi.mock("./claude.js", () => ({ getActiveSession: () => undefined }));
 
 const { buildCallboardToolsSpec } = await import("./callboard-tools.js");
-const { listActivities, releaseActivity, openOrContinueWatch, getWatch, hasOpenConditionWatch, MAX_CONDITION_ATTEMPTS, __resetActivityState } = await import(
-  "./chat-activity.js"
-);
+const { listActivities, releaseActivity, openOrContinueWatch, getWatch, hasOpenConditionWatch, MAX_CONDITION_ATTEMPTS, __resetActivityState } =
+  await import("./chat-activity.js");
 import type { ToolDefinition } from "../agents/ports/tools.js";
 
 const CHAT_ID = "chat-under-test";

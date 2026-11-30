@@ -248,7 +248,7 @@ describe("event-watcher wait mode", () => {
     expect(hub.pendingTools()).toEqual(["wait_for_events"]);
   });
 
-  it("treats the hub's \"server shutting down\" error as a transient failure: backoff, not legacy fallback", async () => {
+  it('treats the hub\'s "server shutting down" error as a transient failure: backoff, not legacy fallback', async () => {
     await start();
     hub.reject(hub.current("wait_for_events"), "server shutting down");
     await flush();

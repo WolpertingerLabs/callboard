@@ -16,16 +16,8 @@ import express from "express";
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-job-import-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
 
-const {
-  createJob,
-  getJob,
-  listJobs,
-  exportJobEnvelope,
-  uniqueJobId,
-  importJobDefinition,
-  JobValidationError,
-  JobImportConflictError,
-} = await import("./job-store.js");
+const { createJob, getJob, listJobs, exportJobEnvelope, uniqueJobId, importJobDefinition, JobValidationError, JobImportConflictError } =
+  await import("./job-store.js");
 const { jobsRouter } = await import("../routes/jobs.js");
 type JobDefinitionInput = import("./job-store.js").JobDefinitionInput;
 
@@ -163,7 +155,11 @@ describe("importJobDefinition", () => {
     const stillThere = getJob("greet-flow")!;
     expect(stillThere.createdBy).toEqual({ kind: "ui" });
     expect(stillThere.version).toBe(original.version);
-    expect(listJobs().map((j) => j.id).sort()).toEqual(["greet-flow", "greet-flow-2"]);
+    expect(
+      listJobs()
+        .map((j) => j.id)
+        .sort(),
+    ).toEqual(["greet-flow", "greet-flow-2"]);
   });
 
   it('mode "overwrite" bumps version and keeps the same id', () => {

@@ -68,7 +68,14 @@ const SERVERS: Array<[string, () => ToolServerSpec]> = [
   ["computer_use", () => buildComputerUseToolsSpec(() => "chat-1")],
   ["objective-tools", () => buildObjectiveToolsSpec(() => "chat-1")],
   ["job-tools", () => buildJobStepToolsSpec(() => undefined)],
-  ["callboard-tools", () => buildCallboardToolsSpec(() => "chat-1", () => undefined)],
+  [
+    "callboard-tools",
+    () =>
+      buildCallboardToolsSpec(
+        () => "chat-1",
+        () => undefined,
+      ),
+  ],
 ];
 
 describe("in-process MCP tool servers answer tools/list", () => {
@@ -94,7 +101,15 @@ describe("the schema constructs those servers rely on", () => {
     ["z.record(string, string)", { headers: z.record(z.string(), z.string()).optional().describe("h") }],
     ["z.record(string, unknown)", { params: z.record(z.string(), z.unknown()).describe("p") }],
     ["z.enum", { method: z.enum(["GET", "POST"]).describe("m") }],
-    ["z.array(z.object)", { items: z.array(z.object({ path: z.string() })).optional().describe("i") }],
+    [
+      "z.array(z.object)",
+      {
+        items: z
+          .array(z.object({ path: z.string() }))
+          .optional()
+          .describe("i"),
+      },
+    ],
     ["deep optional/nullable", { x: z.string().optional().nullable().describe("x") }],
   ];
 

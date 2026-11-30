@@ -130,7 +130,11 @@ describe("Codex chats without a configured model", () => {
   });
   it("resolves capabilities against the CLI's own default model instead of refusing every effort", async () => {
     expect(await resolveReasoningTarget({ provider: "codex" })).toMatchObject({ model: undefined, defaultModel: "native" });
-    expect(await resolveReasoningCapability({ provider: "codex" })).toMatchObject({ status: "known", model: "native", efforts: ["low", "medium", "max", "ultra"] });
+    expect(await resolveReasoningCapability({ provider: "codex" })).toMatchObject({
+      status: "known",
+      model: "native",
+      efforts: ["low", "medium", "max", "ultra"],
+    });
     await expect(assertReasoningEffort({ provider: "codex", effort: "max" })).resolves.toBeUndefined();
     await expect(assertReasoningEffort({ provider: "codex", effort: "xhigh" })).rejects.toThrow("not supported");
   });
