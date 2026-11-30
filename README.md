@@ -131,7 +131,7 @@ To turn the button off, set `allowEngineInstalls: false` in `~/.callboard/agent-
 - **Forks:** branch off an earlier message into a new chat. The fork tree is browsable.
 - **Read aloud:** the speaker in a message's hover row reads that one message aloud (code blocks are skipped). The player under it has play/pause, ±10 s, seeking and a 0.75–2× speed, which is remembered. It needs the OpenRouter key (see Engines above).
 - **Model and effort:** switch the model mid-chat, and set the reasoning effort on engines that support it.
-- **Rendered output:** agents can show images, audio, video and PDFs inline, plus versioned HTML/SVG canvases that they update in place.
+- **Rendered output:** agents can show images, audio, video and PDFs inline, plus versioned HTML/SVG canvases that they update in place. A canvas keeps its last 50 versions (an older render then shows as missing), and canvases and uploaded attachments each have a disk quota (see Configuration). Attachments that were uploaded but never sent, drafted or held are removed after a week.
 
 ### Around the work
 
@@ -389,6 +389,11 @@ Callboard reads `~/.callboard/.env`. If the package root also has a `.env`, its 
 | `CALLBOARD_DOCKER_BIN`             | `docker` on `PATH`                     | The Docker CLI Callboard runs for managed Sandbox desktops                               |
 | `CALLBOARD_UNPROTECTED_CONTROL_PATHS` | unset                               | `1` lets agent file tools read and write Callboard's control files (see **Protected control files**). For developers who inspect the data directory from chats. Logged as a warning at start. Process environment only |
 | `CALLBOARD_TRUSTED_ORIGINS`        | unset                                  | Extra exact origins (`https://callboard.example.com`, comma-separated) that may make changes from a browser, for a reverse proxy that rewrites `Host` (see **Remote access**). No wildcards or paths; invalid entries are ignored with a warning, and the accepted list is logged at start. Process environment only |
+| `CALLBOARD_CANVAS_MAX_VERSIONS`    | `50`                                   | Versions each canvas keeps; writing a new one prunes the oldest beyond this. Process environment only |
+| `CALLBOARD_CANVAS_MAX_MB`          | `256`                                  | Disk one canvas's kept versions may use; the oldest are pruned to make room, and a single version larger than this is refused. Process environment only |
+| `CALLBOARD_CANVAS_TOTAL_MB`        | `2048`                                 | Disk all canvases together may use. A canvas write that would pass it is refused (delete canvases with `DELETE /api/canvas/<id>`). Process environment only |
+| `CALLBOARD_UPLOADS_TOTAL_MB`       | `10240`                                | Disk attachments (`images/` in the data directory) may use, uploads in progress included. An upload that would pass it is refused. Process environment only |
+| `CALLBOARD_UPLOAD_ORPHAN_HOURS`    | `168`                                  | How long an uploaded attachment that no message, draft or held message ever used is kept before it is removed. Process environment only |
 
 Variables marked **process environment only** must be set in the daemon's environment (for example `SESSION_COOKIE_NAME=x callboard start`); a value in `.env` is ignored. `CALLBOARD_DATA_DIR` decides which `.env` is read, so it can't be set inside one. The others are read while the server's modules load, before `.env` is applied, and a `.env` assignment of any of them is dropped with a warning rather than copied into the environment, so it doesn't reach the next daemon through a restart either. At start, Callboard warns (by name, never value) about any `.env` key that changes what it runs or where it connects, such as `CLAUDE_BINARY`, `NODE_OPTIONS` or a `*_BASE_URL`; Callboard never writes those itself. The data directory holds everything: chats, agents, jobs, workspaces, storage, artifacts, settings (`agent-settings.json`), API keys, themes, logs and the PID file.
 

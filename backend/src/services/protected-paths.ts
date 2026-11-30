@@ -156,6 +156,10 @@ export const PROTECTED_DATA_DIR_ENTRIES: readonly DataDirEntry[] = [
   { name: "spaces", kind: "dir", class: "tool-store" },
   // Misc daemon state.
   { name: "logs", kind: "dir", class: "daemon-state" },
+  // Uploads still arriving (services/upload-quota.ts), and the ledger of uploads
+  // that were used, which the orphan sweep never removes (upload-retention.ts).
+  { name: "upload-tmp", kind: "dir", class: "daemon-state" },
+  { name: "uploads-referenced.txt", kind: "file", class: "daemon-state" },
   { name: "callboard.pid", kind: "file", class: "daemon-state" },
   // When the previous process was last alive: the restart sweep dates cut-off runs by it.
   { name: "daemon-heartbeat.json", kind: "file", class: "daemon-state" },

@@ -320,6 +320,12 @@ const STREAM_HEALTHY_AFTER_MS = 10_000;
 const STREAM_REFUSALS_BEFORE_GIVING_UP = 4;
 
 /** Delay before reconnect attempt `attempt + 1`, after `attempt` fast failures. */
+/** Why an attachment upload was refused, for the send error: the server's message (a quota, a size) when it gave one. */
+function uploadErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  return message ? `Attachments not sent: ${message}` : "Attachments could not be uploaded; the message was not sent.";
+}
+
 function reconnectDelayMs(attempt: number): number {
   const ceiling = Math.min(RECONNECT_BACKOFF_CAP_MS, RECONNECT_BACKOFF_BASE_MS * 2 ** (attempt - 1));
   return Math.round(ceiling * (1 - RECONNECT_BACKOFF_JITTER * Math.random()));
@@ -522,6 +528,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   const heldMessages = heldState && heldState.chatId === id ? heldState.items : NO_HELD_MESSAGES;
   const globalSessionActive = useIsSessionActive(id);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  /** Why a send's attachments were refused (a quota, too many uploads at once) — shown above the composer. */
+  const [uploadError, setUploadError] = useState<{ chatId: string; message: string } | null>(null);
   const [showDraftModal, setShowDraftModal] = useState(false);
   const [draftMessage, setDraftMessage] = useState("");
   // Optimistically-rendered user messages, oldest first. A list rather than a
@@ -2928,7 +2936,14 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 console.error("Image upload failed:", uploadResult.errors);
               }
             } catch (error) {
+              // A refused upload (a quota, too many at once) is not sent
+              // without its attachments: the prompt goes back with the reason.
               console.error("Image upload error:", error);
+              if (!notFromComposer) restoreNewChatComposer(prompt, images);
+              onRefused?.();
+              setNetworkError(uploadErrorMessage(error));
+              resyncAfterRefusal();
+              return;
             }
           }
 
@@ -3022,6 +3037,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           // EXISTING CHAT MODE: POST to /api/chats/:id/message
           // Handle image upload first if images are provided
           let imageIds: string[] = [];
+          setUploadError((current) => (current?.chatId === id ? null : current));
           if (images && images.length > 0) {
             try {
               const uploadResult = await uploadImages(id, images);
@@ -3031,7 +3047,17 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 console.error("Image upload failed:", uploadResult.errors);
               }
             } catch (error) {
+              // Refused (a quota, too many at once): nothing is sent without
+              // its attachments, and both go back into an empty composer.
               console.error("Image upload error:", error);
+              if (!notFromComposer) {
+                promptInputSetValue?.((current) => (current === "" ? prompt : current));
+                if (images.length) promptInputAddImages?.(images);
+              }
+              onRefused?.();
+              setUploadError({ chatId: id, message: uploadErrorMessage(error) });
+              resyncAfterRefusal();
+              return;
             }
           }
 
@@ -3186,6 +3212,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       sendBlockedReason,
       retireOpenDraft,
       restoreNewChatComposer,
+      promptInputSetValue,
+      promptInputAddImages,
       setMessages,
     ],
   );
@@ -5568,6 +5596,19 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
               type="button"
               aria-label="Dismiss"
               onClick={() => setAsideError(null)}
+              style={{ display: "flex", padding: 2, border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer" }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+        {uploadError && uploadError.chatId === id && (
+          <div role="alert" style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 12px", fontSize: 12, color: "var(--error)" }}>
+            <span style={{ flex: 1, minWidth: 0 }}>{uploadError.message}</span>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => setUploadError(null)}
               style={{ display: "flex", padding: 2, border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer" }}
             >
               <X size={14} />

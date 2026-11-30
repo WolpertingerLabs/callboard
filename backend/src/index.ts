@@ -92,6 +92,7 @@ import { loginHandler, logoutHandler, checkAuthHandler, requireAllowedIp, requir
 import { createLogger } from "./utils/logger.js";
 import { installProcessGuards } from "./utils/process-guards.js";
 import { sweepTrash } from "./utils/worktree-trash.js";
+import { startUploadRetention } from "./services/upload-retention.js";
 import { sweepClaudeSettingsFiles } from "./services/claude-settings-file.js";
 import { initScheduler, shutdownScheduler } from "./services/cron-scheduler.js";
 import { initJobRunner, shutdownJobRunner } from "./services/job-runner.js";
@@ -596,6 +597,15 @@ server.once("listening", () => {
     for (const error of swept.errors) log.warn(`Trash sweep: ${error}`);
   } catch (err: any) {
     log.error(`Trash sweep failed: ${err.message}`);
+  }
+
+  // Temporary uploads a previous process left, now; uploads never used in a
+  // chat, past their grace period, shortly after and then periodically.
+  // Conservative by construction — see services/upload-retention.ts.
+  try {
+    startUploadRetention();
+  } catch (err: any) {
+    log.error(`Upload retention failed to start: ${err.message}`);
   }
 
   // Start the drawlatch daemon based on configured mode, then initialize event
