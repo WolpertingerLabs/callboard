@@ -49,6 +49,44 @@ const sha = (data: string | Buffer) => createHash("sha256").update(data).digest(
 const tags: string[] = [];
 /** What this test's builds left untagged, removed by ID at the end, after the tags (see the header). */
 const layers = buildLeftovers(execDocker());
+/**
+ * The test's own sweep, after that: every image new since it started, untagged, whose ID its own builds
+ * printed (the test writes every recipe, so their output is its own). Needed for the base build's
+ * intermediate layers: with the containerd image store, removing a tag prunes no parents, and those
+ * chains end at the Node image's per-platform parent rather than an image the test can name.
+ */
+const own = { before: new Set<string>(), printed: new Set<string>() };
+let pending = "";
+function onBuildOutput(chunk: string) {
+  layers.onOutput(chunk);
+  const lines = (pending + chunk).split("\n");
+  pending = lines.pop() ?? "";
+  for (const line of lines) {
+    const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
+    if (match) own.printed.add(match[1]!);
+  }
+}
+const allImages = async () =>
+  (await docker(["images", "-aq", "--no-trunc"]))
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+async function sweep(): Promise<void> {
+  const mine = (await allImages()).filter((id) => !own.before.has(id) && [...own.printed].some((short) => id.slice(7).startsWith(short)));
+  const info = new Map<string, { tags: number; parent: string }>();
+  for (const id of mine) {
+    const [tags, parent] = (await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', id]).catch(() => "")).trim().split("\t");
+    if (tags !== undefined) info.set(id, { tags: Number(tags), parent: parent ?? "" });
+  }
+  const depth = (id: string) => {
+    let n = 0;
+    for (let at = info.get(id)?.parent; at && info.has(at); at = info.get(at)?.parent) n++;
+    return n;
+  };
+  // Children first; --no-prune, never -f: anything in use stays.
+  for (const id of [...info.keys()].filter((id) => info.get(id)!.tags === 0).sort((a, b) => depth(b) - depth(a)))
+    await docker(["rmi", "--no-prune", id]).catch(() => {});
+}
 /** The base's FROM image, which every image this test builds descends from. */
 let nodeImageId = "";
 
@@ -99,7 +137,8 @@ beforeAll(async () => {
   // Everything this test's builds create is tracked from here, the base included, and removed at the end.
   const node = /^ARG NODE_IMAGE=(\S+)$/m.exec(readFileSync(join(sandboxBuildContext(), "docker", "Dockerfile"), "utf8"))?.[1];
   await layers.begin();
-  await buildSandboxImage({ image: baseImage, builderImage, onOutput: layers.onOutput });
+  own.before = new Set(await allImages());
+  await buildSandboxImage({ image: baseImage, builderImage, onOutput: onBuildOutput });
   nodeImageId = node ? ((await imageId(execDocker(), node)) ?? "") : "";
 }, 1_800_000);
 
@@ -109,8 +148,9 @@ afterAll(async () => {
   // image store, removing a parent first leaves its children's chains pointing at nothing).
   const roots = [await imageId(execDocker(), builderImage), await imageId(execDocker(), baseImage), nodeImageId].filter((id): id is string => !!id);
   await layers.removeCreated(roots);
-  // Then the tags, newest first (profiles before the base and builder), each pruning its untagged parents.
+  // Then the tags, newest first (profiles before the base and builder), and what they leave.
   for (const tag of [...tags].reverse()) await docker(["rmi", tag]).catch(() => {});
+  await sweep();
   // What this test made, file by file: never a recursive delete.
   const cache = join(dataDir, "sandbox-desktop", "profile-downloads");
   for (const { sha256 } of Object.values(downloads)) await unlink(join(cache, sha256)).catch(() => {});
@@ -154,7 +194,7 @@ async function build(name: string, extra: Record<string, unknown>, options: { de
     baseImage,
     onOutput: (chunk) => {
       output += chunk;
-      layers.onOutput(chunk);
+      onBuildOutput(chunk);
     },
     ...options,
   }).then(
@@ -248,7 +288,7 @@ async function setupBuild(
     {
       onOutput: (chunk) => {
         output += chunk;
-        layers.onOutput(chunk);
+        onBuildOutput(chunk);
       },
       input: tarStream(contextEntries(context)),
     },
