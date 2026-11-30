@@ -135,6 +135,12 @@ async function turn(
      * translateCodexOptions applies (what #646 shipped before its review).
      */
     unplanned?: boolean;
+    /**
+     * Retry a start that died in Codex's sandbox setup (default true). False
+     * for a turn that is meant to be refused: every attempt is another chance
+     * for the race to let it start, so it gets exactly one.
+     */
+    retryStart?: boolean;
   } = {},
 ): Promise<string> {
   api.steps = (Array.isArray(item) ? item : [item]).map((s, i) => ({ ...s, id: `fc_${i}`, call_id: `call_${i}` }));
@@ -210,7 +216,7 @@ async function turn(
     } catch (err) {
       out = `RUN-ERROR ${err instanceof Error ? err.message : String(err)}`;
     }
-    if (!isStartRace(out) || attempt === START_ATTEMPTS) return out;
+    if (opts.retryStart === false || !isStartRace(out) || attempt === START_ATTEMPTS) return out;
     // Only retry against the same fixture. If anything that was missing is
     // still there after removing placeholders, the next attempt would be a
     // different case (a B1 control with ~/.callboard-dev present starts, as it
@@ -237,11 +243,12 @@ async function turn(
  * to start" as "the write didn't land".
  *
  * So: retried only when the session never reached the model (no request at
- * all, so no tool call ran) and died in that helper. Never the assertion. A
- * turn the profile is *meant* to refuse (the B1 control) fails the same way on
- * every attempt and still returns RUN-ERROR; one that starts on a retry is a
- * real start, with the same profile, against the same fixture — the fixture is
- * verified restored first (removePlaceholders), or there is no retry.
+ * all, so no tool call ran) and died in that helper. Never the assertion, and
+ * never a turn the profile is *meant* to refuse (`retryStart: false`, the B1
+ * control): its refusal is the same race, so a retry is a second chance to
+ * start. A turn that starts on a retry is a real start, with the same profile,
+ * against the same fixture: the fixture is verified restored first
+ * (removePlaceholders), or there is no retry.
  */
 const START_ATTEMPTS = 4;
 const START_RACE = /thread\/start failed: .*fs sandbox helper failed .*bwrap: /;
@@ -373,7 +380,13 @@ describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-d
   it("control: the uncollapsed entries (parent missing) don't start in a chat whose folder is HOME", async () => {
     const { h, prod, probeCmd } = fresh();
     const raw = [join(prod, "operator"), join(h, ".callboard-dev", "operator"), join(h, ".callboard-dev", "chats")];
-    expect(await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw } })).toMatch(/RUN-ERROR/);
+    // One attempt, never retried. Known to flake under load in Codex 0.172: the
+    // refusal comes from the same placeholder race as START_RACE, and now and
+    // then Codex wins it and starts (seen in CI with no retry at all). When it
+    // does, the seal key is still unreadable and `mkdir` finds the placeholder
+    // mounted ("Already exists"), so protection held; only the refusal this
+    // control expects is nondeterministic. Reported rather than loosened.
+    expect(await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw }, retryStart: false })).toMatch(/RUN-ERROR/);
   }, 120_000);
 
   it.each([
