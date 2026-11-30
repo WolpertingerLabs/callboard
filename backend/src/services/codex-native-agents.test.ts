@@ -238,14 +238,14 @@ it("reads native ownership that follows a large unrelated object, however large 
   expect(() => assertNativeAgentControllable(CHILD)).toThrow("read-only");
 });
 
-it("an oversized root header is an ordinary root: discoverable, resumable, with its transcript intact", () => {
+it("an oversized root header is an ordinary root: discoverable, resumable, with its transcript intact", async () => {
   const path = rollout(ROOT, null, [event("task_started"), message("root output"), event("task_complete")], {
     base_instructions: { text: "x".repeat(1400 * 1024) },
   });
   expect(readCodexSessionMeta(path)).toMatchObject({ id: ROOT, cwd: "/tmp/repo" });
   expect(readCodexSessionMeta(path)?.isNativeThread).toBeUndefined();
   const provider = new CodexSessionProvider();
-  expect(provider.discoverSessions({ limit: 10, offset: 0 }).sessions.map((s) => [s.sessionId, s.folder])).toEqual([[ROOT, "/tmp/repo"]]);
+  expect((await provider.discoverSessions({ limit: 10, offset: 0 })).sessions.map((s) => [s.sessionId, s.folder])).toEqual([[ROOT, "/tmp/repo"]]);
   expect(provider.resolveSession(ROOT)?.folder).toBe("/tmp/repo");
   expect(JSON.stringify(parseCodexRollout(path))).toContain("root output");
   state.chats = [{ id: ROOT, session_id: ROOT, metadata: '{"provider":"codex"}', folder: "/tmp/repo", session_log_path: null, created_at: "", updated_at: "" }];
@@ -337,7 +337,7 @@ it("includes unpersisted native descendants in both card lifecycle scopes", asyn
   ];
   const { chatsRouter } = await import("../routes/chats.js");
   const handler = (chatsRouter as any).stack.find((layer: any) => layer.route?.path === "/" && layer.route.methods.get).route.stack[0].handle;
-  const list = (cardLifecycle: string) => {
+  const list = async (cardLifecycle: string) => {
     let data: any;
     const res = {
       json: (value: unknown) => {
@@ -345,21 +345,21 @@ it("includes unpersisted native descendants in both card lifecycle scopes", asyn
       },
       status: () => res,
     };
-    handler({ query: { cached: "false", cardLifecycle, limit: "50", includeLineage: "true" } }, res);
+    await handler({ query: { cached: "false", cardLifecycle, limit: "50", includeLineage: "true" } }, res);
     return data;
   };
-  expect(list("active").chats.map((chat: any) => chat.id)).toContain(CHILD);
-  expect(JSON.parse(list("active").chats.find((chat: any) => chat.id === CHILD).metadata).parentChatId).toBe("stored-root");
-  expect(list("inactive").chats.map((chat: any) => chat.id)).not.toContain(CHILD);
+  expect((await list("active")).chats.map((chat: any) => chat.id)).toContain(CHILD);
+  expect(JSON.parse((await list("active")).chats.find((chat: any) => chat.id === CHILD).metadata).parentChatId).toBe("stored-root");
+  expect((await list("inactive")).chats.map((chat: any) => chat.id)).not.toContain(CHILD);
   state.chats[0].metadata = JSON.stringify({ provider: "codex", card: { lifecycle: "closed" } });
-  expect(list("inactive").chats.map((chat: any) => chat.id)).toContain(CHILD);
-  expect(list("active").chats.map((chat: any) => chat.id)).not.toContain(CHILD);
+  expect((await list("inactive")).chats.map((chat: any) => chat.id)).toContain(CHILD);
+  expect((await list("active")).chats.map((chat: any) => chat.id)).not.toContain(CHILD);
   // A Codex CLI session that was never a Callboard chat is not a card member
   // in either scope, exactly like a Claude CLI session without a record.
   rollout(SIBLING, null);
-  expect(list("inactive").chats.map((chat: any) => chat.id)).not.toContain(SIBLING);
-  expect(list("active").chats.map((chat: any) => chat.id)).not.toContain(SIBLING);
-  expect(list("all").chats.map((chat: any) => chat.id)).toContain(SIBLING); // still a discovered session
+  expect((await list("inactive")).chats.map((chat: any) => chat.id)).not.toContain(SIBLING);
+  expect((await list("active")).chats.map((chat: any) => chat.id)).not.toContain(SIBLING);
+  expect((await list("all")).chats.map((chat: any) => chat.id)).toContain(SIBLING); // still a discovered session
 }, 30000);
 
 it("admits synthetic entries only for native descendants and the filesystem-only parents that anchor them", () => {
@@ -385,7 +385,7 @@ it("does not replay discarded excludeTriggered rows before pagination", async ()
     },
     status: () => res,
   };
-  handler({ query: { cached: "false", excludeTriggered: "true", limit: "1" } }, res);
+  await handler({ query: { cached: "false", excludeTriggered: "true", limit: "1" } }, res);
   expect(data.chats).toHaveLength(1);
   expect(vi.mocked(fs.readSync).mock.calls.filter((args) => Number((args as unknown[])[3]) > 1024 * 1024).length).toBeLessThanOrEqual(1);
 }, 30000);

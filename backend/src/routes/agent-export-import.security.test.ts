@@ -33,7 +33,7 @@ const DATA = mkdtempSync(join(tmpdir(), "callboard-import-sec-"));
 process.env.CALLBOARD_DATA_DIR = DATA;
 const OUTSIDE = mkdtempSync(join(tmpdir(), "callboard-import-sec-outside-"));
 
-vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn() }));
+vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn(() => true), cancelAllJobsForAgent: vi.fn() }));
 vi.mock("../services/reasoning-capabilities.js", () => ({ assertStoredReasoningEffort: vi.fn(async () => {}) }));
 // createAgent is the real one unless a test sets a failure for it.
 const fileService = vi.hoisted(() => ({ createAgentFailure: null as Error | null }));

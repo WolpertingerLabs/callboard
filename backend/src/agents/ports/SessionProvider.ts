@@ -113,8 +113,14 @@ export interface SessionProvider {
    * The limit/offset are a performance hint for single-provider mode.
    * When multiple providers are registered, the merge layer may request
    * all sessions and handle pagination itself.
+   *
+   * Async, and must stay off the event loop: every chat-list and chat-search
+   * request reaches this, over a corpus that can be tens of thousands of
+   * files. Walk with async fs (see `utils/discovery-scan.ts`), share
+   * concurrent walks, bound the walk, and report a cut-short walk as
+   * `partial` with a warning rather than as the corpus.
    */
-  discoverSessions(opts: { limit: number; offset: number }): DiscoverResult;
+  discoverSessions(opts: { limit: number; offset: number }): Promise<DiscoverResult>;
 
   /**
    * Resolve a session ID to its log file path and folder info.

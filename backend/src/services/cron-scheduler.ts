@@ -19,11 +19,24 @@ import type { CronJob } from "shared";
 
 const log = createLogger("cron-scheduler");
 
-// Map of jobId → scheduled cron task
-const scheduledTasks = new Map<string, cron.ScheduledTask>();
-// Map of jobId → agentAlias (needed to resolve agent on fire)
-const jobAgentMap = new Map<string, string>();
-// Map of jobId → chatId of the currently-running session (for skipIfRunning)
+// Job ids are only unique within one agent: an imported or cloned agent, or a
+// hand-edited file, can repeat another agent's id. Every map here is therefore
+// keyed by (alias, jobId), never by the bare id, so one agent's jobs can never
+// replace, cancel or block another's.
+interface ScheduledEntry {
+  alias: string;
+  jobId: string;
+  task: cron.ScheduledTask;
+}
+
+/** The scheduler's key for one agent's job. Aliases cannot contain ":", so the pair is unambiguous. */
+function jobKey(alias: string, jobId: string): string {
+  return `${alias}:${jobId}`;
+}
+
+// (alias, jobId) → scheduled cron task
+const scheduledTasks = new Map<string, ScheduledEntry>();
+// (alias, jobId) → chatId of the currently-running session (for skipIfRunning)
 const runningChatIds = new Map<string, string>();
 
 /**
@@ -37,22 +50,11 @@ export function initScheduler(): void {
   let totalScheduled = 0;
 
   for (const agent of agents) {
-    // Ensure default cron jobs (e.g., heartbeat) exist for every agent
-    ensureDefaultCronJobs(agent.alias);
-
-    // Skip scheduling for disabled agents
-    if (agent.enabled === false) {
-      log.info(`Agent ${agent.alias} is disabled — skipping cron scheduling`);
-      continue;
-    }
-
-    const jobs = listCronJobs(agent.alias);
-    for (const job of jobs) {
-      if (job.status === "active") {
-        if (scheduleJob(agent.alias, job)) {
-          totalScheduled++;
-        }
-      }
+    // One agent's bad state must not keep every agent after it unscheduled.
+    try {
+      totalScheduled += scheduleAgentJobs(agent.alias, agent.enabled !== false);
+    } catch (error) {
+      log.error(`Could not schedule cron jobs for agent ${agent.alias}: ${(error as Error).message}`);
     }
   }
 
@@ -60,8 +62,35 @@ export function initScheduler(): void {
 }
 
 /**
- * Schedule a single cron job. If a job with the same ID is already scheduled,
- * it is cancelled first.
+ * Ensure an agent's default jobs exist and, if `enabled`, schedule its active
+ * jobs. Returns how many were scheduled. A job that fails to schedule is
+ * logged and skipped; the agent's other jobs still are.
+ */
+export function scheduleAgentJobs(alias: string, enabled: boolean): number {
+  // Ensure default cron jobs (e.g., heartbeat) exist for every agent
+  ensureDefaultCronJobs(alias);
+
+  // Skip scheduling for disabled agents
+  if (!enabled) {
+    log.info(`Agent ${alias} is disabled — skipping cron scheduling`);
+    return 0;
+  }
+
+  let scheduled = 0;
+  for (const job of listCronJobs(alias)) {
+    if (job.status !== "active") continue;
+    try {
+      if (scheduleJob(alias, job)) scheduled++;
+    } catch (error) {
+      log.error(`Could not schedule cron job ${job.id} for agent ${alias}: ${(error as Error).message}`);
+    }
+  }
+  return scheduled;
+}
+
+/**
+ * Schedule a single cron job. If this agent already has a job with the same
+ * ID scheduled, it is cancelled first. Another agent's job is never touched.
  *
  * Returns true if the job was scheduled successfully.
  */
@@ -72,97 +101,112 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     return false;
   }
 
-  // Cancel existing task if present
-  cancelJob(job.id);
+  // Cancel this agent's existing task for the job, if present
+  cancelJob(alias, job.id);
+  const key = jobKey(alias, job.id);
 
   // Resolve the agent's timezone (if configured) so cron fires in the user's local time
   const agentConfig = getAgent(alias);
   const timezone = agentConfig?.userTimezone;
 
-  const task = cron.schedule(
-    job.schedule,
-    async () => {
-      // Agent-level enabled check — skip if agent is disabled
-      const latestConfig = getAgent(alias);
-      if (latestConfig?.enabled === false) {
-        log.info(`Agent ${alias} is disabled — skipping cron job: ${job.name} (${job.id})`);
-        computeAndStoreNextRun(alias, job, timezone);
-        return;
-      }
+  const fire = async (): Promise<void> => {
+    // Agent-level enabled check — skip if agent is disabled
+    const latestConfig = getAgent(alias);
+    if (latestConfig?.enabled === false) {
+      log.info(`Agent ${alias} is disabled — skipping cron job: ${job.name} (${job.id})`);
+      computeAndStoreNextRun(alias, job, timezone);
+      return;
+    }
 
-      log.info(`Cron job fired: ${job.name} (${job.id}) for agent ${alias}`);
+    log.info(`Cron job fired: ${job.name} (${job.id}) for agent ${alias}`);
 
-      // Skip-if-running check — skip if previous session is still active
-      if (job.skipIfRunning) {
-        const activeChatId = runningChatIds.get(job.id);
-        if (activeChatId && sessionRegistry.has(activeChatId)) {
-          log.info(`Skipping job ${job.name} (${job.id}) — previous session ${activeChatId} still running`);
-          appendActivity(alias, {
-            type: "cron",
-            message: `Cron job "${job.name}" skipped (previous run still active)`,
-            metadata: { jobId: job.id, jobName: job.name, reason: "skip_if_running", activeChatId },
-          });
-          computeAndStoreNextRun(alias, job, timezone);
-          return;
-        }
-      }
-
-      // Quiet hours check — skip repetitive jobs, let one-off jobs through
-      if (job.type !== "one-off" && isInQuietHours(job.quietHours, latestConfig?.userTimezone)) {
-        log.info(`Quiet hours active for agent ${alias}, skipping cron job: ${job.name} (${job.id})`);
+    // Skip-if-running check — skip if previous session is still active
+    if (job.skipIfRunning) {
+      const activeChatId = runningChatIds.get(key);
+      if (activeChatId && sessionRegistry.has(activeChatId)) {
+        log.info(`Skipping job ${job.name} (${job.id}) — previous session ${activeChatId} still running`);
         appendActivity(alias, {
           type: "cron",
-          message: `Cron job "${job.name}" skipped (quiet hours active)`,
-          metadata: { jobId: job.id, jobName: job.name, reason: "quiet_hours" },
+          message: `Cron job "${job.name}" skipped (previous run still active)`,
+          metadata: { jobId: job.id, jobName: job.name, reason: "skip_if_running", activeChatId },
         });
         computeAndStoreNextRun(alias, job, timezone);
         return;
       }
+    }
 
-      // Update lastRun timestamp
-      const now = Date.now();
-      updateCronJob(alias, job.id, { lastRun: now });
-
-      // Execute the agent. Provider/model/effort, when set on the action,
-      // override the agent's default — that's how a single agent can have
-      // some cron jobs running on Claude Code and others on OpenRouter
-      // with custom reasoning budgets. The executor forwards them to
-      // claude.ts#sendMessage which persists into chat metadata.
-      const prompt = job.action?.prompt || `Cron job "${job.name}" fired. Execute the scheduled task.`;
-      const result = await executeAgent({
-        agentAlias: alias,
-        prompt,
-        triggeredBy: "cron",
-        metadata: { jobId: job.id, jobName: job.name, schedule: job.schedule },
-        maxTurns: job.action?.maxTurns,
-        ...(job.action?.provider && { provider: job.action.provider }),
-        ...(job.action?.model && { model: job.action.model }),
-        ...(job.action?.effort && { effort: job.action.effort }),
-        ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
+    // Quiet hours check — skip repetitive jobs, let one-off jobs through
+    if (job.type !== "one-off" && isInQuietHours(job.quietHours, latestConfig?.userTimezone)) {
+      log.info(`Quiet hours active for agent ${alias}, skipping cron job: ${job.name} (${job.id})`);
+      appendActivity(alias, {
+        type: "cron",
+        message: `Cron job "${job.name}" skipped (quiet hours active)`,
+        metadata: { jobId: job.id, jobName: job.name, reason: "quiet_hours" },
       });
-
-      // Track running session for skipIfRunning
-      if (result?.chatId) {
-        runningChatIds.set(job.id, result.chatId);
-      }
-
-      // For one-off jobs, mark as completed after first execution
-      if (job.type === "one-off") {
-        log.info(`One-off cron job completed: ${job.name} (${job.id})`);
-        updateCronJob(alias, job.id, { status: "completed" });
-        cancelJob(job.id);
-      }
-
-      // Compute and store nextRun
       computeAndStoreNextRun(alias, job, timezone);
-    },
+      return;
+    }
+
+    // Update lastRun timestamp
+    const now = Date.now();
+    // Informational: a failed write (corrupt or oversized file) must not stop the run.
+    try {
+      updateCronJob(alias, job.id, { lastRun: now });
+    } catch (error) {
+      log.error(`Could not record lastRun for cron job ${job.id} of agent ${alias}: ${(error as Error).message}`);
+    }
+
+    // Execute the agent. Provider/model/effort, when set on the action,
+    // override the agent's default — that's how a single agent can have
+    // some cron jobs running on Claude Code and others on OpenRouter
+    // with custom reasoning budgets. The executor forwards them to
+    // claude.ts#sendMessage which persists into chat metadata.
+    const prompt = job.action?.prompt || `Cron job "${job.name}" fired. Execute the scheduled task.`;
+    const result = await executeAgent({
+      agentAlias: alias,
+      prompt,
+      triggeredBy: "cron",
+      metadata: { jobId: job.id, jobName: job.name, schedule: job.schedule },
+      maxTurns: job.action?.maxTurns,
+      ...(job.action?.provider && { provider: job.action.provider }),
+      ...(job.action?.model && { model: job.action.model }),
+      ...(job.action?.effort && { effort: job.action.effort }),
+      ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
+    });
+
+    // Track running session for skipIfRunning
+    if (result?.chatId) {
+      runningChatIds.set(key, result.chatId);
+    }
+
+    // For one-off jobs, mark as completed after first execution
+    if (job.type === "one-off") {
+      log.info(`One-off cron job completed: ${job.name} (${job.id})`);
+      try {
+        updateCronJob(alias, job.id, { status: "completed" });
+      } finally {
+        // Never fire a one-off twice, even if its status could not be saved.
+        cancelJob(alias, job.id);
+      }
+    }
+
+    // Compute and store nextRun
+    computeAndStoreNextRun(alias, job, timezone);
+  };
+
+  const task = cron.schedule(
+    job.schedule,
+    () =>
+      fire().catch((error: Error) => {
+        // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
+        log.error(`Cron job ${job.id} for agent ${alias} failed: ${error.message}`);
+      }),
     {
       ...(timezone ? { timezone } : {}),
     },
   );
 
-  scheduledTasks.set(job.id, task);
-  jobAgentMap.set(job.id, alias);
+  scheduledTasks.set(key, { alias, jobId: job.id, task });
 
   // Set initial nextRun
   computeAndStoreNextRun(alias, job, timezone);
@@ -172,16 +216,17 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
 }
 
 /**
- * Cancel a scheduled cron job.
+ * Cancel one agent's scheduled cron job. A job with the same ID belonging to
+ * another agent is left alone.
  */
-export function cancelJob(jobId: string): void {
-  const task = scheduledTasks.get(jobId);
-  if (task) {
-    task.stop();
-    scheduledTasks.delete(jobId);
-    jobAgentMap.delete(jobId);
-    runningChatIds.delete(jobId);
-    log.debug(`Cancelled job ${jobId}`);
+export function cancelJob(alias: string, jobId: string): void {
+  const key = jobKey(alias, jobId);
+  const entry = scheduledTasks.get(key);
+  if (entry) {
+    entry.task.stop();
+    scheduledTasks.delete(key);
+    runningChatIds.delete(key);
+    log.debug(`Cancelled job ${jobId} for agent ${alias}`);
   }
 }
 
@@ -189,15 +234,15 @@ export function cancelJob(jobId: string): void {
  * Cancel all jobs for a specific agent (used when agent is deleted).
  */
 export function cancelAllJobsForAgent(alias: string): void {
-  const toCancel: string[] = [];
-  for (const [jobId, agentAlias] of jobAgentMap.entries()) {
-    if (agentAlias === alias) {
-      toCancel.push(jobId);
-    }
+  const toCancel = [...scheduledTasks.values()].filter((entry) => entry.alias === alias);
+  for (const { jobId } of toCancel) {
+    cancelJob(alias, jobId);
   }
-  for (const jobId of toCancel) {
-    cancelJob(jobId);
-  }
+}
+
+/** Whether this agent's job is currently scheduled. */
+export function isJobScheduled(alias: string, jobId: string): boolean {
+  return scheduledTasks.has(jobKey(alias, jobId));
 }
 
 /**
@@ -219,12 +264,11 @@ function computeAndStoreNextRun(alias: string, job: CronJob, timezone?: string):
  * Graceful shutdown: stop all scheduled tasks.
  */
 export function shutdownScheduler(): void {
-  for (const [jobId, task] of scheduledTasks.entries()) {
+  for (const { alias, jobId, task } of scheduledTasks.values()) {
     task.stop();
-    log.debug(`Shutdown: stopped job ${jobId}`);
+    log.debug(`Shutdown: stopped job ${jobId} for agent ${alias}`);
   }
   scheduledTasks.clear();
-  jobAgentMap.clear();
   runningChatIds.clear();
   log.info("Cron scheduler shut down");
 }

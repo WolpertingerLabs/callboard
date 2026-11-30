@@ -128,7 +128,7 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   }
 
   // Sync scheduler: cancel old schedule, re-schedule if active
-  cancelJob(jobId);
+  cancelJob(alias, jobId);
   if (job.status === "active") {
     scheduleJob(alias, job);
   }
@@ -185,7 +185,7 @@ agentCronJobsRouter.delete("/:jobId", (req: Request, res: Response): void => {
   }
 
   // Cancel from scheduler before deleting
-  cancelJob(jobId);
+  cancelJob(alias, jobId);
 
   const deleted = deleteCronJob(alias, jobId);
   if (!deleted) {

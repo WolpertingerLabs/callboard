@@ -12,6 +12,7 @@
  * routes, and the runner so every entry point rejects the same things with
  * the same messages.
  */
+import { validateTriggerFilter } from "./automation-schema.js";
 import { readFileSync, readdirSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "node:crypto";
@@ -968,6 +969,9 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         break;
       case "wait_event":
         if (!step.filter || typeof step.filter !== "object") errors.push(`step "${step.id}": wait_event steps require a filter`);
+        // The same checks as an agent trigger's filter, including refusing
+        // regular expressions that can backtrack catastrophically.
+        else for (const problem of validateTriggerFilter(step.filter)) errors.push(`step "${step.id}": ${problem}`);
         checkTarget(step.id, "onTimeout", step.onTimeout, true);
         break;
       case "gate": {

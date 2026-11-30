@@ -10,13 +10,14 @@
  *
  * @see plans/agent-abstraction-layer.md
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "fs";
-import { execFileSync } from "child_process";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, type Dir, type Dirent } from "fs";
+import { opendir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { randomUUID } from "node:crypto";
 import type {
   SessionProvider,
   DiscoverResult,
+  DiscoveredSession,
   ResolvedSession,
   SubagentFile,
   SessionSearchFilters,
@@ -29,7 +30,6 @@ import {
   CLAUDE_PROJECTS_DIR,
   folderToProjectDir,
   getIgnoredProjectDirPrefixes,
-  ignoredPrefixGlobs,
   isIgnoredProjectDir,
   listClaudeProjectDirs,
   projectDirToFolder,
@@ -37,13 +37,372 @@ import {
 import { searchChats } from "../../../utils/chat-search.js";
 import { resolveWorktreeToMainRepoCached } from "../../../utils/git.js";
 import { createLogger } from "../../../utils/logger.js";
+import { createYielder, DEFAULT_SCAN_LIMITS, mapLimit, ScanBudget, SingleFlight, type ScanLimits } from "../../../utils/discovery-scan.js";
 import type { ParsedMessage } from "shared/types/index.js";
 
 const log = createLogger("claude-session-provider");
 
+// ── Transcript listing ────────────────────────────────────────────────
+//
+// Discovery used to be `execFileSync("find", …)` plus a `statSync` per file,
+// with a `readdirSync` fallback: every GET /api/chats and /api/chats/search
+// held the event loop for the whole walk (~2 s for 20k transcripts under eight
+// concurrent requests, warm page cache; up to `find`'s 30 s timeout, or
+// unbounded in the fallback, on a slow tree). It is now an async walk (see
+// `utils/discovery-scan.ts`) that is:
+//
+//  - **shared**: concurrent callers await one walk ({@link SingleFlight});
+//  - **memoized**, and validated the way Codex's rollout listing is: by the
+//    mtime of the root and of every project directory, which change exactly
+//    when a transcript is created, removed or renamed. A file appended to
+//    changes neither, so the memo also expires after {@link LISTING_TTL_MS},
+//    which bounds how stale `updatedAt` ordering can be; and a listing is only
+//    reused once every directory's mtime is older than {@link LISTING_SETTLE_MS}
+//    (a write in the same timestamp tick as the walk leaves the mtime as the
+//    walk saw it — see the note on Codex's `RolloutListingMemo`);
+//  - **bounded** by a {@link ScanBudget}: a walk that reads too many entries or
+//    runs too long stops and reports `partial`, rather than running unbounded.
+//
+// Same shape as before: `<root>/<dir>/<id>.jsonl`, regular files only (not
+// symlinks — `find -type f` without `-L`), project dirs that are real
+// directories and not ignored, sorted by mtime DESC then filename then path.
+// Without `find`, there is no prune glob to keep in step with
+// `isIgnoredProjectDir` any more: the JS matcher is the only one.
+
+/** One transcript, as the walk saw it. */
+interface ClaudeTranscript {
+  filePath: string;
+  sessionId: string;
+  projectDir: string;
+  mtimeMs: number;
+  birthtime: Date;
+  mtime: Date;
+}
+
+interface ClaudeListing {
+  key: string;
+  root: string;
+  walkedAt: number;
+  /** Root and every scanned project dir, with the mtime it had before it was read. */
+  directories: Map<string, number>;
+  transcripts: ClaudeTranscript[];
+  /** Why the listing is not the whole corpus; empty when it is. */
+  incomplete: string[];
+  /** sessionId → path, or null when two project dirs hold that id. Built on first use. */
+  byId?: Map<string, string | null>;
+  /**
+   * Project dir → decoded folder and its main repo, filled as pages are built.
+   * Decoding is sync filesystem probing (see `projectDirToFolder`); memoizing
+   * it on the listing means concurrent and repeated full drains pay for it
+   * once per listing rather than once per caller.
+   */
+  folders: Map<string, { folder: string; displayFolder: string }>;
+}
+
+const LISTING_TTL_MS = 1500;
+const LISTING_SETTLE_MS = 1100;
+/** Directories read, and files stat'ed, at once. libuv queues the rest. */
+const DIR_CONCURRENCY = 16;
+const STAT_CONCURRENCY = 32;
+
+let claudeListing: ClaudeListing | null = null;
+const listingFlight = new SingleFlight<ClaudeListing>();
+let claudeWalks = 0;
+
+/** Drop the memoized listing. Test seam. */
+export function clearClaudeDiscoveryCache(): void {
+  claudeListing = null;
+}
+
+/** Walks started since the process began. Test seam, for single-flight and memo assertions. */
+export function claudeDiscoveryWalkCount(): number {
+  return claudeWalks;
+}
+
+function listingKey(limits: ScanLimits): string {
+  return JSON.stringify([CLAUDE_PROJECTS_DIR, getIgnoredProjectDirPrefixes(), limits.maxEntries, limits.maxMs]);
+}
+
+async function listingIsCurrent(memo: ClaudeListing, key: string, now: number): Promise<boolean> {
+  if (memo.key !== key || now < memo.walkedAt || now - memo.walkedAt > LISTING_TTL_MS) return false;
+  for (const mtimeMs of memo.directories.values()) if (memo.walkedAt - mtimeMs <= LISTING_SETTLE_MS) return false;
+  const dirs = [...memo.directories];
+  let changed = false;
+  await mapLimit(
+    dirs,
+    STAT_CONCURRENCY,
+    async ([dir, mtimeMs]) => {
+      try {
+        if ((await stat(dir)).mtimeMs !== mtimeMs) changed = true;
+      } catch {
+        changed = true;
+      }
+    },
+    () => changed,
+  );
+  return !changed;
+}
+
+/** The current listing: the memo when it is still valid, else one (shared) walk. */
+async function getClaudeListing(limits: ScanLimits): Promise<ClaudeListing> {
+  const key = listingKey(limits);
+  return listingFlight.run(key, async () => {
+    const memo = claudeListing;
+    if (memo && (await listingIsCurrent(memo, key, Date.now()))) return memo;
+    const fresh = await walkClaudeProjects(key, limits);
+    claudeListing = fresh;
+    return fresh;
+  });
+}
+
+/** Read a directory's entries through `opendir`, charging each to the budget. */
+async function readEntries(dir: string, budget: ScanBudget): Promise<Dirent[]> {
+  const entries: Dirent[] = [];
+  const handle = await opendir(dir, { bufferSize: 128 });
+  try {
+    for (;;) {
+      const entry = await handle.read();
+      if (!entry) break;
+      if (!budget.take()) break;
+      entries.push(entry);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+  return entries;
+}
+
+/** One project dir's progress through the rounds of a walk. */
+interface DirRead {
+  name: string;
+  mtimeMs: number;
+  /** Entries taken so far, in read order. Appended one at a time: a spread of a large round overflows the argument limit. */
+  entries: Dirent[];
+  /** Names already taken, so no round can take one twice. */
+  names: Set<string>;
+  /** Kept open between rounds, so a round resumes where the last stopped (see {@link MAX_OPEN_DIR_HANDLES}). */
+  handle?: Dir;
+  done: boolean;
+  failed: boolean;
+}
+
+/**
+ * Take up to `share` new entries from `state`'s directory, charging each to
+ * the budget.
+ *
+ * A round resumes the handle the previous round left open. Without one (first
+ * round, or the open-handle cap was reached) it reopens the directory and reads
+ * from the start, skipping by NAME every entry already taken — never by
+ * position: a file created or deleted between rounds shifts positions, and a
+ * positional skip then takes some entries twice and misses others. The name
+ * set also guards the open-handle path, since readdir makes no promise about
+ * entries added or removed while a directory is being read.
+ */
+async function readDirRound(dirPath: string, state: DirRead, share: number, budget: ScanBudget, handles: { open: number }): Promise<void> {
+  let handle = state.handle;
+  state.handle = undefined;
+  if (handle) handles.open--;
+  else handle = await opendir(dirPath, { bufferSize: 128 });
+  let taken = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      if (taken >= share) break;
+      const entry = await handle.read();
+      if (!entry) {
+        complete = true;
+        break;
+      }
+      if (state.names.has(entry.name)) continue;
+      if (!budget.take()) break;
+      state.names.add(entry.name);
+      state.entries.push(entry);
+      taken++;
+    }
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+  state.done = complete;
+  if (!complete && handles.open < walkTuning.maxOpenDirHandles) {
+    state.handle = handle;
+    handles.open++;
+  } else {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Directory handles a walk keeps open between rounds. Past this, a dir that
+ * needs another round is closed and reread from the start (skipping by name).
+ */
+const MAX_OPEN_DIR_HANDLES = 64;
+
+/** Test seams for the round structure of a walk. */
+const walkTuning: { maxOpenDirHandles: number; afterRound?: (round: number) => void | Promise<void> } = { maxOpenDirHandles: MAX_OPEN_DIR_HANDLES };
+
+/** Test seam: cap open handles (0 forces every later round to reopen) and observe the gap between rounds. */
+export function setClaudeWalkTuningForTest(tuning: { maxOpenDirHandles?: number; afterRound?: (round: number) => void | Promise<void> } = {}): void {
+  walkTuning.maxOpenDirHandles = tuning.maxOpenDirHandles ?? MAX_OPEN_DIR_HANDLES;
+  walkTuning.afterRound = tuning.afterRound;
+}
+
+/** The smallest per-directory share of the entry budget in a round. */
+const MIN_DIR_SHARE = 16;
+/** Rounds of redistribution before a walk gives up on the dirs still unread. */
+const MAX_SHARE_ROUNDS = 12;
+
+async function walkClaudeProjects(key: string, limits: ScanLimits): Promise<ClaudeListing> {
+  claudeWalks++;
+  const root = CLAUDE_PROJECTS_DIR;
+  const walkedAt = Date.now();
+  const budget = new ScanBudget(limits);
+  const directories = new Map<string, number>();
+  const incomplete: string[] = [];
+  const empty = (): ClaudeListing => ({ key, root, walkedAt, directories, transcripts: [], incomplete, folders: new Map() });
+
+  try {
+    directories.set(root, (await stat(root)).mtimeMs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") incomplete.push(`could not read the projects directory: ${(error as Error).message}`);
+    return empty();
+  }
+
+  let rootEntries: Dirent[];
+  try {
+    rootEntries = await readEntries(root, budget);
+  } catch (error) {
+    incomplete.push(`could not read the projects directory: ${(error as Error).message}`);
+    return empty();
+  }
+  const projectDirs = rootEntries.filter((e) => e.isDirectory() && !isIgnoredProjectDir(e.name)).map((e) => e.name);
+
+  // Each project dir's mtime: the memo's validation key, and the walk order —
+  // newest first, so a walk cut short by its budget keeps the recent end.
+  let unreadable = 0;
+  const dated = (
+    await mapLimit(projectDirs, STAT_CONCURRENCY, async (name) => {
+      try {
+        return { name, mtimeMs: (await stat(join(root, name))).mtimeMs };
+      } catch {
+        unreadable++;
+        return undefined;
+      }
+    })
+  ).filter((d): d is { name: string; mtimeMs: number } => d !== undefined);
+  dated.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+
+  // The entry budget is shared FAIRLY between project dirs, so that a few dirs
+  // stuffed with entries (junk files, or simply many transcripts) cannot use it
+  // up before the rest are read. Each round gives every dir not yet fully read
+  // an equal share of what is left; a dir that ends within its share is done,
+  // and whatever it did not use goes to the dirs that need more next round.
+  // Only when the whole budget is spent is the listing partial, and then every
+  // dir has had at least an equal share of it.
+  const states: DirRead[] = dated.map((d) => ({ ...d, entries: [], names: new Set(), done: false, failed: false }));
+  const handles = { open: 0 };
+  let pending = states;
+  try {
+    for (let round = 0; pending.length > 0 && round < MAX_SHARE_ROUNDS; round++) {
+      if (budget.exhausted) break;
+      if (round > 0) await walkTuning.afterRound?.(round);
+      const share = Math.max(MIN_DIR_SHARE, Math.floor(budget.remainingEntries / pending.length));
+      await mapLimit(
+        pending,
+        DIR_CONCURRENCY,
+        async (state) => {
+          const dirPath = join(root, state.name);
+          try {
+            await readDirRound(dirPath, state, share, budget, handles);
+          } catch {
+            unreadable++;
+            state.failed = true;
+            return;
+          }
+          // Recorded only once read, so a dir the budget skipped is not claimed as validated.
+          directories.set(dirPath, state.mtimeMs);
+        },
+        () => budget.overtime,
+      );
+      pending = pending.filter((st) => !st.done && !st.failed);
+    }
+  } finally {
+    // A walk that stopped (budget, time, round cap) leaves handles open.
+    await Promise.all(states.map((st) => st.handle?.close().catch(() => {})));
+    for (const st of states) st.handle = undefined;
+  }
+  if (pending.length > 0 && !budget.exhausted) budget.reason ??= `stopped with ${pending.length} project directories not fully read`;
+
+  const candidates: { projectDir: string; filePath: string; sessionId: string }[] = [];
+  for (const state of states) {
+    const dirPath = join(root, state.name);
+    for (const entry of state.entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const sessionId = entry.name.replace(".jsonl", "");
+      if (!sessionId) continue;
+      candidates.push({ projectDir: state.name, filePath: join(dirPath, entry.name), sessionId });
+    }
+  }
+
+  const transcripts = (
+    await mapLimit(
+      candidates,
+      STAT_CONCURRENCY,
+      async (c): Promise<ClaudeTranscript | undefined> => {
+        try {
+          const st = await stat(c.filePath);
+          return { ...c, mtimeMs: st.mtimeMs, birthtime: st.birthtime, mtime: st.mtime };
+        } catch {
+          return undefined; // Removed between the listing and the stat.
+        }
+      },
+      () => budget.overtime,
+    )
+  ).filter((t): t is ClaudeTranscript => t !== undefined);
+
+  if (budget.reason) {
+    incomplete.push(budget.reason);
+    log.warn(`Claude transcript discovery ${budget.reason}; listing ${transcripts.length} transcripts`);
+  }
+  if (unreadable) incomplete.push(`skipped ${unreadable} unreadable project director${unreadable === 1 ? "y" : "ies"}`);
+
+  transcripts.sort((a, b) => b.mtimeMs - a.mtimeMs || basename(a.filePath).localeCompare(basename(b.filePath)) || a.filePath.localeCompare(b.filePath));
+  return { key, root, walkedAt, directories, transcripts, incomplete, folders: new Map() };
+}
+
+/**
+ * Where the last listing put `sessionId`, or undefined when it does not know
+ * (no listing yet, not in it, or in more than one project dir). A hint only:
+ * callers confirm it exists before using it.
+ *
+ * Which copy wins when one id exists in two project dirs: the listing knows
+ * only the dirs it read, so if the second copy appeared after the walk (or sits
+ * in a dir a partial walk never reached) the hint returns the listed copy,
+ * where the probe it short-circuits would have returned whichever came first
+ * in `readdir` order. Both choices are arbitrary, and both are the same session
+ * id: the path is `<dir>/<sessionId>.jsonl` and is confirmed to exist, so the
+ * hint can never resolve to another session's file. When the listing itself
+ * saw both copies it gives no hint (`null`) and the probe decides, as before.
+ */
+function listedPathOf(sessionId: string): string | undefined {
+  const memo = claudeListing;
+  if (!memo || memo.root !== CLAUDE_PROJECTS_DIR) return undefined;
+  if (!memo.byId) {
+    const byId = new Map<string, string | null>();
+    for (const t of memo.transcripts) byId.set(t.sessionId, byId.has(t.sessionId) ? null : t.filePath);
+    memo.byId = byId;
+  }
+  return memo.byId.get(sessionId) ?? undefined;
+}
+
 export class ClaudeCodeSessionProvider implements SessionProvider {
   readonly kind = "claude-code" as const;
   readonly eligibleDiscoveryPages = true;
+  private readonly scanLimits: ScanLimits;
+
+  constructor(opts: { scanLimits?: ScanLimits } = {}) {
+    this.scanLimits = opts.scanLimits ?? DEFAULT_SCAN_LIMITS;
+  }
 
   // ── Private direct-lookup helpers (no provider dispatch) ───────────
 
@@ -53,6 +412,11 @@ export class ClaudeCodeSessionProvider implements SessionProvider {
    * dispatches through all providers and would cause infinite recursion.
    */
   private _findLogPath(sessionId: string): string | null {
+    // The listing knows where most sessions live; one stat confirms it instead
+    // of probing every project dir. `basename(dirname())` re-checks the ignore
+    // list, which may have changed since the walk.
+    const listed = listedPathOf(sessionId);
+    if (listed && !isIgnoredProjectDir(basename(dirname(listed))) && existsSync(listed)) return listed;
     for (const dir of listClaudeProjectDirs()) {
       const candidate = join(CLAUDE_PROJECTS_DIR, dir, `${sessionId}.jsonl`);
       if (existsSync(candidate)) return candidate;
@@ -84,166 +448,50 @@ export class ClaudeCodeSessionProvider implements SessionProvider {
 
   // ── Discovery ───────────────────────────────────────────────────────
 
-  discoverSessions(opts: { limit: number; offset: number }): DiscoverResult {
+  /**
+   * Every transcript under `~/.claude/projects/<dir>/<id>.jsonl`, newest first,
+   * paginated. The walk is async and shared (see {@link getClaudeListing}); only
+   * the page is decoded into folders (memoized on the listing), with the loop
+   * given back as it goes.
+   */
+  async discoverSessions(opts: { limit: number; offset: number }): Promise<DiscoverResult> {
+    let listing: ClaudeListing;
     try {
-      return this._discoverPaginated(opts.limit, opts.offset);
+      listing = await getClaudeListing(this.scanLimits);
     } catch (error) {
       log.error(`Error in session discovery: ${error}`);
-      return this._discoverFallback(opts.limit, opts.offset);
+      return { sessions: [], total: 0, partial: true, warnings: [`transcript discovery failed: ${String(error)}`] };
     }
-  }
 
-  /**
-   * Primary discovery: uses `find` for speed, stats all files, sorts globally
-   * by mtime, then paginates.
-   *
-   * ## Why this is `execFileSync` with an argv array and not a command string
-   *
-   * It was `execSync` on an interpolated string, and the interpolated values
-   * come from `~/.callboard/ignored-project-dirs.json` — written over HTTP by
-   * `PUT /api/ignored-project-dirs`, which validated only "an array of
-   * strings". That is remote command execution on the daemon's machine by an
-   * authenticated client, and it was demonstrated end to end:
-   *
-   *   PUT  /api/ignored-project-dirs {"prefixes":["evil$(id > /tmp/proof)"]} → 200
-   *   GET  /api/chats                                                        → 200
-   *   cat /tmp/proof → uid=1001(cybil) …
-   *
-   * With an argv array there is no shell, so there is nothing for a prefix to
-   * escape into — the same structural argument `engine-install.ts` makes for
-   * the install endpoint, which this endpoint quietly undercut. Note the glob
-   * still works: `-path` matching is done by `find` itself, not by a shell, so
-   * the `*` must NOT be shell-expanded and passing it as a literal argv token
-   * is both safer and more correct.
-   *
-   * `timeout` + `killSignal: "SIGKILL"` because this had neither, and a bare
-   * timeout is not a bound anyway (Node sends SIGTERM at the deadline and then
-   * waits indefinitely). `maxBuffer` because the default 1 MB is reachable —
-   * `-print0` over a few thousand transcripts — and blowing it throws, which
-   * `discoverSessions` then absorbs into the slower fallback path rather than
-   * failing loudly.
-   *
-   * This is still synchronous, which is a separate defect with a separate
-   * argument: it blocks the event loop on the chat-listing path. Converting it
-   * belongs with the rest of that work, not with closing an injection.
-   */
-  private _discoverPaginated(limit: number, offset: number): DiscoverResult {
-    if (!existsSync(CLAUDE_PROJECTS_DIR)) return { sessions: [], total: 0 };
-
-    // Prune directories matching any configured ignore prefix. The globs are
-    // interpreted by `find`, so they are passed as literal tokens.
-    //
-    // `ignoredPrefixGlobs` rather than a `prefix*` written here, because this
-    // is the second of the ignore list's three matchers and it used to disagree
-    // with the first: `-path .../-tmp*` prunes `-tmpish`, which is not under
-    // `/tmp`. Both branches of the boundary rule now come from one function in
-    // `utils/paths.ts`, and a test drives a real `find` over a fixture to check
-    // the two still agree.
-    const pruneArgs = getIgnoredProjectDirPrefixes().flatMap((d) =>
-      ignoredPrefixGlobs(d).flatMap((glob) => ["-path", `${CLAUDE_PROJECTS_DIR}/${glob}`, "-prune", "-o"]),
-    );
-    const output = execFileSync("find", [CLAUDE_PROJECTS_DIR, ...pruneArgs, "-maxdepth", "2", "-name", "*.jsonl", "-type", "f", "-print0"], {
-      encoding: "utf8",
-      timeout: 30_000,
-      killSignal: "SIGKILL",
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    if (!output) return { sessions: [], total: 0 };
-
-    // Belt-and-suspenders: filter again in JS in case a prune did not apply
-    // (e.g. if the user edits the config without restarting the server and we
-    // somehow got a stale find output).
-    const filePaths = output.split("\0").filter((p) => {
-      if (!p.endsWith(".jsonl")) return false;
-      const projectDir = p.split("/").slice(0, -1).pop();
-      if (projectDir && isIgnoredProjectDir(projectDir)) return false;
-      return true;
-    });
-
-    const allStats: { filePath: string; mtimeMs: number; birthtime: Date; mtime: Date }[] = [];
-    for (const filePath of filePaths) {
-      try {
-        const st = statSync(filePath);
-        allStats.push({ filePath, mtimeMs: st.mtimeMs, birthtime: st.birthtime, mtime: st.mtime });
-      } catch {
-        continue;
+    const page = listing.transcripts.slice(opts.offset, opts.offset + opts.limit);
+    const sessions: DiscoveredSession[] = [];
+    // Path decoding and worktree resolution are sync and memoized per project
+    // dir; on a cold cache over a full drain they are the remaining loop time.
+    const maybeYield = createYielder();
+    for (const t of page) {
+      const pause = maybeYield();
+      if (pause) await pause;
+      let decoded = listing.folders.get(t.projectDir);
+      if (!decoded) {
+        const folder = projectDirToFolder(t.projectDir);
+        decoded = { folder, displayFolder: resolveWorktreeToMainRepoCached(folder).mainRepoPath };
+        listing.folders.set(t.projectDir, decoded);
       }
-    }
-
-    allStats.sort((a, b) => b.mtimeMs - a.mtimeMs || basename(a.filePath).localeCompare(basename(b.filePath)) || a.filePath.localeCompare(b.filePath));
-
-    const total = allStats.length;
-    const pageStats = allStats.slice(offset, offset + limit);
-    const sessions = [];
-
-    for (const { filePath, birthtime, mtime } of pageStats) {
-      const sessionId = filePath.split("/").pop()?.replace(".jsonl", "");
-      if (!sessionId) continue;
-
-      const projectDir = filePath.split("/").slice(0, -1).pop();
-      if (!projectDir) continue;
-
-      const originalFolder = projectDirToFolder(projectDir);
-      const { mainRepoPath } = resolveWorktreeToMainRepoCached(originalFolder);
-
       sessions.push({
-        sessionId,
-        folder: originalFolder,
-        displayFolder: mainRepoPath,
-        filePath,
-        createdAt: birthtime,
-        updatedAt: mtime,
+        sessionId: t.sessionId,
+        folder: decoded.folder,
+        displayFolder: decoded.displayFolder,
+        filePath: t.filePath,
+        createdAt: t.birthtime,
+        updatedAt: t.mtime,
       });
     }
 
-    return { sessions, total };
-  }
-
-  /**
-   * Fallback discovery: uses readdirSync when `find` command fails.
-   */
-  private _discoverFallback(limit: number, offset: number): DiscoverResult {
-    if (!existsSync(CLAUDE_PROJECTS_DIR)) return { sessions: [], total: 0 };
-
-    const results = [];
-    for (const dir of readdirSync(CLAUDE_PROJECTS_DIR)) {
-      if (isIgnoredProjectDir(dir)) continue;
-      const dirPath = join(CLAUDE_PROJECTS_DIR, dir);
-      try {
-        const dirStat = statSync(dirPath);
-        if (!dirStat.isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      const originalFolder = projectDirToFolder(dir);
-      const { mainRepoPath } = resolveWorktreeToMainRepoCached(originalFolder);
-      for (const file of readdirSync(dirPath)) {
-        if (!file.endsWith(".jsonl")) continue;
-        const sessionId = file.replace(".jsonl", "");
-        const filePath = join(dirPath, file);
-        try {
-          const st = statSync(filePath);
-          results.push({
-            sessionId,
-            folder: originalFolder,
-            displayFolder: mainRepoPath,
-            filePath,
-            createdAt: st.birthtime,
-            updatedAt: st.mtime,
-          });
-        } catch {
-          continue;
-        }
-      }
-    }
-
-    results.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.sessionId.localeCompare(b.sessionId) || a.filePath.localeCompare(b.filePath));
-
-    const total = results.length;
-    const sessions = results.slice(offset, offset + limit);
-    return { sessions, total };
+    return {
+      sessions,
+      total: listing.transcripts.length,
+      ...(listing.incomplete.length > 0 && { partial: true, warnings: listing.incomplete.map((w) => `transcript discovery ${w}`) }),
+    };
   }
 
   // ── Session resolution ──────────────────────────────────────────────

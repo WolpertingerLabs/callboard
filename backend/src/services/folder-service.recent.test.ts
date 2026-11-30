@@ -47,7 +47,7 @@ beforeEach(() => {
 });
 
 describe("getRecentFolders", () => {
-  it("counts every session, past the old 9999 cap, and stats each folder once", () => {
+  it("counts every session, past the old 9999 cap, and stats each folder once", async () => {
     const at = (min: number) => new Date(Date.UTC(2026, 0, 1, 0, min));
     sessions = [
       ...Array.from({ length: 10_000 }, () => ({ displayFolder: alpha, updatedAt: at(100) })),
@@ -56,7 +56,7 @@ describe("getRecentFolders", () => {
       { displayFolder: beta, updatedAt: at(60) },
     ];
 
-    const recent = folderService.getRecentFolders(10);
+    const recent = await folderService.getRecentFolders(10);
 
     expect(recent.map((r) => [r.path, r.chatCount, r.lastUsed])).toEqual([
       [alpha, 10_000, at(100).toISOString()],
@@ -66,15 +66,15 @@ describe("getRecentFolders", () => {
     expect(stats.sort()).toEqual([alpha, beta, gone].sort());
   });
 
-  it("caches per limit until clearCache", () => {
+  it("caches per limit until clearCache", async () => {
     sessions = [{ displayFolder: alpha, updatedAt: new Date() }];
-    expect(folderService.getRecentFolders(3)).toHaveLength(1);
+    expect(await folderService.getRecentFolders(3)).toHaveLength(1);
 
     sessions = [...sessions, { displayFolder: beta, updatedAt: new Date() }];
-    expect(folderService.getRecentFolders(3)).toHaveLength(1);
-    expect(folderService.getRecentFolders(4)).toHaveLength(2);
+    expect(await folderService.getRecentFolders(3)).toHaveLength(1);
+    expect(await folderService.getRecentFolders(4)).toHaveLength(2);
 
     folderService.clearCache();
-    expect(folderService.getRecentFolders(3)).toHaveLength(2);
+    expect(await folderService.getRecentFolders(3)).toHaveLength(2);
   });
 });

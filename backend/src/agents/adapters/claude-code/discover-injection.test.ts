@@ -96,14 +96,14 @@ describe("layer 1 — the spawn has no shell", () => {
   it.each([
     ["$(…) substitution", PAYLOAD],
     ["backtick substitution", BACKTICK_PAYLOAD],
-  ])("does not execute a %s that reaches the spawn", (_label, payload) => {
+  ])("does not execute a %s that reaches the spawn", async (_label, payload) => {
     // Validation bypassed on purpose — this layer has to hold on its own, for
     // the hand-edited file, the restored backup, the future writer that forgets.
     mocks.prefixes = [payload];
 
     if (!existsSync(CLAUDE_PROJECTS_DIR)) mkdirSync(CLAUDE_PROJECTS_DIR, { recursive: true });
     // Real discovery, the way `GET /api/chats` reaches it.
-    new ClaudeCodeSessionProvider().discoverSessions({ limit: 1, offset: 0 });
+    await new ClaudeCodeSessionProvider().discoverSessions({ limit: 1, offset: 0 });
 
     expect(existsSync(PROOF), "the payload executed — a shell is back in the chain").toBe(false);
   });
