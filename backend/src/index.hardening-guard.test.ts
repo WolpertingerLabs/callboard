@@ -105,7 +105,8 @@ describe("same-origin writes", () => {
   });
 
   it("registers no write route, router mount or app.route outside /api", () => {
-    const after = calls(index.slice(gate)).filter(({ method }) => method !== "get");
+    // `refuseUnmatched` is the final 404 (utils/body-admission.ts): it only refuses.
+    const after = calls(index.slice(gate)).filter(({ method, first }) => method !== "get" && !(method === "use" && first === "refuseUnmatched"));
     const offenders = after
       .filter(({ method, first }) => method === "route" || !pathOf(first)?.startsWith("/api"))
       .map(({ method, first }) => `${method} ${first}`);
@@ -176,6 +177,17 @@ describe("body admission", () => {
     expect(login).toBeLessThan(auth);
     expect(index.slice(0, auth).match(/loginJsonBody\(\)/g)).toHaveLength(1);
     expect(index.slice(login, auth).indexOf("loginJsonBody()")).toBeLessThan(index.slice(login, auth).indexOf("loginHandler"));
+  });
+
+  it("ends with refuseUnmatched, after the SPA, so Express's draining final handler is never reached", () => {
+    const spa = at("serveSpa(app, frontendDist)");
+    const last = at("app.use(refuseUnmatched)");
+    expect(last).toBeGreaterThan(spa);
+    expect(index.slice(last + 1)).not.toMatch(/\bapp\s*\.\s*(use|get|post|put|patch|delete|all|route)\s*\(/);
+  });
+
+  it("caps connections per remote client", () => {
+    expect(index.indexOf("limitConnectionsPerClient(server)")).toBeGreaterThan(at("const server = app.listen(PORT)"));
   });
 
   it("bounds the server's header and request time", () => {

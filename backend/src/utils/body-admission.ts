@@ -102,17 +102,45 @@ function declaredLength(req: Request): number | undefined {
   return Number(cl);
 }
 
+/** How long a closing connection keeps discarding input after its response, so the client can read it. */
+export const CLOSE_LINGER_MS = 1_000;
+
+const LINGERING = Symbol("callboard.lingeringClose");
+
 /**
- * Answer now and close the connection, without reading what is left of the body.
+ * Close this connection after the response, without reading the rest of the
+ * body, but give the response a chance to arrive first.
+ *
  * `Connection: close` makes Node end the socket after the response instead of
- * draining the body to reuse it.
+ * draining the body to reuse the connection. Node ends it with
+ * `socket.destroySoon()`, which destroys the socket as soon as the response is
+ * written. A client still sending its body then has its next segment answered
+ * with a TCP reset, and the reset can overtake the response: the client sees
+ * ECONNRESET, not the 413 or 408. So this half-closes instead (FIN after the
+ * response), discards whatever still arrives, and destroys the socket after
+ * {@link CLOSE_LINGER_MS} or when the client closes, whichever is first.
  */
+export function closeAfterResponse(res: Response): void {
+  if (!res.headersSent) res.setHeader("Connection", "close");
+  const socket = res.socket as (Response["socket"] & { [LINGERING]?: true }) | null;
+  if (!socket || socket[LINGERING]) return;
+  socket[LINGERING] = true;
+  socket.destroySoon = function () {
+    socket.end();
+    socket.resume();
+    const timer = setTimeout(() => socket.destroy(), CLOSE_LINGER_MS);
+    timer.unref();
+    socket.once("close", () => clearTimeout(timer));
+  };
+}
+
+/** Answer now and close the connection (see {@link closeAfterResponse}) without reading what is left of the body. */
 function refuseUnread(res: Response, status: number, body: Record<string, unknown>): void {
   if (res.headersSent) {
     res.destroy();
     return;
   }
-  res.setHeader("Connection", "close");
+  closeAfterResponse(res);
   res.status(status).json(body);
 }
 
@@ -126,7 +154,7 @@ export const closeUnreadBodies: RequestHandler = (req, res, next) => {
   if (!hasRequestBody(req)) return next();
   const writeHead = res.writeHead;
   res.writeHead = function (this: Response, ...args: unknown[]) {
-    if (!req.complete && !req.readableDidRead && !this.headersSent) this.setHeader("Connection", "close");
+    if (!req.complete && !req.readableDidRead && !this.headersSent) closeAfterResponse(this);
     return (writeHead as (...a: unknown[]) => ReturnType<Response["writeHead"]>).apply(this, args);
   } as Response["writeHead"];
   next();
@@ -143,9 +171,8 @@ export function bodyDeadline(deadlineMs: number): RequestHandler {
     const timer = setTimeout(() => {
       if (req.complete) return;
       log.warn(`Request body for ${req.method} ${pathOf(req)} did not arrive within ${deadlineMs} ms; closing the connection`);
+      // The parser waiting on this body gives up when the connection closes.
       refuseUnread(res, 408, { error: "Request body timed out", code: "body_timeout" });
-      // The parser waiting on this body sees the close and gives up.
-      res.once("finish", () => req.destroy());
     }, deadlineMs);
     timer.unref();
     const clear = () => clearTimeout(timer);
@@ -188,7 +215,6 @@ function limitedJson(limit: number, opts: { inflate?: boolean } = {}): RequestHa
         if (received <= limit) return;
         req.off("data", onData);
         refuseUnread(res, 413, tooLarge);
-        res.once("finish", () => req.destroy());
       };
       req.on("data", onData);
       req.once("end", () => req.off("data", onData));
@@ -256,6 +282,17 @@ export function apiBody(opts: { deadlineScale?: number } = {}): RequestHandler {
     deadline(req, res, (err?: unknown) => (err ? next(err) : parse(req, res, next)));
   };
 }
+
+/**
+ * Mount last, after the SPA. Express's own final handler waits for the whole
+ * request body before it answers an unmatched request, so a POST to any path
+ * nothing serves would be read to the end. This answers 404 at once and, when
+ * the body is unread, closes the connection.
+ */
+export const refuseUnmatched: RequestHandler = (req, res) => {
+  if (hasRequestBody(req) && !req.complete && !req.readableDidRead) return refuseUnread(res, 404, { error: "Not found" });
+  res.status(404).json({ error: "Not found" });
+};
 
 /**
  * Server-wide time bounds. `headersTimeout` bounds a client trickling its

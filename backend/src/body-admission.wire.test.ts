@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express, type Request, type Response } from "express";
@@ -30,10 +30,20 @@ vi.mock("./services/agent-settings.js", () => ({
 
 const { applyHttpHardening } = await import("./utils/security-headers.js");
 const { loginHandler, logoutHandler, checkAuthHandler, requireAllowedIp, requireAuth } = await import("./auth.js");
-const { apiBody, applyServerTimeouts, closeUnreadBodies, loginJsonBody, DEFAULT_JSON_LIMIT, SERVER_HEADERS_TIMEOUT_MS, SERVER_REQUEST_TIMEOUT_MS } =
-  await import("./utils/body-admission.js");
+const {
+  apiBody,
+  applyServerTimeouts,
+  closeUnreadBodies,
+  loginJsonBody,
+  refuseUnmatched,
+  DEFAULT_JSON_LIMIT,
+  SERVER_HEADERS_TIMEOUT_MS,
+  SERVER_REQUEST_TIMEOUT_MS,
+} = await import("./utils/body-admission.js");
 const { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } = await import("./utils/client-ip.js");
 const { imagesRouter } = await import("./routes/images.js");
+const { storageRouter } = await import("./routes/storage.js");
+const { serveSpa } = await import("./utils/spa.js");
 const { generateSalt, hashPassword } = await import("./utils/password.js");
 
 const PASSWORD = "correct horse battery staple";
@@ -71,9 +81,14 @@ function buildApp(): Express {
   // Stand-ins: the limit is chosen by path, so these exercise the real table.
   app.post("/api/keywords", record("keywords"));
   app.post("/api/chats/:id/messages", record("message"));
-  app.put("/api/storage/:key/items/:item", record("storage"));
+  app.use("/api/storage", storageRouter);
   app.post("/api/artifacts", record("artifact"));
   app.use("/api/images", imagesRouter);
+  const spa = join(tmpRoot, "spa");
+  mkdirSync(spa, { recursive: true });
+  writeFileSync(join(spa, "index.html"), "<title>callboard</title>");
+  serveSpa(app, spa);
+  app.use(refuseUnmatched);
   return app;
 }
 
@@ -112,6 +127,56 @@ function request(method: string, path: string, headers: Record<string, string> =
     req.on("error", reject);
     if (body !== undefined) req.write(body);
     req.end();
+  });
+}
+
+function requestRaw(method: string, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path, agent: false, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/**
+ * Stream `total` bytes of body as fast as the socket takes them, the way a
+ * client uploading a file does, and report what came back. A server that
+ * closed without letting its answer flush shows up here as a reset.
+ */
+function streamingPost(path: string, headers: Record<string, string>, total: number): Promise<{ status: number; json: any }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, method: "POST", path, agent: false, headers: { ...headers, "content-length": String(total) } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(Buffer.concat(chunks).toString());
+          } catch {
+            parsed = undefined;
+          }
+          resolve({ status: res.statusCode ?? 0, json: parsed });
+        });
+      },
+    );
+    req.on("error", reject);
+    const chunk = Buffer.alloc(256 * 1024, 0x20);
+    let sent = 0;
+    const pump = () => {
+      while (sent < total) {
+        sent += chunk.length;
+        if (!req.write(chunk)) return void req.once("drain", pump);
+      }
+      req.end();
+    };
+    pump();
   });
 }
 
@@ -287,11 +352,22 @@ describe("authenticated bodies get their route's limit", () => {
     expect(res.status).toBe(200);
   });
 
-  it("storage takes a 25 MB item as base64", async () => {
-    const content_base64 = Buffer.alloc(25 * MB, 7).toString("base64");
-    const res = await request("PUT", "/api/storage/k/items/i", { ...cookie(), ...own(), ...json }, JSON.stringify({ content_base64 }));
+  it("storage saves a 25 MB item sent as base64, through the real route", async () => {
+    const created = await request("POST", "/api/storage", { ...cookie(), ...own(), ...json }, JSON.stringify({ key: "admission-probe" }));
+    expect(created.status).toBe(201);
+    const bytes = Buffer.alloc(25 * MB);
+    for (let i = 0; i < bytes.length; i += 4096) bytes[i] = i % 251;
+    const res = await request(
+      "PUT",
+      "/api/storage/admission-probe/items/blob.bin",
+      { ...cookie(), ...own(), ...json },
+      JSON.stringify({ content_base64: bytes.toString("base64") }),
+    );
     expect(res.status).toBe(200);
-    expect(seen.get("storage")).toBeGreaterThan(33 * MB);
+    expect(res.json.item).toMatchObject({ size: 25 * MB });
+    const back = await requestRaw("GET", "/api/storage/admission-probe/items/blob.bin", cookie());
+    expect(back.status).toBe(200);
+    expect(back.body.equals(bytes)).toBe(true);
   });
 
   it("an attachment upload (multipart, 20 MB file) still works", async () => {
@@ -335,6 +411,107 @@ describe("a trickled body times out", () => {
   });
 });
 
+describe("an unmatched request outside /api", () => {
+  it("with a declared 50 MB body: 404 at once, unread, and the connection closes", async () => {
+    const res = await trickle("/no/such/route", json, FIFTY_MB);
+    expect(res.status).toBe(404);
+    expect(res.sentBeforeResponse).toBeLessThan(MB);
+    expect(res.raw).toMatch(/\r\nconnection: close\r\n/i);
+  });
+
+  it("with a chunked body: 404 at once", async () => {
+    const socket = net.connect(port, "127.0.0.1");
+    const result = await new Promise<{ status: number; sent: number }>((resolve) => {
+      let sent = 0;
+      let raw = "";
+      socket.on("connect", () => {
+        socket.write(`PUT /no/such/route HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n`);
+        const pump = () => {
+          if (socket.destroyed || raw || sent > 2 * MB) return;
+          socket.write(`4000\r\n${" ".repeat(0x4000)}\r\n`);
+          sent += 0x4000;
+          setTimeout(pump, 5);
+        };
+        pump();
+      });
+      socket.on("data", (d) => (raw += d.toString()));
+      socket.on("error", () => {});
+      socket.on("close", () => resolve({ status: Number(/^HTTP\/1\.1 (\d{3})/.exec(raw)?.[1] ?? 0), sent }));
+    });
+    expect(result.status).toBe(404);
+    expect(result.sent).toBeLessThan(MB);
+  });
+
+  it("a GET still gets the SPA", async () => {
+    const res = await requestRaw("GET", "/some/deep/link");
+    expect(res.status).toBe(200);
+    expect(res.body.toString()).toContain("<title>callboard</title>");
+  });
+});
+
+/**
+ * Send headers declaring `declared` bytes, then keep writing for `forMs` with
+ * reading paused, so any response sits unread in this socket's receive buffer.
+ * If the server destroys its end while body bytes are still arriving, its
+ * kernel answers them with a reset, and a reset makes ours discard that unread
+ * response. Then read whatever survived.
+ */
+function sendWithoutReading(path: string, headers: Record<string, string>, declared: number, forMs: number): Promise<{ status: number; error?: string }> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, "127.0.0.1");
+    let raw = "";
+    let error: string | undefined;
+    socket.pause();
+    socket.on("error", (e: NodeJS.ErrnoException) => (error ??= e.code));
+    socket.on("data", (d) => (raw += d.toString("latin1")));
+    socket.on("close", () => resolve({ status: Number(/^HTTP\/1\.1 (\d{3})/.exec(raw)?.[1] ?? 0), error }));
+    socket.on("connect", () => {
+      socket.write(
+        [
+          `POST ${path} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          `Content-Length: ${declared}`,
+          ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      const until = Date.now() + forMs;
+      const pump = () => {
+        if (socket.destroyed) return;
+        if (Date.now() >= until) return void socket.resume();
+        socket.write(Buffer.alloc(16 * 1024, 0x20));
+        setTimeout(pump, 10);
+      };
+      pump();
+    });
+  });
+}
+
+describe("refusals reach a client that is still sending", () => {
+  it("a 413 on the declared length survives the client sending on for a while", async () => {
+    const res = await sendWithoutReading("/api/keywords", { ...json, ...cookie(), ...own() }, 50 * MB, 300);
+    expect(res).toMatchObject({ status: 413 });
+  });
+
+  it("a 401 survives the same", async () => {
+    const res = await sendWithoutReading("/api/keywords", { ...json, ...own() }, 50 * MB, 300);
+    expect(res).toMatchObject({ status: 401 });
+  });
+
+  it("a 413 is readable while the client streams an oversized body", async () => {
+    const res = await streamingPost("/api/keywords", { ...cookie(), ...own(), ...json }, 16 * MB);
+    expect(res.status).toBe(413);
+    expect(res.json).toMatchObject({ code: "body_too_large" });
+  });
+
+  it("a 401 is readable while an unauthenticated client streams a large body", async () => {
+    const res = await streamingPost("/api/keywords", { ...own(), ...json }, 16 * MB);
+    expect(res.status).toBe(401);
+    expect(res.json).toMatchObject({ error: "Not authenticated" });
+  });
+});
+
 describe("login throttle", () => {
   it("still locks an address out after three wrong passwords, and not its neighbour", async () => {
     const from = (ip: string) => ({ ...json, "x-forwarded-for": ip });
@@ -343,6 +520,17 @@ describe("login throttle", () => {
     for (let i = 0; i < 4; i++) statuses.push((await request("POST", "/api/auth/login", from("198.51.100.40"), wrong)).status);
     expect(statuses).toEqual([401, 401, 401, 429]);
     expect((await request("POST", "/api/auth/login", from("198.51.100.41"), JSON.stringify({ password: PASSWORD }))).status).toBe(200);
+  });
+
+  it("keys IPv6 clients by /64: rotating the interface id buys no attempts, the next /64 is separate", async () => {
+    const from = (ip: string) => ({ ...json, "x-forwarded-for": ip });
+    const wrong = JSON.stringify({ password: "nope" });
+    const statuses = [];
+    for (const addr of ["2001:db8:77:1::1", "2001:db8:77:1::2", "2001:db8:77:1:abcd:1234:5678:9abc", "2001:db8:77:1:ffff:ffff:ffff:ffff"]) {
+      statuses.push((await request("POST", "/api/auth/login", from(addr), wrong)).status);
+    }
+    expect(statuses).toEqual([401, 401, 401, 429]);
+    expect((await request("POST", "/api/auth/login", from("2001:db8:77:2::1"), JSON.stringify({ password: PASSWORD }))).status).toBe(200);
   });
 });
 

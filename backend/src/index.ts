@@ -49,7 +49,8 @@ import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } from "./utils/client-ip.js";
 import { applyHttpHardening } from "./utils/security-headers.js";
-import { apiBody, applyServerTimeouts, closeUnreadBodies, loginJsonBody } from "./utils/body-admission.js";
+import { apiBody, applyServerTimeouts, closeUnreadBodies, loginJsonBody, refuseUnmatched } from "./utils/body-admission.js";
+import { limitConnectionsPerClient } from "./utils/connection-limit.js";
 import { serveSpa } from "./utils/spa.js";
 import { chatsRouter } from "./routes/chats.js";
 import { streamRouter } from "./routes/stream.js";
@@ -460,6 +461,9 @@ app.post(
 // Serve frontend static files in production
 const frontendDist = path.join(__pkgRoot, "frontend/dist");
 serveSpa(app, frontendDist);
+// Last: Express's own final handler reads an unmatched request's whole body
+// before its 404. This answers at once and closes the connection instead.
+app.use(refuseUnmatched);
 
 // One-time cards-as-entity → cards-as-metadata migration. Must run before the
 // server accepts requests and before initJobRunner resumes runs — both would
@@ -518,6 +522,8 @@ setChatArchivedCheck(isChatArchived);
 // reads EADDRINUSE from the log.
 const server = app.listen(PORT);
 applyServerTimeouts(server);
+// Per remote client (IPv4 address or IPv6 /64); loopback is never counted.
+limitConnectionsPerClient(server);
 server.on("error", (err) => {
   throw err;
 });

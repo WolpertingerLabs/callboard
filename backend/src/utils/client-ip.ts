@@ -1,3 +1,4 @@
+import { isIPv4, isIPv6 } from "node:net";
 import type { Request } from "express";
 import { isPrivateOrLoopback } from "./ip-allowlist.js";
 
@@ -63,6 +64,47 @@ export function getClientKey(req: Request): string {
   }
 
   return socketIp;
+}
+
+/**
+ * The bucket an address belongs to for per-client throttles and caps: an IPv4
+ * address (an IPv4-mapped IPv6 address unwrapped) is its own bucket, and an
+ * IPv6 address is bucketed by its /64, written `<first four hextets>::/64`.
+ *
+ * A /64 is the smallest block an IPv6 network hands a single site (SLAAC
+ * needs one per subnet), so one client can typically cycle through 2^64
+ * addresses; keying on the full address gives it as many buckets. Anything
+ * that is not an IP address ("unknown") is returned unchanged.
+ */
+export function addressBucket(addr: string): string {
+  const raw = addr.trim();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(raw);
+  if (mapped && isIPv4(mapped[1])) return mapped[1];
+  if (isIPv4(raw)) return raw;
+  const ip = raw.replace(/%.*$/, ""); // zone index (fe80::1%eth0)
+  if (!isIPv6(ip)) return raw;
+  return `${expandIPv6(ip).slice(0, 4).join(":")}::/64`;
+}
+
+/** The eight hextets of a valid IPv6 address, lower-case, without leading zeros. */
+function expandIPv6(ip: string): string[] {
+  let text = ip.toLowerCase();
+  // A trailing dotted IPv4 (::ffff:1.2.3.4, 64:ff9b::1.2.3.4) is two hextets.
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    text = `${text.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = text.includes("::") ? text.split("::") : [text, undefined];
+  const left = head ? head.split(":") : [];
+  const right = tail === undefined ? [] : tail ? tail.split(":") : [];
+  const fill = tail === undefined ? [] : new Array(8 - left.length - right.length).fill("0");
+  return [...left, ...fill, ...right].map((h) => parseInt(h, 16).toString(16));
+}
+
+/** {@link getClientKey}, bucketed by {@link addressBucket}: what per-client login throttling keys on. */
+export function getClientBucket(req: Request): string {
+  return addressBucket(getClientKey(req));
 }
 
 /**

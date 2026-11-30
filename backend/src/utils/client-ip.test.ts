@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { Request } from "express";
-import { getClientKey, isDirectLocalClient } from "./client-ip.js";
+import { addressBucket, getClientKey, isDirectLocalClient } from "./client-ip.js";
 
 /** Build a minimal Express-like Request for the resolver. */
 function mockReq(opts: { socketIp?: string; ip?: string; headers?: Record<string, string | string[]> }): Request {
@@ -211,5 +211,32 @@ describe("isDirectLocalClient", () => {
 
   it("survives a request with no headers object at all", () => {
     expect(isDirectLocalClient({ socket: { remoteAddress: "127.0.0.1" } } as any)).toBe(true);
+  });
+});
+
+describe("addressBucket", () => {
+  it.each([
+    ["203.0.113.9", "203.0.113.9"],
+    ["::ffff:203.0.113.9", "203.0.113.9"],
+    ["2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"],
+    ["2001:db8:1:2::1", "2001:db8:1:2::/64"],
+    ["2001:DB8:0001:0002:0:0:0:ffff", "2001:db8:1:2::/64"],
+    ["2001:db8::1", "2001:db8:0:0::/64"],
+    ["::1", "0:0:0:0::/64"],
+    ["fe80::1%eth0", "fe80:0:0:0::/64"],
+    ["64:ff9b::192.0.2.1", "64:ff9b:0:0::/64"],
+    ["unknown", "unknown"],
+  ])("%s → %s", (addr, bucket) => {
+    expect(addressBucket(addr)).toBe(bucket);
+  });
+
+  it("puts every address of one /64 in one bucket, and the next /64 in another", () => {
+    const a = addressBucket("2001:db8:aa:1::1");
+    expect(addressBucket("2001:db8:aa:1:ffff:ffff:ffff:ffff")).toBe(a);
+    expect(addressBucket("2001:db8:aa:2::1")).not.toBe(a);
+  });
+
+  it("keeps IPv4 per address", () => {
+    expect(addressBucket("198.51.100.1")).not.toBe(addressBucket("198.51.100.2"));
   });
 });

@@ -3,7 +3,7 @@ import { getSession, createSession, deleteSession, extendSession, cleanupExpired
 import { verifyApiToken } from "./services/api-keys.js";
 import { verifyPassword, hashPassword, generateSalt, validateNewPassword } from "./utils/password.js";
 import { updateEnvFile } from "./utils/env-writer.js";
-import { allowlistSubject, arrivedOverHttps, getClientKey } from "./utils/client-ip.js";
+import { allowlistSubject, arrivedOverHttps, getClientBucket, getClientKey } from "./utils/client-ip.js";
 import { isIpAllowed } from "./utils/ip-allowlist.js";
 import { readAgentSettings } from "./services/agent-settings.js";
 import { createLogger } from "./utils/logger.js";
@@ -64,8 +64,13 @@ function getClientIp(req: Request): string {
   return getClientKey(req);
 }
 
-function checkRateLimit(ip: string): boolean {
-  return attempts.hit(ip);
+/**
+ * Login's throttle is per client bucket: an IPv4 address, or an IPv6 /64, so
+ * one IPv6 host cannot buy fresh attempts by rotating its interface id. See
+ * `addressBucket` in utils/client-ip.ts.
+ */
+function checkRateLimit(req: Request): boolean {
+  return attempts.hit(getClientBucket(req));
 }
 
 /** For tests: how many addresses the login throttle is holding. */
@@ -162,7 +167,7 @@ export async function loginHandler(req: Request, res: Response) {
   }
 
   const ip = getClientIp(req);
-  if (!checkRateLimit(ip)) {
+  if (!checkRateLimit(req)) {
     return res.status(429).json({ error: "Too many attempts. Try again in a minute." });
   }
 
@@ -253,7 +258,7 @@ export async function changePasswordHandler(req: Request, res: Response) {
     return res.status(400).json({ error: strength.error });
   }
 
-  if (!checkRateLimit(getClientIp(req))) {
+  if (!checkRateLimit(req)) {
     return res.status(429).json({ error: "Too many attempts. Try again in a minute." });
   }
 
