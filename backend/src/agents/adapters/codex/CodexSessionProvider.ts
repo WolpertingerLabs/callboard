@@ -23,6 +23,7 @@
  * @see plans/codex-spike-findings.md §5 (rollout format)
  */
 import { mkdirSync, opendirSync, lstatSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { lstat as lstatAsync, opendir as opendirAsync, stat as statAsync } from "node:fs/promises";
 import { join } from "node:path";
 import type { ParsedMessage } from "shared/types/index.js";
 import { attachmentPreviewText } from "shared/types/index.js";
@@ -36,6 +37,7 @@ import type {
   SubagentFile,
 } from "../../ports/SessionProvider.js";
 import { createLogger } from "../../../utils/logger.js";
+import { createYielder, DEFAULT_SCAN_LIMITS, mapLimit, ScanBudget, SingleFlight } from "../../../utils/discovery-scan.js";
 import { bundledPackageVersion } from "../../../utils/package-version.js";
 import { isIgnoredProjectFolder } from "../../../utils/paths.js";
 import { CONTENT_SEARCH_MAX_FILE_BYTES } from "../../../utils/content-search-budget.js";
@@ -137,6 +139,146 @@ function rolloutListingIsCurrent(memo: RolloutListingMemo, root: string, now: nu
 }
 
 /**
+ * The async twin of `CodexSessionProvider.listRollouts`, for discovery.
+ *
+ * `listRollouts` is synchronous because `resolveSession`, ownership evidence
+ * and native-lineage discovery are, and on a memo hit it is ~20 `stat`s. A
+ * cold walk is not: a directory read and an `lstat` per rollout, on the event
+ * loop, on every chat-list request whose memo had expired. Discovery uses this
+ * instead — same tree, same filters, same entry cap, same memo (which it also
+ * fills, so the sync callers that follow hit it) — with async fs, bounded
+ * concurrency, a time budget on top of the entry cap, and one walk shared by
+ * concurrent callers.
+ */
+const rolloutWalkFlight = new SingleFlight<{ entries: RolloutEntry[]; incomplete: string | null }>();
+/** The sync walk's entry cap, kept for the async one so both list the same subset. */
+const ROLLOUT_MAX_ENTRIES = 20_000;
+let rolloutWalks = 0;
+
+/** Async walks started since the process began. Test seam. */
+export function codexRolloutWalkCount(): number {
+  return rolloutWalks;
+}
+
+async function rolloutListingIsCurrentAsync(memo: RolloutListingMemo, root: string, now: number): Promise<boolean> {
+  if (memo.root !== root || now - memo.walkedAt > ROLLOUT_LISTING_TTL_MS || now < memo.walkedAt) return false;
+  let changed = false;
+  await mapLimit(
+    [...memo.directories],
+    32,
+    async ([dir, mtimeNs]) => {
+      try {
+        if ((await statAsync(dir, { bigint: true })).mtimeNs !== mtimeNs) changed = true;
+      } catch {
+        changed = true;
+      }
+    },
+    () => changed,
+  );
+  return !changed;
+}
+
+function listRolloutsAsync(maxMs: number): Promise<{ entries: RolloutEntry[]; incomplete: string | null }> {
+  const root = resolveCodexSessionsRoot();
+  return rolloutWalkFlight.run(JSON.stringify([root, maxMs]), async () => {
+    const memo = rolloutListing;
+    if (memo && (await rolloutListingIsCurrentAsync(memo, root, Date.now()))) return { entries: memo.entries, incomplete: null };
+    rolloutWalks++;
+    const now = Date.now();
+    const budget = new ScanBudget({ maxEntries: ROLLOUT_MAX_ENTRIES, maxMs });
+    let problem: string | null = null;
+    const directories = new Map<string, bigint>();
+    try {
+      directories.set(root, (await lstatAsync(root, { bigint: true })).mtimeNs);
+    } catch (error) {
+      return { entries: [], incomplete: (error as NodeJS.ErrnoException).code === "ENOENT" ? null : `could not read the sessions root` };
+    }
+
+    const readNames = async (dir: string): Promise<string[]> => {
+      const names: string[] = [];
+      try {
+        const handle = await opendirAsync(dir, { bufferSize: 32 });
+        try {
+          for (;;) {
+            const entry = await handle.read();
+            if (!entry) return names;
+            if (!budget.take()) return names;
+            names.push(entry.name);
+          }
+        } finally {
+          await handle.close().catch(() => {
+            problem ??= "a directory could not be closed";
+          });
+        }
+      } catch {
+        problem ??= "a directory could not be read";
+        return names;
+      }
+    };
+    const isDir = async (path: string): Promise<boolean> => {
+      try {
+        const st = await lstatAsync(path, { bigint: true });
+        if (st.isSymbolicLink()) problem ??= "a dated directory is a symlink";
+        if (st.isDirectory()) directories.set(path, st.mtimeNs);
+        return st.isDirectory();
+      } catch {
+        problem ??= "a dated directory could not be read";
+        return false;
+      }
+    };
+    /** One dated level: the children of `parents` named by `pattern` that are real directories. Newest first, so a cut-short walk keeps the recent end. */
+    const level = async (parents: string[], pattern: RegExp): Promise<string[]> => {
+      const children = await mapLimit(parents, 16, async (parent) =>
+        (await readNames(parent))
+          .filter((name) => pattern.test(name))
+          .sort()
+          .reverse()
+          .map((name) => join(parent, name)),
+      );
+      const paths = children.flat().filter((p): p is string => typeof p === "string");
+      const ok = await mapLimit(paths, 32, isDir);
+      return paths.filter((_, i) => ok[i]);
+    };
+
+    const days = await level(await level(await level([root], /^\d{4}$/), /^\d{2}$/), /^\d{2}$/);
+    const perDay = await mapLimit(
+      days,
+      16,
+      async (dPath) => {
+        const files = (await readNames(dPath)).flatMap((file) => {
+          const threadId = extractThreadIdFromFilename(file);
+          return threadId ? [{ threadId, filePath: join(dPath, file) }] : [];
+        });
+        const stats = await mapLimit(files, 16, async ({ threadId, filePath }): Promise<RolloutEntry | undefined> => {
+          let stat: Stats;
+          try {
+            stat = await lstatAsync(filePath);
+          } catch {
+            problem ??= "a rollout could not be read";
+            return undefined;
+          }
+          if (!stat.isFile()) {
+            problem ??= "a rollout is not a regular file";
+            return undefined;
+          }
+          return { threadId, filePath, stat };
+        });
+        return stats.filter((e): e is RolloutEntry => e !== undefined);
+      },
+      () => budget.exhausted,
+    );
+    const entries = perDay.flatMap((d) => d ?? []);
+    entries.sort((a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime() || a.threadId.localeCompare(b.threadId) || a.filePath.localeCompare(b.filePath));
+
+    const incomplete = budget.reason ?? problem;
+    // Same memo rule as the sync walk: only a complete walk of a settled tree.
+    const settled = [...directories.values()].every((mtimeNs) => now - Number(mtimeNs / 1_000_000n) > ROLLOUT_LISTING_SETTLE_MS);
+    if (!incomplete && settled) rolloutListing = { root, walkedAt: now, directories, entries };
+    return { entries, incomplete };
+  });
+}
+
+/**
  * Test seam: forget that the drift check has run, so the next construction
  * performs it again.
  *
@@ -152,6 +294,8 @@ export function resetCodexSdkDriftWarning(): void {
 export class CodexSessionProvider implements SessionProvider {
   readonly kind = "codex" as const;
   discoveryIncomplete = false;
+  /** Wall-clock budget for an async discovery walk (the entry cap is {@link ROLLOUT_MAX_ENTRIES}). */
+  private readonly scanMaxMs: number;
   /**
    * Set by {@link nativeDiscoveryEvidence}: the last pass ran out of metadata
    * budget before reading every rollout, so its result is the newest subset
@@ -213,7 +357,8 @@ export class CodexSessionProvider implements SessionProvider {
     return evidence;
   }
 
-  constructor() {
+  constructor(opts: { scanMaxMs?: number } = {}) {
+    this.scanMaxMs = opts.scanMaxMs ?? DEFAULT_SCAN_LIMITS.maxMs;
     this.checkSdkVersionOnce();
   }
 
@@ -296,7 +441,7 @@ export class CodexSessionProvider implements SessionProvider {
     // Three fixed levels of date dirs (YYYY/MM/DD), then files. Walking by
     // depth (rather than a recursive glob) keeps us robust to unrelated files
     // a user might drop under sessions/ and avoids descending arbitrarily deep.
-    let remainingEntries = 20_000;
+    let remainingEntries = ROLLOUT_MAX_ENTRIES;
     const safeReaddir = (dir: string): string[] => {
       const names: string[] = [];
       if (remainingEntries <= 0) {
@@ -387,14 +532,20 @@ export class CodexSessionProvider implements SessionProvider {
 
   // ── Discovery ───────────────────────────────────────────────────────
 
-  discoverSessions(opts: { limit: number; offset: number }): DiscoverResult {
-    let entries: RolloutEntry[];
+  /**
+   * Async: the walk is {@link listRolloutsAsync}; the per-rollout header reads
+   * that follow are sync but memoized on the file's stat and bounded to line 1,
+   * and the loop is given back every few milliseconds between them.
+   */
+  async discoverSessions(opts: { limit: number; offset: number }): Promise<DiscoverResult> {
+    let walk: { entries: RolloutEntry[]; incomplete: string | null };
     try {
-      entries = this.listRollouts();
+      walk = await listRolloutsAsync(this.scanMaxMs);
     } catch (err) {
       log.warn(`Failed to walk Codex sessions root: ${(err as Error).message}`);
       return { sessions: [], total: 0 };
     }
+    this.discoveryIncomplete = walk.incomplete !== null;
 
     // Hide sessions whose working folder matches a configured ignore prefix —
     // same rule the other providers apply. Done before pagination so total
@@ -408,7 +559,10 @@ export class CodexSessionProvider implements SessionProvider {
     // now carried through to the page instead, and `readCodexSessionMeta` reads
     // (and memoizes) only the head of the file.
     const visible: { entry: RolloutEntry; folder: string }[] = [];
-    for (const entry of entries) {
+    const maybeYield = createYielder();
+    for (const entry of walk.entries) {
+      const pause = maybeYield();
+      if (pause) await pause;
       const folder = readCodexSessionMeta(entry.filePath)?.cwd ?? "";
       if (folder && isIgnoredProjectFolder(folder)) continue;
       visible.push({ entry, folder });
@@ -424,7 +578,39 @@ export class CodexSessionProvider implements SessionProvider {
       updatedAt: entry.stat.mtime,
     }));
 
-    return { sessions, total };
+    return { sessions, total, ...(walk.incomplete && { partial: true, warnings: [`rollout discovery ${walk.incomplete}`] }) };
+  }
+
+  /**
+   * Synchronous discovery for the one caller that cannot await it,
+   * `withNativeCodexChats` (the chat-tree builder, reached from sync code). It
+   * uses the sync walk, so it is served from the memo {@link discoverSessions}
+   * fills on every chat-list request and is capped at the same entry count.
+   * Prefer `discoverSessions`.
+   */
+  discoverSessionsSync(opts: { limit: number; offset: number }): DiscoverResult {
+    let entries: RolloutEntry[];
+    try {
+      entries = this.listRollouts();
+    } catch (err) {
+      log.warn(`Failed to walk Codex sessions root: ${(err as Error).message}`);
+      return { sessions: [], total: 0 };
+    }
+    const visible: { entry: RolloutEntry; folder: string }[] = [];
+    for (const entry of entries) {
+      const folder = readCodexSessionMeta(entry.filePath)?.cwd ?? "";
+      if (folder && isIgnoredProjectFolder(folder)) continue;
+      visible.push({ entry, folder });
+    }
+    const sessions = visible.slice(opts.offset, opts.offset + opts.limit).map(({ entry, folder }) => ({
+      sessionId: entry.threadId,
+      folder,
+      displayFolder: folder,
+      filePath: entry.filePath,
+      createdAt: entry.stat.birthtime,
+      updatedAt: entry.stat.mtime,
+    }));
+    return { sessions, total: visible.length };
   }
 
   // ── Session resolution ──────────────────────────────────────────────

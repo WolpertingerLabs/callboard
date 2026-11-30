@@ -1,15 +1,20 @@
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
 import { Router } from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { appendActivity } from "../services/agent-activity.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "../services/agent-triggers.js";
 import { backtestFilter } from "../services/trigger-dispatcher.js";
+import { resetTriggerRegexTimeouts } from "../services/trigger-regex-timeouts.js";
 import { getAllEvents } from "../services/event-log.js";
 import { resolveAgentKeyAlias } from "../services/agent-settings.js";
 import type { Trigger, TriggerDebounce, TriggerFilter, CronAction, QuietHours } from "shared";
+import { TooManyRegexConditionsError, validateTriggerFilter } from "../services/automation-schema.js";
 
 export const agentTriggersRouter = Router({ mergeParams: true });
+
+/** Most stored events one backtest may scan. */
+export const MAX_BACKTEST_EVENTS = 1000;
 
 const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -66,17 +71,30 @@ agentTriggersRouter.post("/backtest", (req: Request, res: Response): void => {
     return;
   }
 
+  const filterProblems = validateTriggerFilter(filter);
+  if (filterProblems.length > 0) {
+    res.status(400).json({ error: filterProblems.join("; ") });
+    return;
+  }
+
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > MAX_BACKTEST_EVENTS)) {
+    res.status(400).json({ error: `limit must be an integer between 1 and ${MAX_BACKTEST_EVENTS}` });
+    return;
+  }
+
   // Load recent events scoped to this agent's caller alias
   const agentRaw = getAgent(alias);
   const agent = agentRaw ? resolveAgentKeyAlias(agentRaw) : undefined;
   const callerAlias = agent?.mcpKeyAlias;
   const allEvents = callerAlias ? getAllEvents(callerAlias, { limit: limit || 500 }) : [];
-  const matches = backtestFilter(allEvents, filter);
+  const { matches, budgetExhausted } = backtestFilter(allEvents, filter);
 
   res.json({
     totalScanned: allEvents.length,
     matchCount: matches.length,
     matches: matches.slice(0, 50), // Cap response size
+    // The regex time budget ran out partway: later events counted as no-match.
+    ...(budgetExhausted && { budgetExhausted: true }),
   });
 });
 
@@ -102,6 +120,12 @@ agentTriggersRouter.post("/", async (req: Request, res: Response): Promise<void>
 
   if (!name || !filter) {
     res.status(400).json({ error: "name and filter are required" });
+    return;
+  }
+
+  const filterProblems = validateTriggerFilter(filter);
+  if (filterProblems.length > 0) {
+    res.status(400).json({ error: filterProblems.join("; ") });
     return;
   }
 
@@ -152,6 +176,14 @@ agentTriggersRouter.put("/:triggerId", async (req: Request, res: Response): Prom
 
   const updates = req.body as Partial<Trigger>;
 
+  if (updates.filter !== undefined) {
+    const filterProblems = validateTriggerFilter(updates.filter);
+    if (filterProblems.length > 0) {
+      res.status(400).json({ error: filterProblems.join("; ") });
+      return;
+    }
+  }
+
   const qhError = validateQuietHours(updates.quietHours);
   if (qhError) {
     res.status(400).json({ error: qhError });
@@ -173,12 +205,17 @@ agentTriggersRouter.put("/:triggerId", async (req: Request, res: Response): Prom
     }
   }
 
-  const trigger = updateTrigger(alias, triggerId, updates);
+  // pausedReason is the dispatcher's alone. Resuming the trigger or
+  // changing its filter clears it, and forgives earlier regex timeouts.
+  const { pausedReason: _pausedReason, ...editable } = updates;
+  const resetsAutoPause = editable.status === "active" || editable.filter !== undefined;
+  const trigger = updateTrigger(alias, triggerId, { ...editable, ...(resetsAutoPause && { pausedReason: undefined }) });
 
   if (!trigger) {
     res.status(404).json({ error: "Trigger not found" });
     return;
   }
+  if (resetsAutoPause) resetTriggerRegexTimeouts(alias, triggerId);
 
   appendActivity(alias, {
     type: "trigger",
@@ -208,4 +245,13 @@ agentTriggersRouter.delete("/:triggerId", (req: Request, res: Response): void =>
   });
 
   res.json({ ok: true });
+});
+
+/** A create or update that would take the agent past its "matches" condition cap. */
+agentTriggersRouter.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+  if (err instanceof TooManyRegexConditionsError) {
+    res.status(400).json({ error: err.message });
+    return;
+  }
+  next(err);
 });

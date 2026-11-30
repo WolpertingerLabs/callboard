@@ -82,10 +82,10 @@ function disk() {
     .sort()
     .map((file) => [file, readFileSync(join(scratch, "chats", file), "utf8")]);
 }
-function list(query: Record<string, string>) {
+async function list(query: Record<string, string>) {
   let body: any;
   const handler = (chatsRouter as any).stack.find((layer: any) => layer.route?.path === "/" && layer.route.methods.get).route.stack[0].handle;
-  handler(
+  await handler(
     { query: { ...query, cached: "false", includeLineage: "true", includePinned: "true", limit: "10000" } },
     {
       json: (value: any) => {
@@ -155,7 +155,7 @@ describe("real query corpus and sidebar parity", () => {
             submittedSearch: "",
           });
           const tool = await searchChats({ scope: "visible", limit: 100 }, binding);
-          const sidebar = list({
+          const sidebar = await list({
             bookmarked: String(bookmarked),
             excludeTriggered: String(!showTriggered),
             cardLifecycle: showArchived ? "all" : "unarchived",
@@ -179,9 +179,7 @@ describe("real query corpus and sidebar parity", () => {
         submittedSearch: "",
       });
       const tool = (await searchChats({ scope: "visible", limit: 100 }, binding)).chats.map((c) => c.chatId).sort();
-      const sidebar = list({ excludeTriggered: "false", cardLifecycle: showArchived ? "all" : "unarchived" })
-        .chats.map((c: any) => c.id)
-        .sort();
+      const sidebar = (await list({ excludeTriggered: "false", cardLifecycle: showArchived ? "all" : "unarchived" })).chats.map((c: any) => c.id).sort();
       expect(tool).toEqual(sidebar);
       expect(tool.includes(ids[0])).toBe(showArchived);
       expect(tool).toContain(ids[1]);
@@ -208,7 +206,7 @@ describe("real query corpus and sidebar parity", () => {
     rollout(ids[0], undefined, "/tmp/ignored");
     stored(ids[1], { pinned: true }, "/tmp/ignored");
     expect((await searchChats({ anyOf: ["pinned"], folder: "/tmp/ignored" })).chats).toEqual([]);
-    expect(list({}).chats).toEqual([]);
+    expect((await list({})).chats).toEqual([]);
   });
   it("searches real Codex prompt content and widens archived scope only for submitted search", async () => {
     stored(ids[0], { card: { lifecycle: "closed" } });
@@ -262,7 +260,7 @@ it("visible appendables must be reached from surviving sidebar candidates", asyn
     submittedSearch: "",
   });
   const tool = await searchChats({ scope: "visible" }, binding);
-  const sidebar = list({ excludeTriggered: "true", cardLifecycle: "unarchived" });
+  const sidebar = await list({ excludeTriggered: "true", cardLifecycle: "unarchived" });
   expect(tool.chats.map((c) => c.chatId)).toEqual(sidebar.chats.map((c: { id: string }) => c.id));
 });
 
@@ -287,7 +285,7 @@ it("keeps newest alias browse projection and current identity through date filte
   filters.dateMin = { active: true, value: "2026-09-05T00:00:00Z" };
   const binding = chatViews.publish("browser", { viewId: "alias-projection", revision: 1, filters, options: DEFAULT_CHAT_VIEW_OPTIONS, submittedSearch: "" });
   const sidebar = filterChatRows(
-    list({ excludeTriggered: "true", cardLifecycle: "unarchived" }).chats as { id: string; folder: string; updated_at: string }[],
+    (await list({ excludeTriggered: "true", cardLifecycle: "unarchived" })).chats as { id: string; folder: string; updated_at: string }[],
     filters,
   ).rows;
   const tool = await searchChats({ scope: "visible" }, binding);

@@ -107,22 +107,22 @@ beforeEach(() => rmSync(resolvePiSessionsRoot(), { recursive: true, force: true 
 // ── Discovery / resolution / reading ────────────────────────────────
 
 describe("discoverSessions", () => {
-  it("returns nothing when no pi chat has ever run", () => {
-    expect(provider.discoverSessions({ limit: 10, offset: 0 })).toEqual({ sessions: [], total: 0 });
+  it("returns nothing when no pi chat has ever run", async () => {
+    expect(await provider.discoverSessions({ limit: 10, offset: 0 })).toEqual({ sessions: [], total: 0 });
   });
 
-  it("reports the folder from the session header", () => {
+  it("reports the folder from the session header", async () => {
     writeSession("s1", threeTurns(), { cwd: "/repo/project-a" });
-    const { sessions } = provider.discoverSessions({ limit: 10, offset: 0 });
+    const { sessions } = await provider.discoverSessions({ limit: 10, offset: 0 });
     expect(sessions[0]).toMatchObject({ sessionId: "s1", folder: "/repo/project-a", displayFolder: "/repo/project-a" });
   });
 
-  it("paginates against the visible total, not the raw file count", () => {
+  it("paginates against the visible total, not the raw file count", async () => {
     for (const id of ["a", "b", "c"]) writeSession(id, threeTurns());
-    const page = provider.discoverSessions({ limit: 2, offset: 0 });
+    const page = await provider.discoverSessions({ limit: 2, offset: 0 });
     expect(page.sessions).toHaveLength(2);
     expect(page.total).toBe(3);
-    expect(provider.discoverSessions({ limit: 2, offset: 2 }).sessions).toHaveLength(1);
+    expect((await provider.discoverSessions({ limit: 2, offset: 2 })).sessions).toHaveLength(1);
   });
 
   /**
@@ -130,20 +130,20 @@ describe("discoverSessions", () => {
    * hidden from the chat list for every provider. Worth pinning: it is the
    * reason a scratch-repo fixture must not live under /tmp.
    */
-  it("hides sessions whose cwd matches an ignored prefix", () => {
+  it("hides sessions whose cwd matches an ignored prefix", async () => {
     writeSession("visible", threeTurns(), { cwd: "/repo/real" });
     writeSession("hidden", threeTurns(), { cwd: "/tmp/scratch" });
-    const { sessions, total } = provider.discoverSessions({ limit: 10, offset: 0 });
+    const { sessions, total } = await provider.discoverSessions({ limit: 10, offset: 0 });
     expect(sessions.map((s) => s.sessionId)).toEqual(["visible"]);
     expect(total).toBe(1);
   });
 
-  it("sorts newest first", () => {
+  it("sorts newest first", async () => {
     const a = writeSession("older", threeTurns());
     const b = writeSession("newer", threeTurns());
     utimesSync(a, new Date("2020-01-01"), new Date("2020-01-01"));
     utimesSync(b, new Date("2030-01-01"), new Date("2030-01-01"));
-    expect(provider.discoverSessions({ limit: 10, offset: 0 }).sessions.map((s) => s.sessionId)).toEqual(["newer", "older"]);
+    expect((await provider.discoverSessions({ limit: 10, offset: 0 })).sessions.map((s) => s.sessionId)).toEqual(["newer", "older"]);
   });
 });
 
@@ -462,5 +462,109 @@ describe("parentSessionIdOf", () => {
 
   it("returns null for a file that does not exist", () => {
     expect(parentSessionIdOf(join(root(), "nope.jsonl"))).toBeNull();
+  });
+});
+
+describe("discovery off the event loop (M-16)", () => {
+  /** A header-first file, so `readPiSessionCwd` and the async reader must agree on every shape below. */
+  function rawSession(name: string, body: string): string {
+    const path = join(root(), name);
+    writeFileSync(path, body, "utf8");
+    return path;
+  }
+
+  it("the header-only async cwd read agrees with the full parse on every file shape", async () => {
+    const { readPiSession, readPiSessionCwdAsync, clearPiCwdMemo } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const header = (cwd: unknown) => JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "x", timestamp: T1, cwd });
+    const message = JSON.stringify(userEntry("u1", null, T1, "hi"));
+    const shapes: [string, string][] = [
+      ["first-line.jsonl", `${header("/a")}\n${message}\n`],
+      ["blank-and-garbage-first.jsonl", `\n   \n{not json\n${header("/b")}\n`],
+      ["header-later.jsonl", `${message}\n${header("/c")}\n`],
+      ["no-header.jsonl", `${message}\n`],
+      ["no-cwd.jsonl", `${JSON.stringify({ type: "session", id: "x" })}\n`],
+      ["no-trailing-newline.jsonl", header("/d")],
+      ["crlf.jsonl", `${header("/e")}\r\n${message}\r\n`],
+      ["empty.jsonl", ""],
+      // A first line longer than the 64 KiB read chunk.
+      ["long-line.jsonl", `${JSON.stringify({ type: "message", pad: "x".repeat(200_000) })}\n${header("/f")}\n`],
+      ["multibyte.jsonl", `${JSON.stringify({ type: "message", pad: "é".repeat(40_000) })}\n${header("/ü/ñ")}\n`],
+    ];
+    for (const [name, body] of shapes) {
+      const path = rawSession(`2026-08-04T00-00-00-000Z_shape-${name}`, body);
+      clearPiCwdMemo();
+      expect(await readPiSessionCwdAsync(path, statSync(path)), name).toBe(readPiSession(path).header?.cwd ?? "");
+      rmSync(path);
+    }
+  });
+
+  it("the sync reader (resolution) agrees with the async one (listing)", async () => {
+    const { readPiSessionCwd, readPiSessionCwdAsync, clearPiCwdMemo } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const header = JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "x", timestamp: T1, cwd: "/sync/async" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_sync-async.jsonl", `{bad\n\n${header}\n`);
+    clearPiCwdMemo();
+    const sync = readPiSessionCwd(path);
+    clearPiCwdMemo();
+    expect(await readPiSessionCwdAsync(path, statSync(path))).toBe(sync);
+    expect(sync).toBe("/sync/async");
+    rmSync(path);
+  });
+
+  it("a 32 MB single-line file is given up on at the scan cap: fast, bounded memory, no header", async () => {
+    const { readPiSessionCwd, readPiSessionCwdAsync, clearPiCwdMemo, PI_HEADER_SCAN_MAX_BYTES } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const size = 32 * 1024 * 1024;
+    // One line, never terminated, then (unreachable within the cap) a header.
+    const header = JSON.stringify({ type: "session", id: "x", cwd: "/too/far" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_huge-line.jsonl", "x".repeat(size) + "\n" + header + "\n");
+    clearPiCwdMemo();
+    const before = process.memoryUsage();
+    let peakExternal = 0;
+    const sampler = setInterval(() => (peakExternal = Math.max(peakExternal, process.memoryUsage().arrayBuffers - before.arrayBuffers)), 1);
+    const start = performance.now();
+    const cwd = await readPiSessionCwdAsync(path, statSync(path));
+    const elapsed = performance.now() - start;
+    clearInterval(sampler);
+    peakExternal = Math.max(peakExternal, process.memoryUsage().arrayBuffers - before.arrayBuffers);
+    expect(cwd).toBe("");
+    // Linear and capped: the reader stops at 4 MiB. The quadratic version took ~4 s here.
+    expect(elapsed).toBeLessThan(1000);
+    expect(peakExternal).toBeLessThan(4 * PI_HEADER_SCAN_MAX_BYTES);
+    clearPiCwdMemo();
+    expect(readPiSessionCwd(path)).toBe("");
+    rmSync(path);
+  });
+
+  it("a long first line under the cap still finds the header after it (positive control)", async () => {
+    const { readPiSessionCwdAsync, clearPiCwdMemo } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const header = JSON.stringify({ type: "session", id: "x", cwd: "/found" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_long-ok.jsonl", "y".repeat(3 * 1024 * 1024) + "\n" + header + "\n");
+    clearPiCwdMemo();
+    const start = performance.now();
+    expect(await readPiSessionCwdAsync(path, statSync(path))).toBe("/found");
+    expect(performance.now() - start).toBeLessThan(1000);
+    rmSync(path);
+  });
+
+  it("partial: a session listing cut short by its budget says so", async () => {
+    for (let i = 0; i < 5; i++) writeSession(`capped-${i}`, []);
+    const capped = new PiSessionProvider({ scanLimits: { maxEntries: 2, maxMs: 60_000 } });
+    const result = await capped.discoverSessions({ limit: 50, offset: 0 });
+    expect(result.partial).toBe(true);
+    expect(result.warnings?.[0]).toMatch(/2 entries/);
+    expect(result.total).toBeLessThanOrEqual(2);
+    // Positive control: the same tree, default limits.
+    const full = await provider.discoverSessions({ limit: 50, offset: 0 });
+    expect(full.partial).toBeUndefined();
+    expect(full.total).toBeGreaterThanOrEqual(5);
+  });
+
+  it("concurrent callers get the same listing", async () => {
+    for (let i = 0; i < 5; i++) writeSession(`shared-${i}`, []);
+    const results = await Promise.all(Array.from({ length: 6 }, () => provider.discoverSessions({ limit: 50, offset: 0 })));
+    for (const r of results) expect(r).toEqual(results[0]);
   });
 });

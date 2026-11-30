@@ -118,6 +118,15 @@ export interface ChatListResponse {
    */
   windowRows: number;
   stale?: boolean;
+  /**
+   * Set (true) when transcript discovery could not cover the whole corpus —
+   * a walk stopped at its entry or time budget, a directory was unreadable, a
+   * provider failed. The page is still valid, but it may be missing chats.
+   * Absent when discovery was complete, and from older daemons.
+   */
+  partial?: boolean;
+  /** Why the listing is partial, one line per cause (capped). Present only with `partial`. */
+  warnings?: string[];
 }
 
 // ── Chat parentage tree ─────────────────────────────────────────────

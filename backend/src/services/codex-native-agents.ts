@@ -227,7 +227,7 @@ export function refreshNativeMetadata(logPath: string, sessionId: string, raw?: 
 export function withNativeCodexChats(stored: Chat[]): Chat[] {
   const bySession = new Map(stored.map((chat) => [chat.session_id, chat]));
   const result = new Map(stored.map((chat) => [chat.id, { ...chat, metadata: refreshNativeMetadata("", chat.session_id, chat.metadata) }]));
-  const sessions = new CodexSessionProvider().discoverSessions({ limit: 10_000, offset: 0 }).sessions;
+  const sessions = new CodexSessionProvider().discoverSessionsSync({ limit: 10_000, offset: 0 }).sessions;
   const discovered: { entry: (typeof sessions)[number]; chat: Chat | undefined; metadata: Record<string, unknown> }[] = [];
   /** Parent thread ids named by a discovered native child — the roots worth keeping without a record. */
   const anchors = new Set<string>();

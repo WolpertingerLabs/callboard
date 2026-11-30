@@ -45,6 +45,12 @@
  *
  * Asserting on the glob *strings* instead would pass for any pair of
  * implementations that were wrong in the same way.
+ *
+ * Since discovery became an async walk (it no longer spawns `find`), the third
+ * matcher is gone from the provider: it filters project dirs with
+ * `isIgnoredProjectDir` directly. `ignoredPrefixGlobs` and its `find` suite
+ * stay as the helper's own contract; "discovery uses the boundary-aware prune"
+ * still drives the real provider and pins its call site.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
@@ -210,41 +216,35 @@ describe("discovery uses the boundary-aware prune", () => {
   /**
    * Session ids `GET /api/chats` would get, through the real provider.
    *
-   * Nothing above this describe touches `_discoverPaginated`, so nothing above
-   * it notices if that method stops calling `ignoredPrefixGlobs` and inlines a
-   * `prefix*` again — the local-argv test would keep passing on the helper it
-   * still exercises. This is the assertion that fires.
+   * Discovery no longer spawns `find`, so the glob translation above is no
+   * longer on this path: the walk applies `isIgnoredProjectDir` itself. This
+   * describe is what still pins the call site — a walk that inlined a
+   * `prefix*` match would fail it.
    */
-  function discoveredDirs(): { dirs: string[]; usedFallback: boolean } {
+  async function discoveredDirs(): Promise<{ dirs: string[] }> {
     const provider = new ClaudeCodeSessionProvider();
-    // `discoverSessions` swallows a throw from the `find` path and retries with
-    // a readdir walk that uses the JS matcher directly. That walk is correctly
-    // boundary-aware, so it would satisfy every assertion below while proving
-    // nothing at all about the prune — hence the spy.
-    const fallback = vi.spyOn(provider as unknown as { _discoverFallback: () => unknown }, "_discoverFallback");
-    const { sessions } = provider.discoverSessions({ limit: 100, offset: 0 });
-    return { dirs: sessions.map((s) => s.sessionId).sort(), usedFallback: fallback.mock.calls.length > 0 };
+    const { sessions } = await provider.discoverSessions({ limit: 100, offset: 0 });
+    return { dirs: sessions.map((s) => s.sessionId).sort() };
   }
 
-  it("discovers a sibling that merely shares leading characters", () => {
+  it("discovers a sibling that merely shares leading characters", async () => {
     // The unrecoverable direction. `-path .../-home-scratch*` prunes this dir
     // before the JS re-filter sees it, and that filter can only remove.
-    const { dirs, usedFallback } = discoveredDirs();
-    expect(usedFallback, "the find path threw; these assertions prove nothing").toBe(false);
+    const { dirs } = await discoveredDirs();
     expect(dirs).toContain("-home-scratchpad-repo");
   });
 
-  it("still does not discover a real path-child of an ignored dir", () => {
+  it("still does not discover a real path-child of an ignored dir", async () => {
     // The other direction, so the test above cannot be satisfied by a prune
     // that simply stopped working.
-    const { dirs } = discoveredDirs();
+    const { dirs } = await discoveredDirs();
     expect(dirs).not.toContain("-home-scratch-notes");
     expect(dirs).not.toContain("-home-scratch");
     expect(dirs).not.toContain("-private-tmp-x");
   });
 
-  it("discovers exactly the dirs the matcher keeps", () => {
-    const { dirs } = discoveredDirs();
+  it("discovers exactly the dirs the matcher keeps", async () => {
+    const { dirs } = await discoveredDirs();
     expect(dirs).toEqual(
       CASES.filter((c) => !isIgnoredProjectDir(c.dir))
         .map((c) => c.dir)

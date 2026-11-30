@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 // useOutletContext removed — agent is now passed as a prop
-import { Plus, Zap, Play, Pause, Trash2, X, Search, ChevronDown, ChevronRight, Info, Pencil, Timer } from "lucide-react";
+import { Plus, Zap, Play, Pause, Trash2, X, Search, ChevronDown, ChevronRight, Info, Pencil, Timer, AlertTriangle } from "lucide-react";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
 import type { AgentProviderKind, EffortLevel } from "../../../utils/localStorage";
 import ModalOverlay from "../../../components/ModalOverlay";
@@ -697,6 +697,12 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
                 </span>
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>out of {backtestResults.totalScanned} events scanned</span>
               </div>
+              {backtestResults.budgetExhausted && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--warning)", marginBottom: 10 }}>
+                  <AlertTriangle size={12} />
+                  <span>The regular expression is slow: the time limit ran out partway, so some events were not checked.</span>
+                </div>
+              )}
 
               {backtestResults.matches.length > 0 && (
                 <div
@@ -848,6 +854,17 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
                     {sConf.label}
                   </span>
                 </div>
+
+                {/* Why it was paused automatically */}
+                {trigger.status === "paused" && trigger.pausedReason && (
+                  <div
+                    role="status"
+                    style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--warning)", marginBottom: 6, lineHeight: 1.4 }}
+                  >
+                    <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>{trigger.pausedReason}</span>
+                  </div>
+                )}
 
                 {/* Filter summary */}
                 <div

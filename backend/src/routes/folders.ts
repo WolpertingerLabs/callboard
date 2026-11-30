@@ -72,7 +72,7 @@ foldersRouter.get("/suggestions", async (req, res) => {
   // #swagger.description = 'Returns suggested directories for quick access (e.g., home, common project dirs).'
   /* #swagger.responses[200] = { description: "Array of suggested directory paths" } */
   try {
-    const suggestions = folderService.getSuggestions();
+    const suggestions = await folderService.getSuggestions();
     res.json({ suggestions });
   } catch (err: any) {
     console.error("Error getting suggestions:", err);
@@ -89,7 +89,7 @@ foldersRouter.get("/recent", async (req, res) => {
   /* #swagger.responses[200] = { description: "Array of recent folder paths" } */
   try {
     const limit = parseInt(req.query.limit as string) || 10;
-    const recent = folderService.getRecentFolders(limit);
+    const recent = await folderService.getRecentFolders(limit);
     res.json({ recent });
   } catch (err: any) {
     console.error("Error getting recent folders:", err);

@@ -106,11 +106,17 @@ function flushBatch(key: string): void {
 
   log.info(`[${key}] Flushing batch — ${eventCount} event(s)`);
 
-  // Update trigger stats
-  updateTrigger(agentAlias, trigger.id, {
-    lastTriggered: Date.now(),
-    triggerCount: trigger.triggerCount + eventCount,
-  });
+  // Update trigger stats. This runs from a timer, so a throw (e.g. the
+  // agent's triggers.json was corrupted since the batch opened) would be an
+  // uncaught exception; the stats are informational, so log and carry on.
+  try {
+    updateTrigger(agentAlias, trigger.id, {
+      lastTriggered: Date.now(),
+      triggerCount: trigger.triggerCount + eventCount,
+    });
+  } catch (err) {
+    log.error(`[${key}] Could not update trigger stats: ${(err as Error).message}`);
+  }
 
   // Build prompt
   const prompt = buildBatchedPrompt(trigger, events);
