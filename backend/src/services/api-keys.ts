@@ -1,7 +1,6 @@
 import { randomBytes, createHash } from "crypto";
-import { mkdirSync } from "fs";
 import { join } from "path";
-import { DATA_DIR } from "../utils/paths.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
 import { createJsonFileStore } from "../utils/json-file-store.js";
 import type { ApiKeyInfo } from "shared/types/apiKeys.js";
 
@@ -26,7 +25,7 @@ interface ApiKeysFile {
 }
 
 // Ensure data directory exists
-mkdirSync(DATA_DIR, { recursive: true });
+ensureDataDir();
 
 const store = createJsonFileStore<ApiKeysFile>(apiKeysFilePath, () => ({ keys: [], metadata: { version: 1 } }));
 

@@ -83,7 +83,6 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
@@ -93,8 +92,8 @@ import {
 } from "fs";
 import { homedir } from "os";
 import { dirname, join, resolve, sep } from "path";
-import { DATA_DIR } from "../utils/paths.js";
-import { atomicWriteFileSync } from "../utils/atomic-write.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
+import { writeSecretFileSync } from "../utils/secret-file.js";
 import { resolveWorktreeToMainRepo } from "../utils/git.js";
 import type { PermissionLevel } from "shared/types/index.js";
 
@@ -141,7 +140,7 @@ const STALE_LOCK_MS = 10_000;
  * other's change. Waits up to ~5 s, then throws rather than write unlocked.
  */
 function withStoreLock<T>(fn: () => T): T {
-  mkdirSync(dirname(TRUSTED_FOLDERS_FILE), { recursive: true });
+  ensureDataDir();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   for (let attempt = 0; ; attempt++) {
     let fd: number | undefined;
@@ -172,8 +171,8 @@ function withStoreLock<T>(fn: () => T): T {
 }
 
 function writeTrustedFolders(folders: TrustedFolder[]): void {
-  mkdirSync(dirname(TRUSTED_FOLDERS_FILE), { recursive: true });
-  atomicWriteFileSync(TRUSTED_FOLDERS_FILE, JSON.stringify({ version: 1, folders }, null, 2) + "\n", { mode: 0o600 });
+  ensureDataDir();
+  writeSecretFileSync(TRUSTED_FOLDERS_FILE, JSON.stringify({ version: 1, folders }, null, 2) + "\n");
 }
 
 /**

@@ -2,7 +2,7 @@
  * A small JSON file store with an in-memory cache, for the daemon's auth files
  * (sessions.json, api-keys.json) — read on every request, written rarely.
  *
- * - Writes are atomic (tmp + rename, see atomic-write.ts) and created 0o600:
+ * - Writes are atomic (tmp + rename) and exactly 0o600 (see secret-file.ts):
  *   these files hold secrets, and a crash mid-write must not leave a
  *   truncated file behind. No fsync: tmp + rename is what prevents truncation,
  *   and sessions.json is rewritten on authenticated requests, where a
@@ -34,13 +34,10 @@
  *       every interval is corrupt, and is moved aside.
  */
 import { renameSync, readFileSync, statSync, type BigIntStats } from "fs";
-import { atomicWriteFileSync } from "./atomic-write.js";
+import { writeSecretFileSync } from "./secret-file.js";
 import { createLogger } from "./logger.js";
 
 const log = createLogger("json-file-store");
-
-/** Auth files hold secrets: owner read/write only. */
-const SECRET_FILE_MODE = 0o600;
 
 /** Re-reads of a file that failed to parse: 3 × 20ms, so at most ~60ms on the event loop. */
 const TORN_READ_RETRIES = 3;
@@ -87,7 +84,7 @@ export function createJsonFileStore<T>(filePath: string, empty: () => T): JsonFi
   }
 
   function save(data: T): void {
-    atomicWriteFileSync(filePath, JSON.stringify(data, null, 2), { mode: SECRET_FILE_MODE, fsync: false });
+    writeSecretFileSync(filePath, JSON.stringify(data, null, 2), { fsync: false });
     remember(data, statOrNull(filePath));
   }
 
