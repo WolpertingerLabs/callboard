@@ -55,6 +55,10 @@ export abstract class WebhookIngestor extends BaseIngestor {
   /** Runtime state of the webhook registration. */
   protected registrationState: WebhookRegistrationState | null = null;
 
+  /** A stop() since the last start(), and whether it was permanent. A stop
+   *  that lands while start() is registering is honoured when it finishes. */
+  private stopRequested: 'stop' | 'permanent' | undefined;
+
   constructor(
     connectionAlias: string,
     secrets: Record<string, string>,
@@ -96,6 +100,7 @@ export abstract class WebhookIngestor extends BaseIngestor {
    * (graceful degradation).
    */
   async start(): Promise<void> {
+    this.stopRequested = undefined;
     // Attempt lifecycle registration if configured
     if (this.lifecycleManager && this.resolvedCallbackUrl) {
       try {
@@ -134,6 +139,16 @@ export abstract class WebhookIngestor extends BaseIngestor {
       }
     }
 
+    // Stopped while registering: stay stopped, and if that stop was permanent
+    // (the instance was deleted), undo a registration that finished after it.
+    const pendingStop = this.stopSinceStart();
+    if (pendingStop) {
+      const permanent = pendingStop === 'permanent';
+      this.stopRequested = undefined;
+      await this.stop(permanent);
+      return;
+    }
+
     // Always proceed to connected state (graceful degradation)
     this.state = 'connected';
     log.info(
@@ -149,7 +164,16 @@ export abstract class WebhookIngestor extends BaseIngestor {
    * the webhook from the external service if one was registered.
    * Regular stops (pause/restart) leave the webhook intact.
    */
+  /** Read through a call: stop() can set it while start() awaits. */
+  private stopSinceStart(): 'stop' | 'permanent' | undefined {
+    return this.stopRequested;
+  }
+
   async stop(permanent?: boolean): Promise<void> {
+    // Seen by a start() still registering; a permanent stop isn't downgraded.
+    if (this.stopRequested !== 'permanent') {
+      this.stopRequested = permanent ? 'permanent' : 'stop';
+    }
     // Unregister webhook on permanent stop if we have a registered webhook
     if (
       permanent &&

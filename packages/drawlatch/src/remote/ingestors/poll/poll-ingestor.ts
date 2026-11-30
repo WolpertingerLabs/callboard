@@ -47,6 +47,9 @@ const MAX_CONSECUTIVE_ERRORS = 10;
 
 export class PollIngestor extends BaseIngestor {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  /** Set by stop(), cleared by start(): a stop during the initial poll must
+   *  win over it, so no interval is installed afterwards. */
+  private stopRequested = false;
   private readonly seenIds = new Set<string>();
   private consecutiveErrors = 0;
 
@@ -144,6 +147,7 @@ export class PollIngestor extends BaseIngestor {
       log.error(`${this.connectionAlias}: ${this.urlError}`);
       return;
     }
+    this.stopRequested = false;
     this.state = 'starting';
     // Never the resolved URL: it can carry secrets. The template is scrubbed
     // too, in case a template author wrote a literal secret into it.
@@ -155,6 +159,12 @@ export class PollIngestor extends BaseIngestor {
     // Do an initial poll immediately
     await this.poll();
 
+    // Stopped during the initial poll: stay stopped, with no interval.
+    if (this.stoppedSinceStart()) {
+      this.state = 'stopped';
+      return;
+    }
+
     // Then set up the recurring interval
     this.pollTimer = setInterval(() => {
       void this.poll();
@@ -164,7 +174,13 @@ export class PollIngestor extends BaseIngestor {
     // If it failed, state is 'reconnecting' — the timer will retry.
   }
 
+  /** Read through a call: stop() can set it while start() awaits. */
+  private stoppedSinceStart(): boolean {
+    return this.stopRequested;
+  }
+
   stop(_permanent?: boolean): Promise<void> {
+    this.stopRequested = true;
     this.state = 'stopped';
     if (this.pollTimer) {
       clearInterval(this.pollTimer);

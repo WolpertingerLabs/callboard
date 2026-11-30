@@ -13,8 +13,12 @@
  *     fingerprint of the credentials, the requested scopes), never just
  *     (connection, caller). Rotating a refresh token or changing scopes changes
  *     the key, so a stale token is never served.
- *   - **Rotation** is stored per credential fingerprint, so a rotated refresh
- *     token never outlives the configured one it replaced.
+ *   - **Rotation** is stored per (credential fingerprint, canonical token
+ *     URL): a rotated refresh token is only ever sent back to the endpoint
+ *     that issued it, and never outlives the configured one it replaced.
+ *     Callers holding the same credential share it, since the provider
+ *     treats them as one token family. The same key serializes refresh_token
+ *     requests (see `credentialQueue`).
  *   - **Scopes** are sent on every grant. The granted `scope` must be a subset
  *     of what was requested, and must be present when `verifyGrantedScopes`
  *     (default: on whenever scopes are set). Anything else is refused and not
@@ -264,8 +268,14 @@ interface TerminalEntry {
 /** Everything a token request needs, with secrets already looked up. */
 interface PreparedRequest {
   cacheKey: string;
-  /** Fingerprint of the configured credentials; keys rotation state. */
-  credential: string;
+  /**
+   * Keys rotation state and the refresh queue: the credential and the
+   * canonical token URL. Caller, connection and scopes are deliberately left
+   * out: everything that shares a refresh token at one endpoint shares its
+   * rotation, or a rotating provider would see the spent token reused and
+   * revoke the family.
+   */
+  rotationKey: string;
   /** refresh_token / client_credentials only. */
   clientId?: string;
   clientSecret?: string;
@@ -289,6 +299,21 @@ function sha256(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
+/**
+ * The token endpoint as an identity: scheme and host lower-cased, default
+ * port dropped, dot segments resolved, fragment dropped (WHATWG URL
+ * serialization). The query stays: it is part of what the request is sent to.
+ * An unparseable URL (config validation should prevent one) is kept verbatim.
+ */
+export function canonicalTokenUrl(tokenUrl: string): string {
+  try {
+    const u = new URL(tokenUrl);
+    return `${u.protocol}//${u.host}${u.pathname}${u.search}`;
+  } catch {
+    return tokenUrl;
+  }
+}
+
 /** Sorted, de-duplicated scope list. */
 export function normalizeScopes(scopes: readonly string[] | undefined): string[] {
   return [...new Set(scopes ?? [])].sort();
@@ -304,16 +329,18 @@ export class TokenManager {
   private readonly cache = new Map<string, CacheEntry>();
   /** In-flight refresh promises keyed identically — the single-flight latch. */
   private readonly inFlight = new Map<string, Promise<OAuth2Token>>();
-  /** Rotated refresh tokens keyed by credential fingerprint. */
+  /** Rotated refresh tokens keyed by rotationKey (credential, token URL). */
   private readonly rotated = new Map<string, RotatedEntry>();
   /**
-   * Tail of the queue of refresh_token requests per credential fingerprint.
+   * Tail of the queue of refresh_token requests per rotationKey.
    * Single-flight is per full identity, but several identities (two callers,
-   * two connections, two scope sets) can share one refresh token. With a
-   * provider that rotates, two concurrent requests would both send the same
-   * refresh token and the loser would get invalid_grant (or, with reuse
-   * detection, revoke the whole token family). So refresh_token requests for
-   * one credential go one at a time, each reading the latest rotation.
+   * two connections, two scope sets at one endpoint) can share one refresh
+   * token. With a provider that rotates, two concurrent requests would
+   * both send the same refresh token and the loser would get invalid_grant
+   * (or, with reuse detection, revoke the whole token family). So
+   * refresh_token requests for one rotationKey go one at a time, each reading
+   * the latest rotation. Different endpoints never wait on each other, and
+   * never see each other's rotation.
    */
   private readonly credentialQueue = new Map<string, Promise<void>>();
   /** Recent terminal failures keyed by full identity. */
@@ -415,21 +442,21 @@ export class TokenManager {
     return `${sha256(JSON.stringify([key.caller, key.connection]))}:`;
   }
 
-  /** Run `fn` after every earlier queued call for `credential` has settled. */
-  private async queued<T>(credential: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.credentialQueue.get(credential) ?? Promise.resolve();
+  /** Run `fn` after every earlier queued call for `queueKey` has settled. */
+  private async queued<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.credentialQueue.get(queueKey) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => {
       release = resolve;
     });
     const tail = previous.then(() => mine);
-    this.credentialQueue.set(credential, tail);
+    this.credentialQueue.set(queueKey, tail);
     await previous;
     try {
       return await fn();
     } finally {
       release();
-      if (this.credentialQueue.get(credential) === tail) this.credentialQueue.delete(credential);
+      if (this.credentialQueue.get(queueKey) === tail) this.credentialQueue.delete(queueKey);
     }
   }
 
@@ -492,7 +519,9 @@ export class TokenManager {
     ]);
     return {
       cacheKey: TokenManager.ownerPrefix(key) + sha256(identity),
-      credential,
+      rotationKey: sha256(
+        JSON.stringify([oauth2.grant, credential, canonicalTokenUrl(oauth2.tokenUrl)]),
+      ),
       ...(clientId !== undefined && { clientId }),
       ...(clientSecret !== undefined && { clientSecret }),
       ...(configuredRefreshToken !== undefined && { configuredRefreshToken }),
@@ -539,17 +568,17 @@ export class TokenManager {
   ): Promise<OAuth2Token> {
     if (oauth2.grant !== 'refresh_token') return this.requestToken(key, oauth2, p, egress);
     // Read the rotation only once the queue reaches this request, after any
-    // earlier request for this credential has stored its result. (Queueing
+    // earlier request for this rotation key has stored its result. (Queueing
     // makes "the rotation changed during the call" impossible within this
     // process, so there is no retry-on-invalid_grant path.)
-    return this.queued(p.credential, () =>
+    return this.queued(p.rotationKey, () =>
       this.requestToken(key, oauth2, p, egress, this.currentRefreshToken(p)),
     );
   }
 
   /** The refresh token to send: the latest rotation, else the configured one. */
   private currentRefreshToken(p: PreparedRequest): string {
-    const entry = this.rotated.get(p.credential);
+    const entry = this.rotated.get(p.rotationKey);
     if (entry) {
       entry.usedAt = this.now();
       return entry.refreshToken;
@@ -667,11 +696,12 @@ export class TokenManager {
       throw err;
     }
 
-    // Rotation: keep a returned refresh token for these credentials only.
+    // Rotation: keep a returned refresh token for this credential and
+    // endpoint only.
     if (oauth2.grant === 'refresh_token') {
       const returned = (parsed as Record<string, unknown>).refresh_token;
       if (typeof returned === 'string' && returned.length > 0) {
-        this.rotated.set(p.credential, { refreshToken: returned, usedAt: this.now() });
+        this.rotated.set(p.rotationKey, { refreshToken: returned, usedAt: this.now() });
       }
     }
 

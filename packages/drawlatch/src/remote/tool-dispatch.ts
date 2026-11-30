@@ -68,6 +68,7 @@ import {
 } from './oauth/authenticate.js';
 import { OAuth2ScopeError } from './oauth/token-manager.js';
 import type { IngestorManager } from './ingestors/index.js';
+import { listenerDisabled } from './ingestors/listener-disabled.js';
 import { egressPolicyFor } from '../shared/egress-policy.js';
 import { endpointPolicy, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
@@ -1689,15 +1690,18 @@ export const toolHandlers: Record<string, ToolHandler> = {
     if (keyError) return { success: false, connection, action, error: keyError };
 
     const mgr = context.ingestorManager;
+    // An agent may start or restart only a configured, enabled listener; the
+    // operator (the dashboard) may also start a disabled or unlisted one.
+    const lifecycle = { operator: context.origin === 'admin' };
 
     try {
       switch (action) {
         case 'start':
-          return await mgr.startOne(context.callerAlias, connection, instance_id);
+          return await mgr.startOne(context.callerAlias, connection, instance_id, lifecycle);
         case 'stop':
           return await mgr.stopOne(context.callerAlias, connection, instance_id);
         case 'restart':
-          return await mgr.restartOne(context.callerAlias, connection, instance_id);
+          return await mgr.restartOne(context.callerAlias, connection, instance_id, lifecycle);
         default:
           return { success: false, error: `Unknown action: ${String(action)}` };
       }
@@ -1886,6 +1890,36 @@ export const toolHandlers: Record<string, ToolHandler> = {
         };
       }
 
+      if (!existing) {
+        // Instances exist only on a listener that supports several.
+        if (!route.listenerConfig.supportsMultiInstance) {
+          return {
+            success: false,
+            connection,
+            instance_id,
+            error: `Connection "${connection}" does not support multi-instance listeners.`,
+          };
+        }
+        // A new instance would be a way round the operator's disable of the
+        // connection's listener (which covers every instance).
+        if (
+          context.origin !== 'admin' &&
+          listenerDisabled(
+            ownEntry(callerConfig.ingestorOverrides, connection)?.disabled,
+            `${context.callerAlias}:${connection}`,
+          )
+        ) {
+          return {
+            success: false,
+            connection,
+            instance_id,
+            error:
+              `The listener for connection "${connection}" is disabled by the operator. ` +
+              'Instances can be created only once the operator enables it.',
+          };
+        }
+      }
+
       if (existing) {
         existing.params = { ...(existing.params ?? {}), ...incoming };
         mergedParams = existing.params;
@@ -1910,7 +1944,24 @@ export const toolHandlers: Record<string, ToolHandler> = {
     const mgr = context.ingestorManager;
     if (mgr.has(context.callerAlias, connection, instance_id)) {
       try {
-        await mgr.restartOne(context.callerAlias, connection, instance_id);
+        // Agent rules even from the dashboard: saving params never starts a
+        // listener the operator disabled.
+        const restarted = await mgr.restartOne(context.callerAlias, connection, instance_id);
+        const failed = (Array.isArray(restarted) ? restarted : [restarted]).filter(
+          (r) => !r.success,
+        );
+        if (failed.length > 0) {
+          const reasons = failed
+            .map((r) => (r.instanceId ? `${r.instanceId}: ` : '') + (r.error ?? 'unknown error'))
+            .join('; ');
+          return {
+            success: true,
+            connection,
+            ...(instance_id && { instance_id }),
+            params: projectListenerParams(mergedParams, route.listenerConfig.fields),
+            warning: `Params saved but the listener was not restarted: ${reasons}`,
+          };
+        }
       } catch (err) {
         // Config was saved successfully — log the restart failure but don't fail the operation
         console.error(
@@ -1978,7 +2029,10 @@ export const toolHandlers: Record<string, ToolHandler> = {
     const instanceMap = ownEntry(callerConfig.listenerInstances, connection) ?? {};
     const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => ({
       instanceId,
-      disabled: overrides.disabled ?? false,
+      disabled: listenerDisabled(
+        overrides.disabled,
+        `${context.callerAlias}:${connection}:${instanceId}`,
+      ),
       params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
     }));
 
