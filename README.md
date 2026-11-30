@@ -468,17 +468,21 @@ Every package in the repo shares one version: the root `package.json`'s `version
 npm version <version>   # at the root; then commit and open a PR
 ```
 
+A release can also do the next bump for you: see `next_version` below.
+
 The root `version` script (`scripts/versions.mjs`) writes the new version everywhere else and refreshes the lockfile, and the root `.npmrc` stops npm from committing or tagging. If you edit the root version by hand, run `npm run version:sync`. Never use `-w` or `--workspaces` with `npm version`: they fail with ETARGET (the old pins are resolved against the registry), and `--workspaces` also adds a `version` to every private workspace.
 
 Both packages are published by the **Publish to npm** workflow (`.github/workflows/publish.yml`), never with `npm publish` from a checkout. Every release publishes both, at the shared version and from one commit, and tags that commit `v<version>`. drawlatch must be on npm before callboard, and the workflow publishes them in that order. Every release publishes drawlatch, even when it hasn't changed, and a drawlatch fix reaches npm only through a callboard release. Bump the version, merge to `main`, then in GitHub → Actions → **Publish to npm** → **Run workflow** on `main`:
 
 - **`dry_run`** (on by default) runs everything except the publishes and the tag. That covers the release plan, the full `prepublishOnly` gate, packing both tarballs (the log lists their contents) and `npm publish --dry-run` of each tarball that would be published. It covers the registry check (step 5 below) only when drawlatch is already on npm at this version (finishing a partial release, or a tag-only run). In every normal release drawlatch isn't on npm yet, so a dry run skips that check. Run a dry run first. npm still exchanges the job's OIDC token in a dry run, and the dry run fails if that exchange doesn't work, so it also checks the trusted-publisher setup below.
 - **`dist_tag`** (default `latest`) is passed as `--tag`, which npm requires for prerelease versions. The run refuses an empty value, and any value npm would read as a semver range (`1.x`, `^1`, `v1`). It also refuses to move a dist-tag backwards, so a hotfix for an older version needs another dist-tag.
+- **`next_version`** (optional, empty by default) is the version `main` moves to after the release, e.g. `1.0.72`. After a successful real run, the last job bumps `main` to it and pushes the commit straight to `main` (step 8). The plan checks it before anything is published, dry run or not: it must be a semver version with no leading `v`, and greater than the version being released. Leave it empty to bump by hand with a PR as usual.
 
-The workflow has two jobs, so that dependencies' install scripts and the test suite never run where a credential is reachable:
+The workflow has three jobs, so that dependencies' install scripts and the test suite never run where a credential is reachable:
 
 - **build** has a read-only token, which isn't persisted. It plans, installs, gates and packs both tarballs.
 - **publish** runs in the `npm` environment with the OIDC token and the token that pushes tags. It installs and builds nothing, and publishes the exact tarballs **build** packed.
+- **bump** runs only when `next_version` is set and it isn't a dry run, after **publish** succeeds. It has only a `contents: write` token (no environment, no OIDC token), installs nothing but npm itself and runs no gate or test.
 
 What a run does, decided by `scripts/release-plan.mjs` and printed in the run summary:
 
@@ -496,6 +500,10 @@ What a run does, decided by `scripts/release-plan.mjs` and printed in the run su
    - A dry run checks only when drawlatch is already on npm at this version, and skips it otherwise.
 6. **Publish callboard.** Both publishes use `--provenance --access public`.
 7. **Tag** `v<version>`, annotated and pushed by `github-actions[bot]`, after both publishes. It is the only tag a release gets.
+8. **Bump `main`** to `next_version`, if one was given (`scripts/push-version-bump.mjs`). It fetches `main`'s **current** tip, not the released commit (`main` may have moved during the release), runs `npm version <next> --ignore-scripts` and then `scripts/versions.mjs --lock-only`, so every package, pin and lockfile moves with no `node_modules`. It commits `chore: bump version to <next>` as `github-actions[bot]` and pushes to `main`, re-fetching and retrying a few times if the push is rejected because `main` moved. The run summary shows the commit.
+   - If `main` is already at `next_version` or later, it does nothing and leaves a notice, so "Re-run failed jobs" is safe.
+   - A push with the workflow's `GITHUB_TOKEN` triggers no workflows, so CI doesn't run on the bump commit. That is accepted: it changes only versions, and the next PR's CI covers it.
+   - It relies on `main`'s ruleset allowing a direct fast-forward push (it blocks only deletion and force pushes today). If that ever requires pull requests, this job fails. The release is still complete; bump by hand with a PR.
 
 **Re-running after a partial failure.** Use one of these:
 
@@ -509,6 +517,7 @@ What a run does, decided by `scripts/release-plan.mjs` and printed in the run su
   - Each publish first checks npm. A version already published from this run's commit is skipped with a notice. One published from any other commit fails the step; start a new dispatch so the plan can say what to do.
   - A tag already on origin at the right commit is skipped.
   - The tarballs are kept for 7 days, so this only works within that window.
+- **"Re-run failed jobs"** when only the bump job failed finishes the bump. Nothing is published again.
 
 If in doubt, start a new dispatch: the plan says what to do.
 
