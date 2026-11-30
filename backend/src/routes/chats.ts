@@ -892,6 +892,13 @@ chatsRouter.get("/", async (req, res) => {
     // request (`cached=false` bypasses the list cache). It does not grow with
     // concurrency, but it should be sliced (yield between batches) or
     // memoized per discovery listing.
+    //
+    // Known limit of the discovery budget (not redesigned): the Claude walk
+    // shares its entry budget fairly between project dirs, but each dir gets
+    // at least 16 entries per round and the newest dirs are read first, so
+    // ~30k tiny junk project dirs can still use up the budget before older
+    // real dirs are reached. Setting that up takes a shell running as the
+    // user, and the response is then flagged `partial` with a warning.
     const augmentSession = (s: (typeof paginatedSessions)[0]) => {
       // Try to find by session ID (may not exist in file storage - that's fine)
       const fileChat = fileChatsBySessionId.get(s.sessionId);

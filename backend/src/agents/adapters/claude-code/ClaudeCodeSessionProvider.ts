@@ -10,7 +10,7 @@
  *
  * @see plans/agent-abstraction-layer.md
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, type Dirent } from "fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, type Dir, type Dirent } from "fs";
 import { opendir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { randomUUID } from "node:crypto";
@@ -172,28 +172,79 @@ async function readEntries(dir: string, budget: ScanBudget): Promise<Dirent[]> {
   return entries;
 }
 
+/** One project dir's progress through the rounds of a walk. */
+interface DirRead {
+  name: string;
+  mtimeMs: number;
+  /** Entries taken so far, in read order. Appended one at a time: a spread of a large round overflows the argument limit. */
+  entries: Dirent[];
+  /** Names already taken, so no round can take one twice. */
+  names: Set<string>;
+  /** Kept open between rounds, so a round resumes where the last stopped (see {@link MAX_OPEN_DIR_HANDLES}). */
+  handle?: Dir;
+  done: boolean;
+  failed: boolean;
+}
+
 /**
- * Read `dir` up to its `limit`-th entry, skipping the first `skip` (already read
- * in an earlier round; not charged again). `complete` is true when the
- * directory ended before the limit.
+ * Take up to `share` new entries from `state`'s directory, charging each to
+ * the budget.
+ *
+ * A round resumes the handle the previous round left open. Without one (first
+ * round, or the open-handle cap was reached) it reopens the directory and reads
+ * from the start, skipping by NAME every entry already taken — never by
+ * position: a file created or deleted between rounds shifts positions, and a
+ * positional skip then takes some entries twice and misses others. The name
+ * set also guards the open-handle path, since readdir makes no promise about
+ * entries added or removed while a directory is being read.
  */
-async function readEntriesUpTo(dir: string, skip: number, limit: number, budget: ScanBudget): Promise<{ entries: Dirent[]; complete: boolean }> {
-  const entries: Dirent[] = [];
-  const handle = await opendir(dir, { bufferSize: 128 });
-  let seen = 0;
+async function readDirRound(dirPath: string, state: DirRead, share: number, budget: ScanBudget, handles: { open: number }): Promise<void> {
+  let handle = state.handle;
+  state.handle = undefined;
+  if (handle) handles.open--;
+  else handle = await opendir(dirPath, { bufferSize: 128 });
+  let taken = 0;
+  let complete = false;
   try {
     for (;;) {
-      if (seen >= limit) return { entries, complete: false };
+      if (taken >= share) break;
       const entry = await handle.read();
-      if (!entry) return { entries, complete: true };
-      seen++;
-      if (seen <= skip) continue;
-      if (!budget.take()) return { entries, complete: false };
-      entries.push(entry);
+      if (!entry) {
+        complete = true;
+        break;
+      }
+      if (state.names.has(entry.name)) continue;
+      if (!budget.take()) break;
+      state.names.add(entry.name);
+      state.entries.push(entry);
+      taken++;
     }
-  } finally {
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+  state.done = complete;
+  if (!complete && handles.open < walkTuning.maxOpenDirHandles) {
+    state.handle = handle;
+    handles.open++;
+  } else {
     await handle.close().catch(() => {});
   }
+}
+
+/**
+ * Directory handles a walk keeps open between rounds. Past this, a dir that
+ * needs another round is closed and reread from the start (skipping by name).
+ */
+const MAX_OPEN_DIR_HANDLES = 64;
+
+/** Test seams for the round structure of a walk. */
+const walkTuning: { maxOpenDirHandles: number; afterRound?: (round: number) => void | Promise<void> } = { maxOpenDirHandles: MAX_OPEN_DIR_HANDLES };
+
+/** Test seam: cap open handles (0 forces every later round to reopen) and observe the gap between rounds. */
+export function setClaudeWalkTuningForTest(tuning: { maxOpenDirHandles?: number; afterRound?: (round: number) => void | Promise<void> } = {}): void {
+  walkTuning.maxOpenDirHandles = tuning.maxOpenDirHandles ?? MAX_OPEN_DIR_HANDLES;
+  walkTuning.afterRound = tuning.afterRound;
 }
 
 /** The smallest per-directory share of the entry budget in a round. */
@@ -248,32 +299,37 @@ async function walkClaudeProjects(key: string, limits: ScanLimits): Promise<Clau
   // and whatever it did not use goes to the dirs that need more next round.
   // Only when the whole budget is spent is the listing partial, and then every
   // dir has had at least an equal share of it.
-  const states = dated.map((d) => ({ ...d, entries: [] as Dirent[], read: 0, done: false, failed: false }));
+  const states: DirRead[] = dated.map((d) => ({ ...d, entries: [], names: new Set(), done: false, failed: false }));
+  const handles = { open: 0 };
   let pending = states;
-  for (let round = 0; pending.length > 0 && round < MAX_SHARE_ROUNDS; round++) {
-    if (budget.exhausted) break;
-    const share = Math.max(MIN_DIR_SHARE, Math.floor(budget.remainingEntries / pending.length));
-    await mapLimit(
-      pending,
-      DIR_CONCURRENCY,
-      async (state) => {
-        const dirPath = join(root, state.name);
-        try {
-          const { entries, complete } = await readEntriesUpTo(dirPath, state.read, state.read + share, budget);
-          state.entries.push(...entries);
-          state.read += entries.length;
-          state.done = complete;
-        } catch {
-          unreadable++;
-          state.failed = true;
-          return;
-        }
-        // Recorded only once read, so a dir the budget skipped is not claimed as validated.
-        directories.set(dirPath, state.mtimeMs);
-      },
-      () => budget.overtime,
-    );
-    pending = pending.filter((st) => !st.done && !st.failed);
+  try {
+    for (let round = 0; pending.length > 0 && round < MAX_SHARE_ROUNDS; round++) {
+      if (budget.exhausted) break;
+      if (round > 0) await walkTuning.afterRound?.(round);
+      const share = Math.max(MIN_DIR_SHARE, Math.floor(budget.remainingEntries / pending.length));
+      await mapLimit(
+        pending,
+        DIR_CONCURRENCY,
+        async (state) => {
+          const dirPath = join(root, state.name);
+          try {
+            await readDirRound(dirPath, state, share, budget, handles);
+          } catch {
+            unreadable++;
+            state.failed = true;
+            return;
+          }
+          // Recorded only once read, so a dir the budget skipped is not claimed as validated.
+          directories.set(dirPath, state.mtimeMs);
+        },
+        () => budget.overtime,
+      );
+      pending = pending.filter((st) => !st.done && !st.failed);
+    }
+  } finally {
+    // A walk that stopped (budget, time, round cap) leaves handles open.
+    await Promise.all(states.map((st) => st.handle?.close().catch(() => {})));
+    for (const st of states) st.handle = undefined;
   }
   if (pending.length > 0 && !budget.exhausted) budget.reason ??= `stopped with ${pending.length} project directories not fully read`;
 

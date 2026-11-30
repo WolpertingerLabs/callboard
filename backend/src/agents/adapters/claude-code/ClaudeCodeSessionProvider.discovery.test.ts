@@ -15,9 +15,22 @@
  *  - **caps**: a walk that hits its entry or time budget returns what it has,
  *    flagged `partial` with a reason, and chat discovery surfaces that.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  unlinkSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -40,7 +53,8 @@ vi.mock("../../../utils/paths.js", async (importOriginal) => {
 
 const paths = await import("../../../utils/paths.js");
 const { resolveWorktreeToMainRepoCached } = await import("../../../utils/git.js");
-const { ClaudeCodeSessionProvider, clearClaudeDiscoveryCache, claudeDiscoveryWalkCount } = await import("./ClaudeCodeSessionProvider.js");
+const { ClaudeCodeSessionProvider, clearClaudeDiscoveryCache, claudeDiscoveryWalkCount, setClaudeWalkTuningForTest } =
+  await import("./ClaudeCodeSessionProvider.js");
 const { discoverChatCorpus } = await import("../../../services/chat-discovery.js");
 
 const BASE = mkdtempSync(join(tmpdir(), "cb-discovery-"));
@@ -337,6 +351,73 @@ describe("budget fairness", () => {
     expect(result.partial).toBeUndefined();
     expect(result.total).toBe(50);
   });
+});
+
+describe("rounds", () => {
+  afterEach(() => setClaudeWalkTuningForTest());
+
+  it("a single round over 120k entries keeps every entry (no argument-limit overflow)", async () => {
+    const root = newRoot("huge-dir");
+    const dir = join(root, "-srv-huge-dir");
+    mkdirSync(dir);
+    // 130,000 entries in one dir: one round reads them all (it is the only dir).
+    for (let i = 0; i < 129_990; i++) closeSync(openSync(join(dir, `j${i}`), "w"));
+    for (let i = 0; i < 10; i++) writeTranscript(dir, `huge-${i}`);
+    const result = await new ClaudeCodeSessionProvider({ scanLimits: { maxEntries: 200_000, maxMs: 60_000 } }).discoverSessions({
+      limit: Number.MAX_SAFE_INTEGER,
+      offset: 0,
+    });
+    expect(result.warnings).toBeUndefined();
+    expect(result.partial).toBeUndefined();
+    expect(result.total).toBe(10);
+    rmSync(join(BASE, "huge-dir"), { recursive: true, force: true });
+  }, 120_000);
+
+  /**
+   * Nine small dirs and one big one, under a budget that makes the big one
+   * need a second round. Between the rounds, files the first round already
+   * took are deleted and new ones are created. Run with handles kept open and
+   * with every later round forced to reopen (the open-handle cap at 0).
+   */
+  for (const mode of ["open handles", "reopen each round"] as const) {
+    it(`files created and deleted between rounds: no duplicate rows, correct total (${mode})`, async () => {
+      const root = newRoot(`between-rounds-${mode.replace(/ /g, "-")}`);
+      for (let d = 0; d < 9; d++) for (let f = 0; f < 5; f++) writeTranscript(join(root, `-srv-small${d}`), `small${d}-${f}`);
+      const big = join(root, "-srv-big");
+      for (let f = 0; f < 300; f++) writeTranscript(big, `big-${String(f).padStart(3, "0")}`);
+      let rounds = 0;
+      setClaudeWalkTuningForTest({
+        maxOpenDirHandles: mode === "open handles" ? 64 : 0,
+        afterRound: () => {
+          rounds++;
+          // The first entries of the dir in readdir order are the ones round 1 took.
+          const firstRead = readdirSync(big).slice(0, 10);
+          for (const name of firstRead) unlinkSync(join(big, name));
+          for (let i = 0; i < 20; i++) writeTranscript(big, `new-${i}`);
+        },
+      });
+      // 10 root entries + 45 small + 300 big + slack: round 1's share (~39) is too small for the big dir.
+      const result = await new ClaudeCodeSessionProvider({ scanLimits: { maxEntries: 420, maxMs: 60_000 } }).discoverSessions({
+        limit: Number.MAX_SAFE_INTEGER,
+        offset: 0,
+      });
+      expect(rounds).toBeGreaterThanOrEqual(1);
+      const ids = result.sessions.map((s) => s.sessionId);
+      expect(new Set(ids).size, "duplicate rows").toBe(ids.length);
+      expect(result.total).toBe(ids.length);
+      const onDisk = new Set(readdirSync(big).map((n) => n.replace(".jsonl", "")));
+      // Every listed big-dir transcript still exists (deleted ones are dropped)…
+      for (const id of ids.filter((i) => i.startsWith("big-") || i.startsWith("new-"))) expect(onDisk.has(id), id).toBe(true);
+      // …every transcript that existed for the whole walk is listed…
+      for (const id of [...onDisk].filter((i) => i.startsWith("big-"))) expect(ids).toContain(id);
+      for (let d = 0; d < 9; d++) for (let f = 0; f < 5; f++) expect(ids).toContain(`small${d}-${f}`);
+      // …and a reread from the start also picks up the files created between rounds.
+      if (mode === "reopen each round") {
+        expect(result.partial).toBeUndefined();
+        expect(result.total).toBe(45 + onDisk.size);
+      }
+    });
+  }
 });
 
 describe("event loop", () => {
