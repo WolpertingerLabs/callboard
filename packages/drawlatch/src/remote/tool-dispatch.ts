@@ -68,6 +68,7 @@ import {
 } from './oauth/authenticate.js';
 import { OAuth2ScopeError } from './oauth/token-manager.js';
 import type { IngestorManager } from './ingestors/index.js';
+import { listenerDisabled } from './ingestors/listener-disabled.js';
 import { egressPolicyFor } from '../shared/egress-policy.js';
 import { endpointPolicy, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
@@ -1903,7 +1904,10 @@ export const toolHandlers: Record<string, ToolHandler> = {
         // connection's listener (which covers every instance).
         if (
           context.origin !== 'admin' &&
-          ownEntry(callerConfig.ingestorOverrides, connection)?.disabled === true
+          listenerDisabled(
+            ownEntry(callerConfig.ingestorOverrides, connection)?.disabled,
+            `${context.callerAlias}:${connection}`,
+          )
         ) {
           return {
             success: false,
@@ -2025,7 +2029,10 @@ export const toolHandlers: Record<string, ToolHandler> = {
     const instanceMap = ownEntry(callerConfig.listenerInstances, connection) ?? {};
     const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => ({
       instanceId,
-      disabled: overrides.disabled ?? false,
+      disabled: listenerDisabled(
+        overrides.disabled,
+        `${context.callerAlias}:${connection}:${instanceId}`,
+      ),
       params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
     }));
 

@@ -155,6 +155,14 @@ describe('create_instance on a connection whose listener the operator disabled',
     expect(created).toHaveLength(0);
   });
 
+  it('is refused for an agent when the disable is a non-boolean ("true")', async () => {
+    const { create, instances } = setup({
+      ingestorOverrides: { multi: { disabled: 'true' as never } },
+    });
+    expect((await create('agent', 'multi', 'sneaky')).success).toBe(false);
+    expect(instances('multi')).toEqual([]);
+  });
+
   it('is allowed for the operator (dashboard)', async () => {
     const { create, instances } = setup(disabled);
     expect((await create('admin', 'multi', 'ops')).success).toBe(true);

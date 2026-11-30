@@ -5,11 +5,12 @@
  * may also start a disabled or unlisted one. Two starts of one instance make
  * one consumer.
  */
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 
 import type { CallerConfig, RemoteServerConfig, Route } from '../../shared/config.js';
 import { dispatchTool, type ToolContext } from '../tool-dispatch.js';
 import { BaseIngestor } from './base-ingestor.js';
+import { listenerDisabled, resetListenerDisabledWarnings } from './listener-disabled.js';
 import { IngestorManager } from './manager.js';
 import { registerIngestorFactory } from './registry.js';
 
@@ -381,5 +382,85 @@ describe('a stop or restart while a start is in progress', () => {
     await starting;
     expect(manager.getStatuses('c')).toHaveLength(0);
     expect(created.every((f) => f.getStatus().state === 'stopped')).toBe(true);
+  });
+});
+
+describe('a non-boolean "disabled" (hand-edited config) fails closed', () => {
+  let warn: ReturnType<typeof vi.spyOn<Console, 'warn'>>;
+  beforeEach(() => {
+    resetListenerDisabledWarnings();
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    warn.mockRestore();
+  });
+  const warnings = (): string[] => warn.mock.calls.map((c: unknown[]) => String(c[0]));
+
+  it.each([
+    ['"true"', 'true'],
+    ['1', 1],
+    ['null', null],
+    ['"false"', 'false'],
+    ['{}', {}],
+  ])(
+    'connection-level %s: agents and boot treat the connection as disabled',
+    async (_name, value) => {
+      const { manager, control } = setup({
+        ingestorOverrides: { multi: { disabled: value as never } },
+        listenerInstances: { multi: { on: {} } },
+      });
+      const result = await control('agent', 'start', 'multi', 'on');
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/disabled by the operator/);
+      await manager.startAll();
+      expect(manager.has('c', 'multi')).toBe(false);
+      expect(manager.has('c', 'single')).toBe(true);
+      await manager.stopAll();
+    },
+  );
+
+  it('instance-level "true", 0 or "" disables that instance', async () => {
+    const { manager, control } = setup({
+      listenerInstances: {
+        multi: {
+          s: { disabled: 'true' as never },
+          z: { disabled: 0 as never },
+          e: { disabled: '' as never },
+          on: { disabled: false },
+        },
+      },
+    });
+    for (const id of ['s', 'z', 'e']) {
+      expect((await control('agent', 'start', 'multi', id)).success).toBe(false);
+    }
+    await manager.startAll();
+    expect(created.map((f) => f.instance)).toContain('on');
+    expect(manager.has('c', 'multi', 's')).toBe(false);
+    expect(manager.has('c', 'multi', 'z')).toBe(false);
+    expect(manager.has('c', 'multi', 'e')).toBe(false);
+    await manager.stopAll();
+  });
+
+  it('warns once per place, naming the connection, and not for booleans', async () => {
+    const { manager, control } = setup({
+      ingestorOverrides: { multi: { disabled: 'yes' as never }, single: { disabled: true } },
+    });
+    await control('agent', 'start', 'multi');
+    await control('agent', 'start', 'multi');
+    await manager.startAll();
+    const about = warnings().filter((w) => w.includes('non-boolean'));
+    expect(about).toHaveLength(1);
+    expect(about[0]).toContain('c:multi');
+    // The value itself isn't logged, only its type.
+    expect(about[0]).not.toContain('yes');
+    expect(warnings().some((w) => w.includes('c:single'))).toBe(false);
+    await manager.stopAll();
+  });
+
+  it('only absent and false leave it enabled (positive control)', () => {
+    expect(listenerDisabled(undefined, 'x')).toBe(false);
+    expect(listenerDisabled(false, 'x')).toBe(false);
+    expect(listenerDisabled(true, 'x')).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
   });
 });

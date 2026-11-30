@@ -41,6 +41,7 @@ import type {
 } from './types.js';
 import type { BaseIngestor } from './base-ingestor.js';
 import { createIngestor } from './registry.js';
+import { listenerDisabled } from './listener-disabled.js';
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
 
@@ -178,7 +179,9 @@ export class IngestorManager {
         if (!rawRoute.ingestor) continue;
 
         // A connection-level disable covers every instance, named or default.
-        if (IngestorManager.connectionListenerDisabled(callerConfig, connectionAlias)) {
+        if (
+          IngestorManager.connectionListenerDisabled(callerAlias, callerConfig, connectionAlias)
+        ) {
           log.info(`Skipping disabled ingestor for ${callerAlias}:${connectionAlias}`);
           continue;
         }
@@ -189,7 +192,12 @@ export class IngestorManager {
         if (instances && Object.keys(instances).length > 0) {
           // Multi-instance: spawn one ingestor per instanceId
           for (const [instanceId, instanceOverrides] of Object.entries(instances)) {
-            if (instanceOverrides.disabled) {
+            if (
+              listenerDisabled(
+                instanceOverrides.disabled,
+                `${callerAlias}:${connectionAlias}:${instanceId}`,
+              )
+            ) {
               log.info(
                 `Skipping disabled instance ${callerAlias}:${connectionAlias}:${instanceId}`,
               );
@@ -633,7 +641,12 @@ export class IngestorManager {
     // Only the operator may start a listener the config doesn't define, or
     // one it marks disabled (see agentStartRefusal).
     if (!options?.operator) {
-      const refusal = IngestorManager.agentStartRefusal(callerConfig, connectionAlias, instanceId);
+      const refusal = IngestorManager.agentStartRefusal(
+        callerAlias,
+        callerConfig,
+        connectionAlias,
+        instanceId,
+      );
       if (refusal) {
         return {
           success: false,
@@ -661,7 +674,11 @@ export class IngestorManager {
     if (instances && Object.keys(instances).length > 0) {
       const results: LifecycleResult[] = [];
       for (const [instId, instOverrides] of Object.entries(instances)) {
-        if (instOverrides.disabled) continue;
+        if (
+          listenerDisabled(instOverrides.disabled, `${callerAlias}:${connectionAlias}:${instId}`)
+        ) {
+          continue;
+        }
         results.push(
           await this.startOneInstance(
             callerAlias,
@@ -699,11 +716,12 @@ export class IngestorManager {
    * skips disabled ones.
    */
   static agentStartRefusal(
+    callerAlias: string,
     callerConfig: CallerConfig,
     connectionAlias: string,
     instanceId: string | undefined,
   ): string | undefined {
-    if (IngestorManager.connectionListenerDisabled(callerConfig, connectionAlias)) {
+    if (IngestorManager.connectionListenerDisabled(callerAlias, callerConfig, connectionAlias)) {
       return (
         `The listener for connection "${connectionAlias}" is disabled by the operator. ` +
         'The operator must enable it before it, or any instance of it, can be started.'
@@ -719,7 +737,7 @@ export class IngestorManager {
           '(list_listener_instances lists them).'
         );
       }
-      if (entry.disabled) {
+      if (listenerDisabled(entry.disabled, `${callerAlias}:${connectionAlias}:${instanceId}`)) {
         return (
           `Listener instance "${instanceId}" of connection "${connectionAlias}" is disabled ` +
           'by the operator. The operator must enable it before it can be started.'
@@ -731,9 +749,17 @@ export class IngestorManager {
   }
 
   /** Whether the operator disabled this connection's listener as a whole
-   *  (`ingestorOverrides[connection].disabled`), which covers every instance. */
-  static connectionListenerDisabled(callerConfig: CallerConfig, connectionAlias: string): boolean {
-    return ownEntry(callerConfig.ingestorOverrides, connectionAlias)?.disabled === true;
+   *  (`ingestorOverrides[connection].disabled`), which covers every instance.
+   *  Fails closed on a non-boolean value (listenerDisabled). */
+  static connectionListenerDisabled(
+    callerAlias: string,
+    callerConfig: CallerConfig,
+    connectionAlias: string,
+  ): boolean {
+    return listenerDisabled(
+      ownEntry(callerConfig.ingestorOverrides, connectionAlias)?.disabled,
+      `${callerAlias}:${connectionAlias}`,
+    );
   }
 
   /**
@@ -1016,6 +1042,7 @@ export class IngestorManager {
     // before anything is stopped. (It can still stop one with action "stop".)
     if (!options?.operator && Object.hasOwn(config.callers, callerAlias)) {
       const refusal = IngestorManager.agentStartRefusal(
+        callerAlias,
         config.callers[callerAlias],
         connectionAlias,
         instanceId,

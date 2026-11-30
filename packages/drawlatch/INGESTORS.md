@@ -123,7 +123,7 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 
 | Field | Applies to | Effect |
 | --- | --- | --- |
-| `disabled` | all | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). In `ingestorOverrides` it covers the whole connection: every instance in `listenerInstances` too, and an agent can't create new ones. Only the dashboard can still start it. |
+| `disabled` | all | Don't start this listener at boot, and refuse an agent's `control_listener` start or restart of it (and the restart `set_listener_params` does). In `ingestorOverrides` it covers the whole connection: every instance in `listenerInstances` too, and an agent can't create new ones. Only the dashboard can still start it. Anything other than `false` or absent counts as disabled; a non-boolean value (`"true"`, `1`) is logged once as a warning. |
 | `bufferSize` | all | Ring buffer capacity (default 200). The oldest events are evicted when it's full. Use 10–1000; the daemon doesn't enforce limits, and 0 breaks the buffer. |
 | `intervalMs` | poll | Poll interval. Minimum 5000. |
 | `eventFilter` | WebSocket | Keep only these event types. Empty means all. |
