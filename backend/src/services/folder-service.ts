@@ -167,7 +167,7 @@ class FolderService {
    * Scans ~/.claude/projects/ to find directories that have been used for chats,
    * sorted by most recent activity.
    */
-  getRecentFolders(limit: number = 10): RecentFolder[] {
+  async getRecentFolders(limit: number = 10): Promise<RecentFolder[]> {
     // Check cache
     const cached = this.recentCache.get(limit);
     if (cached && Date.now() - cached.timestamp < this.CACHE_TTL) {
@@ -185,7 +185,7 @@ class FolderService {
         // a cap (this was 9999) undercounts every folder once a provider
         // passes it. The scan is the one GET /api/chats already drains on
         // each sidebar load, and this result is cached for CACHE_TTL.
-        const { sessions } = provider.discoverSessions({ limit: Number.MAX_SAFE_INTEGER, offset: 0 });
+        const { sessions } = await provider.discoverSessions({ limit: Number.MAX_SAFE_INTEGER, offset: 0 });
         for (const s of sessions) {
           const folder = s.displayFolder;
 
@@ -240,7 +240,7 @@ class FolderService {
   /**
    * Get suggested directories for quick access
    */
-  getSuggestions(): FolderSuggestion[] {
+  async getSuggestions(): Promise<FolderSuggestion[]> {
     const suggestions: FolderSuggestion[] = [];
 
     // System directories
@@ -288,7 +288,7 @@ class FolderService {
     }
 
     // Recent directories from chat history
-    const recentFolders = this.getRecentFolders(5);
+    const recentFolders = await this.getRecentFolders(5);
     for (const recent of recentFolders) {
       // Avoid duplicates with system/user suggestions
       if (!suggestions.some((s) => s.path === recent.path)) {

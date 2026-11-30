@@ -6,18 +6,13 @@ import { utimesSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { execFileSync } from "child_process";
 import { discoverChatCorpus } from "../../../services/chat-discovery.js";
-import { ClaudeCodeSessionProvider } from "./ClaudeCodeSessionProvider.js";
+import { ClaudeCodeSessionProvider, claudeDiscoveryWalkCount } from "./ClaudeCodeSessionProvider.js";
 
 // The provider resolves session logs via CLAUDE_PROJECTS_DIR and
 // listClaudeProjectDirs at call time. Point both at a tmpdir set in
 // beforeEach via a hoisted holder (mock factories run before beforeEach).
 vi.mock("../../../agents/factory.js", () => ({ getSessionProviders: () => [] }));
-vi.mock("child_process", async (original) => {
-  const real = await original<typeof import("child_process")>();
-  return { ...real, execFileSync: vi.fn(real.execFileSync) };
-});
 const h = vi.hoisted(() => ({ projectsDir: "", projectDirs: ["proj"] }));
 
 vi.mock("../../../utils/paths.js", async (importOriginal) => {
@@ -294,21 +289,22 @@ describe("ClaudeCodeSessionProvider.seedSession images", () => {
   });
 });
 
-it("all-corpus discovery performs one real find sweep for more than 2000 Claude sessions", () => {
+it("all-corpus discovery performs one walk for more than 2000 Claude sessions", async () => {
   for (let i = 0; i < 2105; i++) writeSession(String(i), []);
-  vi.mocked(execFileSync).mockClear();
-  const result = discoverChatCorpus([provider]);
+  const before = claudeDiscoveryWalkCount();
+  const result = await discoverChatCorpus([provider]);
   expect(result.sessions).toHaveLength(2105);
-  expect(vi.mocked(execFileSync).mock.calls.filter((args) => args[0] === "find")).toHaveLength(1);
+  expect(claudeDiscoveryWalkCount() - before).toBe(1);
 });
 
-it("paged Claude discovery agrees with globally stable ordering when mtimes tie", () => {
+it("paged Claude discovery agrees with globally stable ordering when mtimes tie", async () => {
   for (const id of ["z", "a", "m"]) {
     writeSession(id, []);
     utimesSync(join(PROJ_DIR, id + ".jsonl"), new Date(0), new Date(0));
   }
-  const all = discoverChatCorpus([provider]).sessions.map((s) => s.sessionId);
-  const pages = [0, 1, 2].flatMap((offset) => provider.discoverSessions({ limit: 1, offset }).sessions.map((s) => s.sessionId));
+  const all = (await discoverChatCorpus([provider])).sessions.map((s) => s.sessionId);
+  const pages: string[] = [];
+  for (const offset of [0, 1, 2]) pages.push(...(await provider.discoverSessions({ limit: 1, offset })).sessions.map((s) => s.sessionId));
   expect(pages).toEqual(all);
   expect(all).toEqual(["a", "m", "z"]);
 });
