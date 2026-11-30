@@ -24,7 +24,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express } from "express";
 import cookieParser from "cookie-parser";
-import { jsonBody } from "./utils/json-body.js";
+import { apiBody, closeUnreadBodies, loginJsonBody } from "./utils/body-admission.js";
 import { serveSpa } from "./utils/spa.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-http-hardening-"));
@@ -68,11 +68,12 @@ function buildApp(): Express {
   const app = express();
   applyHttpHardening(app);
   app.use(cookieParser());
-  app.use(jsonBody());
-  app.post("/api/auth/login", loginHandler);
+  app.use(closeUnreadBodies);
+  app.post("/api/auth/login", loginJsonBody(), loginHandler);
   app.post("/api/auth/logout", logoutHandler);
   app.get("/api/auth/check", checkAuthHandler);
   app.use("/api", requireAuth);
+  app.use("/api", apiBody());
   app.post("/api/auth/change-password", changePasswordHandler);
   app.use("/api/images", imagesRouter);
   app.use("/api/artifacts", artifactsRouter);
@@ -505,7 +506,7 @@ describe("SPA catch-all (/{*splat})", () => {
 });
 
 // Express 5 leaves req.body undefined for a request without a JSON body; the
-// client sends such requests, and handlers destructure req.body. jsonBody
+// client sends such requests, and handlers destructure req.body. The parsers
 // restores Express 4's `{}`, so these get their normal answer instead of 500.
 describe("body-less requests", () => {
   it("login with no body is a wrong password (401)", async () => {

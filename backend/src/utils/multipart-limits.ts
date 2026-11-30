@@ -41,6 +41,10 @@ export function withUploadErrors(middleware: RequestHandler, messages: UploadErr
   return (req: Request, res: Response, next: NextFunction) => {
     middleware(req, res, (err?: unknown) => {
       if (!err) return next();
+      // Already answered: the body deadline (utils/body-admission.ts) sent a
+      // 408 and closed the connection, which is why multer failed. Answering
+      // again would throw ERR_HTTP_HEADERS_SENT from a stream callback.
+      if (res.headersSent) return;
       if (!(err instanceof multer.MulterError)) {
         res.status(400).json({ error: `Upload failed: ${err instanceof Error ? err.message : String(err)}` });
         return;

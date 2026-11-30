@@ -8,6 +8,7 @@ import { isIpAllowed } from "./utils/ip-allowlist.js";
 import { readAgentSettings } from "./services/agent-settings.js";
 import { createLogger } from "./utils/logger.js";
 import { isUnsafeMethod, sameOriginError } from "./utils/same-origin.js";
+import { AttemptStore } from "./utils/attempt-store.js";
 
 const log = createLogger("auth");
 
@@ -46,9 +47,16 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 // ── Rate limiting ───────────────────────────────────────────────────
 
-const attempts = new Map<string, { count: number; resetAt: number }>();
 const MAX_ATTEMPTS = 3;
 const WINDOW_MS = 60 * 1000; // 1 minute
+/**
+ * Bounded and expiring: an address's entry lives one window, and at the cap the
+ * least recently used address is forgotten, never a new one refused, so a flood
+ * of addresses cannot lock the operator out. See utils/attempt-store.ts.
+ */
+export const LOGIN_ATTEMPT_MAX_ENTRIES = 10_000;
+const attempts = new AttemptStore({ maxAttempts: MAX_ATTEMPTS, windowMs: WINDOW_MS, maxEntries: LOGIN_ATTEMPT_MAX_ENTRIES });
+attempts.startSweeping();
 
 function getClientIp(req: Request): string {
   // Loopback-gated: trusts forwarding headers only from a local reverse proxy,
@@ -57,15 +65,12 @@ function getClientIp(req: Request): string {
 }
 
 function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = attempts.get(ip);
-  if (!entry || now > entry.resetAt) {
-    attempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-    return true;
-  }
-  if (entry.count >= MAX_ATTEMPTS) return false;
-  entry.count++;
-  return true;
+  return attempts.hit(ip);
+}
+
+/** For tests: how many addresses the login throttle is holding. */
+export function loginAttemptEntryCount(): number {
+  return attempts.size;
 }
 
 // ── Session helpers ─────────────────────────────────────────────────
