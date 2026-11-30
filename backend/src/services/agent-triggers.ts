@@ -1,7 +1,8 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
+import { CorruptAutomationFileError, isRunnableTrigger, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
 import type { Trigger } from "shared";
 
 function triggersPath(alias: string): string {
@@ -15,60 +16,62 @@ function ensureAgentDir(alias: string): void {
   }
 }
 
-function readTriggers(alias: string): Trigger[] {
-  const path = triggersPath(alias);
-  if (!existsSync(path)) return [];
-  try {
-    const data = readFileSync(path, "utf8");
-    return JSON.parse(data) as Trigger[];
-  } catch {
-    return [];
-  }
+/** The agent's triggers, or null when its file is corrupt (logged, and never written over). */
+function loadTriggers(alias: string): LoadedAutomation<Trigger> | null {
+  return loadAutomationFile(triggersPath(alias), isRunnableTrigger);
 }
 
-function writeTriggers(alias: string, triggers: Trigger[]): void {
+/** For writers: a corrupt file is refused rather than replaced, so its contents survive for repair. */
+function loadTriggersForWrite(alias: string): LoadedAutomation<Trigger> {
+  const loaded = loadTriggers(alias);
+  if (!loaded) throw new CorruptAutomationFileError(triggersPath(alias));
+  return loaded;
+}
+
+function writeTriggers(alias: string, triggers: unknown[]): void {
   ensureAgentDir(alias);
   writeFileSync(triggersPath(alias), JSON.stringify(triggers, null, 2));
 }
 
+/** The agent's usable triggers. A corrupt file reads as none, and malformed entries are skipped; both are logged. */
 export function listTriggers(alias: string): Trigger[] {
-  return readTriggers(alias);
+  return loadTriggers(alias)?.entries ?? [];
 }
 
 export function getTrigger(alias: string, triggerId: string): Trigger | undefined {
-  const triggers = readTriggers(alias);
-  return triggers.find((t) => t.id === triggerId);
+  return listTriggers(alias).find((t) => t.id === triggerId);
 }
 
 export function createTrigger(alias: string, trigger: Omit<Trigger, "id">): Trigger {
-  const triggers = readTriggers(alias);
+  const { raw } = loadTriggersForWrite(alias);
   const newTrigger: Trigger = {
     ...trigger,
     id: randomUUID(),
   };
-  triggers.push(newTrigger);
-  writeTriggers(alias, triggers);
+  raw.push(newTrigger);
+  writeTriggers(alias, raw);
   return newTrigger;
 }
 
 export function updateTrigger(alias: string, triggerId: string, updates: Partial<Trigger>): Trigger | undefined {
-  const triggers = readTriggers(alias);
-  const index = triggers.findIndex((t) => t.id === triggerId);
-  if (index === -1) return undefined;
+  const { raw, entries } = loadTriggersForWrite(alias);
+  const existing = entries.find((t) => t.id === triggerId);
+  if (!existing) return undefined;
 
   // Don't allow changing the id
   const { id: _id, ...safeUpdates } = updates;
-  triggers[index] = { ...triggers[index], ...safeUpdates };
-  writeTriggers(alias, triggers);
-  return triggers[index];
+  const updated: Trigger = { ...existing, ...safeUpdates };
+  raw[raw.indexOf(existing)] = updated;
+  writeTriggers(alias, raw);
+  return updated;
 }
 
 export function deleteTrigger(alias: string, triggerId: string): boolean {
-  const triggers = readTriggers(alias);
-  const index = triggers.findIndex((t) => t.id === triggerId);
-  if (index === -1) return false;
+  const { raw, entries } = loadTriggersForWrite(alias);
+  const existing = entries.find((t) => t.id === triggerId);
+  if (!existing) return false;
 
-  triggers.splice(index, 1);
-  writeTriggers(alias, triggers);
+  raw.splice(raw.indexOf(existing), 1);
+  writeTriggers(alias, raw);
   return true;
 }

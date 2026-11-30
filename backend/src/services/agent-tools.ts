@@ -436,7 +436,7 @@ export function buildAgentToolsSpec(
             }
 
             // Sync scheduler: cancel old schedule, re-schedule if active
-            cancelJob(args.jobId);
+            cancelJob(agentAlias, args.jobId);
             if (updated.status === "active") {
               scheduleJob(agentAlias, updated);
             }
@@ -458,7 +458,7 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             // Cancel from scheduler before deleting
-            cancelJob(args.jobId);
+            cancelJob(agentAlias, args.jobId);
 
             const deleted = deleteCronJob(agentAlias, args.jobId);
             if (!deleted) {

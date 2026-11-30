@@ -1,7 +1,8 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
+import { CorruptAutomationFileError, isRunnableCronJob, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob } from "shared";
 
@@ -18,61 +19,63 @@ function ensureAgentDir(alias: string): void {
   }
 }
 
-function readJobs(alias: string): CronJob[] {
-  const path = cronJobsPath(alias);
-  if (!existsSync(path)) return [];
-  try {
-    const data = readFileSync(path, "utf8");
-    return JSON.parse(data) as CronJob[];
-  } catch {
-    return [];
-  }
+/** The agent's jobs, or null when its file is corrupt (logged, and never written over). */
+function loadJobs(alias: string): LoadedAutomation<CronJob> | null {
+  return loadAutomationFile(cronJobsPath(alias), isRunnableCronJob);
 }
 
-function writeJobs(alias: string, jobs: CronJob[]): void {
+/** For writers: a corrupt file is refused rather than replaced, so its contents survive for repair. */
+function loadJobsForWrite(alias: string): LoadedAutomation<CronJob> {
+  const loaded = loadJobs(alias);
+  if (!loaded) throw new CorruptAutomationFileError(cronJobsPath(alias));
+  return loaded;
+}
+
+function writeJobs(alias: string, jobs: unknown[]): void {
   ensureAgentDir(alias);
   writeFileSync(cronJobsPath(alias), JSON.stringify(jobs, null, 2));
 }
 
+/** The agent's usable jobs. A corrupt file reads as none, and malformed entries are skipped; both are logged. */
 export function listCronJobs(alias: string): CronJob[] {
-  return readJobs(alias);
+  return loadJobs(alias)?.entries ?? [];
 }
 
 export function getCronJob(alias: string, jobId: string): CronJob | undefined {
-  const jobs = readJobs(alias);
-  return jobs.find((j) => j.id === jobId);
+  return listCronJobs(alias).find((j) => j.id === jobId);
 }
 
 export function createCronJob(alias: string, job: Omit<CronJob, "id">): CronJob {
-  const jobs = readJobs(alias);
+  const { raw } = loadJobsForWrite(alias);
   const newJob: CronJob = {
     ...job,
     id: randomUUID(),
   };
-  jobs.push(newJob);
-  writeJobs(alias, jobs);
+  raw.push(newJob);
+  writeJobs(alias, raw);
   return newJob;
 }
 
 export function updateCronJob(alias: string, jobId: string, updates: Partial<CronJob>): CronJob | undefined {
-  const jobs = readJobs(alias);
-  const index = jobs.findIndex((j) => j.id === jobId);
-  if (index === -1) return undefined;
+  const { raw, entries } = loadJobsForWrite(alias);
+  const existing = entries.find((j) => j.id === jobId);
+  if (!existing) return undefined;
 
   // Don't allow changing the id
   const { id: _id, ...safeUpdates } = updates;
-  jobs[index] = { ...jobs[index], ...safeUpdates };
-  writeJobs(alias, jobs);
-  return jobs[index];
+  const updated: CronJob = { ...existing, ...safeUpdates };
+  raw[raw.indexOf(existing)] = updated;
+  writeJobs(alias, raw);
+  return updated;
 }
 
 export function deleteCronJob(alias: string, jobId: string): boolean {
-  const jobs = readJobs(alias);
-  const index = jobs.findIndex((j) => j.id === jobId);
-  if (index === -1) return false;
+  const { raw, entries } = loadJobsForWrite(alias);
+  const existing = entries.find((j) => j.id === jobId);
+  if (!existing) return false;
 
-  jobs.splice(index, 1);
-  writeJobs(alias, jobs);
+  raw.splice(raw.indexOf(existing), 1);
+  writeJobs(alias, raw);
   return true;
 }
 
@@ -158,11 +161,14 @@ const DEFAULT_CRON_JOBS: Array<Omit<CronJob, "id">> = [
 
 /**
  * Ensure all default cron jobs exist for the given agent.
- * Checks by the `isDefault` flag and name to avoid duplicates.
- * Returns the list of newly created jobs (empty if all already exist).
+ * Checks by the `isDefault` flag and name to avoid duplicates. Does nothing
+ * for an agent whose file is corrupt. Returns the list of newly created jobs (empty if all already exist).
  */
 export function ensureDefaultCronJobs(alias: string): CronJob[] {
-  const existingJobs = readJobs(alias);
+  const loaded = loadJobs(alias);
+  // A corrupt file is left for repair; the agent just runs no jobs until then.
+  if (!loaded) return [];
+  const existingJobs = loaded.entries;
   const created: CronJob[] = [];
 
   for (const defaultJob of DEFAULT_CRON_JOBS) {

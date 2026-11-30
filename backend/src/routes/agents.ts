@@ -21,8 +21,9 @@ import { agentCronJobsRouter } from "./agent-cron-jobs.js";
 import { agentActivityRouter } from "./agent-activity.js";
 import { agentTriggersRouter } from "./agent-triggers.js";
 import { agentExportImportRouter } from "./agent-export-import.js";
-import { cancelAllJobsForAgent, scheduleJob } from "../services/cron-scheduler.js";
-import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs.js";
+import { CorruptAutomationFileError } from "../services/automation-schema.js";
+import { cancelAllJobsForAgent, scheduleAgentJobs, scheduleJob } from "../services/cron-scheduler.js";
+import { ensureDefaultCronJobs } from "../services/agent-cron-jobs.js";
 import { appendActivity } from "../services/agent-activity.js";
 import { assertCallerAssignable, CallerNotAssignableError, grantAgentCaller, resolveAgentKeyAlias } from "../services/agent-settings.js";
 
@@ -332,13 +333,7 @@ agentsRouter.patch("/:alias/toggle", (req: Request, res: Response): void => {
 
   if (enabled) {
     // Re-schedule all active cron jobs
-    ensureDefaultCronJobs(alias);
-    const jobs = listCronJobs(alias);
-    for (const job of jobs) {
-      if (job.status === "active") {
-        scheduleJob(alias, job);
-      }
-    }
+    scheduleAgentJobs(alias, true);
   } else {
     // Cancel all scheduled cron jobs
     cancelAllJobsForAgent(alias);
@@ -381,6 +376,11 @@ agentsRouter.delete("/:alias", (req: Request, res: Response): void => {
 agentsRouter.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
   if (err instanceof InvalidAgentAliasError) {
     res.status(400).json({ error: "Invalid agent alias" });
+    return;
+  }
+  // A cron/trigger file that is not a JSON array is left on disk for repair, not overwritten.
+  if (err instanceof CorruptAutomationFileError) {
+    res.status(409).json({ error: "This agent's stored cron jobs or triggers are corrupt and must be repaired before they can be changed" });
     return;
   }
   next(err);

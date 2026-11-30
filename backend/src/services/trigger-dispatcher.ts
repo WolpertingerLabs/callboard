@@ -14,7 +14,7 @@ import { enqueueEvent } from "./trigger-debounce.js";
 import { appendActivity } from "./agent-activity.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
-import type { TriggerFilter, FilterCondition } from "shared";
+import type { AgentConfig, TriggerFilter, FilterCondition } from "shared";
 import type { StoredEvent } from "./event-log.js";
 
 const log = createLogger("trigger-dispatcher");
@@ -68,63 +68,71 @@ export function dispatchEvent(event: StoredEvent): void {
     // Skip disabled agents entirely
     if (agent.enabled === false) continue;
 
-    const triggers = listTriggers(agent.alias);
-
-    for (const trigger of triggers) {
-      if (trigger.status !== "active") continue;
-      if (!matchesFilter(event, trigger.filter)) continue;
-
-      // Quiet hours check — suppress this trigger if it has quiet hours configured
-      if (isInQuietHours(trigger.quietHours, agent.userTimezone)) {
-        log.info(
-          `Quiet hours active for agent ${agent.alias}, skipping trigger "${trigger.name}" (${trigger.id}) for event ${event.source}:${event.eventType}`,
-        );
-        appendActivity(agent.alias, {
-          type: "trigger",
-          message: `Trigger "${trigger.name}" matched but skipped (quiet hours active)`,
-          metadata: { triggerId: trigger.id, triggerName: trigger.name, reason: "quiet_hours" },
-        });
-        continue;
-      }
-
-      log.info(`Trigger "${trigger.name}" (${trigger.id}) matched event ${event.source}:${event.eventType} for agent ${agent.alias}`);
-
-      // If debounce is enabled, buffer instead of immediate dispatch
-      if (trigger.debounce?.enabled && trigger.debounce.windowMs > 0) {
-        enqueueEvent(agent.alias, trigger, event);
-        continue;
-      }
-
-      // Update trigger stats
-      updateTrigger(agent.alias, trigger.id, {
-        lastTriggered: Date.now(),
-        triggerCount: trigger.triggerCount + 1,
-      });
-
-      // Interpolate prompt template and fire agent session
-      const prompt = interpolatePrompt(trigger.action.prompt || "", event);
-
-      executeAgent({
-        agentAlias: agent.alias,
-        prompt,
-        triggeredBy: "trigger",
-        metadata: {
-          triggerId: trigger.id,
-          triggerName: trigger.name,
-          eventSource: event.source,
-          eventType: event.eventType,
-          eventId: event.id,
-          idempotencyKey: event.idempotencyKey,
-        },
-        maxTurns: trigger.action.maxTurns,
-        ...(trigger.action.provider && { provider: trigger.action.provider }),
-        ...(trigger.action.model && { model: trigger.action.model }),
-        ...(trigger.action.effort && { effort: trigger.action.effort }),
-        ...(trigger.action.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
-      }).catch((err) => {
-        log.error(`Trigger dispatch failed for ${agent.alias}/${trigger.id}: ${err.message}`);
-      });
+    // One agent's bad state must not stop dispatch to the agents after it.
+    try {
+      dispatchToAgent(agent, event);
+    } catch (err) {
+      log.error(`Trigger dispatch for agent ${agent.alias} failed on event ${event.source}:${event.eventType}: ${(err as Error).message}`);
     }
+  }
+}
+
+/** Match one event against one agent's active triggers and fire the matches. */
+function dispatchToAgent(agent: AgentConfig, event: StoredEvent): void {
+  const triggers = listTriggers(agent.alias);
+
+  for (const trigger of triggers) {
+    if (trigger.status !== "active") continue;
+    if (!matchesFilter(event, trigger.filter)) continue;
+
+    // Quiet hours check — suppress this trigger if it has quiet hours configured
+    if (isInQuietHours(trigger.quietHours, agent.userTimezone)) {
+      log.info(`Quiet hours active for agent ${agent.alias}, skipping trigger "${trigger.name}" (${trigger.id}) for event ${event.source}:${event.eventType}`);
+      appendActivity(agent.alias, {
+        type: "trigger",
+        message: `Trigger "${trigger.name}" matched but skipped (quiet hours active)`,
+        metadata: { triggerId: trigger.id, triggerName: trigger.name, reason: "quiet_hours" },
+      });
+      continue;
+    }
+
+    log.info(`Trigger "${trigger.name}" (${trigger.id}) matched event ${event.source}:${event.eventType} for agent ${agent.alias}`);
+
+    // If debounce is enabled, buffer instead of immediate dispatch
+    if (trigger.debounce?.enabled && trigger.debounce.windowMs > 0) {
+      enqueueEvent(agent.alias, trigger, event);
+      continue;
+    }
+
+    // Update trigger stats
+    updateTrigger(agent.alias, trigger.id, {
+      lastTriggered: Date.now(),
+      triggerCount: trigger.triggerCount + 1,
+    });
+
+    // Interpolate prompt template and fire agent session
+    const prompt = interpolatePrompt(trigger.action.prompt || "", event);
+
+    executeAgent({
+      agentAlias: agent.alias,
+      prompt,
+      triggeredBy: "trigger",
+      metadata: {
+        triggerId: trigger.id,
+        triggerName: trigger.name,
+        eventSource: event.source,
+        eventType: event.eventType,
+        eventId: event.id,
+        idempotencyKey: event.idempotencyKey,
+      },
+      maxTurns: trigger.action.maxTurns,
+      ...(trigger.action.provider && { provider: trigger.action.provider }),
+      ...(trigger.action.model && { model: trigger.action.model }),
+      ...(trigger.action.effort && { effort: trigger.action.effort }),
+      ...(trigger.action.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
+    }).catch((err) => {
+      log.error(`Trigger dispatch failed for ${agent.alias}/${trigger.id}: ${err.message}`);
+    });
   }
 }
 

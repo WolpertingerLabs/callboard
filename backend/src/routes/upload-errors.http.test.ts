@@ -19,7 +19,7 @@ import { listenRaw, type RawServer } from "./__fixtures__/raw-http.js";
 const DATA = mkdtempSync(join(tmpdir(), "callboard-upload-errors-"));
 process.env.CALLBOARD_DATA_DIR = DATA;
 
-vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn() }));
+vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn(() => true), cancelAllJobsForAgent: vi.fn() }));
 
 const { imagesRouter } = await import("./images.js");
 const { storageRouter } = await import("./storage.js");

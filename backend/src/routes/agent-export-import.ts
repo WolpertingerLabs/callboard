@@ -1,6 +1,6 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { randomBytes } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import {
   closeSync,
   constants as fsConstants,
@@ -25,7 +25,7 @@ import archiver from "archiver";
 import AdmZip from "adm-zip";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
-import type { AgentConfig } from "shared";
+import type { AgentConfig, CronJob, Trigger } from "shared";
 import {
   getAgent,
   agentExists,
@@ -36,7 +36,8 @@ import {
   createAgent,
 } from "../services/agent-file-service.js";
 import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs.js";
-import { scheduleJob } from "../services/cron-scheduler.js";
+import { cancelAllJobsForAgent, scheduleJob } from "../services/cron-scheduler.js";
+import { normalizeImportedCronJob, normalizeImportedTrigger, validateImportedCronJobs, validateImportedTriggers } from "../services/automation-schema.js";
 import { createLogger } from "../utils/logger.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
@@ -606,6 +607,41 @@ agentExportImportRouter.post(
 
     const alias = agentConfig.alias;
 
+    // 7. Parse and validate cron-jobs.json / triggers.json in full before
+    // anything is written. A malformed file refuses the whole import rather
+    // than being stored for the scheduler or dispatcher to trip over later.
+    let importedJobs: CronJob[] | undefined;
+    let importedTriggers: Trigger[] | undefined;
+    {
+      const problems: string[] = [];
+      const parse = (name: string): unknown => {
+        const bytes = contents.get(name);
+        if (!bytes) return undefined;
+        try {
+          return JSON.parse(bytes.toString("utf8"));
+        } catch {
+          problems.push(`${name} is not valid JSON`);
+          return undefined;
+        }
+      };
+      const cronData = parse("cron-jobs.json");
+      const triggersData = parse("triggers.json");
+      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData));
+      if (triggersData !== undefined) problems.push(...validateImportedTriggers(triggersData));
+      if (problems.length > 0) {
+        log.warn(`Import rejected — ${alias}: ${problems.length} automation problem(s): ${problems.slice(0, 5).join("; ")}`);
+        res.status(400).json({ error: `Import refused: ${problems.slice(0, 5).join("; ")}`, problems: problems.slice(0, 50) });
+        return;
+      }
+      // Job and trigger ids are only unique within one agent, and the
+      // scheduler and dispatcher run them per agent: every imported entry
+      // gets a new id, so a clone never shares one with its source.
+      if (Array.isArray(cronData)) importedJobs = cronData.map((job) => normalizeImportedCronJob(job, randomUUID()));
+      if (Array.isArray(triggersData)) importedTriggers = triggersData.map((trigger) => normalizeImportedTrigger(trigger, randomUUID()));
+      if (importedJobs) await dropUnsupportedActionEfforts(alias, "cron-jobs.json", importedJobs);
+      if (importedTriggers) await dropUnsupportedActionEfforts(alias, "triggers.json", importedTriggers);
+    }
+
     // ── Write workspace files ─────────────────────────────────
     // All or nothing: every target is validated before the first write, and a
     // write that still fails — or a createAgent that fails after them — is
@@ -639,10 +675,39 @@ agentExportImportRouter.post(
 
     // Set createdAt to now
     agentConfig.createdAt = Date.now();
-    const agentDirExisted = existsSync(getAgentDataDir(alias));
+
+    // From here to the response, all or nothing: the agent's config, its cron
+    // jobs and triggers, its default jobs and their scheduling either all
+    // happen or are all undone, along with the workspace writes above.
+    const dataDir = getAgentDataDir(alias);
+    const agentDirExisted = existsSync(dataDir);
+    const dataFiles = ["agent.json", "cron-jobs.json", "triggers.json"].map((name) => join(dataDir, name));
+    // Only consulted when the dir already existed (with no agent.json, or
+    // agentExists would have refused): what to put back on rollback.
+    const priorData = new Map<string, Buffer | null>(dataFiles.map((path) => [path, existsSync(path) ? readFileSync(path) : null]));
+    let workspacePath: string;
     try {
       createAgent(agentConfig);
+      // An import never inherits a grant left by an agent it replaces.
+      removeCallerGrants(alias);
+      if (importedJobs) writeFileSync(join(dataDir, "cron-jobs.json"), JSON.stringify(importedJobs, null, 2));
+      if (importedTriggers) writeFileSync(join(dataDir, "triggers.json"), JSON.stringify(importedTriggers, null, 2));
+      workspacePath = ensureAgentWorkspaceDir(alias);
+
+      // Ensure default cron jobs exist (heartbeat, consolidation)
+      ensureDefaultCronJobs(alias);
+
+      // Schedule active cron jobs (both imported and defaults), unless the
+      // archive arrives disabled.
+      if (agentConfig.enabled !== false) {
+        for (const job of listCronJobs(alias)) {
+          if (job.status === "active" && !scheduleJob(alias, job)) {
+            throw new Error(`could not schedule cron job "${job.name}"`);
+          }
+        }
+      }
     } catch (error) {
+      cancelAllJobsForAgent(alias);
       // Workspace first: a failure removing the agent dir must not skip it.
       let failures: RollbackFailure[];
       try {
@@ -650,12 +715,17 @@ agentExportImportRouter.post(
       } catch (rollbackError) {
         failures = [{ path: ".", error: (rollbackError as Error).message }];
       }
-      if (!agentDirExisted) {
-        try {
-          workspaceFs.rmSync(getAgentDataDir(alias), { recursive: true, force: true });
-        } catch (rmError) {
-          log.error(`Import: could not remove partial agent dir for ${alias}: ${(rmError as Error).message}`);
+      try {
+        if (agentDirExisted) {
+          for (const [path, prior] of priorData) {
+            if (prior) writeFileSync(path, prior);
+            else rmSync(path, { force: true });
+          }
+        } else {
+          workspaceFs.rmSync(dataDir, { recursive: true, force: true });
         }
+      } catch (rmError) {
+        log.error(`Import: could not remove partial agent data for ${alias}: ${(rmError as Error).message}`);
       }
       const failure = new WorkspaceWriteError(error as Error, failures);
       log.error(`Import failed creating ${alias}: ${failure.message}`);
@@ -663,46 +733,6 @@ agentExportImportRouter.post(
       return;
     }
     applied.commit();
-    // An import never inherits a grant left by an agent it replaces.
-    removeCallerGrants(alias);
-    const workspacePath = ensureAgentWorkspaceDir(alias);
-
-    const dataDir = getAgentDataDir(alias);
-
-    // Write cron-jobs.json if present
-    const cronBytes = contents.get("cron-jobs.json");
-    if (cronBytes) {
-      try {
-        const cronData = JSON.parse(cronBytes.toString("utf8"));
-        await dropUnsupportedActionEfforts(alias, "cron-jobs.json", cronData);
-        writeFileSync(join(dataDir, "cron-jobs.json"), JSON.stringify(cronData, null, 2));
-      } catch {
-        log.warn(`Import: invalid cron-jobs.json for ${alias}, skipping`);
-      }
-    }
-
-    // Write triggers.json if present
-    const triggersBytes = contents.get("triggers.json");
-    if (triggersBytes) {
-      try {
-        const triggersData = JSON.parse(triggersBytes.toString("utf8"));
-        await dropUnsupportedActionEfforts(alias, "triggers.json", triggersData);
-        writeFileSync(join(dataDir, "triggers.json"), JSON.stringify(triggersData, null, 2));
-      } catch {
-        log.warn(`Import: invalid triggers.json for ${alias}, skipping`);
-      }
-    }
-
-    // Ensure default cron jobs exist (heartbeat, consolidation)
-    ensureDefaultCronJobs(alias);
-
-    // Schedule active cron jobs (both imported and defaults)
-    const allJobs = listCronJobs(alias);
-    for (const job of allJobs) {
-      if (job.status === "active") {
-        scheduleJob(alias, job);
-      }
-    }
 
     log.info(`Imported agent "${alias}" successfully`);
 
