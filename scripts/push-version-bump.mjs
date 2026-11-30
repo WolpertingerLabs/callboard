@@ -9,8 +9,8 @@
  * - Works on main's current tip, fetched fresh, not the released commit: main
  *   may have moved during the release.
  * - Idempotent, so "Re-run failed jobs" can finish it: if main's root version
- *   is already >= <next-version> (an earlier attempt, or someone bumped by
- *   hand), it does nothing and says so.
+ *   is already >= <next-version> (an earlier attempt, a bump by hand or a
+ *   later release), it does nothing and says so.
  * - Bumps without node_modules: `npm version --ignore-scripts` (the `version`
  *   lifecycle script would run a full `npm install`), then syncVersions in
  *   lock-only mode, which writes every workspace version, the exact drawlatch
@@ -103,10 +103,10 @@ function main(argv) {
     const result = pushVersionBump({ next, log: (m) => console.log(m) });
     if (result.action === "skip") {
       // Also what a re-run sees when an earlier attempt's push landed but was
-      // reported as failed: the bump is done, just not by this attempt.
-      const why = "by an earlier attempt of this job (possibly one reported as failed), or by hand";
-      console.log(`::notice::main is already at ${result.current}, not below ${next}: bumped ${why}. Nothing to do.`);
-      summary(`## Version bump\n\nmain is already at \`${result.current}\`, not below \`${next}\`: bumped ${why}. Nothing to do.`);
+      // reported as failed, or one after a later release moved main on.
+      const why = "bumped earlier (by this job, even an attempt reported as failed), by hand or by a later release; nothing to do";
+      console.log(`::notice::main is already at ${result.current} (>= ${next}): ${why}.`);
+      summary(`## Version bump\n\nmain is already at \`${result.current}\` (>= \`${next}\`): ${why}.`);
     } else {
       console.log(`Bumped main from ${result.from} to ${result.to}: ${result.commit}`);
       summary(`## Version bump\n\nBumped main from \`${result.from}\` to \`${result.to}\`: \`${result.commit.slice(0, 12)}\` (${bumpMessage(result.to)}).`);

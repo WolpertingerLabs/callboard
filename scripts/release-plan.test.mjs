@@ -442,6 +442,15 @@ describe("next_version", () => {
       expect(nextVersionError("1.0.71", ok), ok).toBeNull();
   });
 
+  it("refuses what npm version would refuse: a part above MAX_SAFE_INTEGER, or over 256 characters", () => {
+    for (const bad of ["9007199254740992.0.0", "99999999999999999999.0.0", "1.9007199254740992.0", "1.0.9007199254740992-rc.1"])
+      expect(nextVersionError("1.0.71", bad), bad).toMatch(/above 9007199254740991, which npm refuses/);
+    expect(nextVersionError("1.0.71", "9007199254740991.0.0")).toBeNull();
+    const at = (n) => `1.0.72-${"a".repeat(n - "1.0.72-".length)}`;
+    expect(nextVersionError("1.0.71", at(257))).toMatch(/^next_version is 257 characters long; npm refuses a version over 256/);
+    expect(nextVersionError("1.0.71", at(256))).toBeNull();
+  });
+
   it("refuses the version being released, or a lower one", () => {
     expect(nextVersionError("1.0.71", "1.0.71")).toMatch(/^next_version 1\.0\.71 isn't greater than 1\.0\.71/);
     expect(nextVersionError("1.0.71", "1.0.70")).toMatch(/isn't greater than/);

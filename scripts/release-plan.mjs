@@ -142,21 +142,28 @@ export function distTagError(distTag) {
  */
 const NUM = "(?:0|[1-9]\\d*)";
 const PRE_ID = `(?:${NUM}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
+/** semver's (and so npm's) MAX_LENGTH. */
+const MAX_VERSION_LENGTH = 256;
 export const CANONICAL_SEMVER_RE = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}(?:-${PRE_ID}(?:\\.${PRE_ID})*)?$`);
 
 /**
  * Why `next` can't be the version main is bumped to after releasing
  * `version`, or null if it can (an empty `next` means no bump). No leading
  * `v`: npm version would accept one, but the pins and SEMVER_RE don't. And
- * nothing npm would normalise (CANONICAL_SEMVER_RE).
+ * nothing npm would normalise (CANONICAL_SEMVER_RE) or refuse (over semver's
+ * 256-character limit, or a major/minor/patch above Number.MAX_SAFE_INTEGER):
+ * either would only fail in the bump job, after the release.
  */
 export function nextVersionError(version, next) {
   const v = String(next ?? "").trim();
   if (v === "") return null;
+  if (v.length > MAX_VERSION_LENGTH) return `next_version is ${v.length} characters long; npm refuses a version over ${MAX_VERSION_LENGTH}.`;
   if (!SEMVER_RE.test(v)) return `next_version ${JSON.stringify(v)} isn't a semver version. Use one such as 1.0.72, with no leading v, or leave it empty.`;
   if (v.includes("+")) return `next_version ${JSON.stringify(v)} has build metadata (+…), which npm version drops. Leave it off.`;
   if (!CANONICAL_SEMVER_RE.test(v))
     return `next_version ${JSON.stringify(v)} isn't in canonical form: npm version would rewrite it (a leading zero such as 01 or rc.01, or an empty identifier). Write it as npm would.`;
+  if (v.split(/[.-]/, 3).some((n) => Number(n) > Number.MAX_SAFE_INTEGER))
+    return `next_version ${v} has a major, minor or patch above ${Number.MAX_SAFE_INTEGER}, which npm refuses.`;
   if (typeof version !== "string" || !SEMVER_RE.test(version)) return null; // already a version error; nothing to compare with
   if (compareSemver(v, version) <= 0) return `next_version ${v} isn't greater than ${version}, the version this run releases.`;
   return null;
