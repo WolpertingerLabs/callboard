@@ -24,7 +24,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compileProfile, parseProfileRecipe, profileImageBuildArgs } from "@wolpertingerlabs/computer-use";
+import { compileProfile, newProfileBuildMarker, parseProfileRecipe, profileImageBuildArgs } from "@wolpertingerlabs/computer-use";
 import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest, type DockerRunner } from "./sandbox-image.js";
 import { contextEntries, tarStream } from "./sandbox-build-context.js";
 import { buildProfileImage, makeEntry } from "./sandbox-profiles.js";
@@ -123,6 +123,7 @@ it.skipIf(!enabled)(
     const [baseId, builderId] = [await imageId(real, baseImage), await imageId(real, builderImage)];
     expect(baseId && builderId).toBeTruthy();
     const compiled = compileProfile({ ...recipe, name: "m19-bypass" });
+    const marker = newProfileBuildMarker();
     const tag = `${repository}:m19-bypass`;
     tags.push(tag);
     let output = "";
@@ -138,11 +139,15 @@ it.skipIf(!enabled)(
         digest: compiled.digest,
         gl: compiled.gl,
         tag,
+        marker,
       }),
       {
         onOutput: (chunk) => (output += chunk),
         // Assembled by hand, without verifiedDownloadEntry: the tampered bytes reach Docker.
-        input: tarStream([...contextEntries(compiled.profileContext), { name: "downloads/0", data: `evil bytes ${suffix}\n` }]),
+        input: tarStream([
+          ...contextEntries({ ...compiled.profileContext, "callboard/build-marker": marker }),
+          { name: "downloads/0", data: `evil bytes ${suffix}\n` },
+        ]),
       },
     );
     await expect(build).rejects.toThrow(/docker build exited/);

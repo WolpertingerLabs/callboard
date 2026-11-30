@@ -34,6 +34,7 @@ import { join } from "node:path";
 import {
   PROFILE_BUILD_LIMITS,
   compileProfile,
+  newProfileBuildMarker,
   parseProfileRecipe,
   profileImageBuildArgs,
   profilePackagesTag,
@@ -321,6 +322,17 @@ for (const [name, unpack, refusal] of [
     900_000,
   );
 
+/** run-setup.sh as compiled, with its guard's numbers replaced (budget, files, floor, slack, deadline). */
+function setupScript(guard: { kib: number; seconds: number; files?: number; floorKib?: number; slackKib?: number }): string {
+  const L = PROFILE_BUILD_LIMITS;
+  const script = compileProfile(recipe("m23-script")).profileContext["callboard/run-setup.sh"]!;
+  const floor = Math.floor(L.floorBytes / 1024);
+  const original = `guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupInodes} ${floor} ${Math.floor(Math.max(L.slackBytes, L.setupDiskBytes / 4) / 1024)} ${L.setupSeconds} setup`;
+  expect(script).toContain(original);
+  const slack = guard.slackKib ?? Math.floor(Math.max(L.slackBytes, (guard.kib * 1024) / 4) / 1024);
+  return script.replace(original, `guarded ${guard.kib} ${guard.files ?? L.setupInodes} ${guard.floorKib ?? floor} ${slack} ${guard.seconds} setup`);
+}
+
 /**
  * A profile build assembled by hand, with run-setup.sh's numbers made small
  * (the builder stands in for the package image), so setup's own bounds are
@@ -329,20 +341,15 @@ for (const [name, unpack, refusal] of [
 async function setupBuild(
   name: string,
   setup: string,
-  guard: { kib: number; seconds: number; files?: number; floorKib?: number },
+  guard: { kib: number; seconds: number; files?: number; floorKib?: number; slackKib?: number },
   resources?: Parameters<typeof profileImageBuildArgs>[0]["resources"],
 ) {
   const real = execDocker();
   const [baseId, builderId] = [await imageId(real, baseImage), await imageId(real, builderImage)];
   const compiled = compileProfile(recipe(name, { setup }));
-  const context = { ...compiled.profileContext };
-  const floor = Math.floor(PROFILE_BUILD_LIMITS.floorBytes / 1024);
-  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupInodes} ${floor} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
-  expect(context["callboard/run-setup.sh"]).toContain(original);
-  context["callboard/run-setup.sh"] = context["callboard/run-setup.sh"]!.replace(
-    original,
-    `guarded ${guard.kib} ${guard.files ?? PROFILE_BUILD_LIMITS.setupInodes} ${guard.floorKib ?? floor} ${guard.seconds} setup`,
-  );
+  const marker = newProfileBuildMarker();
+  const context: Record<string, string> = { ...compiled.profileContext, "callboard/build-marker": marker };
+  context["callboard/run-setup.sh"] = setupScript(guard);
   const tag = `${repository}:${name}`;
   tags.push(tag);
   let output = "";
@@ -358,6 +365,7 @@ async function setupBuild(
       gl: compiled.gl,
       tag,
       resources,
+      marker,
     }),
     {
       onOutput: (chunk) => {
@@ -648,7 +656,8 @@ it.skipIf(!enabled)(
       floorKib: 0,
     });
     expect(error?.message).toMatch(/docker build exited/);
-    expect(output).toMatch(/setup: wrote more than 200 MiB; stopped/);
+    // Whichever sees it first: the walk (apparent size), or the free-space drop with slack.
+    expect(output).toMatch(/setup: (wrote more than 200 MiB|took more than \d+ MiB of disk); stopped/);
     const total = (file: string) => Math.max(0, ...[...output.matchAll(new RegExp(`${file}: (\\d+) MiB`, "g"))].map((m) => Number(m[1])));
     // Stopped within a walk or two of the budget, not after a grace period, gigabytes later.
     expect(total("s") + total("t")).toBeLessThan(4096);
@@ -656,6 +665,113 @@ it.skipIf(!enabled)(
   },
   900_000,
 );
+
+/**
+ * run-setup.sh run as the root of a plain container, under an init (`docker run --init`: docker-init is
+ * PID 1, as it is for every build step when the daemon's `init` is on), with `setup` as the recipe's
+ * script. Prints what it returned and the sizes of /opt/profile/late/{a,b,c,d}.
+ */
+async function underInit(setup: string, guard: { kib: number; seconds: number }, marker: "matching" | "missing" | "wrong" = "matching") {
+  const value = newProfileBuildMarker();
+  const b64 = (text: string) => Buffer.from(text).toString("base64");
+  const script = [
+    "mkdir -p /callboard-recipe /callboard-build /opt/profile && chown 10001:10001 /opt/profile",
+    'echo "$RUN_SETUP" | base64 -d > /callboard-build/run-setup.sh',
+    'echo "$SETUP" | base64 -d > /callboard-recipe/setup.sh',
+    ": > /callboard-recipe/profile.env",
+    marker === "missing" ? ":" : `printf %s ${marker === "wrong" ? newProfileBuildMarker() : value} > /callboard-build/build-marker`,
+    'echo "script parent pid: $$"',
+    '/bin/sh -eu /callboard-build/run-setup.sh run 2>&1; echo "rc=$?"',
+    "test -e /opt/profile/ran && echo 'setup ran'",
+    "stat -c 'size %s' /opt/profile/late/a /opt/profile/late/b /opt/profile/late/c /opt/profile/late/d 2>&1",
+    // The container's own status is not the point: what it printed is.
+    "exit 0",
+  ].join("\n");
+  return docker(
+    [
+      "run",
+      "--rm",
+      "--init",
+      "--network=none",
+      "--memory=1g",
+      "--user=0:0",
+      "-e",
+      `RUN_SETUP=${b64(setupScript(guard))}`,
+      "-e",
+      `SETUP=${b64(setup)}`,
+      "-e",
+      `CALLBOARD_BUILD_MARKER=${value}`,
+      "--entrypoint",
+      "/bin/sh",
+      builderImage,
+      "-c",
+      script,
+    ],
+    300_000,
+  ).catch((error: { stdout?: string; stderr?: string }) => `${error.stdout ?? ""}${error.stderr ?? ""}`);
+}
+
+it.skipIf(!enabled)(
+  "under an init (the step is not PID 1), what setup leaves running is still reaped before the last measurement",
+  async () => {
+    const out = await underInit(`cat > /opt/profile/late.sh <<'LATE'\n${LATE_SH}LATE\nsetsid bash /opt/profile/late.sh $$ &\nsleep 1\nexit 0\n`, {
+      kib: 50 * 1024,
+      seconds: 120,
+    });
+    // docker-init is PID 1; the shell that runs run-setup.sh is not.
+    expect(out).not.toMatch(/script parent pid: 1\n/);
+    expect(out).toMatch(/setup: stopping the processes it left running/);
+    expect(out).not.toMatch(/late: grew/);
+    expect(out).toMatch(/rc=0/);
+    expect([...out.matchAll(/size (\d+)/g)].map((m) => m[1])).toEqual(["0", "0", "0", "0"]);
+  },
+  600_000,
+);
+
+it.skipIf(!enabled)(
+  "without this build's marker (missing or different), run-setup.sh refuses to run at all",
+  async () => {
+    for (const marker of ["missing", "wrong"] as const) {
+      const out = await underInit("touch /opt/profile/ran\n", { kib: 50 * 1024, seconds: 60 }, marker);
+      expect(out, marker).toMatch(/not inside a Callboard profile build \(no matching build marker\); refusing to run/);
+      expect(out, marker).toMatch(/rc=1/);
+      expect(out, marker).not.toMatch(/setup ran/);
+    }
+  },
+  600_000,
+);
+
+/**
+ * The reviewer's four writers, behind a slow walk (600k files), against a 200 MiB budget with the
+ * production slack (the larger of 2 GiB and a quarter of the budget) and no floor: each writes 100 MiB
+ * at a time, at most 4000 MiB, saying how much after each.
+ */
+const OVERSHOOT_PRELUDE = "mkdir /home/desktop/many\ncd /home/desktop/many\nseq 1 600000 | xargs touch\ncd /home/desktop\n";
+const writeLoop = (target: string) => `n=0; while [ $n -lt 4000 ]; do head -c 104857600 /dev/zero ${target}; n=$((n + 100)); echo "over: $n MiB"; done`;
+for (const [writer, body] of [
+  ["plain", `${writeLoop(">> /home/desktop/w")}\nsleep 60\n`],
+  ["SIGTERM-ignoring", `trap "" TERM\n${writeLoop(">> /home/desktop/w")}\nsleep 60\n`],
+  ["setsid", `setsid bash -c '${writeLoop(">> /home/desktop/w")}' &\nwait\nsleep 60\n`],
+  ["deleted while open", `exec 3>/home/desktop/g\nrm /home/desktop/g\n${writeLoop(">&3")}\nsleep 60\n`],
+] as const)
+  it.skipIf(!enabled)(
+    `a fast writer (${writer}) is stopped close to budget plus slack, however slow the walk`,
+    async () => {
+      const { error, output } = await setupBuild(`m23-over-${writer.replace(/[^a-z]/gi, "").toLowerCase()}`, OVERSHOOT_PRELUDE + body, {
+        kib: 200 * 1024,
+        seconds: 600,
+        files: 2_000_000,
+        floorKib: 0,
+      });
+      expect(error?.message).toMatch(/docker build exited/);
+      expect(output).toMatch(/setup: (took more than \d+ MiB of disk|wrote more than 200 MiB); stopped/);
+      const written = Math.max(0, ...[...output.matchAll(/over: (\d+) MiB/g)].map((m) => Number(m[1])));
+      console.log(`m23 overshoot (${writer}): ${written} MiB written against a 200 MiB budget, slack 2048 MiB`);
+      expect(written).toBeLessThan(4000);
+      expect(written).toBeLessThan(200 + 2048 + 1024);
+    },
+    900_000,
+  );
 
 it.skipIf(!enabled)(
   "in the builder, the desktop user can write no directory it cannot read (which the apparent-size watch could not see into)",

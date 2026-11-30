@@ -29,7 +29,7 @@
  *
  * See the package README, "Sandbox desktop profiles", for the threat model.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { ComputerUseError } from "../contracts.js";
 
 /** The recipe format's version: `"schema": 1`. */
@@ -217,10 +217,15 @@ export const PROFILE_BUILD_LIMITS = Object.freeze({
   packagesSeconds: 30 * 60,
   /** What setup may write, across every place the desktop user can write in the build. */
   setupDiskBytes: 8 * 1024 ** 3,
-  /** Files (inodes) setup may add to the build's filesystem. */
-  setupInodes: 1_000_000,
+  /** Files (inodes) setup may add to the build's filesystem: enough for a large node_modules, few enough that a walk stays quick. */
+  setupInodes: 300_000,
   /** Free space below which extraction or setup is stopped (the build's filesystem is shared: a floor, not a budget). */
   floorBytes: 2 * 1024 ** 3,
+  /**
+   * How much more than its budget a step's drop in free space may be before it is stopped: at least
+   * this, or a quarter of the budget. Other writers share the filesystem; this is their margin.
+   */
+  slackBytes: 2 * 1024 ** 3,
   /** Each RUN step's memory (no swap beyond it) and CPUs. */
   memoryMb: 4096,
   cpus: 2,
@@ -723,6 +728,8 @@ COPY recipe/downloads.tsv /callboard-recipe/downloads.tsv
 COPY recipe/downloads.sha256 /callboard-recipe/downloads.sha256
 COPY downloads/ /callboard-downloads/
 COPY callboard/unpack.sh /callboard-build/unpack.sh
+ARG CALLBOARD_BUILD_MARKER
+COPY callboard/build-marker /callboard-build/build-marker
 # Whatever bytes reached this build, they are checked against the approved
 # recipe's SHA-256s here, before anything reads them: the host's own check is
 # not the only one.
@@ -736,6 +743,8 @@ USER root
 COPY --from=fetch --chown=10001:10001 /callboard-opt/ /opt/
 COPY recipe/ /callboard-recipe/
 COPY callboard/run-setup.sh /callboard-build/run-setup.sh
+ARG CALLBOARD_BUILD_MARKER
+COPY callboard/build-marker /callboard-build/build-marker
 RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "prepare"]
 # Root only to watch: the setup script itself runs as the desktop user.
 RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "run"]
@@ -819,12 +828,14 @@ const AS_DESKTOP = "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-cap
  * \`timeout\`, in the background, and watch what it adds to the build's root
  * filesystem:
  *
- * - every 250 ms, **free inodes** against <inodes> added, and **free space**
- *   against a floor (<floor KiB> left on the filesystem), both \`df\`, O(1).
- *   The floor is not a per-step budget: other writers share the filesystem,
- *   so a delta would charge their writes to the step. It stops what the
- *   apparent size cannot see (a file deleted while still open) before the
- *   disk fills;
+ * - every 250 ms, \`df\` (O(1), whatever the walk is doing): **free inodes**,
+ *   against <inodes> added; and **free space**, two ways. Against a floor
+ *   (<floor KiB> left), and against how much it dropped since the step began,
+ *   with slack: <KiB> + <slack KiB>. The slack is there because the
+ *   filesystem is shared and other writers move it too; it is generous
+ *   enough that they rarely trip it, and small enough to stop a fast writer,
+ *   or one writing to a file deleted while still open (which no walk can see),
+ *   within seconds;
  * - continuously, one walk after another, the **apparent size** of the whole
  *   filesystem (\`du -x --apparent-size\`, as root, so no directory the user
  *   made unreadable is skipped), against <KiB>. A sparse file counts at the
@@ -837,10 +848,12 @@ const AS_DESKTOP = "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-cap
  * \`du\` error), or a process survives, the step fails.
  *
  * \`g_reap\` signals every process the desktop user can (\`kill -9 -1\`, the
- * shell builtin, run as that user). It acts only as PID 1, i.e. as the build step's own process
- * in its own PID namespace, where those are exactly the step's. Anywhere
- * else (a test on a host) it does nothing, and the command's process group
- * is signalled instead. \`guard_root\` (default /) is the filesystem watched.
+ * shell builtin, run as that user): inside a build step's container, exactly
+ * the step's, PID 1 or not (an init such as docker-init changes nothing).
+ * It refuses unless the script has seen this build's marker
+ * (\`g_marked=1\`, see BUILD_MARKER_SH), so it never runs anywhere else.
+ * Tests replace \`g_alive\` and \`g_kill_all\` to stand in for it.
+ * \`guard_root\` (default /) is the filesystem watched.
  */
 const GUARD_SH = `# sh has no local variables: everything here is g_-prefixed.
 # Apparent size in KiB, as root; fails if du reports any error.
@@ -854,36 +867,36 @@ g_alive() {
   done
   return 1
 }
-# SIGKILL every process of the desktop user's until none is left; fails if any survives. PID 1 only.
+# Every process the desktop user can signal: the shell's own kill (the builder has no kill binary),
+# run as that user. kill(-1) spares only its caller.
+g_kill_all() { ${AS_DESKTOP} /bin/sh -c 'kill -9 -1' 2>/dev/null; }
+# SIGKILL every process of the desktop user's until none is left; fails if any survives.
 g_reap() {
-  [ "$$" = 1 ] || return 0
+  [ "\${g_marked:-}" = 1 ] || { echo "guarded: not inside a marked Callboard build; refusing to signal anything" >&2; return 1; }
   g_tries=0
   while g_alive; do
     [ "$g_tries" -lt 50 ] || return 1
-    # The shell's own kill (the builder has no kill binary). kill(-1) spares only its caller.
-    if ${AS_DESKTOP} /bin/sh -c 'kill -9 -1' 2>/dev/null; then :; fi
+    if g_kill_all; then :; fi
     g_tries=$((g_tries + 1))
     sleep 0.1
   done
 }
-# Stop it now: everything of the desktop user's as PID 1, else the command's process group.
-g_stop() {
-  if [ "$$" = 1 ]; then
-    if g_reap; then :; fi
-  elif kill -TERM "$g_pid" 2>/dev/null; then :; fi
-}
+g_stop() { if g_reap; then :; fi; }
 guarded() {
-  [ "$6" = -- ] || { echo "guarded: usage: guarded <KiB> <inodes> <floor KiB> <seconds> <label> -- <command...>" >&2; return 2; }
-  g_allow="$1"; g_inodes="$2"; g_floor="$3"; g_seconds="$4"; g_label="$5"; shift 6
+  [ "$7" = -- ] || { echo "guarded: usage: guarded <KiB> <inodes> <floor KiB> <slack KiB> <seconds> <label> -- <command...>" >&2; return 2; }
+  g_allow="$1"; g_inodes="$2"; g_floor="$3"; g_slack="$4"; g_seconds="$5"; g_label="$6"; shift 7
+  [ "\${g_marked:-}" = 1 ] || { echo "$g_label: not inside a marked Callboard build; refusing to run" >&2; return 1; }
   g_root="\${guard_root:-/}"
   g_size0="$(g_size)" || { echo "$g_label: could not measure the filesystem before it ran" >&2; return 1; }
-  g_ifree0="$(g_ifree)"
+  g_ifree0="$(g_ifree)"; g_free0="$(g_free)"
   timeout -k 10 "$g_seconds" "$@" &
   g_pid=$!
-  # The fast watch, in its own loop: exits 3 (disk floor) or 4 (inodes) after stopping it, 0 once it is gone.
+  # The fast watch, in its own loop: exits 3 (floor), 4 (inodes) or 5 (space, with slack) after stopping it, 0 once it is gone.
   (
     while kill -0 "$g_pid" 2>/dev/null; do
-      if [ "$(g_free)" -lt "$g_floor" ]; then g_stop; exit 3; fi
+      g_f="$(g_free)"
+      if [ "$g_f" -lt "$g_floor" ]; then g_stop; exit 3; fi
+      if [ $((g_free0 - g_f)) -gt $((g_allow + g_slack)) ]; then g_stop; exit 5; fi
       if [ $((g_ifree0 - $(g_ifree))) -gt "$g_inodes" ]; then g_stop; exit 4; fi
       sleep 0.25
     done
@@ -905,8 +918,9 @@ guarded() {
   wait "$g_fast" || g_fast_status=$?
   if [ -z "$g_over" ] && [ "$g_fast_status" = 3 ]; then g_over="took the disk below $((g_floor / 1024)) MiB free"; fi
   if [ -z "$g_over" ] && [ "$g_fast_status" = 4 ]; then g_over="made more than $g_inodes files"; fi
+  if [ -z "$g_over" ] && [ "$g_fast_status" = 5 ]; then g_over="took more than $(((g_allow + g_slack) / 1024)) MiB of disk"; fi
   # Nothing of the desktop user's may run on past this point: what it left behind is measured next.
-  if [ "$$" = 1 ] && g_alive; then
+  if g_alive; then
     echo "$g_label: stopping the processes it left running"
     if ! g_reap; then g_over="\${g_over:-left processes running that could not be stopped}"; fi
   fi
@@ -922,6 +936,21 @@ guarded() {
   if [ "$g_status" = 137 ]; then echo "$g_label: killed (its deadline, or the build's memory limit)" >&2; return 1; fi
   return "$g_status"
 }`;
+
+/**
+ * Where a build step finds out it is one: Callboard passes a fresh random
+ * marker per build, both as the \`CALLBOARD_BUILD_MARKER\` build argument and
+ * as the context file \`callboard/build-marker\` (copied to
+ * /callboard-build/build-marker). The scripts that reap (\`g_reap\`) run only
+ * when the two match, and refuse otherwise: never on a host, never by accident.
+ */
+const BUILD_MARKER_SH = `marker="$(cat /callboard-build/build-marker 2>/dev/null)" || marker=""
+case "$marker" in '' | *[!0-9a-f]*) marker="" ;; esac
+if [ \${#marker} != 64 ] || [ "\${CALLBOARD_BUILD_MARKER:-}" != "$marker" ]; then
+  echo "$0: not inside a Callboard profile build (no matching build marker); refusing to run" >&2
+  exit 1
+fi
+g_marked=1`;
 
 /** As the desktop user, in a clean environment: for the commands that read the downloads. */
 const AS_DESKTOP_CLEAN = `${AS_DESKTOP} /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8`;
@@ -984,7 +1013,7 @@ if [ "$1" = prepare ]; then
   exit 0
 fi
 [ "$(id -u)" = 0 ] || { echo "unpack: must run as root (it drops to the desktop user for every archive command)" >&2; exit 1; }
-[ "$$" = 1 ] || { echo "unpack: must be the build step's own process (PID 1 of its container)" >&2; exit 1; }
+${BUILD_MARKER_SH}
 umask 022
 as_desktop="${AS_DESKTOP_CLEAN}"
 # The build's extraction budget, for all downloads together (PROFILE_BUILD_LIMITS).
@@ -1045,12 +1074,15 @@ while IFS="$tab" read -r index dest unpack strip filename executable; do
   # whatever of the budget the downloads before it left.
   allow=$((max_bytes / 1024 - $(du -sxk --apparent-size /callboard-opt | cut -f1)))
   files=$((max_entries + 1024))
+  # Slack for the free-space drop: the larger of ${L.slackBytes / 1024 ** 3} GiB and a quarter of what it may write.
+  slack=$((allow / 4))
+  [ "$slack" -ge ${Math.floor(L.slackBytes / 1024)} ] || slack=${Math.floor(L.slackBytes / 1024)}
   case "$unpack" in
-    tar.gz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    tar.xz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    zip) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop unzip -q "$src" -d "$out" ;;
+    tar.gz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$slack" "$seconds" unpack -- $as_desktop tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    tar.xz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$slack" "$seconds" unpack -- $as_desktop tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    zip) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$slack" "$seconds" unpack -- $as_desktop unzip -q "$src" -d "$out" ;;
     file)
-      guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop cp "$src" "$out/$filename"
+      guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$slack" "$seconds" unpack -- $as_desktop cp "$src" "$out/$filename"
       if [ "$executable" = 1 ]; then $as_desktop chmod 0755 "$out/$filename"; else $as_desktop chmod 0644 "$out/$filename"; fi
       ;;
   esac
@@ -1075,12 +1107,12 @@ if [ "$1" = prepare ]; then
   exit 0
 fi
 [ "$(id -u)" = 0 ] || { echo "run-setup: must run as root (it drops to the desktop user for the script)" >&2; exit 1; }
-[ "$$" = 1 ] || { echo "run-setup: must be the build step's own process (PID 1 of its container)" >&2; exit 1; }
+${BUILD_MARKER_SH}
 [ -s /callboard-recipe/setup.sh ] || { echo "run-setup: no setup script"; exit 0; }
 cd /home/desktop
 ${GUARD_SH}
 # Under a deadline, watching what it adds to the whole filesystem (see GUARD_SH).
-guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupInodes} ${Math.floor(L.floorBytes / 1024)} ${L.setupSeconds} setup -- \\
+guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupInodes} ${Math.floor(L.floorBytes / 1024)} ${Math.floor(Math.max(L.slackBytes, L.setupDiskBytes / 4) / 1024)} ${L.setupSeconds} setup -- \\
   ${AS_DESKTOP} /usr/bin/env -i HOME=/home/desktop USER=desktop LOGNAME=desktop SHELL=/bin/bash LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \\
   /bin/sh /usr/local/lib/computer-use/profile-env /callboard-recipe/profile.env \\
   /bin/bash -euo pipefail /callboard-recipe/setup.sh
@@ -1290,6 +1322,16 @@ export function profilePackagesBuildArgs(options: { context: string; builderImag
  * Callboard-controlled GL switch as a build argument, and the labels a host
  * checks (name, recipe digest, base content and image, GL, security floor).
  */
+const BUILD_MARKER = /^[0-9a-f]{64}$/;
+/**
+ * A fresh marker for one profile build (see BUILD_MARKER_SH): pass it to
+ * {@link profileImageBuildArgs} and put it in the context as
+ * `callboard/build-marker`, so the build's steps know they are in one.
+ */
+export function newProfileBuildMarker(): string {
+  return randomBytes(32).toString("hex");
+}
+
 export function profileImageBuildArgs(options: {
   context: string;
   builderImage: string;
@@ -1302,8 +1344,11 @@ export function profileImageBuildArgs(options: {
   gl: ProfileGl;
   tag: string;
   resources?: ProfileBuildResources;
+  /** This build's marker ({@link newProfileBuildMarker}); the context must hold it as `callboard/build-marker` too. */
+  marker: string;
 }): string[] {
   if (options.gl !== "none" && options.gl !== "software") throw new ComputerUseError("invalid_request", "Invalid GL mode");
+  if (typeof options.marker !== "string" || !BUILD_MARKER.test(options.marker)) throw new ComputerUseError("invalid_request", "Invalid build marker");
   const scope = options.scope ?? "global";
   if (!isProfileScopeKey(scope)) throw new ComputerUseError("invalid_request", "Invalid profile scope");
   for (const value of [options.baseContent, options.digest, options.baseImage])
@@ -1321,6 +1366,8 @@ export function profileImageBuildArgs(options: {
     `CALLBOARD_BASE=${checkRef("base", options.baseImage)}`,
     "--build-arg",
     `CALLBOARD_GL=${options.gl}`,
+    "--build-arg",
+    `CALLBOARD_BUILD_MARKER=${options.marker}`,
     "--label",
     `${PROFILE_LABELS.name}=${assertName(options.name)}`,
     "--label",

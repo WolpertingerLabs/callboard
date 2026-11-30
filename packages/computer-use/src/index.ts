@@ -80,6 +80,7 @@ export {
   isProfileName,
   parseProfileRecipe,
   profileImageBuildArgs,
+  newProfileBuildMarker,
   profileImageTag,
   profilePackagesBuildArgs,
   profileBuildResourceArgs,

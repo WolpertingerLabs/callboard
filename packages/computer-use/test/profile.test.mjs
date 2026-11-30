@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   PROFILE_BUILD_LIMITS,
+  newProfileBuildMarker,
   profileBuildResourceArgs,
   ComputerUseService,
   PROFILE_DOCKERFILE,
@@ -282,10 +283,17 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
     assert.ok(scripts["callboard/unpack.sh"].includes(`$as_desktop ${command}`), command);
   // …in a clean environment, too.
   assert.ok(scripts["callboard/unpack.sh"].includes(`as_desktop="${drop} /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8"`));
-  // Both refuse to run anywhere but as the build step's own process, where reaping the desktop user's processes is safe.
-  for (const script of ["callboard/unpack.sh", "callboard/run-setup.sh"])
-    assert.match(scripts[script], /\[ "\$\$" = 1 \] \|\| \{ echo "[a-z-]+: must be the build step's own process/);
-  assert.match(scripts["callboard/run-setup.sh"], /g_reap\(\) \{\n {2}\[ "\$\$" = 1 \] \|\| return 0\n/);
+  // Both refuse to run without this build's marker (build argument and context file, matching), and the
+  // reaper refuses without having seen it: never on a host, PID 1 or not.
+  for (const script of ["callboard/unpack.sh", "callboard/run-setup.sh"]) {
+    assert.ok(scripts[script].includes('[ "${CALLBOARD_BUILD_MARKER:-}" != "$marker" ]'), script);
+    assert.ok(scripts[script].includes("not inside a Callboard profile build (no matching build marker); refusing to run"), script);
+    assert.ok(!scripts[script].includes('"$$" = 1'), `${script} must not key on PID 1`);
+  }
+  assert.match(scripts["callboard/run-setup.sh"], /g_reap\(\) \{\n {2}\[ "\$\{g_marked:-\}" = 1 \] \|\|/);
+  // The marker reaches both stages that run these scripts, as a build argument and a context file.
+  for (const stage of PROFILE_DOCKERFILE.split(/^FROM /m).slice(2))
+    assert.ok(stage.includes("ARG CALLBOARD_BUILD_MARKER\nCOPY callboard/build-marker /callboard-build/build-marker"), stage.split("\n")[0]);
 });
 
 test("the data files hold only validated, one-item-per-line content", () => {
@@ -408,6 +416,7 @@ test("build arguments: the builder target, the package build, and the offline, l
     digest: "f".repeat(64),
     gl: "software",
     tag: "callboard/computer-use-profile:demo",
+    marker: "9".repeat(64),
   });
   assert.ok(args.includes("--network=none"));
   const after = (flag) => args.filter((_, i) => args[i - 1] === flag);
@@ -424,7 +433,11 @@ test("build arguments: the builder target, the package build, and the offline, l
     `CALLBOARD_PACKAGES=${id("b")}`,
     `CALLBOARD_BASE=${id("c")}`,
     "CALLBOARD_GL=software",
+    `CALLBOARD_BUILD_MARKER=${"9".repeat(64)}`,
   ]);
+  // A fresh marker per build: 64 hex, never the same twice.
+  assert.match(newProfileBuildMarker(), /^[0-9a-f]{64}$/);
+  assert.notEqual(newProfileBuildMarker(), newProfileBuildMarker());
   assert.deepEqual(after("--label"), [
     `${PROFILE_LABELS.name}=demo`,
     `${PROFILE_LABELS.scope}=global`,
@@ -435,7 +448,15 @@ test("build arguments: the builder target, the package build, and the offline, l
     `${PROFILE_LABELS.gl}=software`,
     `${PROFILE_LABELS.floor}=${PROFILE_SECURITY_FLOOR}`,
   ]);
-  for (const bad of [{ gl: "hardware" }, { name: "Bad" }, { builderImage: "--privileged" }, { tag: "x y" }, { digest: "a\nb" }])
+  for (const bad of [
+    { gl: "hardware" },
+    { name: "Bad" },
+    { builderImage: "--privileged" },
+    { tag: "x y" },
+    { digest: "a\nb" },
+    { marker: "" },
+    { marker: "x y" },
+  ])
     assert.throws(() =>
       profileImageBuildArgs({
         context: "/c",
@@ -447,6 +468,7 @@ test("build arguments: the builder target, the package build, and the offline, l
         digest: "f",
         gl: "none",
         tag: "t:1",
+        marker: "9".repeat(64),
         ...bad,
       }),
     );
@@ -778,53 +800,75 @@ test(
       assert.equal(await declared("tar.gz", "t.sh"), "");
       await mkdir(join(dir, "out"));
       // The watched filesystem is out/ here (in a build, /): what a command adds to it is measured.
-      const guarded = (body) => sh(`guard_root=out\n${body}; echo "status $?"`);
+      // The test seam: a reaper that stops only the command (via its timeout), never anything else of anyone's.
+      const seam = 'g_marked=1\ng_alive() { kill -0 "$g_pid" 2>/dev/null; }\ng_kill_all() { kill -TERM "$g_pid" 2>/dev/null; }';
+      const guarded = (body) => sh(`guard_root=out\n${seam}\n${body}; echo "status $?"`);
+      // Slack so large the free-space drop never trips (other writers share this machine's disk).
+      const noSlack = 1024 ** 3;
       const mib = 20;
       const allow = mib * 1024;
       // Generous: other processes on this machine create and remove files too.
       const files = 200_000;
       // Positive control: a plain write within the budget passes.
-      const within = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
+      const within = await guarded(`guarded ${allow} ${files} 0 ${noSlack} 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
       assert.match(within.stdout, /status 0/, within.stderr);
       // A plain write past it is stopped while it runs.
-      const plain = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
+      const plain = await guarded(`guarded ${allow} ${files} 0 ${noSlack} 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
       assert.match(plain.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
       assert.match(plain.stdout, /status 1/);
       // A sparse file takes almost no blocks, but counts at its apparent size (what a layer commit makes of it).
-      const sparse = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
+      const sparse = await guarded(`guarded ${allow} ${files} 0 ${noSlack} 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
       assert.match(sparse.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
       assert.match(sparse.stdout, /status 1/);
       // A file deleted while still open is on no path, but takes disk: the free-space watch sees it.
       // A file deleted while still open is on no path: the free-space floor stops it (here 200 MiB below what is free now).
       const ghost = await guarded(
-        `floor=$(($(df -Pk out | awk 'NR == 2 { print $4 }') - 204800)); guarded ${allow} ${files} "$floor" 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 600000000 /dev/zero >&3; sleep 20'`,
+        `floor=$(($(df -Pk out | awk 'NR == 2 { print $4 }') - 204800)); guarded ${allow} ${files} "$floor" ${noSlack} 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 600000000 /dev/zero >&3; sleep 20'`,
       );
       assert.match(ghost.stderr, /setup: took the disk below \d+ MiB free; stopped/);
       assert.match(ghost.stdout, /status 1/);
       // Done before the first look: the check after it exits still refuses what it left.
-      const quick = await guarded(`guarded ${allow} ${files} 0 30 setup -- truncate -s 4G out/quick`);
+      const quick = await guarded(`guarded ${allow} ${files} 0 ${noSlack} 30 setup -- truncate -s 4G out/quick`);
       assert.match(quick.stderr, new RegExp(`setup: (left|wrote) more than ${mib} MiB; stopped`));
       assert.match(quick.stdout, /status 1/);
-      const slow = await guarded(`guarded ${allow} ${files} 0 1 setup -- sleep 20`);
+      const slow = await guarded(`guarded ${allow} ${files} 0 ${noSlack} 1 setup -- sleep 20`);
       assert.match(slow.stderr, /setup: took longer than 1 seconds; stopped/);
       assert.match(slow.stdout, /status 1/);
-      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack -- true`)).stdout, /status 0/);
-      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
-      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack true`)).stderr, /usage/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 ${noSlack} 10 unpack -- true`)).stdout, /status 0/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 ${noSlack} 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 ${noSlack} 10 unpack true`)).stderr, /usage/);
+      // Without the marker (and so without the seam), it refuses before running anything.
+      const unmarked = await sh(`guard_root=out\nguarded ${allow} ${files} 0 ${noSlack} 10 unpack -- touch out/ran; echo "status $?"`);
+      assert.match(unmarked.stderr, /unpack: not inside a marked Callboard build; refusing to run/);
+      assert.match(unmarked.stdout, /status 1/);
+      assert.ok(!existsSync(join(dir, "out", "ran")));
+      // The free-space drop, with slack: 1 GB to a deleted file against 20 MiB + 300 MiB.
+      const dropped = await guarded(
+        `guarded ${allow} ${files} 0 307200 30 setup -- sh -c 'exec 3>out/g2; rm out/g2; head -c 1000000000 /dev/zero >&3; sleep 20'`,
+      );
+      assert.match(dropped.stderr, /setup: took more than 320 MiB of disk; stopped/);
+      assert.match(dropped.stdout, /status 1/);
       // Files: the inode watch runs in its own fast loop, whatever the size walk is doing.
-      const many = await guarded(`guarded ${allow} 5000 0 30 setup -- sh -c 'mkdir out/many && cd out/many && seq 1 50000 | xargs touch; sleep 20'`);
+      const many = await guarded(`guarded ${allow} 5000 0 ${noSlack} 30 setup -- sh -c 'mkdir out/many && cd out/many && seq 1 50000 | xargs touch; sleep 20'`);
       assert.match(many.stderr, /setup: made more than 5000 files; stopped/);
       assert.match(many.stdout, /status 1/);
       // A directory the measurer cannot read (here the test is not root; in a build the watcher is,
       // and sees into it): the step fails closed, never counts it as nothing.
       const hidden = await guarded(
-        `guarded ${allow} ${files} 0 30 setup -- sh -c 'mkdir out/hid && truncate -s 4G out/hid/s1 out/hid/s2 && chmod 000 out/hid'`,
+        `guarded ${allow} ${files} 0 ${noSlack} 30 setup -- sh -c 'mkdir out/hid && truncate -s 4G out/hid/s1 out/hid/s2 && chmod 000 out/hid'`,
       );
       assert.match(hidden.stderr, /setup: (left a filesystem that could not be measured|wrote more than|left more than)/);
       assert.match(hidden.stdout, /status 1/);
     } finally {
       // Only what this test made, file by file: no recursive delete.
-      for (const file of ["t.sh", "ok.tar.gz", "bomb.tar.gz", "zeros", "src/a/b/f.txt", ...["ok", "plain", "sparse", "ghost", "quick"].map((f) => `out/${f}`)])
+      for (const file of [
+        "t.sh",
+        "ok.tar.gz",
+        "bomb.tar.gz",
+        "zeros",
+        "src/a/b/f.txt",
+        ...["ok", "plain", "sparse", "ghost", "g2", "quick"].map((f) => `out/${f}`),
+      ])
         await unlink(join(dir, file)).catch(() => {});
       await chmod(join(dir, "out/hid"), 0o700).catch(() => {});
       for (const file of ["out/hid/s1", "out/hid/s2"]) await unlink(join(dir, file)).catch(() => {});

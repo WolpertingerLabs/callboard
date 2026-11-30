@@ -59,6 +59,7 @@ import {
   profileDownloadUrlProblem,
   profileEntryId,
   type ProfileBuildResources,
+  newProfileBuildMarker,
   profileImageBuildArgs,
   profileImageTag,
   profilePackagesBuildArgs,
@@ -1059,7 +1060,9 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
     say(`Building profile ${entry.id} (no network) …\n`);
     leftovers = buildLeftovers(docker);
     await leftovers.begin(options.signal).catch(() => {});
-    const context: TarEntry[] = [...contextEntries(compiled.profileContext), ...opened];
+    // A fresh marker, so this build's steps know they are one (and nothing else runs them as one).
+    const marker = newProfileBuildMarker();
+    const context: TarEntry[] = [...contextEntries({ ...compiled.profileContext, "callboard/build-marker": marker }), ...opened];
     await runDockerBuild(
       profileImageBuildArgs({
         context: "-",
@@ -1073,6 +1076,7 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
         gl: compiled.gl,
         tag: entry.image,
         resources: options.resources,
+        marker,
       }),
       { ...run, input: tarStream(context) },
     );
