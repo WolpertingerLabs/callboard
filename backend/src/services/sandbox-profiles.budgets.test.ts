@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { hostname } from "node:os";
 import { PROFILE_BUILD_LIMITS, profileBuildResourceArgs } from "@wolpertingerlabs/computer-use";
-import { buildLeftovers, buildProfileImage, dockerDiskProblem, makeEntry, PROFILE_BUILD_MIN_FREE_BYTES } from "./sandbox-profiles.js";
+import { buildLeftovers, leftoverNote, buildProfileImage, dockerDiskProblem, makeEntry, PROFILE_BUILD_MIN_FREE_BYTES } from "./sandbox-profiles.js";
 import type { DockerRunner } from "./sandbox-image.js";
 import { parseProfileRecipe } from "@wolpertingerlabs/computer-use";
 
@@ -22,7 +22,7 @@ function fakeDocker(images: Record<string, { tags: number; parent?: string }>, i
     if (args[0] === "image" && args[1] === "inspect") {
       const image = images[String(args.at(-1)).replace(/^sha256:/, "")];
       if (!image) throw new Error("No such image");
-      return `${image.tags}\t${image.parent ? `sha256:${image.parent}` : "<no value>"}\n`;
+      return args[3] === "{{len .RepoTags}}" ? `${image.tags}\n` : `${image.tags}\t${image.parent ? `sha256:${image.parent}` : "<no value>"}\n`;
     }
     if (args[0] === "rmi") {
       const id = String(args.at(-1)).replace(/^sha256:/, "");
@@ -38,61 +38,42 @@ const id = (c: string) => c.repeat(64);
 const printedAs = (...ids: string[]) => ids.map((i) => ` ---> ${i.slice(0, 12)}`).join("\n") + "\n";
 
 describe("buildLeftovers", () => {
-  it("removes the new, untagged images descending from the build's FROM images, children first, without pruning", async () => {
+  it("names the new, untagged layers a failed build printed as its own steps, and removes nothing", async () => {
     const builder = id("b");
-    const cached = id("c"); // there before (a cache hit)
-    const { docker, calls, images } = fakeDocker({ [builder]: { tags: 1 }, [cached]: { tags: 0, parent: builder } });
+    const other = id("a"); // another build's, new and untagged, taken here from the cache
+    const { docker, calls, images } = fakeDocker({ [builder]: { tags: 1 } });
     const leftovers = buildLeftovers(docker);
     await leftovers.begin();
-    // The build: two new layers on the cached one, and a tagged one.
-    Object.assign(images, { [id("1")]: { tags: 0, parent: cached }, [id("2")]: { tags: 0, parent: id("1") }, [id("3")]: { tags: 1, parent: id("2") } });
-    const output = `Step 1/4 : FROM sha256:${builder}\n${printedAs(builder)} ---> Using cache\n${printedAs(cached, id("1"), id("2"), id("3"))}`;
+    Object.assign(images, { [other]: { tags: 0, parent: builder }, [id("1")]: { tags: 0, parent: other }, [id("2")]: { tags: 1, parent: id("1") } });
+    const output = `Step 1/4 : FROM sha256:${builder}\n${printedAs(builder)}Step 2/4 : COPY a /a\n ---> Using cache\n${printedAs(other)}Step 3/4 : RUN x\n${printedAs(id("1"))}Step 4/4 : LABEL y\n${printedAs(id("2"))}`;
     // Split mid-line: lines are reassembled across chunks.
     for (let i = 0; i < output.length; i += 7) leftovers.onOutput(output.slice(i, i + 7));
-    // The new layers chain to the root through the cached one, which was there before and stays.
-    expect(await leftovers.removeCreated([builder])).toBe(2);
-    expect(calls.filter((c) => c[0] === "rmi")).toEqual([
-      ["rmi", "--no-prune", `sha256:${id("2")}`],
-      ["rmi", "--no-prune", `sha256:${id("1")}`],
-    ]);
-    expect(Object.keys(images).sort()).toEqual([builder, cached, id("3")].sort());
+    // The cache hit (another build's) and the FROM are never named; the tagged one is not dangling.
+    expect(await leftovers.report()).toEqual([`sha256:${id("1")}`]);
+    expect(calls.filter((c) => c[0] === "rmi")).toEqual([]);
+    expect(leftoverNote([`sha256:${id("1")}`])).toMatch(
+      /left 1 untagged layer behind: 111111111111\. Callboard removes no image it did not tag\. .*docker rmi <id>/,
+    );
+    expect(leftoverNote([])).toBe("");
   });
 
-  it("never removes what the output names but Docker does not show as this build's: forged lines, other builds' images, images there before", async () => {
-    const builder = id("b");
-    const other = id("o"); // another build's base
+  it("names nothing without a snapshot, nothing that was there before, and nothing under BuildKit (no IDs printed)", async () => {
     const before = id("e");
-    const { docker, images } = fakeDocker({ [builder]: { tags: 1 }, [other]: { tags: 1 }, [before]: { tags: 0, parent: builder } });
-    const leftovers = buildLeftovers(docker);
-    await leftovers.begin();
-    // New since begin(), untagged: one from another build (on another base), one of ours that was never printed.
-    Object.assign(images, { [id("4")]: { tags: 0, parent: other }, [id("5")]: { tags: 0, parent: builder } });
-    // The recipe's setup prints lines that look like the builder's.
-    leftovers.onOutput(printedAs(id("4"), before) + " ---> deadbeefdead\n");
-    expect(await leftovers.removeCreated([builder])).toBe(0);
-    expect(Object.keys(images).sort()).toEqual([builder, other, before, id("4"), id("5")].sort());
-  });
-
-  it("removes nothing without a snapshot, nothing under BuildKit (no IDs printed), and leaves an image in use", async () => {
-    const builder = id("b");
-    const { docker, calls } = fakeDocker({ [builder]: { tags: 1 }, [id("6")]: { tags: 0, parent: builder } });
-    const blind = buildLeftovers(docker);
-    blind.onOutput(printedAs(id("6")));
-    expect(await blind.removeCreated([builder])).toBe(0);
-    expect(calls).toEqual([]);
-    const buildkit = fakeDocker({ [builder]: { tags: 1 } });
+    const blind = fakeDocker({ [id("6")]: { tags: 0 } });
+    const unarmed = buildLeftovers(blind.docker);
+    unarmed.onOutput(printedAs(id("6")));
+    expect(await unarmed.report()).toEqual([]);
+    const old = fakeDocker({ [before]: { tags: 0 } });
+    const tracked = buildLeftovers(old.docker);
+    await tracked.begin();
+    tracked.onOutput(printedAs(before));
+    expect(await tracked.report()).toEqual([]);
+    const buildkit = fakeDocker({});
     const quiet = buildLeftovers(buildkit.docker);
     await quiet.begin();
-    buildkit.images[id("7")] = { tags: 0, parent: builder };
+    buildkit.images[id("7")] = { tags: 0 };
     quiet.onOutput("#5 [2/3] RUN true\n#5 DONE 0.1s\n");
-    expect(await quiet.removeCreated([builder])).toBe(0);
-    const busy = fakeDocker({ [builder]: { tags: 1 } }, [id("8")]);
-    const leftovers = buildLeftovers(busy.docker);
-    await leftovers.begin();
-    busy.images[id("8")] = { tags: 0, parent: builder };
-    leftovers.onOutput(printedAs(id("8")));
-    expect(await leftovers.removeCreated([builder])).toBe(0);
-    expect(busy.images[id("8")]).toBeDefined();
+    expect(await quiet.report()).toEqual([]);
   });
 });
 

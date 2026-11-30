@@ -802,30 +802,25 @@ async function freeBytes(path: string): Promise<number | undefined> {
 
 /**
  * What a failed legacy-builder build (`docker build` without BuildKit) left
- * behind, and its removal. The candidates come from Docker, not from the
- * build's output (which the recipe's own steps write to):
+ * behind: reported, never removed. Callboard deletes no image it did not tag
+ * itself, because nothing it can see proves a dangling layer is this build's.
+ * The output's ` ---> <id>` lines are written by the recipe's own steps too,
+ * and a step taken from the cache prints another build's image.
  *
- * 1. {@link begin} lists every image ID, dangling ones included;
- * 2. {@link removeCreated} lists them again: only IDs new since then count;
- * 3. of those, only one that is untagged and whose parent chain ends at one
- *    of the images the build started `FROM` (passing, after a cache hit,
- *    through layers that were already there; those are never candidates).
+ * So this only names candidates for the human. An image qualifies if:
+ * - it was new since {@link begin};
+ * - it is untagged;
+ * - the build printed it as a step's result (not a `FROM`, and not after
+ *   ` ---> Using cache`).
  *
- * The output's ` ---> <id>` lines only narrow that further (an ID must also
- * have been printed); a forged line can never add an image. Removal is
- * newest-first with `--no-prune` and never `-f`, so a parent, a tagged image
- * or anything in use (a container, a child) is left alone.
- *
- * Under BuildKit this is a no-op: it commits nothing outside its own build
- * cache (which `docker builder prune` manages) and prints no IDs. A narrow
- * race remains between two legacy builds on one daemon: a layer this removes
- * may have just been taken as a cache hit by another build that has not yet
- * started a container on it, which then fails (nothing is corrupted).
+ * The message says how to remove them by hand. Under BuildKit nothing is
+ * listed: it keeps failed steps in its own build cache (`docker builder prune`).
  */
 export function buildLeftovers(docker: DockerRunner) {
   const printed = new Set<string>();
   let before: Set<string> | undefined;
   let pending = "";
+  let skipNext = false;
   const list = async (signal?: AbortSignal) =>
     new Set(
       (await docker(["images", "-aq", "--no-trunc"], { signal, timeoutMs: 60_000 }))
@@ -834,7 +829,7 @@ export function buildLeftovers(docker: DockerRunner) {
         .filter((id) => /^[0-9a-f]{64}$/.test(id)),
     );
   return {
-    /** Note every image there now. Without it, nothing is ever removed. */
+    /** Note every image there now. Without it, nothing is ever listed. */
     async begin(signal?: AbortSignal): Promise<void> {
       before = await list(signal);
     },
@@ -842,73 +837,44 @@ export function buildLeftovers(docker: DockerRunner) {
       const lines = (pending + text).split("\n");
       pending = lines.pop() ?? "";
       for (const line of lines) {
+        if (/^ ---> Using cache\s*$/.test(line) || /^Step \d+\/\d+ : FROM /i.test(line)) {
+          skipNext = true;
+          continue;
+        }
         const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
-        if (match) printed.add(match[1]!);
+        if (!match) continue;
+        if (!skipNext) printed.add(match[1]!);
+        skipNext = false;
       }
     },
-    /**
-     * Remove the leftovers of a build that started `FROM` the images `roots`
-     * (IDs). Never throws; returns how many were removed.
-     */
-    async removeCreated(roots: readonly string[]): Promise<number> {
-      if (!before) return 0;
-      const rootIds = new Set(roots.map((id) => id.replace(/^sha256:/, "")));
-      let fresh: string[];
+    /** The full IDs of the candidates. Never throws; removes nothing. */
+    async report(): Promise<string[]> {
+      if (!before || !printed.size) return [];
+      let now: Set<string>;
       try {
-        fresh = [...(await list())].filter((id) => !before!.has(id));
+        now = await list();
       } catch {
-        return 0;
+        return [];
       }
-      const info = new Map<string, { tags: number; parent: string } | undefined>();
-      const inspect = async (id: string) => {
-        if (!info.has(id)) {
-          try {
-            const [tags, parent] = (
-              await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', `sha256:${id}`], { timeoutMs: 15_000 })
-            )
-              .trim()
-              .split("\t");
-            info.set(id, { tags: Number(tags), parent: /^sha256:[0-9a-f]{64}$/.test(parent ?? "") ? parent!.slice(7) : "" });
-          } catch {
-            info.set(id, undefined); // Gone already.
-          }
-        }
-        return info.get(id);
-      };
-      /**
-       * How many images lie between `id` and one of the roots, or undefined if its chain does not
-       * end at one. The chain may pass through images that were there before (a step taken from the
-       * cache); only the candidates themselves must be new.
-       */
-      const depth = async (id: string): Promise<number | undefined> => {
-        for (let at = id, n = 0; n < 1000; n++) {
-          const parent = (await inspect(at))?.parent;
-          if (!parent) return undefined;
-          if (rootIds.has(parent)) return n;
-          at = parent;
-        }
-        return undefined;
-      };
-      const wasPrinted = (id: string) => [...printed].some((short) => id.startsWith(short));
-      const doomed: { id: string; depth: number }[] = [];
-      for (const id of fresh) {
-        if (!wasPrinted(id) || (await inspect(id))?.tags !== 0) continue;
-        const n = await depth(id);
-        if (n !== undefined) doomed.push({ id, depth: n });
+      const named: string[] = [];
+      for (const id of now) {
+        if (before.has(id) || ![...printed].some((short) => id.startsWith(short))) continue;
+        const tags = await docker(["image", "inspect", "--format", "{{len .RepoTags}}", `sha256:${id}`], { timeoutMs: 15_000 }).catch(() => "");
+        if (tags.trim() === "0") named.push(`sha256:${id}`);
       }
-      doomed.sort((a, b) => b.depth - a.depth);
-      let removed = 0;
-      for (const { id } of doomed) {
-        try {
-          await docker(["rmi", "--no-prune", `sha256:${id}`], { timeoutMs: 60_000 });
-          removed++;
-        } catch {
-          // Tagged since, or in use: left alone.
-        }
-      }
-      return removed;
+      return named;
     },
   };
+}
+
+/** What to tell a human about a failed build's dangling layers: their IDs, and how to remove them. */
+export function leftoverNote(ids: readonly string[]): string {
+  if (!ids.length) return "";
+  const shown = ids.slice(0, 20).map((id) => id.slice(7, 19));
+  return (
+    `The failed build left ${ids.length} untagged layer${ids.length === 1 ? "" : "s"} behind: ${shown.join(" ")}${ids.length > shown.length ? " …" : ""}. ` +
+    `Callboard removes no image it did not tag. If nothing else uses them, \`docker rmi <id>\` removes one (it refuses an image in use).`
+  );
 }
 
 export interface ProfileBuildOptions {
@@ -1060,9 +1026,8 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
       "Docker builds with BuildKit here: the build's memory and CPU limits apply only if its buildx and BuildKit are recent enough to forward them. Its process and file-size limits, deadlines and disk watches apply regardless.\n",
     );
   // What the two builds create, so that a failure can take back its own leftover layers, and nothing else.
-  // One per build, each started just before it: a failed second build leaves the first one's layers alone.
+  // One per build, each started just before it: a failed second build names its own layers, not the first's.
   let leftovers = buildLeftovers(docker);
-  let roots: string[] = [builderId];
   const onOutput = (chunk: string) => {
     leftovers.onOutput(chunk);
     if (options.stdio === "inherit") process.stdout.write(chunk);
@@ -1093,7 +1058,6 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
     }
     say(`Building profile ${entry.id} (no network) …\n`);
     leftovers = buildLeftovers(docker);
-    roots = [builderId, packagesId, baseId];
     await leftovers.begin(options.signal).catch(() => {});
     const context: TarEntry[] = [...contextEntries(compiled.profileContext), ...opened];
     await runDockerBuild(
@@ -1113,16 +1077,19 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
       { ...run, input: tarStream(context) },
     );
     succeeded = true;
+  } catch (error) {
+    const note = leftoverNote(await leftovers.report());
+    if (note) {
+      say(`${note}\n`);
+      if (error instanceof Error) error.message += `\n${note}`;
+    }
+    throw error;
   } finally {
     await Promise.all(opened.map((opening) => opening.close()));
     // After a success, untags only: its layers stay as the profile image's parents (and the build cache).
     // After a failure past it, it keeps its tag, so a retry starts from its cache instead of running apt
     // again; the next successful build of this profile (or removing the profile) untags it.
     if (succeeded || !packagesBuilt) await docker(["rmi", intermediate], { timeoutMs: 60_000 }).catch(() => {});
-    if (!succeeded) {
-      const removed = await leftovers.removeCreated(roots);
-      if (removed) say(`Removed ${removed} layer${removed === 1 ? "" : "s"} the failed build left behind.\n`);
-    }
   }
   return { image: entry.image, id: await imageId(docker, entry.image).catch(() => undefined) };
 }

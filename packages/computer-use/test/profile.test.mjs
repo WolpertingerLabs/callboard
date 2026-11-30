@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -246,16 +246,12 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
   assert.ok(marker > 0, "epilogue marker");
   const before = instructions(lines.slice(0, marker).join("\n"));
   const after = instructions(lines.slice(marker + 1).join("\n"));
-  // Every recipe-influenced step is before the marker, and runs as the desktop user once packages are in.
+  // Every recipe-influenced step is before the marker. Once packages are in, the steps run as root only to
+  // watch: the recipe's commands drop to the desktop user (checked in the scripts below).
   const lastFrom = before.findLastIndex((line) => line.startsWith("FROM "));
   assert.deepEqual(
     before.slice(lastFrom).filter((line) => line.startsWith("RUN") || line.startsWith("USER")),
-    [
-      "USER root",
-      'RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "prepare"]',
-      "USER desktop",
-      'RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "run"]',
-    ],
+    ["USER root", 'RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "prepare"]', 'RUN ["/bin/sh", "-eu", "/callboard-build/run-setup.sh", "run"]'],
   );
   // After it: Callboard's steps only, in this order, ending as root with the trusted entrypoint.
   assert.deepEqual(after, [
@@ -277,8 +273,14 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
     'ENTRYPOINT ["/usr/local/bin/start-desktop.sh"]',
     "CMD []",
   ]);
-  // The setup and unpack steps are the only desktop-user RUNs, and only after USER desktop.
-  assert.equal(PROFILE_DOCKERFILE.match(/USER desktop/g).length, 2);
+  // No RUN as the desktop user: the setup and unpack scripts drop to it themselves, for the recipe's commands only.
+  assert.equal(PROFILE_DOCKERFILE.match(/USER desktop/g), null);
+  const scripts = compileProfile(minimal).profileContext;
+  const drop = "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all --no-new-privs --";
+  assert.match(scripts["callboard/run-setup.sh"], new RegExp(`setup -- \\\\\n  ${drop.replace(/[-]/g, "\\-")} /usr/bin/env -i`));
+  for (const command of ["tar -xzf", "tar -xJf", "unzip -q", 'cp "$src"', "tar -t -v", "zipinfo -t", "zipinfo -1"])
+    assert.ok(scripts["callboard/unpack.sh"].includes(`$as_desktop ${command}`), command);
+  assert.ok(scripts["callboard/unpack.sh"].includes(`as_desktop="${drop}"`));
 });
 
 test("the data files hold only validated, one-item-per-line content", () => {
@@ -774,36 +776,50 @@ test(
       const guarded = (body) => sh(`guard_root=out\n${body}; echo "status $?"`);
       const mib = 20;
       const allow = mib * 1024;
+      // Generous: other processes on this machine create and remove files too.
+      const files = 200_000;
       // Positive control: a plain write within the budget passes.
-      const within = await guarded(`guarded ${allow} 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
+      const within = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
       assert.match(within.stdout, /status 0/, within.stderr);
       // A plain write past it is stopped while it runs.
-      const plain = await guarded(`guarded ${allow} 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
-      assert.match(plain.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
+      const plain = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
+      assert.match(plain.stderr, new RegExp(`setup: (wrote|took) more than ${mib} MiB( of disk)?; stopped`));
       assert.match(plain.stdout, /status 1/);
       // A sparse file takes almost no blocks, but counts at its apparent size (what a layer commit makes of it).
-      const sparse = await guarded(`guarded ${allow} 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
+      const sparse = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
       assert.match(sparse.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
       assert.match(sparse.stdout, /status 1/);
       // A file deleted while still open is on no path, but takes disk: the free-space watch sees it.
-      const ghost = await guarded(`guarded ${allow} 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 200000000 /dev/zero >&3; sleep 20'`);
+      const ghost = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 200000000 /dev/zero >&3; sleep 20'`);
       assert.match(ghost.stderr, new RegExp(`setup: took more than ${mib} MiB of disk; stopped`));
       assert.match(ghost.stdout, /status 1/);
       // Done before the first look: the check after it exits still refuses what it left.
-      const quick = await guarded(`guarded ${allow} 30 setup -- truncate -s 4G out/quick`);
+      const quick = await guarded(`guarded ${allow} ${files} 30 setup -- truncate -s 4G out/quick`);
       assert.match(quick.stderr, new RegExp(`setup: (left|wrote) more than ${mib} MiB; stopped`));
       assert.match(quick.stdout, /status 1/);
-      const slow = await guarded(`guarded ${allow} 1 setup -- sleep 20`);
+      const slow = await guarded(`guarded ${allow} ${files} 1 setup -- sleep 20`);
       assert.match(slow.stderr, /setup: took longer than 1 seconds; stopped/);
       assert.match(slow.stdout, /status 1/);
-      assert.match((await guarded(`guarded ${allow} 10 unpack -- true`)).stdout, /status 0/);
-      assert.match((await guarded(`guarded ${allow} 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
-      assert.match((await guarded(`guarded ${allow} 10 unpack true`)).stderr, /usage/);
+      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack -- true`)).stdout, /status 0/);
+      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
+      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack true`)).stderr, /usage/);
+      // Files: the inode watch runs in its own fast loop, whatever the size walk is doing.
+      const many = await guarded(`guarded ${allow} 5000 30 setup -- sh -c 'mkdir out/many && cd out/many && seq 1 50000 | xargs touch; sleep 20'`);
+      assert.match(many.stderr, /setup: made more than 5000 files; stopped/);
+      assert.match(many.stdout, /status 1/);
+      // A directory the measurer cannot read (here the test is not root; in a build the watcher is,
+      // and sees into it): the step fails closed, never counts it as nothing.
+      const hidden = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'mkdir out/hid && truncate -s 4G out/hid/s1 out/hid/s2 && chmod 000 out/hid'`);
+      assert.match(hidden.stderr, /setup: (left a filesystem that could not be measured|wrote more than|left more than)/);
+      assert.match(hidden.stdout, /status 1/);
     } finally {
       // Only what this test made, file by file: no recursive delete.
       for (const file of ["t.sh", "ok.tar.gz", "bomb.tar.gz", "zeros", "src/a/b/f.txt", ...["ok", "plain", "sparse", "ghost", "quick"].map((f) => `out/${f}`)])
         await unlink(join(dir, file)).catch(() => {});
-      for (const sub of ["src/a/b", "src/a", "src", "out"]) await rmdir(join(dir, sub)).catch(() => {});
+      await chmod(join(dir, "out/hid"), 0o700).catch(() => {});
+      for (const file of ["out/hid/s1", "out/hid/s2"]) await unlink(join(dir, file)).catch(() => {});
+      for (let i = 1; i <= 50000; i++) await unlink(join(dir, "out/many", String(i))).catch(() => {});
+      for (const sub of ["src/a/b", "src/a", "src", "out/hid", "out/many", "out"]) await rmdir(join(dir, sub)).catch(() => {});
       await rmdir(dir).catch(() => {});
     }
   },

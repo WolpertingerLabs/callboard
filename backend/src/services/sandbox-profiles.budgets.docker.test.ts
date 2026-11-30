@@ -7,19 +7,22 @@
  *    the build's memory, CPU, process and file-size bounds.
  * 2. Archives refused before anything is written: one that unpacks past the
  *    expansion ratio, one with too many entries, one with a path too deep.
- *    Nothing is tagged, and the layers the failed build created are removed.
+ *    Nothing is tagged, and the failed build's own layers are named in its
+ *    error, not removed.
  * 3. Setup's deadline, disk watch, memory and process limits each stop a
  *    build (the in-build numbers made small, so the test is quick). The disk
- *    watch sees a plain write, a sparse file, a file deleted while open, and a
- *    write to /run/lock; a write within budget passes it.
+ *    watch sees a plain write, a sparse file, a file deleted while open, a
+ *    write to /run/lock, sparse files in a directory setup made unreadable,
+ *    a fast writer behind a slow walk, and too many files; a write within
+ *    budget passes it.
  * 4. The whole build's deadline stops it, and leaves no build container.
  *
- * Every image it tags is per-run (`m23test-<random>`) and removed afterwards,
- * by tag, newest first (each removal pruning its untagged parents), after
- * every untagged image that is new since it started, that its own builds
- * printed, and that descends from its base or builder is removed by ID
- * (buildLeftovers), if nothing else uses it. Nothing else is touched, and
- * nothing is deleted recursively.
+ * Cleanup removes only images this test can prove it made (see sweep()):
+ * its tags, which are per-run (`m23test-<random>`); images descending from
+ * its own per-run base or builder, which nothing else builds on; and the
+ * base build's own layers below those two, which are new since the test
+ * started and were not cache hits. Nothing else is touched, never with
+ * pruning or -f, and nothing is deleted recursively.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { execFile } from "node:child_process";
@@ -36,9 +39,9 @@ import {
   profilePackagesTag,
   type ProfileRecipe,
 } from "@wolpertingerlabs/computer-use";
-import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuildContext, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
+import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
 import { contextEntries, tarStream } from "./sandbox-build-context.js";
-import { buildLeftovers, buildProfileImage, makeEntry } from "./sandbox-profiles.js";
+import { buildProfileImage, makeEntry } from "./sandbox-profiles.js";
 
 const enabled = process.env.CALLBOARD_DOCKER_TESTS === "1";
 const suffix = randomUUID().slice(0, 8);
@@ -47,48 +50,63 @@ const builderImage = sandboxBuilderImage(baseImage);
 const repository = `callboard/computer-use-profile-m23test-${suffix}`;
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const tags: string[] = [];
-/** What this test's builds left untagged, removed by ID at the end, after the tags (see the header). */
-const layers = buildLeftovers(execDocker());
 /**
- * The test's own sweep, after that: every image new since it started, untagged, whose ID its own builds
- * printed (the test writes every recipe, so their output is its own). Needed for the base build's
- * intermediate layers: with the containerd image store, removing a tag prunes no parents, and those
- * chains end at the Node image's per-platform parent rather than an image the test can name.
+ * The test's own bookkeeping, for sweep(): every image there when it started, the IDs of the per-run
+ * base and builder it built (recorded by their tags), and every ID its builds printed after ` ---> Using
+ * cache` (another build's image, possibly: never removed).
  */
-const own = { before: new Set<string>(), printed: new Set<string>() };
+const own = { before: new Set<string>(), recorded: new Set<string>(), cacheHits: new Set<string>() };
 let pending = "";
+let afterCache = false;
 function onBuildOutput(chunk: string) {
-  layers.onOutput(chunk);
   const lines = (pending + chunk).split("\n");
   pending = lines.pop() ?? "";
   for (const line of lines) {
+    if (/^ ---> Using cache\s*$/.test(line)) {
+      afterCache = true;
+      continue;
+    }
     const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
-    if (match) own.printed.add(match[1]!);
+    if (!match) continue;
+    if (afterCache) own.cacheHits.add(match[1]!);
+    afterCache = false;
   }
 }
-const allImages = async () =>
-  (await docker(["images", "-aq", "--no-trunc"]))
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-async function sweep(): Promise<void> {
-  const mine = (await allImages()).filter((id) => !own.before.has(id) && [...own.printed].some((short) => id.slice(7).startsWith(short)));
+const hex = (id: string) => id.trim().replace(/^sha256:/, "");
+const allImages = async () => (await docker(["images", "-aq", "--no-trunc"])).split("\n").map(hex).filter(Boolean);
+/**
+ * Remove, by ID, children first, with --no-prune and never -f, only what this test provably made. Of the
+ * images new since it started:
+ * - those descending from its recorded per-run base or builder (nothing else knows their IDs to build on);
+ * - with `ancestors`, those below them (the base build's own steps), unless the build took them from the
+ *   cache (another build may have made those).
+ * Tagged images are left to the tag removals.
+ */
+async function sweep(ancestors: boolean): Promise<void> {
+  const fresh = (await allImages()).filter((id) => !own.before.has(id));
   const info = new Map<string, { tags: number; parent: string }>();
-  for (const id of mine) {
-    const [tags, parent] = (await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', id]).catch(() => "")).trim().split("\t");
-    if (tags !== undefined) info.set(id, { tags: Number(tags), parent: parent ?? "" });
+  for (const id of fresh) {
+    const out = await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', `sha256:${id}`]).catch(() => "");
+    const [tags, parent] = out.trim().split("\t");
+    if (out) info.set(id, { tags: Number(tags), parent: /^sha256:[0-9a-f]{64}$/.test(parent ?? "") ? hex(parent!) : "" });
   }
+  const descends = (id: string) => {
+    for (let at = info.get(id)?.parent, n = 0; at && n < 1000; at = info.get(at)?.parent, n++) if (own.recorded.has(at)) return true;
+    return false;
+  };
+  const below = new Set<string>();
+  if (ancestors)
+    for (const root of own.recorded)
+      for (let at = info.get(root)?.parent; at && info.has(at) && ![...own.cacheHits].some((short) => at!.startsWith(short)); at = info.get(at)?.parent)
+        below.add(at);
   const depth = (id: string) => {
     let n = 0;
     for (let at = info.get(id)?.parent; at && info.has(at); at = info.get(at)?.parent) n++;
     return n;
   };
-  // Children first; --no-prune, never -f: anything in use stays.
-  for (const id of [...info.keys()].filter((id) => info.get(id)!.tags === 0).sort((a, b) => depth(b) - depth(a)))
-    await docker(["rmi", "--no-prune", id]).catch(() => {});
+  const mine = [...info.keys()].filter((id) => info.get(id)!.tags === 0 && (descends(id) || below.has(id) || own.recorded.has(id)));
+  for (const id of mine.sort((a, b) => depth(b) - depth(a))) await docker(["rmi", "--no-prune", `sha256:${id}`]).catch(() => {});
 }
-/** The base's FROM image, which every image this test builds descends from. */
-let nodeImageId = "";
 
 function sh(cmd: string, args: string[], cwd: string, timeout = 300_000): Promise<string> {
   return new Promise((resolve, reject) =>
@@ -134,23 +152,25 @@ beforeAll(async () => {
   await sh("tar", ["-czf", "deep.tar.gz", "--transform", `s|^f$|${deep}|`, "f"], work);
   for (const name of ["honest", "ratio", "many", "deep"]) seed(name, `${name}.tar.gz`);
   tags.push(builderImage, baseImage);
-  // Everything this test's builds create is tracked from here, the base included, and removed at the end.
-  const node = /^ARG NODE_IMAGE=(\S+)$/m.exec(readFileSync(join(sandboxBuildContext(), "docker", "Dockerfile"), "utf8"))?.[1];
-  await layers.begin();
   own.before = new Set(await allImages());
   await buildSandboxImage({ image: baseImage, builderImage, onOutput: onBuildOutput });
-  nodeImageId = node ? ((await imageId(execDocker(), node)) ?? "") : "";
+  // Recorded by the tags this test just created.
+  for (const tag of [baseImage, builderImage]) {
+    const id = await imageId(execDocker(), tag);
+    if (id) own.recorded.add(hex(id));
+  }
 }, 1_800_000);
 
 afterAll(async () => {
   if (!enabled) return;
-  // Leftovers first, while the base and builder they descend from are still tagged (with the containerd
-  // image store, removing a parent first leaves its children's chains pointing at nothing).
-  const roots = [await imageId(execDocker(), builderImage), await imageId(execDocker(), baseImage), nodeImageId].filter((id): id is string => !!id);
-  await layers.removeCreated(roots);
-  // Then the tags, newest first (profiles before the base and builder), and what they leave.
-  for (const tag of [...tags].reverse()) await docker(["rmi", tag]).catch(() => {});
-  await sweep();
+  const before = (await allImages()).length;
+  // The profile tags (newest first), then what was built on the per-run base and builder, then those two
+  // tags, then the base build's own layers below them.
+  for (const tag of [...tags].reverse().filter((tag) => tag !== baseImage && tag !== builderImage)) await docker(["rmi", "--no-prune", tag]).catch(() => {});
+  await sweep(false);
+  for (const tag of [builderImage, baseImage]) await docker(["rmi", "--no-prune", tag]).catch(() => {});
+  await sweep(true);
+  console.log(`m23 docker test: ${before} images before cleanup, ${(await allImages()).length} after; ${own.before.size} when it started`);
   // What this test made, file by file: never a recursive delete.
   const cache = join(dataDir, "sandbox-desktop", "profile-downloads");
   for (const { sha256 } of Object.values(downloads)) await unlink(join(cache, sha256)).catch(() => {});
@@ -234,18 +254,21 @@ for (const [name, unpack, refusal] of [
   ["deep", "tar.gz", /has a path \d+ levels deep/],
 ] as const)
   it.skipIf(!enabled)(
-    `an archive past the ${name} budget is refused before extraction; nothing is tagged and the failed build's layers are removed`,
+    `an archive past the ${name} budget is refused before extraction; nothing is tagged, and the failed build's layers are named, not removed`,
     async () => {
       const { entry, error, output } = await build(`m23-${name}`, { downloads: [{ ...downloads[name], dest: "x", unpack }] });
       expect(error?.message).toMatch(/docker build exited/);
       expect(output).toMatch(refusal);
       expect(output).not.toMatch(/unpack: \/opt\/x/);
       expect(await imageId(execDocker(), entry.image)).toBeUndefined();
-      // The profile build's own layers are gone; the package build's (kept, tagged, for a retry) are not its to remove.
+      // Its own layers are named, in the log and the error, with how to remove them; none is removed.
       const created = createdIn(output.slice(output.indexOf("(no network)")));
       expect(created.length).toBeGreaterThan(0);
-      for (const id of created) expect(await exists(id), `layer ${id} left behind`).toBe(false);
-      expect(output).toMatch(/Removed \d+ layers? the failed build left behind/);
+      for (const id of created) expect(await exists(id), `layer ${id} was removed`).toBe(true);
+      expect(output).toMatch(/The failed build left \d+ untagged layers? behind: .*docker rmi <id>/);
+      expect(error?.message).toMatch(/The failed build left \d+ untagged layers? behind/);
+      for (const id of created) expect(output).toContain(id.slice(0, 12));
+      expect(output).not.toMatch(/Removed \d+ layer/);
       expect(await imageId(execDocker(), profilePackagesTag(`m23-${name}`, "global", repository))).toBeTruthy();
     },
     900_000,
@@ -259,16 +282,19 @@ for (const [name, unpack, refusal] of [
 async function setupBuild(
   name: string,
   setup: string,
-  guard: { kib: number; seconds: number },
+  guard: { kib: number; seconds: number; files?: number },
   resources?: Parameters<typeof profileImageBuildArgs>[0]["resources"],
 ) {
   const real = execDocker();
   const [baseId, builderId] = [await imageId(real, baseImage), await imageId(real, builderImage)];
   const compiled = compileProfile(recipe(name, { setup }));
   const context = { ...compiled.profileContext };
-  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
+  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupInodes} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
   expect(context["callboard/run-setup.sh"]).toContain(original);
-  context["callboard/run-setup.sh"] = context["callboard/run-setup.sh"]!.replace(original, `guarded ${guard.kib} ${guard.seconds} setup`);
+  context["callboard/run-setup.sh"] = context["callboard/run-setup.sh"]!.replace(
+    original,
+    `guarded ${guard.kib} ${guard.files ?? PROFILE_BUILD_LIMITS.setupInodes} ${guard.seconds} setup`,
+  );
   const tag = `${repository}:${name}`;
   tags.push(tag);
   let output = "";
@@ -445,6 +471,59 @@ it.skipIf(!enabled)(
     const { error, output } = await setupBuild("m23-left", "truncate -s 4G /home/desktop/quick\n", { kib: 20 * 1024, seconds: 120 });
     expect(error?.message).toMatch(/docker build exited/);
     expect(output).toMatch(/setup: (left|wrote) more than 20 MiB; stopped/);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the disk watch measures as root: sparse files in a directory setup made unreadable to itself still count",
+  async () => {
+    const { error, output, tag } = await disk(
+      "m23-hidden",
+      "mkdir /home/desktop/hid\ntruncate -s 4G /home/desktop/hid/s1 /home/desktop/hid/s2\nchmod 000 /home/desktop/hid",
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: (wrote|left) more than 20 MiB; stopped/);
+    expect(output).not.toMatch(/m23-hidden: survived/);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the free-space watch keeps up with a fast writer however slow the size walk is (600k files)",
+  async () => {
+    // 600,000 empty files make each apparent-size walk take seconds; then real data as fast as it goes,
+    // saying how much after every 50 MiB. The free-space loop (every 250 ms) must stop it close to 200 MiB.
+    const { error, output } = await setupBuild(
+      "m23-slowwalk",
+      'mkdir /home/desktop/many\ncd /home/desktop/many\nseq 1 600000 | xargs touch\ncd /home/desktop\nn=0\nwhile :; do head -c 52428800 /dev/zero >> big; n=$((n + 50)); echo "slowwalk: $n MiB"; done\n',
+      { kib: 200 * 1024, seconds: 600, files: 2_000_000 },
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: took more than 200 MiB of disk; stopped/);
+    const written = [...output.matchAll(/slowwalk: (\d+) MiB/g)].map((m) => Number(m[1]));
+    // Stopped within a few hundred MiB of the budget, not gigabytes past it.
+    expect(Math.max(0, ...written)).toBeLessThan(800);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the inode watch stops setup making too many files",
+  async () => {
+    const { error, output } = await setupBuild(
+      "m23-inodes",
+      'mkdir /home/desktop/d\ncd /home/desktop/d\nseq 1 100000 | xargs touch\nsleep 5\necho "inodes: survived"\n',
+      {
+        kib: 1024 * 1024,
+        seconds: 600,
+        files: 10_000,
+      },
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: (made|left) more than 10000 files; stopped/);
+    expect(output).not.toMatch(/inodes: survived/);
   },
   900_000,
 );

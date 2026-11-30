@@ -258,6 +258,8 @@ async function hashFile(handle: FileHandle, before: Stats, settleMs: number, sig
 }
 
 const CHUNK_BYTES = 256 * 1024;
+/** Outbox operations that may be stuck past their slot before new ones are refused (see `stranded`). */
+const MAX_STRANDED_OUTBOX = 2;
 /**
  * Read an open file from its start, at most `limit` bytes, in fixed chunks
  * (one buffer, reused: memory never grows with the file), checking `signal`
@@ -373,6 +375,13 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
   if (!Number.isInteger(outboxConcurrency) || outboxConcurrency < 1 || outboxConcurrency > 16)
     throw new ComputerUseError("invalid_request", "maxOutboxConcurrency must be 1–16");
   const outboxSlots = slots(outboxConcurrency, 2 * outboxConcurrency);
+  /**
+   * Outbox work whose slot was given back while it was still running (stuck in the kernel, on a hung
+   * filesystem). Each can hold one of libuv's few threadpool threads for good; once {@link MAX_STRANDED_OUTBOX}
+   * are, new outbox work is refused (`queue_full`) until one of them ends, rather than stranding more
+   * threads until every filesystem call in the host hangs.
+   */
+  let stranded = 0;
   /** Aborted by close(): outbox work in flight stops with the host. */
   const stopping = new AbortController();
   if (!Number.isInteger(heartbeatMs) || heartbeatMs < 100 || heartbeatMs > 60_000)
@@ -456,12 +465,18 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     }, opTimeout);
     const code = () => (timedOut ? "timeout" : stopping.signal.aborted ? "stopped" : "cancelled");
     const run = (async () => {
+      if (stranded >= MAX_STRANDED_OUTBOX) throw new HttpError("queue_full");
       const release = await outboxSlots.acquire(controller.signal);
       // Aborted work gives its slot back when it stops, or one more operation bound later if it
-      // never does (a read stuck on a hung filesystem): the bound is never lost for good.
+      // never does (a read stuck on a hung filesystem), counted as stranded until it does end.
       let stuck: NodeJS.Timeout | undefined;
+      let isStranded = false;
       const hold = () => {
-        stuck = setTimeout(release, opTimeout);
+        stuck = setTimeout(() => {
+          isStranded = true;
+          stranded++;
+          release();
+        }, opTimeout);
         stuck.unref();
       };
       controller.signal.addEventListener("abort", hold, { once: true });
@@ -471,6 +486,7 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
       } finally {
         clearTimeout(stuck);
         controller.signal.removeEventListener("abort", hold);
+        if (isStranded) stranded--;
         release();
       }
     })();
