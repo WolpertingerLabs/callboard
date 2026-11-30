@@ -298,6 +298,47 @@ describe("caps", () => {
   });
 });
 
+describe("budget fairness", () => {
+  let root: string;
+  beforeAll(() => {
+    root = newRoot("fair");
+    // Twenty recently touched dirs (read first, more than the walk reads at
+    // once) are stuffed with 300 junk entries each: 6,000 in all, far more than
+    // the whole budget below. The five real dirs are older, so read last.
+    for (let j = 0; j < 20; j++) {
+      const junk = join(root, `-srv-fair-junk${j}`);
+      mkdirSync(junk);
+      for (let i = 0; i < 300; i++) writeFileSync(join(junk, `junk-${i}.txt`), "");
+    }
+    for (let d = 0; d < 5; d++) for (let f = 0; f < 10; f++) writeTranscript(join(root, `-srv-fair-real${d}`), `r${d}-${f}`);
+    const past = Date.now() / 1000 - 3600;
+    for (let d = 0; d < 5; d++) utimesSync(join(root, `-srv-fair-real${d}`), past, past);
+  }, 60_000);
+  beforeEach(() => {
+    h.root = root;
+  });
+
+  it("dirs stuffed with junk cannot hide the sessions in other dirs", async () => {
+    const provider = new ClaudeCodeSessionProvider({ scanLimits: { maxEntries: 1_000, maxMs: 60_000 } });
+    const result = await provider.discoverSessions({ limit: Number.MAX_SAFE_INTEGER, offset: 0 });
+    // The junk dirs used up the rest of the budget, so the walk is partial…
+    expect(result.partial).toBe(true);
+    // …but every real dir got its share and every real session is listed.
+    expect(result.total).toBe(50);
+    expect(new Set(result.sessions.map((s) => s.sessionId))).toEqual(new Set(Array.from({ length: 50 }, (_, i) => `r${Math.floor(i / 10)}-${i % 10}`)));
+  });
+
+  it("leftover budget is redistributed, so a large dir within the total budget is read whole", async () => {
+    // 50 sessions + 6,000 junk entries + 25 root entries fit in 7,000: not partial.
+    const result = await new ClaudeCodeSessionProvider({ scanLimits: { maxEntries: 7_000, maxMs: 60_000 } }).discoverSessions({
+      limit: Number.MAX_SAFE_INTEGER,
+      offset: 0,
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.total).toBe(50);
+  });
+});
+
 describe("event loop", () => {
   let root: string;
   beforeAll(() => {

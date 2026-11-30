@@ -72,6 +72,11 @@ export class ScanBudget {
     return Date.now() > this.deadline;
   }
 
+  /** Entries still allowed. */
+  get remainingEntries(): number {
+    return Math.max(0, this.remaining);
+  }
+
   /** Account for one entry read. Returns false (and records why) once the cap is reached. */
   take(): boolean {
     if (this.exhausted) return false;

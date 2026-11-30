@@ -52,9 +52,8 @@
  * @see plans/pi-adapter.md (Decision 1)
  * @see plans/pi-spike-findings.md (§5 — the format, round-tripped)
  */
-import { readFileSync, readdirSync, statSync, type Stats } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync, type Stats } from "node:fs";
 import { open, opendir, stat as statAsync, type FileHandle } from "node:fs/promises";
-import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
 import { parseSessionEntries, type FileEntry, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
@@ -127,59 +126,142 @@ export function clearPiCwdMemo(): void {
   cwdMemo.clear();
 }
 
-/** The `cwd` a session was started in, or `""` when the header is missing. */
+/**
+ * How far into a file the header is looked for. pi writes the `session` header
+ * as the first line, so a real file finds it in the first few hundred bytes.
+ * Without a cap, a file whose first line never ends (or a header pushed far
+ * down) would be read to its end for every listing. Past the cap the file is
+ * treated as having no usable header — `cwd` is `""`, as for a file with none.
+ */
+export const PI_HEADER_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const HEADER_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Incremental search for the first `session` line, fed raw byte chunks.
+ *
+ * Linear in the bytes fed: each chunk is searched for a newline once, and a
+ * line that spans chunks is kept as a list of byte slices and joined once,
+ * when it ends. (The first version re-joined and re-split the carried-over
+ * line on every chunk, which was quadratic in the length of a long line.)
+ * Lines are decoded only when complete, so a multi-byte character split
+ * across chunks decodes correctly. Same rule as `parseSessionEntries`: blank
+ * and malformed lines are skipped.
+ */
+class PiHeaderScanner {
+  /** The header's `cwd` once found (or `""` once the search gave up); undefined while searching. */
+  cwd: string | undefined;
+  private parts: Buffer[] = [];
+  private scanned = 0;
+
+  /** Feed the next chunk (the caller may reuse its buffer). Returns true once the search is over. */
+  feed(chunk: Buffer): boolean {
+    let start = 0;
+    for (;;) {
+      const nl = chunk.indexOf(10, start);
+      if (nl === -1) {
+        if (start < chunk.length) this.parts.push(Buffer.from(chunk.subarray(start)));
+        break;
+      }
+      const line = this.parts.length ? Buffer.concat([...this.parts, chunk.subarray(start, nl)]) : chunk.subarray(start, nl);
+      this.parts = [];
+      if (this.line(line)) return true;
+      start = nl + 1;
+    }
+    this.scanned += chunk.length;
+    if (this.scanned >= PI_HEADER_SCAN_MAX_BYTES) {
+      this.cwd = "";
+      this.parts = [];
+      return true;
+    }
+    return false;
+  }
+
+  /** End of file: the unterminated last line, if any, is a line too. */
+  end(): void {
+    if (this.cwd !== undefined) return;
+    if (this.parts.length && this.line(Buffer.concat(this.parts))) return;
+    this.cwd = "";
+  }
+
+  private line(bytes: Buffer): boolean {
+    const text = bytes.toString("utf8");
+    if (!text.trim()) return false;
+    let entry: { type?: unknown; cwd?: unknown };
+    try {
+      entry = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    if (!entry || entry.type !== "session") return false;
+    this.cwd = (entry.cwd as string | undefined) ?? "";
+    return true;
+  }
+}
+
+/**
+ * The `cwd` a session was started in, or `""` when the header is missing (or
+ * not within {@link PI_HEADER_SCAN_MAX_BYTES}). Reads only up to the header,
+ * with the same scanner as {@link readPiSessionCwdAsync}, so the listing and
+ * resolution agree.
+ */
 export function readPiSessionCwd(filePath: string): string {
-  let st: Stats | undefined;
+  let st: Stats;
   try {
     st = statSync(filePath);
-    const memo = cwdMemo.get(filePath);
-    if (memo && memo.mtimeMs === st.mtimeMs && memo.size === st.size) return memo.cwd;
-  } catch {
-    // Fall through: readPiSession reports the unreadable file.
+  } catch (err) {
+    log.warn(`Could not read pi session ${filePath}: ${(err as Error).message}`);
+    return "";
   }
-  const cwd = readPiSession(filePath).header?.cwd ?? "";
-  if (st) cwdMemo.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cwd });
+  const memo = cwdMemo.get(filePath);
+  if (memo && memo.mtimeMs === st.mtimeMs && memo.size === st.size) return memo.cwd;
+  const scanner = new PiHeaderScanner();
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const chunk = Buffer.alloc(HEADER_CHUNK_BYTES);
+    let position = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, position);
+      if (bytesRead === 0) {
+        scanner.end();
+        break;
+      }
+      position += bytesRead;
+      if (scanner.feed(chunk.subarray(0, bytesRead))) break;
+    }
+  } catch (err) {
+    log.warn(`Could not read pi session ${filePath}: ${(err as Error).message}`);
+    return "";
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  const cwd = scanner.cwd ?? "";
+  cwdMemo.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cwd });
   return cwd;
 }
 
 /**
  * {@link readPiSessionCwd} without blocking: reads the file in chunks only as
- * far as its first `session` line, which is the same entry `readPiSession`'s
- * `find` returns (`parseSessionEntries` keeps file order and skips blank and
- * malformed lines, as this does). `stat` is the one discovery already holds.
+ * far as its first `session` line (bounded by {@link PI_HEADER_SCAN_MAX_BYTES}).
+ * `stat` is the one discovery already holds.
  */
 export async function readPiSessionCwdAsync(filePath: string, stat: Stats): Promise<string> {
   const memo = cwdMemo.get(filePath);
   if (memo && memo.mtimeMs === stat.mtimeMs && memo.size === stat.size) return memo.cwd;
-  let cwd = "";
+  const scanner = new PiHeaderScanner();
   let handle: FileHandle | undefined;
   try {
     handle = await open(filePath, "r");
-    const chunk = Buffer.alloc(64 * 1024);
-    let carry = "";
+    const chunk = Buffer.alloc(HEADER_CHUNK_BYTES);
     let position = 0;
-    const decoder = new StringDecoder("utf8");
-    scan: for (;;) {
+    for (;;) {
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-      const done = bytesRead === 0;
-      position += bytesRead;
-      const text = carry + (done ? decoder.end() : decoder.write(chunk.subarray(0, bytesRead)));
-      const lines = text.split("\n");
-      carry = done ? "" : (lines.pop() ?? "");
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let entry: { type?: unknown; cwd?: unknown };
-        try {
-          entry = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (entry && entry.type === "session") {
-          cwd = (entry.cwd as string | undefined) ?? "";
-          break scan;
-        }
+      if (bytesRead === 0) {
+        scanner.end();
+        break;
       }
-      if (done) break;
+      position += bytesRead;
+      if (scanner.feed(chunk.subarray(0, bytesRead))) break;
     }
   } catch (err) {
     log.warn(`Could not read pi session ${filePath}: ${(err as Error).message}`);
@@ -187,6 +269,7 @@ export async function readPiSessionCwdAsync(filePath: string, stat: Stats): Prom
   } finally {
     await handle?.close().catch(() => {});
   }
+  const cwd = scanner.cwd ?? "";
   cwdMemo.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
   return cwd;
 }

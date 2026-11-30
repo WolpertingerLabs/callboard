@@ -269,21 +269,39 @@ function scopeOfQuery(raw: unknown): SpaceAgentScope | undefined {
  * Discover sessions across all registered providers.
  * Merges results, sorts globally by mtime DESC, and paginates.
  */
-async function discoverSessionsPaginated(limit: number, offset: number): Promise<{ sessions: DiscoveredSession[]; total: number }> {
+async function discoverSessionsPaginated(limit: number, offset: number): Promise<{ sessions: DiscoveredSession[]; total: number; warnings: string[] }> {
   const providers = getSessionProviders();
   if (providers.length === 1 && providers[0].eligibleDiscoveryPages && limit !== Number.MAX_SAFE_INTEGER) {
     // Only a provider contract can certify unreturned rows and total. Claude
     // derives eligible cwd from directories before slicing, and resolves
     // worktree data only for the requested page.
-    const page = await providers[0].discoverSessions({ limit, offset });
+    const provider = providers[0];
+    const page = await provider.discoverSessions({ limit, offset });
     const expected = Math.min(limit, Math.max(0, page.total - offset));
-    if (page.sessions.length === expected && page.sessions.every((s) => s.folder && !isIgnoredProjectFolder(s.folder)))
-      return { sessions: page.sessions.map((s) => ({ ...s, providerKind: providers[0].kind })), total: page.total };
+    if (page.sessions.length === expected && page.sessions.every((s) => s.folder && !isIgnoredProjectFolder(s.folder))) {
+      // Same warning lines the drain (`discoverChatCorpus`) would report.
+      const warnings: string[] = [];
+      if (page.partial || provider.discoveryIncomplete) warnings.push(`${provider.kind}: discovery coverage incomplete`);
+      if (page.warnings) warnings.push(...page.warnings.map((w) => `${provider.kind}: ${w}`));
+      return { sessions: page.sessions.map((s) => ({ ...s, providerKind: provider.kind })), total: page.total, warnings };
+    }
     // A capped/violating adapter must not underfill a window. Whole-corpus
     // requests always use the drain below, even for opted-in adapters.
   }
-  const { sessions } = await discoverChatCorpus(providers);
-  return { sessions: sessions.slice(offset, offset + limit), total: sessions.length };
+  const { sessions, warnings } = await discoverChatCorpus(providers);
+  return { sessions: sessions.slice(offset, offset + limit), total: sessions.length, warnings };
+}
+
+/** Warning lines a list response carries at most; the rest are summarised. */
+const LIST_WARNINGS_MAX = 20;
+
+/** The optional `partial`/`warnings` fields of a list response: absent when discovery was complete. */
+function discoveryCoverage(warnings: string[]): { partial?: true; warnings?: string[] } {
+  if (warnings.length === 0) return {};
+  const unique = [...new Set(warnings)];
+  const shown = unique.slice(0, LIST_WARNINGS_MAX);
+  if (unique.length > shown.length) shown.push(`…and ${unique.length - shown.length} more`);
+  return { partial: true, warnings: shown };
 }
 
 // ── Chats a Callboard restart cut off (services/interrupted-runs.ts) ──
@@ -471,7 +489,7 @@ chatsRouter.get("/", async (req, res) => {
   /* #swagger.parameters['cardsOnly'] = { in: 'query', type: 'string', description: 'Back-compatible alias for cardLifecycle=active, kept for persisted prefs and older client bundles. Ignored when cardLifecycle is given.' } */
   /* #swagger.parameters['cached'] = { in: 'query', type: 'string', description: 'Set to false to bypass cache and force fresh data' } */
   /* #swagger.parameters['space'] = { in: 'query', type: 'string', description: "Scope the list to one space (a space id) or every space (all). A chat's space is its lineage root's metadata.spaceId (default when absent); a discovered session with no record resolves through folder rules. Filtering happens before pagination, and every append pass (lineage, pinned) re-applies it. When given (including all), each row carries spaceId. Omitted = unscoped, the response older bundles have always had." } */
-  /* #swagger.responses[200] = { description: "Paginated chat list with hasMore, total, windowRows, and stale fields. Each chat whose lineage root is archived (by card state or the chat-level metadata.treeArchived flag) carries archived: true, computed per response — only when the request also asked for includeLineage or a cardLifecycle scope, which is what builds the lineage the verdict needs." } */
+  /* #swagger.responses[200] = { description: "Paginated chat list with hasMore, total, windowRows, and stale fields, plus partial/warnings when transcript discovery could not cover the whole corpus. Each chat whose lineage root is archived (by card state or the chat-level metadata.treeArchived flag) carries archived: true, computed per response — only when the request also asked for includeLineage or a cardLifecycle scope, which is what builds the lineage the verdict needs." } */
   try {
     // Check cache (stale-while-revalidate)
     const bypassCache = req.query.cached === "false";
@@ -636,7 +654,7 @@ chatsRouter.get("/", async (req, res) => {
     // Discovery runs before the card membership below (and awaits — it is
     // async and shared, never a blocking walk): it also refreshes the Codex
     // rollout memo that membership's native-lineage evidence reads synchronously.
-    const { sessions: discoveredSessions, total: rawTotal } = await discoverSessionsPaginated(fetchLimit, fetchOffset);
+    const { sessions: discoveredSessions, total: rawTotal, warnings: discoveryWarnings } = await discoverSessionsPaginated(fetchLimit, fetchOffset);
     // Lineage index over file-storage chats — built for the tree view (row
     // pagination + the lineage-append pass below) and for the card-lifecycle
     // filter, which walks it to pull in the descendants of card members.
@@ -866,6 +884,14 @@ chatsRouter.get("/", async (req, res) => {
      * the first-user-message preview — is split into {@link attachPreview},
      * which runs after filtering *and* pagination.
      */
+    // FOLLOW-UP (M-16 residual): discovery is async and shared, but the work
+    // per row below — augmentation, then the lineage/card/space passes and
+    // pagination — still runs synchronously over every discovered session when
+    // a post-filter forces a whole-corpus fetch (the sidebar's default). At
+    // ~20k transcripts that is ~100-270 ms of event-loop time per uncached
+    // request (`cached=false` bypasses the list cache). It does not grow with
+    // concurrency, but it should be sliced (yield between batches) or
+    // memoized per discovery listing.
     const augmentSession = (s: (typeof paginatedSessions)[0]) => {
       // Try to find by session ID (may not exist in file storage - that's fine)
       const fileChat = fileChatsBySessionId.get(s.sessionId);
@@ -1310,7 +1336,8 @@ chatsRouter.get("/", async (req, res) => {
       return spaceResolver ? { ...row, spaceId: spaceResolver.spaceOf(row.id, fileChatsById.get(row.id)?.folder ?? row.folder) } : row;
     });
 
-    const responseData = { chats: chatsFromLogs, hasMore, total, windowRows };
+    // Optional fields (no capability gate): an older bundle ignores them.
+    const responseData = { chats: chatsFromLogs, hasMore, total, windowRows, ...discoveryCoverage(discoveryWarnings) };
     chatListCache.set(cacheKey, { data: responseData, createdAt: Date.now() });
     res.json({ ...responseData, stale: false });
   } catch (err: any) {

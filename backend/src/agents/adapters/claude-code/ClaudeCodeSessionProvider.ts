@@ -172,6 +172,35 @@ async function readEntries(dir: string, budget: ScanBudget): Promise<Dirent[]> {
   return entries;
 }
 
+/**
+ * Read `dir` up to its `limit`-th entry, skipping the first `skip` (already read
+ * in an earlier round; not charged again). `complete` is true when the
+ * directory ended before the limit.
+ */
+async function readEntriesUpTo(dir: string, skip: number, limit: number, budget: ScanBudget): Promise<{ entries: Dirent[]; complete: boolean }> {
+  const entries: Dirent[] = [];
+  const handle = await opendir(dir, { bufferSize: 128 });
+  let seen = 0;
+  try {
+    for (;;) {
+      if (seen >= limit) return { entries, complete: false };
+      const entry = await handle.read();
+      if (!entry) return { entries, complete: true };
+      seen++;
+      if (seen <= skip) continue;
+      if (!budget.take()) return { entries, complete: false };
+      entries.push(entry);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/** The smallest per-directory share of the entry budget in a round. */
+const MIN_DIR_SHARE = 16;
+/** Rounds of redistribution before a walk gives up on the dirs still unread. */
+const MAX_SHARE_ROUNDS = 12;
+
 async function walkClaudeProjects(key: string, limits: ScanLimits): Promise<ClaudeListing> {
   claudeWalks++;
   const root = CLAUDE_PROJECTS_DIR;
@@ -212,30 +241,52 @@ async function walkClaudeProjects(key: string, limits: ScanLimits): Promise<Clau
   ).filter((d): d is { name: string; mtimeMs: number } => d !== undefined);
   dated.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
 
+  // The entry budget is shared FAIRLY between project dirs, so that a few dirs
+  // stuffed with entries (junk files, or simply many transcripts) cannot use it
+  // up before the rest are read. Each round gives every dir not yet fully read
+  // an equal share of what is left; a dir that ends within its share is done,
+  // and whatever it did not use goes to the dirs that need more next round.
+  // Only when the whole budget is spent is the listing partial, and then every
+  // dir has had at least an equal share of it.
+  const states = dated.map((d) => ({ ...d, entries: [] as Dirent[], read: 0, done: false, failed: false }));
+  let pending = states;
+  for (let round = 0; pending.length > 0 && round < MAX_SHARE_ROUNDS; round++) {
+    if (budget.exhausted) break;
+    const share = Math.max(MIN_DIR_SHARE, Math.floor(budget.remainingEntries / pending.length));
+    await mapLimit(
+      pending,
+      DIR_CONCURRENCY,
+      async (state) => {
+        const dirPath = join(root, state.name);
+        try {
+          const { entries, complete } = await readEntriesUpTo(dirPath, state.read, state.read + share, budget);
+          state.entries.push(...entries);
+          state.read += entries.length;
+          state.done = complete;
+        } catch {
+          unreadable++;
+          state.failed = true;
+          return;
+        }
+        // Recorded only once read, so a dir the budget skipped is not claimed as validated.
+        directories.set(dirPath, state.mtimeMs);
+      },
+      () => budget.overtime,
+    );
+    pending = pending.filter((st) => !st.done && !st.failed);
+  }
+  if (pending.length > 0 && !budget.exhausted) budget.reason ??= `stopped with ${pending.length} project directories not fully read`;
+
   const candidates: { projectDir: string; filePath: string; sessionId: string }[] = [];
-  await mapLimit(
-    dated,
-    DIR_CONCURRENCY,
-    async ({ name, mtimeMs }) => {
-      const dirPath = join(root, name);
-      let entries: Dirent[];
-      try {
-        entries = await readEntries(dirPath, budget);
-      } catch {
-        unreadable++;
-        return;
-      }
-      // Recorded only once read, so a dir the budget skipped is not claimed as validated.
-      directories.set(dirPath, mtimeMs);
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-        const sessionId = entry.name.replace(".jsonl", "");
-        if (!sessionId) continue;
-        candidates.push({ projectDir: name, filePath: join(dirPath, entry.name), sessionId });
-      }
-    },
-    () => budget.exhausted,
-  );
+  for (const state of states) {
+    const dirPath = join(root, state.name);
+    for (const entry of state.entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const sessionId = entry.name.replace(".jsonl", "");
+      if (!sessionId) continue;
+      candidates.push({ projectDir: state.name, filePath: join(dirPath, entry.name), sessionId });
+    }
+  }
 
   const transcripts = (
     await mapLimit(
@@ -267,6 +318,15 @@ async function walkClaudeProjects(key: string, limits: ScanLimits): Promise<Clau
  * Where the last listing put `sessionId`, or undefined when it does not know
  * (no listing yet, not in it, or in more than one project dir). A hint only:
  * callers confirm it exists before using it.
+ *
+ * Which copy wins when one id exists in two project dirs: the listing knows
+ * only the dirs it read, so if the second copy appeared after the walk (or sits
+ * in a dir a partial walk never reached) the hint returns the listed copy,
+ * where the probe it short-circuits would have returned whichever came first
+ * in `readdir` order. Both choices are arbitrary, and both are the same session
+ * id: the path is `<dir>/<sessionId>.jsonl` and is confirmed to exist, so the
+ * hint can never resolve to another session's file. When the listing itself
+ * saw both copies it gives no hint (`null`) and the probe decides, as before.
  */
 function listedPathOf(sessionId: string): string | undefined {
   const memo = claudeListing;

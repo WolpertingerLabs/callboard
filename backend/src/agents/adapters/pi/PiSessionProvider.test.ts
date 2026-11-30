@@ -499,6 +499,56 @@ describe("discovery off the event loop (M-16)", () => {
     }
   });
 
+  it("the sync reader (resolution) agrees with the async one (listing)", async () => {
+    const { readPiSessionCwd, readPiSessionCwdAsync, clearPiCwdMemo } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const header = JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "x", timestamp: T1, cwd: "/sync/async" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_sync-async.jsonl", `{bad\n\n${header}\n`);
+    clearPiCwdMemo();
+    const sync = readPiSessionCwd(path);
+    clearPiCwdMemo();
+    expect(await readPiSessionCwdAsync(path, statSync(path))).toBe(sync);
+    expect(sync).toBe("/sync/async");
+    rmSync(path);
+  });
+
+  it("a 32 MB single-line file is given up on at the scan cap: fast, bounded memory, no header", async () => {
+    const { readPiSessionCwd, readPiSessionCwdAsync, clearPiCwdMemo, PI_HEADER_SCAN_MAX_BYTES } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const size = 32 * 1024 * 1024;
+    // One line, never terminated, then (unreachable within the cap) a header.
+    const header = JSON.stringify({ type: "session", id: "x", cwd: "/too/far" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_huge-line.jsonl", "x".repeat(size) + "\n" + header + "\n");
+    clearPiCwdMemo();
+    const before = process.memoryUsage();
+    let peakExternal = 0;
+    const sampler = setInterval(() => (peakExternal = Math.max(peakExternal, process.memoryUsage().arrayBuffers - before.arrayBuffers)), 1);
+    const start = performance.now();
+    const cwd = await readPiSessionCwdAsync(path, statSync(path));
+    const elapsed = performance.now() - start;
+    clearInterval(sampler);
+    peakExternal = Math.max(peakExternal, process.memoryUsage().arrayBuffers - before.arrayBuffers);
+    expect(cwd).toBe("");
+    // Linear and capped: the reader stops at 4 MiB. The quadratic version took ~4 s here.
+    expect(elapsed).toBeLessThan(1000);
+    expect(peakExternal).toBeLessThan(4 * PI_HEADER_SCAN_MAX_BYTES);
+    clearPiCwdMemo();
+    expect(readPiSessionCwd(path)).toBe("");
+    rmSync(path);
+  });
+
+  it("a long first line under the cap still finds the header after it (positive control)", async () => {
+    const { readPiSessionCwdAsync, clearPiCwdMemo } = await import("./sessionParser.js");
+    const { statSync } = await import("node:fs");
+    const header = JSON.stringify({ type: "session", id: "x", cwd: "/found" });
+    const path = rawSession("2026-08-04T00-00-00-000Z_long-ok.jsonl", "y".repeat(3 * 1024 * 1024) + "\n" + header + "\n");
+    clearPiCwdMemo();
+    const start = performance.now();
+    expect(await readPiSessionCwdAsync(path, statSync(path))).toBe("/found");
+    expect(performance.now() - start).toBeLessThan(1000);
+    rmSync(path);
+  });
+
   it("partial: a session listing cut short by its budget says so", async () => {
     for (let i = 0; i < 5; i++) writeSession(`capped-${i}`, []);
     const capped = new PiSessionProvider({ scanLimits: { maxEntries: 2, maxMs: 60_000 } });
