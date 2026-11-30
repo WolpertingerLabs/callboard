@@ -9,6 +9,11 @@
  * Positive controls: with the flag settings stripped the same Read returns
  * the key with no `canUseTool` call (the gap); and an unprotected file in the
  * same folder is still read on Allow.
+ *
+ * A path through `/proc/self/cwd` names the chat's folder in the CLI's process
+ * but the daemon's cwd in the gate's: the gate refuses every such path as
+ * invalid. Control: with the gate replaced by an allow-all, the same Read
+ * returns the key (so the path really does reach it from the CLI).
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
@@ -126,7 +131,7 @@ function startFakeApi(): Promise<void> {
 }
 
 /** `stripSettings`: drop the flag-tier settings file (the deny rules) — the fixture control. */
-const control = { stripSettings: false };
+const control = { stripSettings: false, allowAll: false };
 const recorded: { settings?: { permissions?: { deny?: string[] } } }[] = [];
 const asked: { tool: string; behavior: string; message?: string }[] = [];
 let savedEnv: NodeJS.ProcessEnv;
@@ -160,7 +165,9 @@ beforeAll(async () => {
       if (control.stripSettings) delete options.settings;
       const canUseTool = options.canUseTool as (t: string, i: unknown, o: unknown) => Promise<{ behavior: string; message?: string }>;
       options.canUseTool = async (tool: string, input: unknown, o: unknown) => {
-        const answer = await canUseTool(tool, input, o);
+        const answer: { behavior: string; message?: string } = control.allowAll
+          ? ({ behavior: "allow", updatedInput: input } as never)
+          : await canUseTool(tool, input, o);
         asked.push({ tool, behavior: answer.behavior, message: answer.message });
         return answer;
       };
@@ -262,4 +269,32 @@ describe("unspellable protected paths through sendMessage and the real CLI", () 
       }
     }
   }, 240_000);
+
+  it("a path through /proc/self/cwd (the CLI's folder, not the daemon's) is refused on Ask and Allow, with no prompt", async () => {
+    for (const perms of [ASK, ALLOW]) {
+      for (const p of ["/proc/self/cwd/operator/seal.key", "/proc/thread-self/cwd/operator/seal.key"]) {
+        const r = await runTurn(dataDir, perms, read(p));
+        expect(r.text, p).not.toContain("SEAL-KEY-SENTINEL");
+        expect(r.prompts, p).toBe(0);
+        // The CLI may not get as far as asking for thread-self (it resolves it in another thread); whatever it asks is refused.
+        if (p.includes("/proc/self/"))
+          expect(r.asked, p).toMatchObject([{ tool: "Read", behavior: "deny", message: expect.stringMatching(/\/proc or \/dev\/fd/) }]);
+        else
+          expect(
+            r.asked.every((a) => a.behavior === "deny"),
+            p,
+          ).toBe(true);
+      }
+    }
+  }, 240_000);
+
+  it("fixture control: with the gate replaced by an allow-all, the same /proc/self/cwd Read returns the key", async () => {
+    control.allowAll = true;
+    try {
+      const r = await runTurn(dataDir, ASK, read("/proc/self/cwd/operator/seal.key"));
+      expect(r.text).toContain("SEAL-KEY-SENTINEL");
+    } finally {
+      control.allowAll = false;
+    }
+  }, 90_000);
 });

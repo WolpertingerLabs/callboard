@@ -77,6 +77,24 @@ async function resolveSpawnRootChatId(ctx: JobToolsContext): Promise<{ rootChatI
   return { rootChatId: walkToRootId(chatId) };
 }
 
+/**
+ * Why an agent may not write or spawn `def`, or null when it may: a run with
+ * no root card would land (by `defaults.spaceId` or a step's folder rules) in
+ * a space that leaves out an app plugin, and so its hooks, that the calling
+ * chat's own space has, or `defaults.spaceId` names no live space
+ * (job-space-scope.ts). `existing`: the job as stored, whose landing spaces
+ * stand. The operator sets such a job in Settings → Jobs. Imported lazily,
+ * like {@link resolveSpawnRootChatId}.
+ */
+async function jobSpaceToolRefusal(ctx: JobToolsContext, def: unknown, existing?: unknown): Promise<string | null> {
+  const { jobSpaceRefusal } = await import("./job-space-scope.js");
+  const chatId = ctx.getChatId?.();
+  // space-service reaches claude.ts (which registers the runner's deps at load): only loaded when there is a chat to look up.
+  const baseline = chatId ? (await import("./space-service.js")).spaceOfChat(chatId) : "default";
+  const why = jobSpaceRefusal(def, baseline, existing);
+  return why ? `Refused: ${why} Only the user can file a job's runs there, in Settings → Jobs.` : null;
+}
+
 // ─── Jobs: schema documentation embedded in tool descriptions ────────
 // Kept compact but complete so a model can author a valid definition in one
 // shot; the server validates and returns precise errors for self-correction.
@@ -249,6 +267,8 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
+          const refusal = await jobSpaceToolRefusal(ctx, input);
+          if (refusal) return error(refusal);
           const job = createJob(
             {
               ...input,
@@ -288,6 +308,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
+          // Where the job already landed is the operator's (or was checked when written); anything new is checked.
+          const refusal = await jobSpaceToolRefusal(ctx, input, getJob(args.jobId) ?? undefined);
+          if (refusal) return error(refusal);
           // The writer's principal replaces the job's: an agent rewriting an
           // operator job does not inherit the operator's authority.
           // Nor its gate routes: only the user's own save lets a gate time out onward.
@@ -328,7 +351,14 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
-          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...(await resolveSpawnRootChatId(ctx)), spawner: ctx.getPrincipal?.() });
+          const root = await resolveSpawnRootChatId(ctx);
+          // With no root card the run is filed into the job's space: from this chat, only if that drops no plugin.
+          if (!root.rootChatId) {
+            const job = getJob(args.jobId);
+            const refusal = job ? await jobSpaceToolRefusal(ctx, job) : null;
+            if (refusal) return error(refusal);
+          }
+          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...root, spawner: ctx.getPrincipal?.() });
           return {
             content: [
               {

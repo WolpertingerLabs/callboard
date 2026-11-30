@@ -27,6 +27,7 @@ import { appPluginInScope, scopedAppPlugins } from "./space-agent-scope.js";
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { hooklessPluginDir } from "./app-plugin-hookless.js";
 import { pluginHookSources } from "./app-plugin-hook-sources.js";
+import { pluginProtectionProblem } from "./plugin-protection.js";
 import { createLogger } from "../utils/logger.js";
 
 // Same module label as claude.ts so these lines read exactly as before the move.
@@ -77,6 +78,16 @@ export function buildPluginOptions(folder: string, activePluginIds?: string[], s
     for (const appPlugin of appPlugins) {
       // Deduplicate: per-directory plugins take precedence
       if (!includedNames.has(appPlugin.manifest.name)) {
+        // A folder whose protection can't be built (plugin-protection.ts) is
+        // left out: an agent might be able to change what it runs.
+        const problem = pluginProtectionProblem(appPlugin.pluginPath);
+        if (problem) {
+          logOnce(
+            `${appPlugin.pluginPath}|unprotectable`,
+            `Plugin ${appPlugin.manifest.name} is left out of the session: its folder can't be protected from agent writes (${problem})`,
+          );
+          continue;
+        }
         // Callboard runs an app plugin's hooks itself (buildHookOptions,
         // buildPermissionRequestGate); the CLI gets the plugin without them.
         const path = hooklessPluginDir(appPlugin.pluginPath);
@@ -247,8 +258,11 @@ export function buildMcpServerOptions(
     // Build a map of plugin ID → plugin path for resolving MCP server paths
     const appPlugins = getEnabledAppPlugins();
     const pluginPathMap = new Map<string, string>();
+    // A plugin whose folder can't be protected starts no servers (plugin-protection.ts).
+    const unprotectable = new Set<string>();
     for (const plugin of appPlugins) {
       pluginPathMap.set(plugin.id, plugin.pluginPath);
+      if (pluginProtectionProblem(plugin.pluginPath)) unprotectable.add(plugin.id);
     }
 
     const serverConfig: Record<string, PluginMcpServerConfig> = {};
@@ -258,6 +272,13 @@ export function buildMcpServerOptions(
     const resolvedEnvVars: Record<string, string> = {};
 
     for (const server of mcpServers) {
+      if (server.sourcePluginId && unprotectable.has(server.sourcePluginId)) {
+        logOnce(
+          `${server.sourcePluginId}|${server.name}|unprotectable`,
+          `MCP server "${server.name}" (plugin ${server.sourcePluginId}) is not started: its plugin folder can't be protected from agent writes`,
+        );
+        continue;
+      }
       const resolvedEnv = server.env ? resolveEnvReferences(server.env) : undefined;
       if (resolvedEnv) {
         Object.assign(resolvedEnvVars, resolvedEnv);
@@ -577,6 +598,12 @@ function* pluginMatchers(scope: SpaceAgentScope | undefined): Generator<PluginMa
         yield { plugin, pluginName, event, matcher: undefined, onFailure: undefined, entries: [{ unsupported: reason, type }] };
       }
     };
+    // A folder that can't be protected (plugin-protection.ts): none of its hooks run, and its guards fail.
+    const problem = pluginProtectionProblem(plugin.pluginPath);
+    if (problem) {
+      yield* failingGuards("the plugin folder", `its folder can't be protected from agent writes (${problem})`, "unprotectable");
+      continue;
+    }
     for (const source of pluginHookSources(plugin)) {
       if (source.unusable) {
         yield* failingGuards(source.where, source.unusable, "unreadable");

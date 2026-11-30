@@ -51,13 +51,19 @@ function makeRule(overrides: Partial<TriggerRule> = {}): TriggerRule {
 }
 
 function mockFetchResponse(status = 200, body: unknown = {}): Response {
+  // Bodies are read through the capped stream reader, so the mock needs a
+  // real stream: a fresh one per access, since a mock may be reused.
+  const text = JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? 'OK' : 'Error',
     headers: new Headers({ 'content-type': 'application/json' }),
+    get body() {
+      return new Response(text).body;
+    },
     json: () => Promise.resolve(body),
-    text: () => Promise.resolve(JSON.stringify(body)),
+    text: () => Promise.resolve(text),
   } as unknown as Response;
 }
 
@@ -264,6 +270,18 @@ describe('TriggerRuleEngine', () => {
       };
       expect(body.event.source).toBe('github');
       expect(body.event.eventType).toBe('pull_request');
+    });
+
+    it('gives each dispatch a deadline signal', async () => {
+      const engine = new TriggerRuleEngine(
+        [makeRule({ target: { type: 'remote_trigger', triggerId: 'trg_xyz' } })],
+        TEST_SECRETS,
+      );
+      engine.handleEvent(makeEvent());
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      const init = fetchSpy.mock.calls[0][1] as RequestInit;
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      expect(init.signal?.aborted).toBe(false);
     });
 
     it('should log error when ANTHROPIC_API_KEY is missing', async () => {

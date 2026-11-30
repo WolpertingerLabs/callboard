@@ -26,6 +26,12 @@
  *
  * A path a rule can't spell (glob or rule metacharacters) gets no rule and is
  * logged; the gate still covers it.
+ *
+ * App plugin entries (class `plugin`, plugin-protection.ts) are writable to a
+ * chat whose Code execution is Allow, read at each call. A spawn at any other
+ * level gets their `Edit` deny rules; a spawn at Allow gets the same rules as
+ * `ask` instead, so every write still reaches the gate, which reads the level
+ * again (it may have changed since the spawn).
  */
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -52,12 +58,23 @@ const log = createLogger("claude-protected-paths");
 /** Characters a path rule can't carry literally: glob syntax, and the rule's own parentheses. */
 const RULE_UNSAFE = /[*?[\]{}()\\!#\0\n\r]/;
 
-/** Deny rules for every entry. `skipped` lists the paths no rule could spell. */
-export function protectedPathDenyRules(entries: readonly ProtectedEntry[] = protectedEntries()): { rules: string[]; skipped: string[] } {
+/**
+ * Deny rules for every entry. `skipped` lists the paths no rule could spell.
+ * With `pluginWrites` (the spawn's Code execution is Allow), the `plugin`
+ * entries' rules go to `ask` instead of `rules`.
+ */
+export function protectedPathDenyRules(
+  entries: readonly ProtectedEntry[] = protectedEntries(),
+  opts: { pluginWrites?: boolean } = {},
+): { rules: string[]; ask: string[]; skipped: string[]; skippedPlugin: string[] } {
   const rules: string[] = [];
+  const ask: string[] = [];
   const skipped: string[] = [];
-  if (process.platform === "win32") return { rules, skipped: entries.map((e) => e.path) };
+  const skippedPlugin: string[] = [];
+  if (process.platform === "win32")
+    return { rules, ask, skipped: entries.map((e) => e.path), skippedPlugin: entries.filter((e) => e.class === "plugin").map((e) => e.path) };
   for (const e of entries) {
+    const into = e.class === "plugin" && opts.pluginWrites ? ask : rules;
     const forms = new Set([e.path]);
     try {
       forms.add(realpathSync.native(e.path));
@@ -67,16 +84,17 @@ export function protectedPathDenyRules(entries: readonly ProtectedEntry[] = prot
     for (const p of forms) {
       if (!isAbsolute(p) || RULE_UNSAFE.test(p)) {
         skipped.push(p);
+        if (e.class === "plugin") skippedPlugin.push(p);
         continue;
       }
-      // Readable entries (custom skills) get only the Edit rule.
+      // Readable entries (custom skills, plugins) get only the Edit rule.
       for (const tool of e.readable ? ["Edit"] : ["Read", "Edit"]) {
-        rules.push(`${tool}(/${p})`);
-        if (e.kind === "dir") rules.push(`${tool}(/${p}/**)`);
+        into.push(`${tool}(/${p})`);
+        if (e.kind === "dir") into.push(`${tool}(/${p}/**)`);
       }
     }
   }
-  return { rules: [...new Set(rules)], skipped: [...new Set(skipped)] };
+  return { rules: [...new Set(rules)], ask: [...new Set(ask)], skipped: [...new Set(skipped)], skippedPlugin: [...new Set(skippedPlugin)] };
 }
 
 /**
@@ -96,6 +114,13 @@ const loggedMissingRules = new WeakSet<object>();
  */
 export const IN_FOLDER_READ_TOOLS = ["Read", "Glob", "Grep"] as const;
 
+/**
+ * The same, for writes: when an app plugin entry a rule can't spell is inside
+ * the chat's folder, every write tool is sent to `canUseTool` with an ask
+ * rule, since the CLI may approve an in-folder edit by itself.
+ */
+export const IN_FOLDER_WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"] as const;
+
 export const protectedPathsContributor: SpawnSettingsContributor = {
   name: "protected-paths",
   contribute(ctx) {
@@ -112,7 +137,9 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
     const hit = checkProtectedWorkingDir(ctx.cwd);
     if (hit) return { refusal: `Refusing to start a session in ${ctx.cwd}: ${protectedPathMessage(hit)}` };
     if (ctx.providerKind !== "claude-code") return undefined;
-    const { rules, skipped } = protectedPathDenyRules();
+    // Read now: a spawn at Allow gets ask rules for plugin entries, so the gate decides each write live.
+    const pluginWrites = ctx.codeExecution() === "allow";
+    const { rules, ask, skipped, skippedPlugin } = protectedPathDenyRules(protectedEntries(), { pluginWrites });
     // An unspellable entry the CLI's in-folder approval could reach: inside the
     // folder, read lexically or through the folder's real path.
     let cwdReal = ctx.cwd;
@@ -121,16 +148,22 @@ export const protectedPathsContributor: SpawnSettingsContributor = {
     } catch {
       /* the lexical folder only */
     }
-    const inFolder = skipped.filter((p) => isWithin(ctx.cwd, p) || isWithin(cwdReal, p));
+    const inFolderOf = (paths: string[]) => paths.filter((p) => isWithin(ctx.cwd, p) || isWithin(cwdReal, p));
+    const inFolder = inFolderOf(skipped.filter((p) => !skippedPlugin.includes(p)));
+    const pluginInFolder = inFolderOf(skippedPlugin);
     if (skipped.length > 0 && !loggedMissingRules.has(ctx)) {
       loggedMissingRules.add(ctx);
       log.warn(
         `No CLI-tier deny rule for protected path(s) a rule can't spell: ${skipped.join(", ")}. The canUseTool gate refuses them on every level` +
-          (inFolder.length > 0 ? `; ${IN_FOLDER_READ_TOOLS.join("/")} in ${ctx.cwd} are sent to it with ask rules, since the folder contains them.` : "."),
+          (inFolder.length > 0 ? `; ${IN_FOLDER_READ_TOOLS.join("/")} in ${ctx.cwd} are sent to it with ask rules, since the folder contains them` : "") +
+          (pluginInFolder.length > 0
+            ? `; ${IN_FOLDER_WRITE_TOOLS.join("/")} in ${ctx.cwd} are sent to it with ask rules, since the folder contains an app plugin.`
+            : "."),
       );
     }
+    const askRules = [...ask, ...(inFolder.length > 0 ? IN_FOLDER_READ_TOOLS : []), ...(pluginInFolder.length > 0 ? IN_FOLDER_WRITE_TOOLS : [])];
     return {
-      settings: { permissions: { deny: rules, ...(inFolder.length > 0 && { ask: [...IN_FOLDER_READ_TOOLS] }) } },
+      settings: { permissions: { deny: rules, ...(askRules.length > 0 && { ask: askRules }) } },
     };
   },
 };
@@ -147,14 +180,19 @@ const WRITE_LIKE_TOOL = /write|edit|patch|editor|create|replace|insert|notebook|
  * any plugin or MCP tool's path keys); for Glob and Grep, also a search root
  * that contains a protected entry.
  */
-export function protectedToolCallHit(toolName: string, input: Record<string, unknown>, cwd: string): ProtectedHit | null {
+export function protectedToolCallHit(
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  opts: { allowPluginWrites?: boolean } = {},
+): ProtectedHit | null {
   if (CONTROL_PATHS_UNPROTECTED) return null;
   // Reads are allowed on readable entries (custom skills). An unknown tool is
   // a read only when its name says nothing of writing.
   const access = READ_TOOLS.has(toolName) || (!/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(toolName) && !WRITE_LIKE_TOOL.test(toolName)) ? "read" : "write";
   const args = pathArguments(input);
   for (const p of args.paths) {
-    const hit = checkProtectedPath(p, { cwd, access });
+    const hit = checkProtectedPath(p, { cwd, access, allowPluginWrites: opts.allowPluginWrites === true });
     if (hit) return hit;
   }
   // The walk stopped at its bounds, so part of the input was never searched
@@ -181,11 +219,19 @@ type CanUseTool = (toolName: string, input: Record<string, unknown>, opts: never
  * `onRefuse` runs on each refusal (claude.ts clears a pending hook-ask
  * override there, which the wrapped decider would otherwise have consumed).
  */
-export function withProtectedPathGate<F extends CanUseTool>(canUseTool: F, opts: { cwd: string; onRefuse?: () => void }): F {
+export function withProtectedPathGate<F extends CanUseTool>(
+  canUseTool: F,
+  opts: {
+    cwd: string;
+    onRefuse?: () => void;
+    /** Whether the chat's Code execution is Allow now: then app plugin entries may be written. Read per call. */
+    pluginWritesAllowed?: () => boolean;
+  },
+): F {
   return (async (toolName: string, input: Record<string, unknown>, o: never) => {
     let hit: ProtectedHit | null = null;
     try {
-      hit = protectedToolCallHit(toolName, input ?? {}, opts.cwd);
+      hit = protectedToolCallHit(toolName, input ?? {}, opts.cwd, { allowPluginWrites: opts.pluginWritesAllowed?.() === true });
     } catch (err) {
       log.warn(`protected-path check threw for ${toolName}; refusing: ${err}`);
       opts.onRefuse?.();

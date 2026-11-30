@@ -132,6 +132,12 @@ export type WorkspaceRemovalBlocker =
    * subprocess is how a removal ends up half-done.
    */
   | "session-still-running"
+  /**
+   * The directory contains one of Callboard's protected control entries (an
+   * app plugin's folder, a marketplace, …) or lies inside one: moving it would
+   * move them too.
+   */
+  | "contains-protected"
   /** A git command failed, so cleanliness could not be established. Refuse. */
   | "git-check-failed"
   /** The trash directory is on another filesystem, so the move is not atomic. */

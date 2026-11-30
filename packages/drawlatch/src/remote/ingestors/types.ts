@@ -121,6 +121,12 @@ export interface PollIngestorConfig {
    *  successful no-op (no items, no error). Useful for APIs like GitHub Events
    *  where 304s do not count against rate limits. */
   etag?: boolean;
+
+  /** How long to wait for response headers (ms), for long-poll APIs that
+   *  hold the request open. Template or operator connector config only (no
+   *  caller override sets it). Default 15000, clamped to [1000, 120000]. The
+   *  poll's overall deadline grows to at least this plus 15 s. */
+  headersTimeoutMs?: number;
 }
 
 // ── Buffered event ──────────────────────────────────────────────────────
