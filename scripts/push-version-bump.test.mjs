@@ -10,10 +10,16 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { bumpDecision, bumpMessage, pushVersionBump } from "./push-version-bump.mjs";
+import { bumpDecision, bumpMessage, escapeCommandData, pushVersionBump } from "./push-version-bump.mjs";
 import { DOCKER_LOCK, DRAWLATCH, readVersionState, versionDriftErrors } from "./versions.mjs";
 
 const CU = "@wolpertingerlabs/computer-use";
+
+describe("escapeCommandData", () => {
+  it("escapes %, CR and LF the way the runner unescapes them", () => {
+    expect(escapeCommandData("100% done\r\nnext\nline %0A")).toBe("100%25 done%0D%0Anext%0Aline %250A");
+  });
+});
 
 describe("bumpDecision", () => {
   it("bumps only when main is below the next version", () => {
@@ -96,7 +102,7 @@ describe("pushVersionBump", () => {
 
     const result = bump(work, "1.0.72");
 
-    expect(result).toMatchObject({ action: "bump", from: "1.0.71", attempts: 1 });
+    expect(result).toMatchObject({ action: "bump", from: "1.0.71", to: "1.0.72", attempts: 1 });
     expect(sh(origin, "git", ["rev-parse", "main"])).toBe(result.commit);
     expect(sh(origin, "git", ["rev-parse", "main^"])).toBe(before);
     expect(sh(origin, "git", ["log", "-1", "--format=%an <%ae>%n%s", "main"])).toBe(
@@ -128,6 +134,16 @@ describe("pushVersionBump", () => {
     expect(lock.packages.backend.dependencies[DRAWLATCH]).toBe("1.0.72");
     expect(JSON.stringify(lock)).not.toMatch(/registry|127\.0\.0\.1/);
     expect(sh(origin, "git", ["tag"])).toBe("");
+  }, 60_000);
+
+  it("names the commit after the version npm wrote, not the raw input", () => {
+    // The release plan refuses these; this is the belt to its braces.
+    const { origin, work } = fixture();
+    const result = bump(work, "1.0.73+build.5");
+    expect(result).toMatchObject({ action: "bump", from: "1.0.71", to: "1.0.73" });
+    expect(sh(origin, "git", ["log", "-1", "--format=%s", "main"])).toBe(bumpMessage("1.0.73"));
+    expect(show(origin, "package.json").version).toBe("1.0.73");
+    expect(versionDriftErrors(readVersionState(work))).toEqual([]);
   }, 60_000);
 
   it("is idempotent: a second run, or main already past the next version, skips", () => {

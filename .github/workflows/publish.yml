@@ -276,8 +276,9 @@ jobs:
     permissions:
       contents: write # push the bump commit to main
     steps:
-      # main, not the released commit: the script fetches main's tip again
-      # anyway, and runs main's own scripts/versions.mjs on it.
+      # main, not the released commit. The script fetches main's tip again
+      # before bumping it, but the scripts/push-version-bump.mjs and
+      # scripts/versions.mjs that run are main's as of this checkout.
       - uses: actions/checkout@v4
         with:
           ref: main

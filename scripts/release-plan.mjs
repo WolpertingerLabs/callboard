@@ -39,9 +39,9 @@
  *       jobs" by re-planning on the base. Otherwise bump the version. A dry
  *       run warns and only packs.
  * - `next_version` (optional; the bump job sets main to it after a real
- *   release) must be empty, or a semver version greater than `V`
- *   (nextVersionError). Checked here so a typo fails before anything is
- *   published, dry run or not.
+ *   release) must be empty, or a canonical semver version (one npm version
+ *   won't rewrite) greater than `V` (nextVersionError). Checked here so a
+ *   typo fails before anything is published, dry run or not.
  * - A package about to be published must not move the requested dist-tag
  *   backwards. `--tag latest`, which the workflow always passes, turns off
  *   npm's own check for that, so this one replaces it. Checked per package:
@@ -134,14 +134,29 @@ export function distTagError(distTag) {
 }
 
 /**
+ * A version `npm version` writes exactly as given: strict semver (no leading
+ * zeros in a numeric part or numeric prerelease identifier, no empty
+ * identifier) and no build metadata. npm would rewrite anything else
+ * (`01.0.72` → `1.0.72`, `1.0.72-rc.01` → `1.0.72-rc.1`, `1.0.73+build.5` →
+ * `1.0.73`), so the files would disagree with the version the run reports.
+ */
+const NUM = "(?:0|[1-9]\\d*)";
+const PRE_ID = `(?:${NUM}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
+export const CANONICAL_SEMVER_RE = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}(?:-${PRE_ID}(?:\\.${PRE_ID})*)?$`);
+
+/**
  * Why `next` can't be the version main is bumped to after releasing
  * `version`, or null if it can (an empty `next` means no bump). No leading
- * `v`: npm version would accept one, but the pins and SEMVER_RE don't.
+ * `v`: npm version would accept one, but the pins and SEMVER_RE don't. And
+ * nothing npm would normalise (CANONICAL_SEMVER_RE).
  */
 export function nextVersionError(version, next) {
   const v = String(next ?? "").trim();
   if (v === "") return null;
   if (!SEMVER_RE.test(v)) return `next_version ${JSON.stringify(v)} isn't a semver version. Use one such as 1.0.72, with no leading v, or leave it empty.`;
+  if (v.includes("+")) return `next_version ${JSON.stringify(v)} has build metadata (+…), which npm version drops. Leave it off.`;
+  if (!CANONICAL_SEMVER_RE.test(v))
+    return `next_version ${JSON.stringify(v)} isn't in canonical form: npm version would rewrite it (a leading zero such as 01 or rc.01, or an empty identifier). Write it as npm would.`;
   if (typeof version !== "string" || !SEMVER_RE.test(version)) return null; // already a version error; nothing to compare with
   if (compareSemver(v, version) <= 0) return `next_version ${v} isn't greater than ${version}, the version this run releases.`;
   return null;

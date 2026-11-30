@@ -428,6 +428,20 @@ describe("next_version", () => {
     for (const bad of ["v1.0.72", "1.0", "next", "^1.0.72", "1.0.72 1.0.73"]) expect(nextVersionError("1.0.71", bad), bad).toMatch(/isn't a semver version/);
   });
 
+  it("refuses build metadata, which npm version drops", () => {
+    for (const bad of ["1.0.73+build.5", "1.0.73+1", "1.0.73-rc.1+sha.abc"]) expect(nextVersionError("1.0.71", bad), bad).toMatch(/has build metadata/);
+  });
+
+  it("refuses leading zeros or empty identifiers, which npm version rewrites", () => {
+    for (const bad of ["01.0.72", "1.00.72", "1.0.072", "1.0.72-rc.01", "1.0.72-00", "1.0.72-rc..1", "1.0.72-rc.", "1.0.72-.rc"])
+      expect(nextVersionError("1.0.71", bad), bad).toMatch(/isn't in canonical form/);
+  });
+
+  it("accepts canonical forms that look close to those", () => {
+    for (const ok of ["1.0.100", "10.0.0", "1.0.72-rc.0", "1.0.72-0", "1.0.72-rc.10", "1.0.72-01a", "1.0.72-0a.1", "1.0.72-x-y.z", "1.0.72--"])
+      expect(nextVersionError("1.0.71", ok), ok).toBeNull();
+  });
+
   it("refuses the version being released, or a lower one", () => {
     expect(nextVersionError("1.0.71", "1.0.71")).toMatch(/^next_version 1\.0\.71 isn't greater than 1\.0\.71/);
     expect(nextVersionError("1.0.71", "1.0.70")).toMatch(/isn't greater than/);
