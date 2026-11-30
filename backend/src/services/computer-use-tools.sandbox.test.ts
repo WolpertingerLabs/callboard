@@ -13,6 +13,7 @@ import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { clearOpenApprovalsForTest, getPendingRequest, respondToPermission } from "./pending-requests.js";
 import { sessionRegistry } from "./session-registry.js";
 import { beginComputerUseTurn, buildComputerUseToolsSpec, closeComputerUseConnections } from "./computer-use-tools.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const CHAT = "sandbox-tools-chat";
 let host: ComputerUseHost | undefined;
@@ -37,7 +38,7 @@ function setup(permissions: Record<string, string>) {
       close: async () => {},
       releaseInput: async () => {},
       act: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
     })),
   });
   const sandbox = Object.assign(driver("native-desktop", "sandbox-tools:sandbox"), {

@@ -7,6 +7,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ComputerUseError, type RemoteDriver, type RemoteDriverOptions } from "@wolpertingerlabs/computer-use";
 import { DockerError, type DockerRunner } from "../sandbox-image.js";
+import { TEST_PNG_100 } from "../../__tests__/png-frame.js";
 
 export interface FakeContainer {
   id: string;
@@ -227,7 +228,7 @@ export function fakeRemote(behaviour: FakeRemoteBehaviour = {}) {
         if (context.onLost) lost.set(context.sessionId, context.onLost);
         return {
           instanceId: on,
-          observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+          observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
           act: async () => {},
           releaseInput: async () => {},
           close: async () => {

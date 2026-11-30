@@ -37,6 +37,7 @@ import { ComputerUseHost, controlPrincipal } from "./computer-use.js";
 import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { clearOpenApprovalsForTest, getPendingRequest, hasPendingRequest, respondToPermission } from "./pending-requests.js";
 import { sessionRegistry } from "./session-registry.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const CHAT = "chat-under-test";
 
@@ -57,7 +58,7 @@ function fixture(computerControl: PermissionLevel) {
       act,
       close: async () => {},
       releaseInput: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
     }),
   };
   const service = new ComputerUseService({ targets: [{ id: "managed-browser", enabled: true, driver }], authorize: (request) => host.authorize(request) });
@@ -73,7 +74,14 @@ function fixture(computerControl: PermissionLevel) {
     service,
     { browser: driver, desktop: { ...driver, kind: "native-desktop" } },
     () => ({
-      policy: readComputerUsePolicy({ browserControl: level, computerControl: level, webAccess: "allow", fileRead: "allow", fileWrite: "allow", codeExecution: "allow" }),
+      policy: readComputerUsePolicy({
+        browserControl: level,
+        computerControl: level,
+        webAccess: "allow",
+        fileRead: "allow",
+        fileWrite: "allow",
+        codeExecution: "allow",
+      }),
       signature: "pinned",
     }),
     undefined,

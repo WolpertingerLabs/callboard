@@ -14,6 +14,7 @@ import { ComputerUseService, type Driver, type Probe } from "@wolpertingerlabs/c
 import { isRideAlongNoticeLine } from "shared/types/index.js";
 import { ComputerUseHost, controlPrincipal, type HostPolicy, type RaiseHumanApproval } from "./computer-use.js";
 import { readComputerUsePolicy, type ComputerTargetKind } from "./computer-use-policy.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const hosts: ComputerUseHost[] = [];
 afterEach(async () => {
@@ -50,7 +51,7 @@ function fixture(levels: Levels, { withOthers = true, terminalRetentionMs }: { w
     lockDomain,
     probe: vi.fn(async (): Promise<Probe> => ({ kind, available: true, capabilities: ["screenshot"] })),
     open: async () => ({
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
       act: async () => {},
       close: async () => {},
       releaseInput: async () => {},

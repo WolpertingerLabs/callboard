@@ -17,6 +17,7 @@ vi.mock("./computer-use.js", async (original) => ({
 import { ComputerUseHost, getComputerUseHost, type RaiseHumanApproval } from "./computer-use.js";
 import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { beginComputerUseTurn, buildComputerUseToolsSpec, closeComputerUseConnections } from "./computer-use-tools.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 let host: ComputerUseHost | undefined;
 beforeEach(() => {
@@ -31,7 +32,7 @@ afterEach(async () => {
   host = undefined;
 });
 
-const frame = { data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() };
+const frame = { data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() };
 /**
  * A stand-in for the human at the chat prompt. Under `ask` nothing waits for
  * them any more — `cu_action` returns `approval_pending` — so the test answers

@@ -15,6 +15,7 @@ import { ComputerUseHost, controlPrincipal, localDesktopDriver, sandboxDesktopDr
 import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { clearOpenApprovalsForTest, getPendingRequest, respondToPermission } from "./pending-requests.js";
 import { sessionRegistry } from "./session-registry.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const CHAT = "sandbox-target-test";
 const TOKEN = "t".repeat(40);
@@ -141,7 +142,7 @@ function fixture() {
   const opened = new Map<string, string>();
   const handle = {
     close: vi.fn(async () => {}),
-    observe: vi.fn(async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() })),
+    observe: vi.fn(async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() })),
     releaseInput: async () => {},
     act: async () => {},
   };
