@@ -115,6 +115,12 @@ export interface Trigger {
   triggerCount: number;
   quietHours?: QuietHours;
   debounce?: TriggerDebounce;
+  /**
+   * Why the trigger was paused automatically (e.g. its regular expression kept
+   * timing out). Set only by the dispatcher; cleared when the trigger is
+   * resumed or its filter is changed.
+   */
+  pausedReason?: string;
 }
 
 // ── Activity Log ──────────────────────────────────────

@@ -10,7 +10,7 @@ vi.mock("../services/agent-file-service.js", () => ({
   getAgentDataDir: () => "/agent-data",
 }));
 vi.mock("../services/agent-cron-jobs.js", () => ({ ensureDefaultCronJobs: vi.fn(), listCronJobs: () => [] }));
-vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn() }));
+vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn(() => true), cancelAllJobsForAgent: vi.fn() }));
 
 const { dropUnsupportedActionEfforts } = await import("./agent-export-import.js");
 

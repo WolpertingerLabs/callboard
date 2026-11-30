@@ -66,7 +66,8 @@ import {
 import { buildRunContext, interpolate, evaluateGate, resolveRunOutputs } from "./job-template.js";
 import { clearListCaches } from "./list-caches.js";
 import { announcedApprovalChat, clearApprovalParked, isApprovalAnnounced, markApprovalParked } from "./job-approval-signal.js";
-import { registerEphemeralEventListener, unregisterEphemeralEventListener } from "./trigger-dispatcher.js";
+import { agentOwner, registerEphemeralEventListener, unregisterEphemeralEventListener } from "./trigger-dispatcher.js";
+import { validateTriggerFilter } from "./automation-schema.js";
 import { getAgent, getAgentWorkspacePath } from "./agent-file-service.js";
 import { compileSystemPrompt } from "./claude-compiler.js";
 import { readChatSessionMessages, findChat, findChatIdByJobExecutionKey } from "../utils/chat-lookup.js";
@@ -341,9 +342,7 @@ function resumeRunAfterRestart(run: JobRun): void {
     }
     case "waiting_event": {
       const step = findStep(run, run.currentStepId!);
-      if (step?.type === "wait_event") {
-        registerEphemeralEventListener(`job-run:${run.runId}`, step.filter, (event) => onWaitEventMatch(run.runId, event.source, event.eventType, event.data));
-      }
+      if (step?.type === "wait_event" && !listenForWaitEvent(run, step)) break;
       armWakeTimer(run);
       break;
     }
@@ -757,7 +756,7 @@ function enterStep(run: JobRun, target: string, syncDepth: number): void {
       if (step.timeoutMinutes) run.nextWakeAt = new Date(Date.now() + step.timeoutMinutes * 60_000).toISOString();
       saveRun(run);
       notifyRunUpdated(run);
-      registerEphemeralEventListener(`job-run:${run.runId}`, step.filter, (event) => onWaitEventMatch(run.runId, event.source, event.eventType, event.data));
+      if (!listenForWaitEvent(run, step)) break;
       armWakeTimer(run);
       break;
   }
@@ -1928,6 +1927,50 @@ function warnGateRouteIgnored(run: JobRun): void {
 /** Route an exhausted/timed-out step via its onTimeout target (default: fail). */
 function routeTimeout(run: JobRun, step: JobStep & { onTimeout?: string }, message: string): void {
   routeStepFailure(run, step.onTimeout, message);
+}
+
+/** Whose regex budget a run's wait_event filter spends: the agent it runs as or that created it, else its creator. */
+function waitEventOwner(run: JobRun): string {
+  const def = run.definition;
+  const alias = def.principal?.agentAlias ?? (def.createdBy?.kind === "agent" ? def.createdBy.ref : undefined);
+  return alias ? agentOwner(alias) : `job-creator:${def.createdBy?.kind ?? "operator"}:${def.createdBy?.ref ?? ""}`;
+}
+
+/**
+ * Register the run's wait_event listener. The filter is checked again here,
+ * because a definition saved before filters were validated can still be
+ * spawned or resumed: an unusable one fails the run with the reason rather
+ * than leaving it waiting for an event it can never safely match. Returns
+ * false when the run was failed.
+ */
+function listenForWaitEvent(run: JobRun, step: Extract<JobStep, { type: "wait_event" }>): boolean {
+  const problems = validateTriggerFilter(step.filter);
+  if (problems.length > 0) {
+    failWaitEventStep(run.runId, step.id, `wait_event step "${step.id}" has an unusable filter: ${problems.join("; ")}`);
+    return false;
+  }
+  registerEphemeralEventListener(`job-run:${run.runId}`, step.filter, (event) => onWaitEventMatch(run.runId, event.source, event.eventType, event.data), {
+    owner: waitEventOwner(run),
+    onRegexTimeouts: (reason) => failWaitEventStep(run.runId, step.id, `wait_event step "${step.id}" stopped listening: ${reason}`),
+  });
+  return true;
+}
+
+/** End a wait_event step that can no longer match: record why, and fail the run. */
+function failWaitEventStep(runId: string, stepId: string, message: string): void {
+  unregisterEphemeralEventListener(`job-run:${runId}`);
+  const run = getRun(runId);
+  if (!run || run.status !== "waiting_event" || run.currentStepId !== stepId) return;
+  appendHistory(run, {
+    stepId,
+    stepType: "wait_event",
+    attempt: 1,
+    startedAt: run.activeStep?.startedAt ?? new Date().toISOString(),
+    endedAt: new Date().toISOString(),
+    result: "failed",
+    detail: message,
+  });
+  failRun(run, message);
 }
 
 function onWaitEventMatch(runId: string, source: string, eventType: string, data: unknown): void {

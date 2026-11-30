@@ -1,6 +1,6 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { randomBytes } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import {
   closeSync,
   constants as fsConstants,
@@ -25,7 +25,7 @@ import archiver from "archiver";
 import AdmZip from "adm-zip";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
-import type { AgentConfig } from "shared";
+import type { AgentConfig, CronJob, Trigger } from "shared";
 import {
   getAgent,
   agentExists,
@@ -36,7 +36,16 @@ import {
   createAgent,
 } from "../services/agent-file-service.js";
 import { ensureDefaultCronJobs, listCronJobs } from "../services/agent-cron-jobs.js";
-import { scheduleJob } from "../services/cron-scheduler.js";
+import { cancelAllJobsForAgent, scheduleJob } from "../services/cron-scheduler.js";
+import {
+  MAX_AUTOMATION_FILE_BYTES,
+  isValidTimezone,
+  normalizeImportedCronJob,
+  normalizeImportedTrigger,
+  serializeAutomationFile,
+  validateImportedCronJobs,
+  validateImportedTriggers,
+} from "../services/automation-schema.js";
 import { createLogger } from "../utils/logger.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
@@ -598,119 +607,260 @@ agentExportImportRouter.post(
       return;
     }
 
-    // 6. Check if agent already exists
-    if (agentExists(agentConfig.alias)) {
-      res.status(409).json({ error: `An agent with alias "${agentConfig.alias}" already exists` });
+    const alias = agentConfig.alias;
+
+    // 6. Cron schedules run in the agent's time zone; an unknown one would
+    // only surface when scheduling, after the agent had been created.
+    if (agentConfig.userTimezone !== undefined && agentConfig.userTimezone !== null && !isValidTimezone(agentConfig.userTimezone)) {
+      res.status(400).json({ error: "Import refused: agent.json userTimezone is not a valid IANA time zone" });
       return;
     }
 
-    const alias = agentConfig.alias;
+    // 7. Parse and validate cron-jobs.json / triggers.json in full before
+    // anything is written. A malformed file refuses the whole import rather
+    // than being stored for the scheduler or dispatcher to trip over later.
+    let cronText: string | undefined;
+    let triggersText: string | undefined;
+    {
+      const problems: string[] = [];
+      const parse = (name: string): unknown => {
+        const bytes = contents.get(name);
+        if (!bytes) return undefined;
+        if (bytes.length > MAX_AUTOMATION_FILE_BYTES) {
+          problems.push(`${name} is ${bytes.length} bytes; the limit is ${MAX_AUTOMATION_FILE_BYTES}`);
+          return undefined;
+        }
+        try {
+          return JSON.parse(bytes.toString("utf8"));
+        } catch {
+          problems.push(`${name} is not valid JSON`);
+          return undefined;
+        }
+      };
+      const cronData = parse("cron-jobs.json");
+      const triggersData = parse("triggers.json");
+      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData));
+      if (triggersData !== undefined) problems.push(...validateImportedTriggers(triggersData));
+      if (problems.length > 0) {
+        log.warn(`Import rejected — ${alias}: ${problems.length} automation problem(s): ${problems.slice(0, 5).join("; ")}`);
+        res.status(400).json({ error: `Import refused: ${problems.slice(0, 5).join("; ")}`, problems: problems.slice(0, 50) });
+        return;
+      }
+      // Job and trigger ids are only unique within one agent, and the
+      // scheduler and dispatcher run them per agent: every imported entry
+      // gets a new id, so a clone never shares one with its source.
+      const importedJobs: CronJob[] | undefined = Array.isArray(cronData) ? cronData.map((job) => normalizeImportedCronJob(job, randomUUID())) : undefined;
+      const importedTriggers: Trigger[] | undefined = Array.isArray(triggersData)
+        ? triggersData.map((trigger) => normalizeImportedTrigger(trigger, randomUUID()))
+        : undefined;
+      // The only awaits in the handler, so they come before the existence
+      // check and the lock below: from there to the response nothing yields.
+      if (importedJobs) await dropUnsupportedActionEfforts(alias, "cron-jobs.json", importedJobs);
+      if (importedTriggers) await dropUnsupportedActionEfforts(alias, "triggers.json", importedTriggers);
+      try {
+        if (importedJobs) cronText = serializeAutomationFile(importedJobs, "");
+        if (importedTriggers) triggersText = serializeAutomationFile(importedTriggers, "");
+      } catch (error) {
+        res.status(400).json({ error: `Import refused: automation ${(error as Error).message}` });
+        return;
+      }
+    }
 
-    // ── Write workspace files ─────────────────────────────────
-    // All or nothing: every target is validated before the first write, and a
-    // write that still fails — or a createAgent that fails after them — is
-    // rolled back. Backups are only deleted once the agent exists.
-    const workspaceFiles = [...contents]
-      .filter(([name]) => name.startsWith("workspace/"))
-      .map(([name, data]): [string, Buffer] => [name.slice("workspace/".length), data]);
-
-    let plan: WorkspacePlan;
+    // 8. One import per alias at a time, held from the existence check until
+    // the agent exists in full or has been rolled back, so two concurrent
+    // imports of one alias can never both pass the check.
+    if (importsInProgress.has(alias)) {
+      res.status(409).json({ error: `An import of "${alias}" is already in progress` });
+      return;
+    }
+    importsInProgress.add(alias);
     try {
-      plan = planWorkspaceWrites(getAgentWorkspacePath(alias), workspaceFiles);
+      importAgentLocked(res, alias, agentConfig, contents, cronText, triggersText);
+    } finally {
+      importsInProgress.delete(alias);
+    }
+  },
+);
+
+/** Aliases with an import between its existence check and its response. */
+const importsInProgress = new Set<string>();
+
+/** The three files an import writes into the agent's data dir. */
+const AGENT_DATA_FILES = ["agent.json", "cron-jobs.json", "triggers.json"] as const;
+const NO_FOLLOW_WRITE = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW;
+
+/** Write `data` to `path`, refusing (ELOOP) rather than following a symlink there. */
+function writeNoFollow(path: string, data: string | Buffer): void {
+  const fd = openSync(path, NO_FOLLOW_WRITE, 0o666);
+  try {
+    writeFileSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The bytes at `path`, null if absent, read without following a symlink. */
+function readNoFollow(path: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Everything from the existence check to the response. Synchronous on
+ * purpose: the caller holds the per-alias lock around it.
+ */
+function importAgentLocked(
+  res: Response,
+  alias: string,
+  agentConfig: AgentConfig,
+  contents: Map<string, Buffer>,
+  cronText: string | undefined,
+  triggersText: string | undefined,
+): void {
+  if (agentExists(alias)) {
+    res.status(409).json({ error: `An agent with alias "${alias}" already exists` });
+    return;
+  }
+
+  // A data dir left behind without agent.json is adopted, as before, but
+  // only if each file the import writes there is a regular file or absent.
+  const dataDir = getAgentDataDir(alias);
+  const agentDirExisted = existsSync(dataDir);
+  const priorData = new Map<string, Buffer | null>();
+  if (agentDirExisted) {
+    try {
+      for (const name of AGENT_DATA_FILES) {
+        const path = join(dataDir, name);
+        const st = lstatOrNull(path);
+        if (st && !st.isFile()) throw new Error(`${name} in the existing agent data directory is not a regular file`);
+        priorData.set(path, readNoFollow(path));
+      }
     } catch (error) {
       log.warn(`Import rejected — ${alias}: ${(error as Error).message}`);
       res.status(400).json({ error: `Import refused: ${(error as Error).message}` });
       return;
     }
-    let applied: AppliedWorkspace;
-    try {
-      applied = applyWorkspacePlan(plan);
-    } catch (error) {
-      const failure = error instanceof WorkspaceWriteError ? error : new WorkspaceWriteError(error as Error, []);
-      log.error(`Import failed — ${alias}: ${failure.message}`);
-      res.status(500).json(workspaceFailureBody(failure));
-      return;
-    }
+  }
 
-    // ── Write agent data ──────────────────────────────────────
-    // The caller binding is operator-only: an imported agent always arrives
-    // unbound and is assigned a caller on its Overview page.
-    agentConfig = stripCallerBinding(agentConfig);
+  // ── Write workspace files ─────────────────────────────────
+  // All or nothing: every target is validated before the first write, and a
+  // write that still fails — or anything after it — is rolled back. Backups
+  // are only deleted once the agent exists in full.
+  const workspaceFiles = [...contents]
+    .filter(([name]) => name.startsWith("workspace/"))
+    .map(([name, data]): [string, Buffer] => [name.slice("workspace/".length), data]);
 
-    // Set createdAt to now
-    agentConfig.createdAt = Date.now();
-    const agentDirExisted = existsSync(getAgentDataDir(alias));
-    try {
-      createAgent(agentConfig);
-    } catch (error) {
-      // Workspace first: a failure removing the agent dir must not skip it.
-      let failures: RollbackFailure[];
-      try {
-        failures = applied.rollback();
-      } catch (rollbackError) {
-        failures = [{ path: ".", error: (rollbackError as Error).message }];
-      }
-      if (!agentDirExisted) {
-        try {
-          workspaceFs.rmSync(getAgentDataDir(alias), { recursive: true, force: true });
-        } catch (rmError) {
-          log.error(`Import: could not remove partial agent dir for ${alias}: ${(rmError as Error).message}`);
-        }
-      }
-      const failure = new WorkspaceWriteError(error as Error, failures);
-      log.error(`Import failed creating ${alias}: ${failure.message}`);
-      res.status(500).json(workspaceFailureBody(failure));
-      return;
-    }
-    applied.commit();
+  let plan: WorkspacePlan;
+  try {
+    plan = planWorkspaceWrites(getAgentWorkspacePath(alias), workspaceFiles);
+  } catch (error) {
+    log.warn(`Import rejected — ${alias}: ${(error as Error).message}`);
+    res.status(400).json({ error: `Import refused: ${(error as Error).message}` });
+    return;
+  }
+  let applied: AppliedWorkspace;
+  try {
+    applied = applyWorkspacePlan(plan);
+  } catch (error) {
+    const failure = error instanceof WorkspaceWriteError ? error : new WorkspaceWriteError(error as Error, []);
+    log.error(`Import failed — ${alias}: ${failure.message}`);
+    res.status(500).json(workspaceFailureBody(failure));
+    return;
+  }
+
+  // ── Write agent data ──────────────────────────────────────
+  // The caller binding is operator-only: an imported agent always arrives
+  // unbound and is assigned a caller on its Overview page.
+  agentConfig = stripCallerBinding(agentConfig);
+
+  // Set createdAt to now
+  agentConfig.createdAt = Date.now();
+
+  // From here to the response, all or nothing: the agent's config, its cron
+  // jobs and triggers, its default jobs and their scheduling either all
+  // happen or are all undone, along with the workspace writes above.
+  let workspacePath: string;
+  try {
+    createAgent(agentConfig);
     // An import never inherits a grant left by an agent it replaces.
     removeCallerGrants(alias);
-    const workspacePath = ensureAgentWorkspaceDir(alias);
-
-    const dataDir = getAgentDataDir(alias);
-
-    // Write cron-jobs.json if present
-    const cronBytes = contents.get("cron-jobs.json");
-    if (cronBytes) {
-      try {
-        const cronData = JSON.parse(cronBytes.toString("utf8"));
-        await dropUnsupportedActionEfforts(alias, "cron-jobs.json", cronData);
-        writeFileSync(join(dataDir, "cron-jobs.json"), JSON.stringify(cronData, null, 2));
-      } catch {
-        log.warn(`Import: invalid cron-jobs.json for ${alias}, skipping`);
-      }
-    }
-
-    // Write triggers.json if present
-    const triggersBytes = contents.get("triggers.json");
-    if (triggersBytes) {
-      try {
-        const triggersData = JSON.parse(triggersBytes.toString("utf8"));
-        await dropUnsupportedActionEfforts(alias, "triggers.json", triggersData);
-        writeFileSync(join(dataDir, "triggers.json"), JSON.stringify(triggersData, null, 2));
-      } catch {
-        log.warn(`Import: invalid triggers.json for ${alias}, skipping`);
-      }
-    }
+    if (cronText !== undefined) writeNoFollow(join(dataDir, "cron-jobs.json"), cronText);
+    if (triggersText !== undefined) writeNoFollow(join(dataDir, "triggers.json"), triggersText);
+    workspacePath = ensureAgentWorkspaceDir(alias);
 
     // Ensure default cron jobs exist (heartbeat, consolidation)
     ensureDefaultCronJobs(alias);
 
-    // Schedule active cron jobs (both imported and defaults)
-    const allJobs = listCronJobs(alias);
-    for (const job of allJobs) {
-      if (job.status === "active") {
-        scheduleJob(alias, job);
+    // Schedule active cron jobs (both imported and defaults), unless the
+    // archive arrives disabled.
+    if (agentConfig.enabled !== false) {
+      for (const job of listCronJobs(alias)) {
+        if (job.status === "active" && !scheduleJob(alias, job)) {
+          throw new Error(`could not schedule cron job "${job.name}"`);
+        }
       }
     }
+  } catch (error) {
+    cancelAllJobsForAgent(alias);
+    // Workspace first: a failure removing the agent dir must not skip it.
+    let failures: RollbackFailure[];
+    try {
+      failures = applied.rollback();
+    } catch (rollbackError) {
+      failures = [{ path: ".", error: (rollbackError as Error).message }];
+    }
+    rollbackAgentData(alias, dataDir, agentDirExisted, priorData);
+    const failure = new WorkspaceWriteError(error as Error, failures);
+    log.error(`Import failed creating ${alias}: ${failure.message}`);
+    res.status(500).json(workspaceFailureBody(failure));
+    return;
+  }
+  applied.commit();
 
-    log.info(`Imported agent "${alias}" successfully`);
+  log.info(`Imported agent "${alias}" successfully`);
 
-    res.status(201).json({
-      agent: {
-        ...agentConfig,
-        workspacePath,
-      },
-    });
-  },
-);
+  res.status(201).json({
+    agent: {
+      ...agentConfig,
+      workspacePath,
+    },
+  });
+}
+
+/**
+ * Undo the import's writes to the agent data dir, by exact name and without
+ * following symlinks. A dir the import created loses the files it wrote and
+ * is then removed with rmdir (never recursively); anything unexpected in it is
+ * left and logged. A dir that already existed gets each file put back as it
+ * was, or removed if it was absent.
+ */
+function rollbackAgentData(alias: string, dataDir: string, existed: boolean, prior: Map<string, Buffer | null>): void {
+  for (const name of AGENT_DATA_FILES) {
+    const path = join(dataDir, name);
+    try {
+      const before = prior.get(path);
+      if (existed && before) writeNoFollow(path, before);
+      else workspaceFs.unlinkSync(path); // unlink never follows a symlink
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        log.error(`Import rollback for ${alias}: could not restore ${name}: ${(error as Error).message}`);
+      }
+    }
+  }
+  if (existed) return;
+  try {
+    workspaceFs.rmdirSync(dataDir);
+  } catch (error) {
+    log.error(`Import rollback for ${alias}: could not remove the agent data dir: ${(error as Error).message}`);
+  }
+}
