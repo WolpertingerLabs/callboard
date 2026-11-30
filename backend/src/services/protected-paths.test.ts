@@ -312,3 +312,53 @@ describe("inventory completeness", () => {
     expect(probe("join(DATA_DIR, someVariable)").unresolved).toEqual(["someVariable (x.ts)"]);
   });
 });
+
+describe("per-process views (/proc, /dev/fd) are refused as invalid", () => {
+  // The daemon checks the path, another process (the engine) opens it: they'd read `/proc/self/…` differently.
+  const pv = mkdtempSync(join(tmpdir(), "protected-paths-procview-"));
+  afterAll(() => rmSync(pv, { recursive: true, force: true }));
+  symlinkSync("/proc/self/cwd", join(pv, "selfcwd"));
+  symlinkSync(join(pv, "selfcwd"), join(pv, "chain"));
+  symlinkSync("/dev/fd", join(pv, "fds"));
+  mkdirSync(join(pv, "real"));
+  writeFileSync(join(pv, "real", "ok.txt"), "ok");
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "/proc/self/cwd/hooks/lib.js",
+      "/proc/thread-self/cwd/hooks/lib.js",
+      `/proc/${process.pid}/cwd/hooks/lib.js`,
+      "/proc/1/root/etc/passwd",
+      "/proc/self/root" + join(dataDir, "operator", "seal.key"),
+      "/dev/fd/3",
+      "/dev/stdin",
+      "file:///proc/self/cwd/x",
+      "/tmp/../proc/self/cwd/x",
+    ])("%s", (p) => {
+    expect(check(p)).toMatchObject({ class: "invalid", relation: "invalid" });
+  });
+
+  it.skipIf(process.platform === "win32")("through a symlink to one, a chain of them, or a session folder that is one", () => {
+    expect(check(join(pv, "selfcwd", "x.js"))).toMatchObject({ relation: "invalid" });
+    expect(check(join(pv, "chain", "x.js"))).toMatchObject({ relation: "invalid" });
+    expect(check(join(pv, "fds", "0"))).toMatchObject({ relation: "invalid" });
+    expect(check("x.js", { cwd: join(pv, "selfcwd") })).toMatchObject({ relation: "invalid" });
+    expect(check("hooks/lib.js", { cwd: "/proc/self/cwd" })).toMatchObject({ relation: "invalid" });
+  });
+
+  it("controls: ordinary paths, and names that only look alike, are not refused", () => {
+    expect(check(join(pv, "real", "ok.txt"))).toBeNull();
+    expect(check(join(repo, "proc", "self", "cwd"))).toBeNull();
+    expect(check(join(repo, "procfs.txt"))).toBeNull();
+    expect(check("/devices/fd")).toBeNull();
+  });
+
+  it("reads are refused too, and the message says why", () => {
+    const hit = checkProtectedPathUnconditionally("/proc/self/cwd/x", { ...base, cwd: repo, access: "read" });
+    expect(hit).toMatchObject({ relation: "invalid" });
+    expect(protectedPathMessage(hit!)).toMatch(/\/proc or \/dev\/fd/);
+    expect(checkProtectedSearchRoot("/proc/self/cwd", { ...base, cwd: repo, refuseAncestors: false })).toMatchObject({ relation: "invalid" });
+    expect(checkProtectedWorkingDir("/proc/self/cwd", base)).toMatchObject({ relation: "invalid" });
+  });
+});
