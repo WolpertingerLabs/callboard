@@ -18,10 +18,10 @@
  *     "chatDepths": { [chatId]: number }   // callback-chain depth a chat was re-invoked at
  *   }
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { readFileSync, writeFileSync, existsSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { DATA_DIR } from "../utils/paths.js";
+import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { normalizePermissions } from "shared/types/index.js";
 import { getAgentSettings } from "./agent-settings.js";
@@ -130,7 +130,7 @@ function readStore(): CallbackStore {
 }
 
 function writeStore(store: CallbackStore): void {
-  if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
+  ensureDataDir();
   writeFileSync(STORE_PATH, JSON.stringify(store, null, 2));
 }
 
