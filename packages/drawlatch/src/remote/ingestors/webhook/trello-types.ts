@@ -141,3 +141,19 @@ export function extractTrelloActionId(body: unknown): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * Extract the action date (ISO-8601) from a parsed Trello webhook body.
+ *
+ * Returns `body.action.date`, or undefined if absent or not a string.
+ */
+export function extractTrelloActionDate(body: unknown): string | undefined {
+  if (body && typeof body === 'object' && 'action' in body) {
+    const action = (body as Record<string, unknown>).action;
+    if (action && typeof action === 'object' && 'date' in action) {
+      const date = (action as Record<string, unknown>).date;
+      return typeof date === 'string' ? date : undefined;
+    }
+  }
+  return undefined;
+}

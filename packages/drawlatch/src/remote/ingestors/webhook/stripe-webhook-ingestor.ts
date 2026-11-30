@@ -94,6 +94,24 @@ export class StripeWebhookIngestor extends WebhookIngestor {
   }
 
   /**
+   * The delivery's replay identity: the event ID inside the signed body
+   * (Stripe retries an event with the same ID and body). The signed
+   * timestamp is checked against the tolerance in verifySignature, so a
+   * captured delivery is refused after five minutes, and within them a
+   * second copy is a duplicate here.
+   */
+  /** The delivery ID is inside the signed body: a conflict is acknowledged. */
+  protected override readonly deliveryIdIsSigned = true;
+
+  protected override deliveryIdentity(
+    _headers: Record<string, string | string[] | undefined>,
+    body: unknown,
+  ): { id: string } | undefined {
+    const eventId = (body as Record<string, unknown> | null)?.id;
+    return typeof eventId === 'string' && eventId ? { id: `stripe:${eventId}` } : undefined;
+  }
+
+  /**
    * Extract the Stripe event ID as the idempotency key.
    *
    * Each Stripe event carries a unique `id` field (e.g., 'evt_1234...').

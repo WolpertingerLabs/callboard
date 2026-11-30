@@ -45,6 +45,19 @@ export function withUploadErrors(middleware: RequestHandler, messages: UploadErr
       // 408 and closed the connection, which is why multer failed. Answering
       // again would throw ERR_HTTP_HEADERS_SENT from a stream callback.
       if (res.headersSent) return;
+      // A refusal with its own status and code: an upload quota
+      // (services/upload-quota.ts' UploadRefusal), answered as it says.
+      const refusal = err as { status?: unknown; code?: unknown; message?: unknown };
+      if (
+        typeof refusal.status === "number" &&
+        refusal.status >= 400 &&
+        refusal.status < 600 &&
+        typeof refusal.code === "string" &&
+        typeof refusal.message === "string"
+      ) {
+        res.status(refusal.status).json({ error: refusal.message, code: refusal.code });
+        return;
+      }
       if (!(err instanceof multer.MulterError)) {
         res.status(400).json({ error: `Upload failed: ${err instanceof Error ? err.message : String(err)}` });
         return;

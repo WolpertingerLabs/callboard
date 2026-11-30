@@ -278,6 +278,7 @@ describe('GitHubWebhookIngestor.handleWebhook (with verification)', () => {
       {
         [GITHUB_EVENT_HEADER]: 'pull_request',
         [GITHUB_SIGNATURE_HEADER]: sig,
+        [GITHUB_DELIVERY_HEADER]: 'delivery-1',
       },
       Buffer.from(body),
     );
