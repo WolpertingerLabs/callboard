@@ -1194,20 +1194,250 @@ export function shadowedCallerAliases(callers: Record<string, unknown>): Map<str
 }
 
 /**
- * Shadowed callers of the most recently loaded or saved config
- * (loadRemoteConfig, saveRemoteConfig, or createApp for a config passed in). resolveSecrets and isSecretSetForCaller
- * have no config to hand, so they consult this.
+ * Regex for valid secret names: uppercase letters, digits, and underscores;
+ * must start with a letter. Prevents injection of system env vars
+ * (e.g., PATH, NODE_OPTIONS, LD_PRELOAD).
+ */
+export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
+
+// ── Env key claims ──────────────────────────────────────────────────────────
+//
+// Distinct prefixes can still produce one full env key: caller `a` with secret
+// `B_TOKEN` and caller `a-b` with secret `TOKEN` both mean `A_B_TOKEN`. So the
+// unit of ownership is the full key. A caller claims:
+//   - `<PREFIX>_<NAME>` for every `${NAME}` its connections' secrets reference
+//     (unless its `env` gives NAME a literal value, which wins);
+//   - the var named by each `${VAR}` value in its `env` mapping (set_secrets
+//     writes `${<PREFIX>_<NAME>}` there, and deleting the caller deletes it).
+// Listener params never name an env key (they are stored values), so they
+// claim nothing. A key claimed by two callers belongs to the first in
+// `callers` order; the other resolves nothing for it, reports it unset, and
+// can't set or delete it. New claims that would collide are refused when the
+// config is saved, and set_secrets and caller creation check before writing.
+
+export interface EnvKeyClaim {
+  /** The full env var name. */
+  key: string;
+  alias: string;
+  /** The secret name the caller knows the key by. */
+  secret: string;
+}
+
+export interface EnvKeyConflict {
+  key: string;
+  /** The caller that keeps the key (first in `callers` order). */
+  owner: string;
+  /** The caller refused it. */
+  other: string;
+}
+
+const ENV_REF = /^\$\{(.+)\}$/;
+
+/** Every full env key `alias` declares or references (see "Env key claims"). */
+export function callerEnvKeyClaims(config: RemoteServerConfig, alias: string): EnvKeyClaim[] {
+  if (!Object.hasOwn(config.callers, alias)) return [];
+  const caller = config.callers[alias];
+  const env = caller.env ?? {};
+  const prefix = callerEnvPrefix(alias);
+  const out: EnvKeyClaim[] = [];
+  for (const [secret, value] of Object.entries(env)) {
+    const m = typeof value === 'string' ? ENV_REF.exec(value) : null;
+    if (m) out.push({ key: m[1], alias, secret });
+  }
+  let routes: Route[] = [];
+  try {
+    routes = resolveCallerRoutesChecked(config, alias).routes;
+  } catch {
+    // An unresolvable caller resolves no secrets either (validateRemoteConfig reports it).
+  }
+  for (const route of routes) {
+    for (const value of Object.values(route.secrets ?? {})) {
+      const m = typeof value === 'string' ? ENV_REF.exec(value) : null;
+      if (!m) continue;
+      const secret = m[1];
+      const own = Object.hasOwn(env, secret) ? env[secret] : undefined;
+      if (typeof own === 'string' && !ENV_REF.test(own)) continue; // literal wins
+      out.push({ key: `${prefix}_${secret}`, alias, secret });
+    }
+  }
+  return out;
+}
+
+/**
+ * Who owns each claimed env key, and every collision: a key claimed by more
+ * than one caller belongs to the first in `callers` order. Callers that lost
+ * their whole prefix (shadowedCallerAliases) claim nothing.
+ */
+export function envKeyOwnership(config: RemoteServerConfig): {
+  owners: Map<string, string>;
+  conflicts: EnvKeyConflict[];
+} {
+  const shadowed = shadowedCallerAliases(config.callers);
+  const owners = new Map<string, string>();
+  const conflicts: EnvKeyConflict[] = [];
+  const seen = new Set<string>();
+  for (const alias of Object.keys(config.callers)) {
+    if (shadowed.has(alias)) continue;
+    for (const { key } of callerEnvKeyClaims(config, alias)) {
+      const owner = owners.get(key);
+      if (owner === undefined) owners.set(key, alias);
+      else if (owner !== alias && !seen.has(`${key}\0${alias}`)) {
+        seen.add(`${key}\0${alias}`);
+        conflicts.push({ key, owner, other: alias });
+      }
+    }
+  }
+  return { owners, conflicts };
+}
+
+/**
+ * Whether `alias` writing `key` could reach another caller: `key` is claimed
+ * by someone else, or lies in the namespace of a caller with a longer prefix
+ * (`A_B_TOKEN` is `a-b`'s `TOKEN` as much as `a`'s `B_TOKEN`). A key `alias`
+ * already owns is not refused. Returns the other caller, if any.
+ */
+export function envKeyTakenBy(
+  config: RemoteServerConfig,
+  alias: string,
+  key: string,
+  owners: Map<string, string> = envKeyOwnership(config).owners,
+): string | undefined {
+  const owner = owners.get(key);
+  if (owner !== undefined) return owner === alias ? undefined : owner;
+  const mine = callerEnvPrefix(alias);
+  const shadowed = shadowedCallerAliases(config.callers);
+  return Object.keys(config.callers).find((other) => {
+    if (other === alias || shadowed.has(other)) return false;
+    const theirs = callerEnvPrefix(other);
+    return (
+      theirs.length > mine.length &&
+      key.startsWith(`${theirs}_`) &&
+      SECRET_NAME_REGEX.test(key.slice(theirs.length + 1))
+    );
+  });
+}
+
+/**
+ * Why creating caller `alias` (with `callerConfig`) would share an env key
+ * with an existing caller, or undefined. Refused when an existing caller's
+ * claimed key lies in the new caller's namespace (creating `a-b` while `a`
+ * has `B_TOKEN`), or the new caller's own claims collide with existing ones.
+ * `alice` and `alice-work` with unrelated secrets are fine either way round.
+ */
+export function newCallerEnvKeyCollision(
+  config: RemoteServerConfig,
+  alias: string,
+  callerConfig: CallerConfig,
+): string | undefined {
+  const prefix = callerEnvPrefix(alias);
+  const { owners } = envKeyOwnership(config);
+  for (const [key, owner] of owners) {
+    if (owner === alias) continue;
+    if (
+      callerEnvPrefix(owner).length < prefix.length &&
+      key.startsWith(`${prefix}_`) &&
+      SECRET_NAME_REGEX.test(key.slice(prefix.length + 1))
+    ) {
+      return envKeyCollisionMessage(alias, owner);
+    }
+  }
+  const after: RemoteServerConfig = {
+    ...config,
+    callers: { ...config.callers, [alias]: callerConfig },
+  };
+  const clash = newEnvKeyConflicts(config, after).find(
+    (c) => c.other === alias || c.owner === alias,
+  );
+  if (clash)
+    return envKeyCollisionMessage(alias, clash.owner === alias ? clash.other : clash.owner);
+  return undefined;
+}
+
+function envKeyCollisionMessage(alias: string, existing: string): string {
+  return (
+    `Caller "${alias}" can't be created: a secret of caller "${existing}" already exists ` +
+    `under an env var name "${alias}" would also use. Choose another alias.`
+  );
+}
+
+/** Collisions in `after` that `before` doesn't have. */
+export function newEnvKeyConflicts(
+  before: RemoteServerConfig,
+  after: RemoteServerConfig,
+): EnvKeyConflict[] {
+  const old = new Set(
+    envKeyOwnership(before).conflicts.map((c) => `${c.key}\0${c.owner}\0${c.other}`),
+  );
+  return envKeyOwnership(after).conflicts.filter(
+    (c) => !old.has(`${c.key}\0${c.owner}\0${c.other}`),
+  );
+}
+
+/** The error for a save that would add {@link newEnvKeyConflicts}. */
+export function envKeyConflictError(conflicts: EnvKeyConflict[]): Error {
+  const c = conflicts[0];
+  return new Error(
+    `Refused: caller "${c.other}" would use a secret env var that is already used by another ` +
+      `caller ("${c.owner}"), so the two would share it. Nothing was changed.`,
+  );
+}
+
+/** One line per env key collision, for the daemon's boot log. */
+export function envKeyConflictProblems(config: RemoteServerConfig): string[] {
+  return envKeyOwnership(config).conflicts.map(
+    (c) =>
+      `Callers "${c.owner}" and "${c.other}" both use the secret env var ${c.key}. ` +
+      `"${c.owner}" keeps it; "${c.other}" resolves nothing from it and can't set or delete ` +
+      'it until the overlap is removed.',
+  );
+}
+
+/**
+ * State of the most recently loaded or saved config (loadRemoteConfig,
+ * saveRemoteConfig, or createApp for a config passed in). resolveSecrets and
+ * isSecretSetForCaller have no config to hand, so they consult this.
  */
 let currentShadowedCallers = new Map<string, string>();
+let currentConfig: RemoteServerConfig | undefined;
+let ownersFor: RemoteServerConfig | undefined;
+let ownersSig = '';
+let currentOwners = new Map<string, string>();
+let computingOwners = false;
 
-/** Record which callers are shadowed in `callers` (see shadowedCallerAliases). */
-export function noteCallerAliases(callers: Record<string, unknown>): void {
-  currentShadowedCallers = shadowedCallerAliases(callers);
+/** Record the current config (see "Caller alias collisions" and "Env key claims"). */
+export function noteRemoteConfig(config: RemoteServerConfig): void {
+  currentShadowedCallers = shadowedCallerAliases(config.callers);
+  currentConfig = config;
+  ownersFor = undefined;
 }
 
 /** Whether `alias` lost its env prefix to another caller in the current config. */
 export function isCallerEnvShadowed(alias: string): boolean {
   return currentShadowedCallers.has(alias);
+}
+
+/**
+ * Whether the full env key `key` belongs to a caller other than `alias` in
+ * the current config, so `alias` must not read it.
+ */
+export function isEnvKeyBlockedFor(alias: string, key: string): boolean {
+  // Route resolution (which computing ownership runs) may ask; it gets no veto.
+  if (currentConfig === undefined || computingOwners) return false;
+  if (ownersFor !== currentConfig) {
+    const sig = JSON.stringify([currentConfig.callers, currentConfig.connectors ?? []]);
+    if (sig !== ownersSig) {
+      computingOwners = true;
+      try {
+        currentOwners = envKeyOwnership(currentConfig).owners;
+      } finally {
+        computingOwners = false;
+      }
+      ownersSig = sig;
+    }
+    ownersFor = currentConfig;
+  }
+  const owner = currentOwners.get(key);
+  return owner !== undefined && owner !== alias;
 }
 
 /** One line per shadowed caller, for the daemon's boot log. */
@@ -1259,27 +1489,33 @@ export function resolveCallerKeyAlias(): string {
  *   2. Built-in defaults
  */
 export function loadRemoteConfig(): RemoteServerConfig {
-  const def = remoteDefaults();
-
-  let config: RemoteServerConfig;
-
-  if (fs.existsSync(getRemoteConfigPath())) {
-    const raw = JSON.parse(fs.readFileSync(getRemoteConfigPath(), 'utf-8'));
-    config = { ...def, ...raw };
-  } else {
-    config = def;
-  }
-
-  noteCallerAliases(config.callers);
+  const config = readRemoteConfigFile();
+  noteRemoteConfig(config);
   return config;
+}
+
+/** remote.config.json merged over the defaults, without recording it as current. */
+function readRemoteConfigFile(): RemoteServerConfig {
+  const def = remoteDefaults();
+  if (!fs.existsSync(getRemoteConfigPath())) return def;
+  const raw = JSON.parse(fs.readFileSync(getRemoteConfigPath(), 'utf-8'));
+  return { ...def, ...raw };
 }
 
 // ── Split config saving ─────────────────────────────────────────────────────
 
+/**
+ * Write remote.config.json. Refused, with nothing written, if the new config
+ * has an env key collision the one on disk doesn't (see "Env key claims"):
+ * enabling a connection, say, whose secret is another caller's env var.
+ * Collisions already on disk don't block unrelated changes.
+ */
 export function saveRemoteConfig(config: RemoteServerConfig): void {
+  const added = newEnvKeyConflicts(readRemoteConfigFile(), config);
+  if (added.length > 0) throw envKeyConflictError(added);
   fs.mkdirSync(getConfigDir(), { recursive: true, mode: 0o700 });
   writeFileAtomic(getRemoteConfigPath(), JSON.stringify(config, null, 2));
-  noteCallerAliases(config.callers);
+  noteRemoteConfig(config);
 }
 
 /** Directories already warned about (writeFileAtomic's in-place fallback). */
@@ -1926,7 +2162,9 @@ export function resolveSecrets(
       // 2. Prefixed env var (e.g., ALICE_GITHUB_TOKEN for caller "alice" + var "GITHUB_TOKEN").
       //    Not for a caller whose prefix belongs to another caller: those are its secrets.
       if (envVal === undefined && callerAlias && !isCallerEnvShadowed(callerAlias)) {
-        envVal = process.env[`${callerEnvPrefix(callerAlias)}_${varName}`];
+        const key = `${callerEnvPrefix(callerAlias)}_${varName}`;
+        // ...nor a full key another caller owns (see "Env key claims").
+        if (!isEnvKeyBlockedFor(callerAlias, key)) envVal = process.env[key];
       }
       if (envVal !== undefined) {
         resolved[key] = envVal;

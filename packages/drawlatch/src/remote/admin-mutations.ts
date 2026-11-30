@@ -47,7 +47,7 @@ export interface AdminMutationDeps {
 
 /** Translate a thrown error into an HTTP status + message. */
 function errorStatus(message: string): number {
-  if (/already exists/i.test(message)) return 409;
+  if (/already exists|already used by another caller/i.test(message)) return 409;
   if (/not found|unknown caller/i.test(message)) return 404;
   if (/cannot delete|invalid|required/i.test(message)) return 400;
   // A secret value .env can't hold (env-utils assertEnvValueStorable).

@@ -27,6 +27,7 @@ import {
   loadRemoteConfig,
   callerCollisionMessage,
   collidingCallerAlias,
+  newCallerEnvKeyCollision,
   CALLER_ALIAS_REGEX,
 } from '../shared/config.js';
 import { callerChildPath, ensureCallerDir, replaceFiles } from '../shared/caller-paths.js';
@@ -152,6 +153,15 @@ if (args[0] === 'caller') {
   if (existing !== undefined) {
     console.error(callerCollisionMessage(alias, existing));
     process.exit(1);
+  }
+  // And full env keys: a new alias whose namespace holds another caller's secret.
+  const remoteConfig = loadRemoteConfig();
+  if (!(alias in remoteConfig.callers)) {
+    const clash = newCallerEnvKeyCollision(remoteConfig, alias, { connections: [] });
+    if (clash !== undefined) {
+      console.error(clash);
+      process.exit(1);
+    }
   }
   let callerDir: string;
   try {

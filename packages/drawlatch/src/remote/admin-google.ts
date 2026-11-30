@@ -25,9 +25,13 @@ import express from 'express';
 import fs from 'node:fs';
 
 import {
+  envKeyConflictError,
   getRemoteConfigPath,
+  loadRemoteConfig,
+  newEnvKeyConflicts,
   resolveCallerRoutesChecked,
   writeFileAtomic,
+  type CallerConfig,
   type GoogleCallerConfig,
   type RemoteServerConfig,
 } from '../shared/config.js';
@@ -161,6 +165,14 @@ function writeSelection(alias: string, next: GoogleCallerConfig | undefined): un
   } else {
     caller.google = next;
   }
+  // The selection composes the caller's google route, whose secrets claim env
+  // keys: refuse one that would collide with another caller's.
+  const current = loadRemoteConfig();
+  const added = newEnvKeyConflicts(current, {
+    ...current,
+    callers: { ...current.callers, [alias]: caller as unknown as CallerConfig },
+  });
+  if (added.length > 0) throw new HttpError(409, envKeyConflictError(added).message);
   const out = JSON.stringify(raw, null, 2) + (text.endsWith('\n') ? '\n' : '');
   // Temp file + rename, keeping the file's mode (shared with saveRemoteConfig).
   writeFileAtomic(file, out);

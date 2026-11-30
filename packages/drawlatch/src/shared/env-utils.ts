@@ -10,8 +10,12 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import {
   callerEnvPrefix,
+  envKeyOwnership,
+  envKeyTakenBy,
   getEnvFilePath,
   isCallerEnvShadowed,
+  isEnvKeyBlockedFor,
+  SECRET_NAME_REGEX,
   shadowedCallerAliases,
   writeFileAtomic,
   type RemoteServerConfig,
@@ -272,6 +276,7 @@ export function isSecretSetForCaller(
       if (isCallerEnvShadowed(callerAlias)) return false;
       // It's an env var reference — check if that var is set
       const varName = envMatch[1];
+      if (isEnvKeyBlockedFor(callerAlias, varName)) return false;
       return process.env[varName] !== undefined && process.env[varName] !== '';
     }
     // It's a literal value
@@ -281,15 +286,12 @@ export function isSecretSetForCaller(
   // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN), unless the prefix is another caller's
   if (isCallerEnvShadowed(callerAlias)) return false;
   const prefixed = prefixedEnvVar(callerAlias, secretName);
+  if (isEnvKeyBlockedFor(callerAlias, prefixed)) return false;
   return process.env[prefixed] !== undefined && process.env[prefixed] !== '';
 }
 
-/**
- * Regex for valid secret names: uppercase letters, digits, and underscores;
- * must start with a letter. Prevents injection of system env vars
- * (e.g., PATH, NODE_OPTIONS, LD_PRELOAD).
- */
-export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
+/** Valid secret names (defined in shared/config.ts, which also uses it). */
+export { SECRET_NAME_REGEX } from './config.js';
 
 /**
  * Set secrets for a caller with prefixed env vars.
@@ -328,6 +330,27 @@ export function setCallerSecrets(
       );
     }
     if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
+  }
+
+  // Never create, change or delete a full env key another caller owns or
+  // could resolve (see "Env key claims" in shared/config.ts). Deleting only
+  // checks ownership, so a caller can always drop a key it wrote. The other
+  // caller isn't named: the agent path reaches this too.
+  const { owners } = envKeyOwnership(config);
+  for (const [secretName, value] of Object.entries(secrets)) {
+    const key = prefixedEnvVar(callerAlias, secretName);
+    const owner = owners.get(key);
+    const taken =
+      value === ''
+        ? owner !== undefined && owner !== callerAlias
+        : envKeyTakenBy(config, callerAlias, key, owners) !== undefined;
+    if (taken) {
+      throw new Error(
+        `Secret "${secretName}" can't be set or deleted for caller "${callerAlias}": its env ` +
+          `var ${key} is already used by another caller, so the two would share it. ` +
+          'Nothing was changed.',
+      );
+    }
   }
 
   // The caller's new env mapping; applied only once .env has been written.

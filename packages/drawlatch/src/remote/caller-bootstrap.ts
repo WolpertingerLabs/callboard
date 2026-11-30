@@ -27,6 +27,10 @@ import {
   callerEnvPrefix,
   collidingCallerAlias,
   shadowedCallerAliases,
+  newCallerEnvKeyCollision,
+  newEnvKeyConflicts,
+  envKeyConflictError,
+  envKeyOwnership,
   type RemoteServerConfig,
   type CallerConfig,
 } from '../shared/config.js';
@@ -108,7 +112,11 @@ function assertValidAlias(alias: string): void {
  * only for the later of a colliding pair: its keys may be the earlier one's
  * key directory, so issuing them would replace the other caller's key.
  */
-function assertNoAliasCollision(alias: string, config: RemoteServerConfig): void {
+function assertNoAliasCollision(
+  alias: string,
+  config: RemoteServerConfig,
+  connections: string[],
+): void {
   if (alias in config.callers) {
     const owner = shadowedCallerAliases(config.callers).get(alias);
     if (owner !== undefined) {
@@ -117,10 +125,20 @@ function assertNoAliasCollision(alias: string, config: RemoteServerConfig): void
           '(the aliases differ only in letter case or "-" versus "_"). Delete or rename one of them.',
       );
     }
+    // A re-issue may change connections: refuse one that would add an env key collision.
+    const after: RemoteServerConfig = {
+      ...config,
+      callers: { ...config.callers, [alias]: { ...config.callers[alias], connections } },
+    };
+    const added = newEnvKeyConflicts(config, after);
+    if (added.length > 0) throw envKeyConflictError(added);
     return;
   }
   const existing = collidingCallerAlias(alias, config.callers);
   if (existing !== undefined) throw new Error(callerCollisionMessage(alias, existing));
+  // Full env keys too: creating `a-b` while `a` has a `B_TOKEN` secret, say.
+  const clash = newCallerEnvKeyCollision(config, alias, { connections });
+  if (clash !== undefined) throw new Error(clash);
 }
 
 /** Clone the `default` caller's connections (the new-caller default access). */
@@ -146,7 +164,7 @@ export function createCallerWithKeys(
   if (alias in config.callers || callerKeyDirExists(alias)) {
     throw new Error(`Caller "${alias}" already exists`);
   }
-  assertNoAliasCollision(alias, config);
+  assertNoAliasCollision(alias, config, opts.connections ?? defaultConnections(config));
 
   // Generate the caller's keypair under keys/callers/<alias>/.
   const { publicKeys, fingerprint: fp } = createCaller(alias);
@@ -228,8 +246,12 @@ export function issueCallerBundle(opts: IssueCallerOptions): CallerBundleV1 {
   }
 
   const config = loadRemoteConfig();
-  assertNoAliasCollision(alias, config);
   const existing = config.callers[alias] as CallerConfig | undefined;
+  assertNoAliasCollision(
+    alias,
+    config,
+    opts.connections ?? existing?.connections ?? defaultConnections(config),
+  );
 
   // Mint the keypair in memory and serialize before any disk writes.
   const bundleKeys = generateKeyBundle();
@@ -350,8 +372,12 @@ export function issueLocalCaller(opts: IssueLocalCallerOptions): IssueLocalCalle
   assertValidAlias(alias);
 
   const config = loadRemoteConfig();
-  assertNoAliasCollision(alias, config);
   const existing = config.callers[alias] as CallerConfig | undefined;
+  assertNoAliasCollision(
+    alias,
+    config,
+    opts.connections ?? existing?.connections ?? defaultConnections(config),
+  );
 
   const bundleKeys = generateKeyBundle();
   const serialized = serializeKeyBundle(bundleKeys);
@@ -501,14 +527,18 @@ export function deleteCaller(alias: string): DeleteCallerResult {
     (a) => a !== alias && callerEnvPrefix(a) === prefix,
   );
 
-  // Clean up prefixed env vars referenced by this caller's env mapping.
+  // Clean up prefixed env vars referenced by this caller's env mapping, but
+  // none a remaining caller claims (see "Env key claims" in shared/config.ts).
   const caller = config.callers[alias];
   if (caller.env) {
+    const { [alias]: _gone, ...others } = config.callers;
+    const stillClaimed = envKeyOwnership({ ...config, callers: others }).owners;
     const envUpdates: Record<string, string> = {};
     for (const mapping of Object.values(caller.env)) {
       const envMatch = /^\$\{(.+)\}$/.exec(mapping);
       if (!envMatch) continue;
       if (sharers.length > 0 && envMatch[1].startsWith(`${prefix}_`)) continue;
+      if (stillClaimed.has(envMatch[1])) continue;
       envUpdates[envMatch[1]] = ''; // empty string = delete
     }
     if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);

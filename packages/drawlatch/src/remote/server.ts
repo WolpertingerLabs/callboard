@@ -31,8 +31,10 @@ import {
   connectionOverlapWarnings,
   callerCollisionProblems,
   callerEnvPrefix,
+  envKeyConflictProblems,
   isCallerEnvShadowed,
-  noteCallerAliases,
+  isEnvKeyBlockedFor,
+  noteRemoteConfig,
   resolveSecrets,
   getEnvFilePath,
   getRemoteConfigPath,
@@ -637,7 +639,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api', cookieParser());
 
   const config = options.config ?? loadRemoteConfig();
-  noteCallerAliases(config.callers);
+  noteRemoteConfig(config);
   const ownKeys = options.ownKeys ?? loadKeyBundle(getServerKeysDir());
   const authorizedPeers = options.authorizedPeers ?? loadCallerPeers(config.callers);
 
@@ -707,7 +709,10 @@ export function createApp(options: CreateAppOptions = {}) {
   for (const problem of validateRemoteConfig(config)) {
     console.error(`[remote] ${problem}`);
   }
-  for (const problem of callerCollisionProblems(config.callers)) {
+  for (const problem of [
+    ...callerCollisionProblems(config.callers),
+    ...envKeyConflictProblems(config),
+  ]) {
     console.error(`[remote] ERROR: ${problem}`);
   }
   for (const note of googleBootNotes(config.callers)) {
@@ -1505,6 +1510,7 @@ export function main(): void {
                   // (which checks PREFIX_VAR, not bare VAR) can find it.
                   if (isCallerEnvShadowed(callerAlias)) continue;
                   const prefixedEnvVar = `${callerEnvPrefix(callerAlias)}_${envVar}`;
+                  if (isEnvKeyBlockedFor(callerAlias, prefixedEnvVar)) continue;
                   if (!process.env[prefixedEnvVar]) {
                     process.env[prefixedEnvVar] = fullUrl;
                     console.log(`[remote] Auto-set ${prefixedEnvVar}=${fullUrl}`);
