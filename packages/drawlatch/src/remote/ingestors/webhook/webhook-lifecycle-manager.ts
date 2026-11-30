@@ -23,9 +23,14 @@
  */
 
 import type { WebhookLifecycleConfig, WebhookRegistrationState } from './lifecycle-types.js';
-import { resolvePlaceholders, scrubSecrets } from '../../../shared/config.js';
+import {
+  LIFECYCLE_RESPONSE_MAX_BYTES,
+  LISTENER_CONTROL_TIMEOUT_MS,
+  resolvePlaceholders,
+  scrubSecrets,
+} from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { endpointPolicy, safeFetch } from '../../safe-fetch.js';
+import { endpointPolicy, readErrorText, readJsonCapped, safeFetch } from '../../safe-fetch.js';
 import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { normalizeOutboundUrl } from '../../url-policy.js';
 
@@ -245,7 +250,7 @@ export class WebhookLifecycleManager {
       });
 
       if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
+        const body = await readErrorText(resp, LIFECYCLE_RESPONSE_MAX_BYTES);
         log.warn(`Webhook unregister failed (${resp.status}): ${this.scrub(body)}`);
       } else {
         log.info(`Webhook unregistered (ID: ${webhookId})`);
@@ -267,17 +272,20 @@ export class WebhookLifecycleManager {
   }
 
   /** safeFetch options shared by every lifecycle request: redirects only to
-   *  same-origin, allowlisted URLs, the route's egress policy, and fetch
-   *  failures with no request text. */
+   *  same-origin, allowlisted URLs, the route's egress policy, fetch
+   *  failures with no request text, and one deadline for the request and its
+   *  body (bodies are read capped at LIFECYCLE_RESPONSE_MAX_BYTES). */
   private fetchPolicy(url: string): {
     isAllowed: (target: URL) => boolean;
     egress: EgressPolicy;
     redactErrors: true;
+    signal: AbortSignal;
   } {
     return {
       isAllowed: endpointPolicy(this.allowedEndpoints, { sameOriginAs: url }),
       egress: this.egress,
       redactErrors: true,
+      signal: AbortSignal.timeout(LISTENER_CONTROL_TIMEOUT_MS),
     };
   }
 
@@ -294,11 +302,11 @@ export class WebhookLifecycleManager {
     });
 
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
+      const body = await readErrorText(resp, LIFECYCLE_RESPONSE_MAX_BYTES);
       throw new Error(`List webhooks failed (${resp.status}): ${body}`);
     }
 
-    const json = await resp.json();
+    const json = await readJsonCapped(resp, LIFECYCLE_RESPONSE_MAX_BYTES);
 
     // Extract array from response (may be nested under a dot-path)
     let webhooks: unknown;
@@ -353,7 +361,7 @@ export class WebhookLifecycleManager {
     });
 
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
+      const body = await readErrorText(resp, LIFECYCLE_RESPONSE_MAX_BYTES);
       return {
         registered: false,
         error: this.scrub(`Register failed (${resp.status}): ${body}`),
@@ -361,7 +369,7 @@ export class WebhookLifecycleManager {
       };
     }
 
-    const json = await resp.json();
+    const json = await readJsonCapped(resp, LIFECYCLE_RESPONSE_MAX_BYTES);
     const rawWebhookId = (json as Record<string, unknown>)[registerConfig.idField];
     const webhookId =
       typeof rawWebhookId === 'string'

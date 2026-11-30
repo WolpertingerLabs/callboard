@@ -30,10 +30,14 @@ import {
   type SlackDisconnect,
   type SlackConnectionsOpenResponse,
 } from './types.js';
-import { scrubSecrets } from '../../../shared/config.js';
+import {
+  LISTENER_CONTROL_TIMEOUT_MS,
+  SLACK_CONNECT_RESPONSE_MAX_BYTES,
+  scrubSecrets,
+} from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
-import { describeFetchError, endpointPolicy, safeFetch } from '../../safe-fetch.js';
-import { egressRefusal, guardedWebSocket } from '../../egress-guard.js';
+import { describeFetchError, endpointPolicy, readJsonCapped, safeFetch } from '../../safe-fetch.js';
+import { egressRefusal, guardedWebSocket, messageTooLarge } from '../../egress-guard.js';
 import { PUBLIC_ONLY, type EgressPolicy } from '../../../shared/egress-policy.js';
 import { isServiceWebSocketUrl } from '../ws-url.js';
 
@@ -132,6 +136,8 @@ export class SlackSocketModeIngestor extends BaseIngestor {
         egress: this.egress,
         // The app token is a header; undici can quote a bad header value.
         redactErrors: true,
+        // One deadline for the call and its (capped) body.
+        signal: AbortSignal.timeout(LISTENER_CONTROL_TIMEOUT_MS),
         method: 'POST',
         headers: {
           Authorization: `Bearer ${appToken}`,
@@ -150,7 +156,10 @@ export class SlackSocketModeIngestor extends BaseIngestor {
         return;
       }
 
-      const body = (await response.json()) as SlackConnectionsOpenResponse;
+      const body = (await readJsonCapped(
+        response,
+        SLACK_CONNECT_RESPONSE_MAX_BYTES,
+      )) as SlackConnectionsOpenResponse;
 
       if (!body.ok || !body.url) {
         this.state = 'error';
@@ -226,6 +235,12 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       if (refused) {
         this.errorMessage = refused.message;
         log.error(`WebSocket for ${this.connectionAlias} refused: ${refused.message}`);
+      } else if (messageTooLarge(ws) !== undefined) {
+        // undici reports this as a bare 1006; say what happened. Reconnects.
+        this.errorMessage =
+          `message too large: a WebSocket message exceeded the ${messageTooLarge(ws)}-byte ` +
+          'limit; the socket was closed and will reconnect';
+        log.warn(`WebSocket for ${this.connectionAlias}: ${this.errorMessage}`);
       } else {
         log.error(`WebSocket error for ${this.connectionAlias}`);
       }

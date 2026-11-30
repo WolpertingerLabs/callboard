@@ -538,6 +538,75 @@ export const OAUTH2_ROTATED_TOKEN_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
 /** Largest token-endpoint response body read, in bytes. */
 export const OAUTH2_TOKEN_RESPONSE_MAX_BYTES = 64 * 1024;
 
+// ── Response body limits ─────────────────────────────────────────────────
+//
+// Every upstream response body is read through readBodyCapped()
+// (remote/safe-fetch.ts), which counts decoded bytes (after gzip / br /
+// deflate) and cancels the stream once a limit is passed.
+
+/** Proxied request (`http_request`) response limit when the route sets no
+ *  `maxResponseBytes`. */
+export const DEFAULT_RESPONSE_MAX_BYTES = 10 * 1024 * 1024;
+/** Largest `maxResponseBytes` a route may set; larger values are clamped. */
+export const MAX_RESPONSE_MAX_BYTES = 256 * 1024 * 1024;
+/** Poll listener response limit. */
+export const POLL_RESPONSE_MAX_BYTES = 4 * 1024 * 1024;
+/** Webhook lifecycle (list / register / unregister) response limit. */
+export const LIFECYCLE_RESPONSE_MAX_BYTES = 1024 * 1024;
+/** Slack `apps.connections.open` response limit. */
+export const SLACK_CONNECT_RESPONSE_MAX_BYTES = 64 * 1024;
+/** Error bodies read only to be quoted in a log line (trigger dispatch). */
+export const ERROR_BODY_MAX_BYTES = 64 * 1024;
+// Listener WebSocket messages: WEBSOCKET_MESSAGE_MAX_BYTES in
+// remote/egress-guard.ts.
+
+/** Deadline for one poll: token, connect, headers and body together. */
+export const POLL_REQUEST_TIMEOUT_MS = 30_000;
+/** How long a poll waits for response headers, unless the template or
+ *  connector's `ingestor.poll.headersTimeoutMs` says otherwise. */
+export const POLL_HEADERS_TIMEOUT_MS = 15_000;
+/** Largest `headersTimeoutMs` a poll config may set (long-poll APIs). */
+export const MAX_POLL_HEADERS_TIMEOUT_MS = 120_000;
+/** What a poll keeps for the body after its headers deadline: a poll whose
+ *  headers deadline is raised gets at least this much more overall. */
+export const POLL_BODY_ALLOWANCE_MS = 15_000;
+
+/**
+ * A poll's headers deadline from its config's `headersTimeoutMs`: a positive
+ * integer, clamped to [1000, MAX_POLL_HEADERS_TIMEOUT_MS]. Absent or
+ * malformed falls back to POLL_HEADERS_TIMEOUT_MS.
+ */
+export function resolvePollHeadersTimeout(headersTimeoutMs: unknown): number {
+  if (
+    typeof headersTimeoutMs !== 'number' ||
+    !Number.isSafeInteger(headersTimeoutMs) ||
+    headersTimeoutMs <= 0
+  ) {
+    return POLL_HEADERS_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(headersTimeoutMs, 1_000), MAX_POLL_HEADERS_TIMEOUT_MS);
+}
+/** Deadline for one webhook lifecycle or Slack connect request. */
+export const LISTENER_CONTROL_TIMEOUT_MS = 15_000;
+/** Deadline for one trigger dispatch: request, headers and error body. */
+export const TRIGGER_DISPATCH_TIMEOUT_MS = 30_000;
+
+/**
+ * The response limit for a route: its `maxResponseBytes`, clamped to
+ * MAX_RESPONSE_MAX_BYTES. Absent or malformed (not a positive integer) falls
+ * back to DEFAULT_RESPONSE_MAX_BYTES, so a typo never removes the limit.
+ */
+export function resolveResponseLimit(maxResponseBytes: unknown): number {
+  if (
+    typeof maxResponseBytes !== 'number' ||
+    !Number.isSafeInteger(maxResponseBytes) ||
+    maxResponseBytes <= 0
+  ) {
+    return DEFAULT_RESPONSE_MAX_BYTES;
+  }
+  return Math.min(maxResponseBytes, MAX_RESPONSE_MAX_BYTES);
+}
+
 /** One of a route's `testConnections`: a test request with a name to report it under. */
 export type NamedTestConnection = TestConnectionConfig & { name: string; level?: string };
 
@@ -624,6 +693,11 @@ export interface Route {
    *  Values above the MCP client's own tool timeout (60s by default) are not
    *  usable end-to-end until that outer limit is raised too — see README. */
   requestTimeoutMs?: number;
+  /** Largest proxied response body, in decoded bytes. Omitted or malformed =
+   *  DEFAULT_RESPONSE_MAX_BYTES; clamped to MAX_RESPONSE_MAX_BYTES. Set in
+   *  operator config (remote.config.json connectors) or a built-in template;
+   *  no tool can change it. Listener requests have their own fixed limits. */
+  maxResponseBytes?: number;
   /** Optional ingestor configuration for real-time event ingestion.
    *  When present, the remote server can start a long-lived ingestor
    *  (WebSocket, webhook listener, or poller) for this connection. */
@@ -686,6 +760,9 @@ export interface ResolvedRoute {
    *  *absent*, which means "no ceiling". `resolveOutboundTimeout` sees the raw
    *  value and fails closed on it instead. */
   requestTimeoutMs?: number;
+  /** Carried from config unvalidated, like `requestTimeoutMs`;
+   *  resolveResponseLimit() fails closed on a malformed value. */
+  maxResponseBytes?: number;
   /** Pre-configured test request for verifying connection credentials (carried from config) */
   testConnection?: TestConnectionConfig;
   /** Several named tests (carried from config). See Route.testConnections. */
@@ -1789,6 +1866,7 @@ export function resolveRoutes(
       }),
       resolveSecretsInBody: route.resolveSecretsInBody ?? false,
       ...(route.requestTimeoutMs !== undefined && { requestTimeoutMs: route.requestTimeoutMs }),
+      ...(route.maxResponseBytes !== undefined && { maxResponseBytes: route.maxResponseBytes }),
       ...(route.testConnection !== undefined && { testConnection: route.testConnection }),
       ...(route.testConnections !== undefined && { testConnections: route.testConnections }),
       ...(route.testIngestor !== undefined && { testIngestor: route.testIngestor }),
