@@ -165,6 +165,9 @@ export class TrelloWebhookIngestor extends WebhookIngestor {
    * The delivery's replay identity: the action ID inside the signed body
    * (Trello retries with the same body).
    */
+  /** The delivery ID is inside the signed body: a conflict is acknowledged. */
+  protected override readonly deliveryIdIsSigned = true;
+
   protected override deliveryIdentity(
     _headers: Record<string, string | string[] | undefined>,
     body: unknown,

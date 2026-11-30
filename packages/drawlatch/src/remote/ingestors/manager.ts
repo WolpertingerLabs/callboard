@@ -51,7 +51,7 @@ import { resolveListenerLimits, type ListenerLimits } from './listener-limits.js
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
 import { ReplayStore } from './webhook/replay-store.js';
-import { effectiveOverrides, unmappedFields } from './listener-fields.js';
+import { applyConnectionFloor, effectiveOverrides, unmappedFields } from './listener-fields.js';
 
 // Import providers so they self-register their factories.
 // Each provider calls registerIngestorFactory() at module load time.
@@ -145,7 +145,7 @@ export class IngestorManager {
 
   /** Why a configured instance isn't running, by key, when the manager
    *  declined to start it (the global cap). Cleared when it starts. */
-  private readonly notStarted = new Map<string, string>();
+  private readonly notStarted = new Map<string, { reason: string; type: IngestorConfig['type'] }>();
 
   /** Each webhook listener key's replay store, kept across its restarts. */
   private readonly replayStores = new Map<string, ReplayStore>();
@@ -170,7 +170,7 @@ export class IngestorManager {
     connectionAlias: string,
     instanceId: string,
   ): string | undefined {
-    return this.notStarted.get(makeKey(callerAlias, connectionAlias, instanceId));
+    return this.notStarted.get(makeKey(callerAlias, connectionAlias, instanceId))?.reason;
   }
 
   /**
@@ -280,7 +280,7 @@ export class IngestorManager {
             const capped = this.globalCapRefusal(key, instanceId, limits);
             if (capped) {
               overCap++;
-              this.notStarted.set(key, capped);
+              this.notStarted.set(key, { reason: capped, type: rawRoute.ingestor.type });
               log.warn(`Not starting ${key}: ${capped}`);
               continue;
             }
@@ -292,6 +292,8 @@ export class IngestorManager {
               resolvedRoute,
               instanceOverrides,
               instanceId,
+              // The operator's connection-level filters bind every instance.
+              ownEntry(callerConfig.ingestorOverrides, connectionAlias),
             );
           }
         } else {
@@ -337,12 +339,20 @@ export class IngestorManager {
     resolvedRoute: ResolvedRoute,
     overrides: IngestorOverrides | undefined,
     instanceId: string | undefined,
+    connectionOverrides?: IngestorOverrides,
   ): Promise<void> {
     // Merge caller overrides (typed listener params promoted) into a copy of
     // the template config. A param that can't take effect refuses the start.
-    const prepared = IngestorManager.prepareOverrides(key, rawRoute, overrides);
+    const prepared = IngestorManager.prepareOverrides(
+      key,
+      rawRoute,
+      overrides,
+      connectionOverrides,
+    );
     if ('error' in prepared) {
       log.error(`Not starting ${key}: ${prepared.error}`);
+      // Shown by ingestor_status and list_listener_instances.
+      this.notStarted.set(key, { reason: prepared.error, type: rawRoute.ingestor!.type });
       return;
     }
     const effective = prepared.overrides;
@@ -589,7 +599,35 @@ export class IngestorManager {
         statuses.push(ingestor.getStatus());
       }
     }
+    for (const status of this.notStartedStatuses()) {
+      if (status.callerAlias === callerAlias) {
+        const { callerAlias: _caller, ...rest } = status;
+        statuses.push(rest);
+      }
+    }
     return statuses;
+  }
+
+  /** A status for each configured listener the manager declined to start
+   *  (and that isn't running), with the reason as its error. */
+  private notStartedStatuses(): (IngestorStatus & { callerAlias: string })[] {
+    const out: (IngestorStatus & { callerAlias: string })[] = [];
+    for (const [key, { reason, type }] of this.notStarted) {
+      if (this.ingestors.has(key)) continue;
+      const { caller, connection, instance } = parseKey(key);
+      out.push({
+        callerAlias: caller,
+        connection,
+        ...(instance !== DEFAULT_INSTANCE_ID && { instanceId: instance }),
+        type,
+        state: 'stopped',
+        bufferedEvents: 0,
+        totalEventsReceived: 0,
+        lastEventAt: null,
+        error: `Not started: ${reason}`,
+      });
+    }
+    return out;
   }
 
   /**
@@ -915,7 +953,9 @@ export class IngestorManager {
     // concurrent starts can't overshoot the cap. The operator is held to it too.
     const capped = this.globalCapRefusal(key, instanceId, resolveListenerLimits(config));
     if (capped) {
-      if (instanceId !== undefined) this.notStarted.set(key, capped);
+      if (instanceId !== undefined) {
+        this.notStarted.set(key, { reason: capped, type: rawRoute.ingestor!.type });
+      }
       return Promise.resolve({
         success: false,
         connection: connectionAlias,
@@ -989,8 +1029,17 @@ export class IngestorManager {
       ? ownEntry(ownEntry(callerCfg.listenerInstances, connectionAlias), instanceId)
       : ownEntry(callerCfg.ingestorOverrides, connectionAlias);
 
-    const prepared = IngestorManager.prepareOverrides(key, rawRoute, overrides);
+    const connectionOverrides = instanceId
+      ? ownEntry(callerCfg.ingestorOverrides, connectionAlias)
+      : undefined;
+    const prepared = IngestorManager.prepareOverrides(
+      key,
+      rawRoute,
+      overrides,
+      connectionOverrides,
+    );
     if ('error' in prepared) {
+      this.notStarted.set(key, { reason: prepared.error, type: rawRoute.ingestor!.type });
       return { success: false, connection: connectionAlias, instanceId, error: prepared.error };
     }
     const effective = prepared.overrides;
@@ -1262,6 +1311,7 @@ export class IngestorManager {
     key: string,
     rawRoute: Route,
     overrides: IngestorOverrides | undefined,
+    connectionOverrides?: IngestorOverrides,
   ): { overrides: IngestorOverrides | undefined } | { error: string } {
     const ingestor = rawRoute.ingestor!;
     const fields = rawRoute.listenerConfig?.fields;
@@ -1275,11 +1325,19 @@ export class IngestorManager {
           `${ingestor.type} listener (the template maps them to nothing)`,
       );
     }
-    const { overrides: effective, problems } = effectiveOverrides(overrides, fields, ingestor.type);
+    const {
+      overrides: own,
+      problems,
+      warnings,
+    } = effectiveOverrides(overrides, fields, ingestor.type);
+    for (const w of warnings) log.warn(`${key}: ${w}`);
     if (problems.length > 0) {
       return { error: `Invalid listener params: ${problems.join('; ')}.` };
     }
-    return { overrides: effective };
+    // An instance is held to the operator's connection-level filters.
+    const floored = applyConnectionFloor(own, connectionOverrides);
+    if ('error' in floored) return { error: floored.error };
+    return { overrides: floored.overrides };
   }
 
   /** Give a webhook listener this key's replay store, persisted under the

@@ -83,6 +83,22 @@ describe('ReplayStore', () => {
     expect(fs.readFileSync(file, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
   });
 
+  it('does not append through a symlink planted at its path', () => {
+    const file = tempFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const target = path.join(path.dirname(file), 'elsewhere');
+    fs.writeFileSync(target, 'untouched');
+    fs.symlinkSync(target, file);
+    const store = new ReplayStore({ file, maxEntries: 2 });
+    store.record('a', h('one'));
+    expect(fs.readFileSync(target, 'utf-8')).toBe('untouched');
+    // Still bound in memory.
+    expect(store.check('a', h('one'))).toBe('duplicate');
+    // Compaction replaces the link rather than writing through it.
+    for (let i = 0; i < 10; i++) store.record(`id-${i}`, h(`b-${i}`));
+    expect(fs.readFileSync(target, 'utf-8')).toBe('untouched');
+  });
+
   it('destroy() removes the file', () => {
     const file = tempFile();
     const store = new ReplayStore({ file });

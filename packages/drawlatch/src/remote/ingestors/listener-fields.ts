@@ -64,7 +64,10 @@ export function listenerFieldEffects(
 }
 
 /**
- * The typed overrides the params promote to, and the problems with any that
+ * The typed overrides the params promote to. `problems`: a list param (a
+ * filter) of the wrong type, which must stop the listener rather than be
+ * dropped (dropping a filter fails open). `warnings`: a number param of the
+ * wrong type, ignored in favour of the template value. Problems with any that
  * can't be (a value of the wrong type). Values are checked again here
  * because a config can be edited by hand.
  */
@@ -72,10 +75,11 @@ export function overridesFromParams(
   params: Record<string, unknown> | undefined,
   fields: readonly ListenerConfigField[],
   type: ListType,
-): { overrides: IngestorOverrides; problems: string[] } {
+): { overrides: IngestorOverrides; problems: string[]; warnings: string[] } {
   const overrides: Record<string, unknown> = {};
   const problems: string[] = [];
-  if (!params) return { overrides, problems };
+  const warnings: string[] = [];
+  if (!params) return { overrides, problems, warnings };
   for (const field of fields) {
     if (!Object.hasOwn(params, field.key)) continue;
     const key = typedOverrideFor(field, type);
@@ -92,13 +96,13 @@ export function overridesFromParams(
       overrides[key] = [...value];
     } else {
       if (typeof value !== 'number' || !Number.isFinite(value)) {
-        problems.push(`${field.key} must be a number`);
+        warnings.push(`listener param ${field.key} is not a number; using the template value`);
         continue;
       }
       overrides[key] = key === 'bufferSize' ? clampBufferSize(value) : value;
     }
   }
-  return { overrides: overrides, problems };
+  return { overrides: overrides, problems, warnings };
 }
 
 /** A ring-buffer capacity within [1, MAX_BUFFER_SIZE]. */
@@ -116,8 +120,8 @@ export function effectiveOverrides(
   overrides: IngestorOverrides | undefined,
   fields: readonly ListenerConfigField[] | undefined,
   type: ListType,
-): { overrides: IngestorOverrides | undefined; problems: string[] } {
-  if (!overrides) return { overrides, problems: [] };
+): { overrides: IngestorOverrides | undefined; problems: string[]; warnings: string[] } {
+  if (!overrides) return { overrides, problems: [], warnings: [] };
   const promoted = overridesFromParams(overrides.params, fields ?? [], type);
   const merged: IngestorOverrides = { ...promoted.overrides };
   for (const [k, v] of Object.entries(overrides)) {
@@ -126,7 +130,7 @@ export function effectiveOverrides(
   if (typeof merged.bufferSize === 'number' && Number.isFinite(merged.bufferSize)) {
     merged.bufferSize = clampBufferSize(merged.bufferSize);
   }
-  return { overrides: merged, problems: promoted.problems };
+  return { overrides: merged, problems: promoted.problems, warnings: promoted.warnings };
 }
 
 /**
@@ -156,4 +160,56 @@ export function unmappedFields(
   ingestor: IngestorConfig,
 ): string[] {
   return fields.filter((f) => listenerFieldEffects(f, ingestor).length === 0).map((f) => f.key);
+}
+
+/** Typed overrides that only narrow what a listener captures. */
+const NARROWING_LISTS = ['eventFilter', 'guildIds', 'channelIds', 'userIds'] as const;
+
+/**
+ * Hold an instance to its connection's operator-set overrides
+ * (`ingestorOverrides[connection]`, top-level fields only): the narrowing
+ * ones are a floor, so an instance (which an agent can create) never
+ * captures more than the operator allowed for the connection.
+ *
+ *  - A list filter (`eventFilter`, `guildIds`, `channelIds`, `userIds`): the
+ *    instance's own list intersected with the connection's, or the
+ *    connection's when the instance sets none. An empty intersection would
+ *    read as "all", so it refuses the start instead.
+ *  - `intents`: the instance's bits ANDed with the connection's, or the
+ *    connection's when the instance sets none.
+ *
+ * Other overrides (`intervalMs`, `bufferSize`) don't narrow and aren't inherited.
+ */
+export function applyConnectionFloor(
+  instance: IngestorOverrides | undefined,
+  connection: IngestorOverrides | undefined,
+): { overrides: IngestorOverrides | undefined } | { error: string } {
+  if (!connection) return { overrides: instance };
+  const out: IngestorOverrides = { ...(instance ?? {}) };
+  for (const key of NARROWING_LISTS) {
+    const floor = connection[key];
+    if (!Array.isArray(floor) || floor.length === 0) continue;
+    const own = out[key];
+    if (!Array.isArray(own) || own.length === 0) {
+      out[key] = [...floor];
+      continue;
+    }
+    const allowed = new Set(floor);
+    const both = own.filter((v) => allowed.has(v));
+    if (both.length === 0) {
+      return {
+        error:
+          `The instance's ${key} (${own.join(', ')}) shares nothing with the connection's ` +
+          `${key} set by the operator (${floor.join(', ')}).`,
+      };
+    }
+    out[key] = both;
+  }
+  if (typeof connection.intents === 'number' && Number.isFinite(connection.intents)) {
+    out.intents =
+      typeof out.intents === 'number' && Number.isFinite(out.intents)
+        ? out.intents & connection.intents
+        : connection.intents;
+  }
+  return { overrides: out };
 }

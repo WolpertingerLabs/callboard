@@ -161,6 +161,43 @@ describe('GitHub replay protection', () => {
   });
 });
 
+describe('a delivery dropped over the rate budget', () => {
+  it('is not bound, so a redelivery of it is accepted later', async () => {
+    const ingestor = github();
+    const window = { start: 0, count: 0, dropped: 0 };
+    ingestor.setBudget(
+      { maxEventsPerMinute: 1, maxEventBytes: 1 << 20, maxBufferBytes: 1 << 22 },
+      window,
+    );
+    await ingestor.start();
+    const seen = emitted(ingestor);
+    const first = JSON.stringify({ n: 1 });
+    const second = JSON.stringify({ n: 2 });
+    expect(ingestor.handleWebhook(ghHeaders(first, 'push', 'd-1'), Buffer.from(first))).toEqual({
+      accepted: true,
+    });
+    expect(ingestor.handleWebhook(ghHeaders(second, 'push', 'd-2'), Buffer.from(second))).toEqual({
+      accepted: true,
+      reason: 'Dropped over the rate budget',
+    });
+    expect(seen).toHaveLength(1);
+
+    // A minute later the operator redelivers it (GitHub keeps the delivery ID).
+    window.start -= 61_000;
+    expect(ingestor.handleWebhook(ghHeaders(second, 'push', 'd-2'), Buffer.from(second))).toEqual({
+      accepted: true,
+    });
+    expect(ingestor.getEvents().map((e) => (e.data as { deliveryId: string }).deliveryId)).toEqual([
+      'd-1',
+      'd-2',
+    ]);
+    // And now it is bound.
+    expect(
+      ingestor.handleWebhook(ghHeaders(second, 'push', 'd-2'), Buffer.from(second)).reason,
+    ).toBe('Duplicate delivery');
+  });
+});
+
 describe('webhook eventFilter', () => {
   it('never buffers or emits an excluded event type', async () => {
     const ingestor = github(['push']);
@@ -242,9 +279,10 @@ describe('Stripe replay protection', () => {
     expect(ingestor.getEvents()).toHaveLength(1);
   });
 
-  it('refuses a different body claiming the same event ID', async () => {
+  it('acknowledges and drops a different body under the same signed event ID', async () => {
     const ingestor = stripe();
     await ingestor.start();
+    const seen = emitted(ingestor);
     ingestor.handleWebhook(
       { [STRIPE_SIGNATURE_HEADER]: stripeSign(body, now()) },
       Buffer.from(body),
@@ -254,8 +292,10 @@ describe('Stripe replay protection', () => {
       { [STRIPE_SIGNATURE_HEADER]: stripeSign(other, now()) },
       Buffer.from(other),
     );
-    expect(result.accepted).toBe(false);
+    // The ID is signed, so only Stripe could send this: no 403, nothing buffered.
+    expect(result).toEqual({ accepted: true, reason: 'Conflicting delivery dropped' });
     expect(ingestor.getEvents()).toHaveLength(1);
+    expect(seen).toHaveLength(1);
   });
 });
 
@@ -307,6 +347,19 @@ describe('Trello replay protection', () => {
     const result = ingestor.handleWebhook(d.headers, d.raw);
     expect(result.accepted).toBe(false);
     expect(ingestor.getEvents()).toHaveLength(0);
+  });
+
+  it('acknowledges and drops a different body under the same signed action ID', async () => {
+    const ingestor = trello();
+    await ingestor.start();
+    const first = trelloDelivery('a-4', new Date().toISOString());
+    ingestor.handleWebhook(first.headers, first.raw);
+    const later = trelloDelivery('a-4', new Date(Date.now() + 1000).toISOString());
+    expect(ingestor.handleWebhook(later.headers, later.raw)).toEqual({
+      accepted: true,
+      reason: 'Conflicting delivery dropped',
+    });
+    expect(ingestor.getEvents()).toHaveLength(1);
   });
 
   it('refuses an action dated in the future', async () => {

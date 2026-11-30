@@ -378,6 +378,16 @@ export abstract class WebhookIngestor extends BaseIngestor {
     return undefined;
   }
 
+  /**
+   * Whether the delivery ID is inside the signed body (Stripe's event ID,
+   * Trello's action ID). Then only the provider can produce the same ID with
+   * a different body (a re-serialised retry), so such a conflict is
+   * acknowledged and dropped rather than refused: repeated 4xx answers can
+   * get an endpoint disabled. GitHub's ID is an unsigned header, so a
+   * conflict there is a replay and is refused. Default: false.
+   */
+  protected readonly deliveryIdIsSigned: boolean = false;
+
   /** Whether deliveries are signature-verified, so replay protection applies. */
   protected get verifiesSignatures(): boolean {
     return Boolean(this.signatureSecretName && this.signatureHeader);
@@ -455,6 +465,13 @@ export abstract class WebhookIngestor extends BaseIngestor {
         log.debug(`${this.connectionAlias} duplicate delivery dropped`);
         return { accepted: true, reason: 'Duplicate delivery' };
       }
+      if (verdict === 'conflict' && this.deliveryIdIsSigned) {
+        log.warn(
+          `${this.connectionAlias} delivery dropped: its signed ID was already seen with ` +
+            'a different body',
+        );
+        return { accepted: true, reason: 'Conflicting delivery dropped' };
+      }
       if (verdict === 'conflict') {
         log.warn(
           `${this.connectionAlias} webhook refused: its body or delivery ID was already ` +
@@ -486,11 +503,14 @@ export abstract class WebhookIngestor extends BaseIngestor {
     // 8. Extract idempotency key (delegated to subclass, fallback in pushEvent)
     const idempotencyKey = this.extractIdempotencyKey(headers, body);
 
-    if (replay) this.replayStore.record(replay.id, replay.hash);
-
     // 9. Push event into ring buffer (dedup handled by base class)
     log.debug(`${this.connectionAlias} dispatching webhook event: ${eventType}`);
-    this.pushEvent(eventType, data, idempotencyKey);
+    const outcome = this.pushEvent(eventType, data, idempotencyKey);
+
+    // Bound only once the event is in (or already was): one dropped over the
+    // rate budget stays unbound, so a manual redelivery of it is accepted.
+    if (replay && outcome !== 'dropped') this.replayStore.record(replay.id, replay.hash);
+    if (outcome === 'dropped') return { accepted: true, reason: 'Dropped over the rate budget' };
 
     return { accepted: true };
   }

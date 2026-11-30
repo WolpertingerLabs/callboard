@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import type { ListenerConfigField } from '../../shared/config.js';
 import type { ListenerConfigSchema } from '../../shared/listener-config.js';
 import {
+  applyConnectionFloor,
   effectiveOverrides,
   listenerFieldEffects,
   overridesFromParams,
@@ -111,6 +112,7 @@ describe('overridesFromParams', () => {
     ).toEqual({
       overrides: { eventFilter: ['push'] },
       problems: [],
+      warnings: [],
     });
   });
 
@@ -134,5 +136,46 @@ describe('overridesFromParams', () => {
       'push',
     ]);
     expect(shadowedParams(overrides, fields, 'webhook', ['eventFilter'])).toEqual(['eventFilter']);
+  });
+});
+
+describe('applyConnectionFloor', () => {
+  it("gives an instance without a filter the connection's", () => {
+    expect(applyConnectionFloor({}, { eventFilter: ['push'] })).toEqual({
+      overrides: { eventFilter: ['push'] },
+    });
+    expect(applyConnectionFloor(undefined, { guildIds: ['g'] })).toEqual({
+      overrides: { guildIds: ['g'] },
+    });
+  });
+
+  it("intersects an instance filter with the connection's", () => {
+    expect(
+      applyConnectionFloor({ eventFilter: ['issues', 'push'] }, { eventFilter: ['push', 'fork'] }),
+    ).toEqual({ overrides: { eventFilter: ['push'] } });
+  });
+
+  it("refuses an instance filter disjoint from the connection's (empty would mean all)", () => {
+    const result = applyConnectionFloor({ eventFilter: ['issues'] }, { eventFilter: ['push'] });
+    expect('error' in result && result.error).toMatch(/shares nothing/);
+  });
+
+  it('ANDs intents, and leaves non-narrowing overrides alone', () => {
+    expect(
+      applyConnectionFloor(
+        { intents: 0b111, bufferSize: 50 },
+        { intents: 0b101, bufferSize: 10, intervalMs: 9000 },
+      ),
+    ).toEqual({ overrides: { intents: 0b101, bufferSize: 50 } });
+  });
+});
+
+describe('a number param of the wrong type', () => {
+  it('is a warning, not a refusal, and falls back to the template', () => {
+    const fields: ListenerConfigField[] = [{ key: 'bufferSize', label: 'B', type: 'number' }];
+    const result = overridesFromParams({ bufferSize: 'big' }, fields, 'webhook');
+    expect(result.problems).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.overrides).toEqual({});
   });
 });

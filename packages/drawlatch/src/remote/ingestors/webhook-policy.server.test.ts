@@ -169,3 +169,99 @@ describe('GitHub replay bindings across a daemon restart', () => {
     await again.manager.stopAll();
   });
 });
+
+describe("the operator's connection-level filter binds every instance", () => {
+  it('an agent-created instance cannot widen it', async () => {
+    setup();
+    const config = loadRemoteConfig();
+    config.callers.c.ingestorOverrides = { github: { eventFilter: ['push'] } };
+    saveRemoteConfig(config);
+    const d = daemon();
+
+    // Wider than the operator's filter, and no filter at all.
+    for (const [id, params] of [
+      ['wider', { eventFilter: ['issues', 'push'] }],
+      ['plain', { bufferSize: 50 }],
+    ] as const) {
+      const created = await d.call('set_listener_params', {
+        connection: 'github',
+        instance_id: id,
+        params,
+        create_instance: true,
+      });
+      expect(created.success).toBe(true);
+      const started = await d.call('control_listener', {
+        connection: 'github',
+        instance_id: id,
+        action: 'start',
+      });
+      expect(started.success).toBe(true);
+    }
+
+    d.deliver('issues', { n: 1 }, 'd-1');
+    d.deliver('push', { n: 2 }, 'd-2');
+    // push from each instance; issues from neither.
+    expect(d.buffered()).toEqual(['push', 'push']);
+    expect(d.emitted.map((e) => e.eventType)).toEqual(['push', 'push']);
+    await d.manager.stopAll();
+  });
+
+  it('an instance whose filter shares nothing with it is refused, and status says why', async () => {
+    setup();
+    const config = loadRemoteConfig();
+    config.callers.c.ingestorOverrides = { github: { eventFilter: ['push'] } };
+    config.callers.c.listenerInstances = {
+      github: { disjoint: { params: { eventFilter: ['issues'] } } },
+    };
+    saveRemoteConfig(config);
+    const d = daemon();
+    await d.manager.startAll();
+    expect(d.manager.getWebhookIngestors('github')).toHaveLength(0);
+    const status = (await d.call('ingestor_status', {})) as unknown as {
+      instanceId?: string;
+      state: string;
+      error?: string;
+    }[];
+    expect(status).toEqual([
+      expect.objectContaining({
+        instanceId: 'disjoint',
+        state: 'stopped',
+        error: expect.stringMatching(/Not started: .*shares nothing/) as unknown as string,
+      }),
+    ]);
+    // And an explicit start is refused the same way.
+    const started = await d.call('control_listener', {
+      connection: 'github',
+      instance_id: 'disjoint',
+      action: 'start',
+    });
+    expect(started.success).toBe(false);
+    expect(started.error).toMatch(/shares nothing/);
+    await d.manager.stopAll();
+  });
+});
+
+describe('a listener refused at boot', () => {
+  it('shows the reason in ingestor_status', async () => {
+    setup();
+    const config = loadRemoteConfig();
+    // Hand-edited: a filter of the wrong type stops the listener (fails closed).
+    config.callers.c.ingestorOverrides = { github: { params: { eventFilter: 'push' } } };
+    saveRemoteConfig(config);
+    const d = daemon();
+    await d.manager.startAll();
+    const status = (await d.call('ingestor_status', {})) as unknown as {
+      connection: string;
+      state: string;
+      error?: string;
+    }[];
+    expect(status).toEqual([
+      expect.objectContaining({
+        connection: 'github',
+        state: 'stopped',
+        error: expect.stringMatching(/Not started: Invalid listener params/) as unknown as string,
+      }),
+    ]);
+    await d.manager.stopAll();
+  });
+});

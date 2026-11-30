@@ -24,7 +24,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { writeFileAtomic } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
 
 const log = createLogger('webhook');
@@ -99,9 +98,20 @@ export class ReplayStore {
     if (!this.file) return;
     try {
       this.ensureDir(this.file);
-      fs.appendFileSync(this.file, JSON.stringify({ i: id, h: hash, t: at }) + '\n', {
-        mode: 0o600,
-      });
+      // O_NOFOLLOW: never append through a symlink planted at the file's path.
+      const fd = fs.openSync(
+        this.file,
+        fs.constants.O_WRONLY |
+          fs.constants.O_APPEND |
+          fs.constants.O_CREAT |
+          fs.constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        fs.writeSync(fd, JSON.stringify({ i: id, h: hash, t: at }) + '\n');
+      } finally {
+        fs.closeSync(fd);
+      }
       this.fileLines++;
       if (this.fileLines > 2 * this.maxEntries) this.compact(this.file);
     } catch (err) {
@@ -149,13 +159,29 @@ export class ReplayStore {
   private load(file: string): void {
     let text: string;
     try {
-      text = fs.readFileSync(file, 'utf-8');
+      // O_NOFOLLOW: a symlink at the path is not read (ELOOP, below).
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        text = fs.readFileSync(fd, 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
         log.warn(
           `Could not read webhook replay bindings from ${file}: ` +
             (err instanceof Error ? err.message : String(err)),
         );
+      }
+      // A symlink where the file belongs: replace it with an empty file of
+      // our own, so appends (which refuse to follow it) work again.
+      if (code === 'ELOOP') {
+        try {
+          this.compact(file);
+        } catch {
+          // Appends will keep failing and say so; bindings stay in memory.
+        }
       }
       return;
     }
@@ -195,7 +221,29 @@ export class ReplayStore {
       lines.push(JSON.stringify({ i: id, h: entry.hash, t: entry.at }) + '\n');
     }
     this.ensureDir(file);
-    writeFileAtomic(file, lines.join(''));
+    // Write a fresh file beside it and rename it over the path: atomic, and a
+    // symlink at the path is replaced rather than written through.
+    const tmp = path.join(
+      path.dirname(file),
+      `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+    );
+    const fd = fs.openSync(
+      tmp,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      fs.writeSync(fd, lines.join(''));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
     this.fileLines = lines.length;
   }
 

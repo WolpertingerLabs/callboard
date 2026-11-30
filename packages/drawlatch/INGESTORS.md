@@ -70,7 +70,7 @@ The connection's [withheld secrets](README.md#header-only-secrets) are replaced 
 - **Rate limit:** a held wait counts as one request. At most 2 waits can hold per session, 8 per caller, and 64 per daemon; beyond that the call fails with `too many concurrent waits`.
 - **Shutdown:** held waits are answered with `timedOut: true`. Until the daemon exits, new waits that would hold fail with `server shutting down`.
 
-**`ingestor_status`** reports each listener's `connection`, `instanceId`, `type`, `state` (`starting`, `connected`, `reconnecting`, `stopped`, `error`), `bufferedEvents`, `totalEventsReceived`, `lastEventAt`, `error`, and webhook registration status.
+**`ingestor_status`** reports each listener's `connection`, `instanceId`, `type`, `state` (`starting`, `connected`, `reconnecting`, `stopped`, `error`), `bufferedEvents`, `totalEventsReceived`, `lastEventAt`, `error`, and webhook registration status. A configured listener the daemon declined to start (over the global instance cap, or with invalid params) is listed as `stopped`, with `error` starting `Not started:` and the reason.
 
 **`drawlatch watch [connection] [--full]`** streams every caller's events to your terminal. It works from the daemon host only.
 
@@ -163,7 +163,12 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 | `intents` | Discord | Gateway intents bitmask. |
 | `params` | listener fields | Values for the connection's listener fields (see below). |
 
-`listenerInstances` runs several copies of a multi-instance listener (`github`, `reddit`, `trello`), keyed by instance ID. Instance IDs must match `^[a-zA-Z0-9_-]+$` and can't be `__proto__`, `constructor`, or `prototype`; the listener tools reject anything else. Each value takes the same fields as `ingestorOverrides`. If a connection has any instances, its `ingestorOverrides` entry is ignored.
+`listenerInstances` runs several copies of a multi-instance listener (`github`, `reddit`, `trello`), keyed by instance ID. Instance IDs must match `^[a-zA-Z0-9_-]+$` and can't be `__proto__`, `constructor`, or `prototype`; the listener tools reject anything else. Each value takes the same fields as `ingestorOverrides`. If a connection has any instances, its `ingestorOverrides` entry is ignored, except for `disabled` and the narrowing filters the operator set at its top level, which bind every instance (an agent can create instances, so it must not escape them):
+
+- `eventFilter`, `guildIds`, `channelIds`, `userIds`: an instance without its own list uses the connection's; one with its own list keeps only the values in both. If the two share nothing, the instance doesn't start (an empty list would mean "all").
+- `intents`: the instance's bits ANDed with the connection's, or the connection's if the instance sets none.
+
+`bufferSize` and `intervalMs` don't narrow and aren't inherited. Params in the connection's entry (`ingestorOverrides.<connection>.params`) don't bind instances.
 
 **How `params` take effect.** Every listener field reaches the listener when it next starts (`set_listener_params` restarts a running one):
 
@@ -175,7 +180,7 @@ Set these in the caller's entry in `remote.config.json`, keyed by connection:
 | `github` `repoFilter` | Repos to filter on, as `owner/repo`; webhook registration uses the first one. |
 | `github` `orgFilter` | Organization to register an org webhook for. |
 
-A top-level field the operator set in the same entry wins over the param of the same name, and `set_listener_params` warns that the param has no effect. A param of the wrong type in a hand-edited config stops the listener from starting rather than being ignored. A cleared param (`null`, `""`, or an empty list) falls back to the template.
+A top-level field the operator set in the same entry wins over the param of the same name, and `set_listener_params` warns that the param has no effect. A filter param of the wrong type in a hand-edited config stops the listener from starting rather than being ignored (ignoring a filter would capture everything); a number param of the wrong type is logged and the template value used. A cleared param (`null`, `""`, or an empty list) falls back to the template.
 
 ## Network egress
 
@@ -235,7 +240,7 @@ The daemon must be reachable from the service. Use `drawlatch start --tunnel` (n
 - **Stripe:** the ID is the event `id` in the signed body. The signed timestamp must be within 5 minutes.
 - **Trello:** the ID is the signed `action.id`. The signed `action.date` must be within the 72-hour window and no more than 5 minutes in the future.
 
-A repeat of an accepted delivery (same ID, same body, as a provider retry sends) is acknowledged with `200` and dropped. Unsigned listeners (a template without `signatureSecret`) have no replay protection, since anyone can post to them.
+A repeat of an accepted delivery (same ID, same body, as a provider retry sends) is acknowledged with `200` and dropped. For Stripe and Trello, whose ID is inside the signed body, the same ID with a different body can only come from the provider, so it is acknowledged and dropped too rather than refused. A delivery dropped over the listener's [rate budget](#limits) is not recorded, so redelivering it later works. A delivery excluded by the event filter (or for another instance) *is* recorded: widening the filter afterwards doesn't let a redelivery of it through. Unsigned listeners (a template without `signatureSecret`) have no replay protection, since anyone can post to them.
 
 **Auto-registration.** GitHub and Trello listeners register their webhook with the service when they start, reusing an existing one with the same callback URL, and unregister it when deleted or on daemon shutdown. Stopping or restarting a listener leaves the webhook in place.
 
