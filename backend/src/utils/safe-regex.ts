@@ -10,9 +10,11 @@
  *   contains a quantifier (`(a+)+`), a repeated group with alternatives
  *   (`(a|a)*`), backreferences, and overlong patterns. It is a conservative
  *   syntactic check, so it can refuse a pattern that would in fact be fine.
- * - {@link boundedRegexTest} is what matching uses. It applies the same check
+ * - {@link boundedRegexMatch} is what matching uses. It applies the same check
  *   (a pattern stored before the check existed is never run), caps the input
- *   length, and runs the match under a hard time budget.
+ *   length, and runs the match under a hard per-match time limit and, when
+ *   given one, a {@link RegexBudget} shared with the other matches for the
+ *   same event.
  */
 import vm from "node:vm";
 import { createLogger } from "./logger.js";
@@ -22,7 +24,7 @@ const log = createLogger("safe-regex");
 export const MAX_REGEX_LENGTH = 512;
 /** Only this many leading characters of a value are matched against. */
 export const MAX_MATCH_INPUT = 65_536;
-/** Wall-clock budget for one match; past it the condition does not match. */
+/** Wall-clock limit for one match; past it the condition does not match. */
 export const MATCH_TIME_BUDGET_MS = 50;
 
 interface Quantifier {
@@ -132,12 +134,38 @@ const compiled = new Map<string, RegExp | null>();
 const MAX_COMPILED = 500;
 
 /**
- * `new RegExp(pattern).test(value)`, but false for a pattern that is invalid
- * or refused by {@link unsafeRegexReason}, matched against at most
- * {@link MAX_MATCH_INPUT} characters, and false if the match runs past
- * {@link MATCH_TIME_BUDGET_MS}.
+ * A wall-clock allowance shared by every match made for one unit of work (one
+ * dispatched event, one backtest). The per-match limit alone is not enough:
+ * dispatch is synchronous, so hundreds of slow-but-accepted patterns would
+ * each spend their full limit on every event.
  */
-export function boundedRegexTest(pattern: string, value: string): boolean {
+export interface RegexBudget {
+  remainingMs: number;
+  /** Set once a match was skipped because the budget was spent. */
+  exhausted: boolean;
+}
+
+/** Total regex time allowed for one dispatched event or one backtest. */
+export const EVENT_REGEX_BUDGET_MS = 150;
+
+export function createRegexBudget(ms = EVENT_REGEX_BUDGET_MS): RegexBudget {
+  return { remainingMs: ms, exhausted: false };
+}
+
+/**
+ * - `match` / `no-match`: the pattern ran to completion.
+ * - `timeout`: it ran for its full per-match limit ({@link MATCH_TIME_BUDGET_MS}): the pattern itself is slow.
+ * - `skipped`: it did not run, or was cut short, because `budget` ran out; nothing is known about the pattern.
+ * - `refused`: invalid or refused by {@link unsafeRegexReason}; never run.
+ */
+export type RegexOutcome = "match" | "no-match" | "timeout" | "skipped" | "refused";
+
+/**
+ * Run `pattern` against at most {@link MAX_MATCH_INPUT} characters of
+ * `value`, for at most {@link MATCH_TIME_BUDGET_MS}, and no longer than what
+ * is left of `budget` (whose remaining time this spends).
+ */
+export function boundedRegexMatch(pattern: string, value: string, budget?: RegexBudget): RegexOutcome {
   let re = compiled.get(pattern);
   if (re === undefined) {
     const problem = regexConditionProblem(pattern);
@@ -146,15 +174,30 @@ export function boundedRegexTest(pattern: string, value: string): boolean {
     if (compiled.size >= MAX_COMPILED) compiled.delete(compiled.keys().next().value!);
     compiled.set(pattern, re);
   }
-  if (!re) return false;
+  if (!re) return "refused";
+  const limit = budget ? Math.min(MATCH_TIME_BUDGET_MS, Math.floor(budget.remainingMs)) : MATCH_TIME_BUDGET_MS;
+  if (limit < 1) {
+    if (budget) budget.exhausted = true;
+    return "skipped";
+  }
   matchContext.re = re;
   matchContext.input = value.length > MAX_MATCH_INPUT ? value.slice(0, MAX_MATCH_INPUT) : value;
+  const started = performance.now();
   try {
-    return matchScript.runInContext(matchContext, { timeout: MATCH_TIME_BUDGET_MS }) === true;
-  } catch (error) {
-    log.warn(`Regex ${JSON.stringify(pattern.slice(0, 80))} exceeded its ${MATCH_TIME_BUDGET_MS}ms budget: ${(error as Error).message}`);
-    return false;
+    return matchScript.runInContext(matchContext, { timeout: limit }) === true ? "match" : "no-match";
+  } catch {
+    if (limit < MATCH_TIME_BUDGET_MS) {
+      if (budget) budget.exhausted = true;
+      return "skipped";
+    }
+    return "timeout";
   } finally {
     matchContext.input = "";
+    if (budget) budget.remainingMs -= performance.now() - started;
   }
+}
+
+/** {@link boundedRegexMatch}, true only for a completed match. */
+export function boundedRegexTest(pattern: string, value: string, budget?: RegexBudget): boolean {
+  return boundedRegexMatch(pattern, value, budget) === "match";
 }
