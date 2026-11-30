@@ -1139,6 +1139,88 @@ export const CALLER_ALIAS_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
  */
 export const NO_CALLER_ALIAS = '-no-caller-';
 
+// ── Caller alias collisions ─────────────────────────────────────────────────
+//
+// A caller's secrets live in env vars named `<PREFIX>_<SECRET>`, where the
+// prefix is the alias uppercased with `-` turned into `_`. That mapping is
+// lossy: `my-team` and `my_team`, or `Alice` and `alice`, get one prefix and
+// would share (and overwrite) each other's secrets. The same pairs name one
+// key or audit directory on a case-insensitive filesystem, since the prefix
+// folds case too. So two aliases with one prefix are refused when a caller is
+// created, and in a config that already has such a pair (a hand edit, or one
+// made before this check), only the first alias in `callers` order keeps the
+// prefix: the later one resolves, reports and writes no prefixed secrets.
+
+/** Env var prefix for a caller: "default" → "DEFAULT", "my-agent" → "MY_AGENT". */
+export function callerEnvPrefix(callerAlias: string): string {
+  return callerAlias.toUpperCase().replace(/-/g, '_');
+}
+
+/**
+ * The existing caller, other than `alias` itself, whose env prefix `alias`
+ * would share, if any. Used to refuse creating such a caller.
+ */
+export function collidingCallerAlias(
+  alias: string,
+  callers: Record<string, unknown>,
+): string | undefined {
+  const prefix = callerEnvPrefix(alias);
+  return Object.keys(callers).find((a) => a !== alias && callerEnvPrefix(a) === prefix);
+}
+
+/** The error a caller-creation path throws for {@link collidingCallerAlias}. */
+export function callerCollisionMessage(alias: string, existing: string): string {
+  return (
+    `Caller "${alias}" can't be created: caller "${existing}" already exists and differs ` +
+    `only in letter case or "-" versus "_", so the two would share secrets ` +
+    `(both use the ${callerEnvPrefix(alias)}_ prefix). Choose another alias.`
+  );
+}
+
+/**
+ * Callers that lose their env prefix to an earlier caller in `callers` order:
+ * shadowed alias → the alias that keeps the prefix.
+ */
+export function shadowedCallerAliases(callers: Record<string, unknown>): Map<string, string> {
+  const owners = new Map<string, string>();
+  const shadowed = new Map<string, string>();
+  for (const alias of Object.keys(callers)) {
+    const prefix = callerEnvPrefix(alias);
+    const owner = owners.get(prefix);
+    if (owner === undefined) owners.set(prefix, alias);
+    else shadowed.set(alias, owner);
+  }
+  return shadowed;
+}
+
+/**
+ * Shadowed callers of the most recently loaded or saved config
+ * (loadRemoteConfig, saveRemoteConfig, or createApp for a config passed in). resolveSecrets and isSecretSetForCaller
+ * have no config to hand, so they consult this.
+ */
+let currentShadowedCallers = new Map<string, string>();
+
+/** Record which callers are shadowed in `callers` (see shadowedCallerAliases). */
+export function noteCallerAliases(callers: Record<string, unknown>): void {
+  currentShadowedCallers = shadowedCallerAliases(callers);
+}
+
+/** Whether `alias` lost its env prefix to another caller in the current config. */
+export function isCallerEnvShadowed(alias: string): boolean {
+  return currentShadowedCallers.has(alias);
+}
+
+/** One line per shadowed caller, for the daemon's boot log. */
+export function callerCollisionProblems(callers: Record<string, unknown>): string[] {
+  return [...shadowedCallerAliases(callers)].map(
+    ([alias, owner]) =>
+      `Caller "${alias}" collides with caller "${owner}": both use the secret prefix ` +
+      `${callerEnvPrefix(alias)}_ (aliases differ only in letter case or "-" versus "_"). ` +
+      `"${owner}" keeps it; "${alias}" gets no prefixed secrets and can't set any ` +
+      `until one of them is deleted or renamed.`,
+  );
+}
+
 /**
  * The alias a channel may authenticate as, or a thrown error: never a
  * fallback. Refuses {@link NO_CALLER_ALIAS} and anything else that fails
@@ -1188,6 +1270,7 @@ export function loadRemoteConfig(): RemoteServerConfig {
     config = def;
   }
 
+  noteCallerAliases(config.callers);
   return config;
 }
 
@@ -1196,6 +1279,7 @@ export function loadRemoteConfig(): RemoteServerConfig {
 export function saveRemoteConfig(config: RemoteServerConfig): void {
   fs.mkdirSync(getConfigDir(), { recursive: true, mode: 0o700 });
   writeFileAtomic(getRemoteConfigPath(), JSON.stringify(config, null, 2));
+  noteCallerAliases(config.callers);
 }
 
 /** Directories already warned about (writeFileAtomic's in-place fallback). */
@@ -1839,10 +1923,10 @@ export function resolveSecrets(
       const varName = envMatch[1];
       // 1. Caller's explicit env mapping (pre-resolved values)
       let envVal = envOverrides?.[varName];
-      // 2. Prefixed env var (e.g., ALICE_GITHUB_TOKEN for caller "alice" + var "GITHUB_TOKEN")
-      if (envVal === undefined && callerAlias) {
-        const prefix = callerAlias.toUpperCase().replace(/-/g, '_');
-        envVal = process.env[`${prefix}_${varName}`];
+      // 2. Prefixed env var (e.g., ALICE_GITHUB_TOKEN for caller "alice" + var "GITHUB_TOKEN").
+      //    Not for a caller whose prefix belongs to another caller: those are its secrets.
+      if (envVal === undefined && callerAlias && !isCallerEnvShadowed(callerAlias)) {
+        envVal = process.env[`${callerEnvPrefix(callerAlias)}_${varName}`];
       }
       if (envVal !== undefined) {
         resolved[key] = envVal;

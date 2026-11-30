@@ -23,6 +23,10 @@ import {
   getCallerKeysDir,
   CALLER_ALIAS_REGEX,
   NO_CALLER_ALIAS,
+  callerCollisionMessage,
+  callerEnvPrefix,
+  collidingCallerAlias,
+  shadowedCallerAliases,
   type RemoteServerConfig,
   type CallerConfig,
 } from '../shared/config.js';
@@ -97,6 +101,28 @@ function assertValidAlias(alias: string): void {
   }
 }
 
+/**
+ * Refuse a NEW alias that shares its env prefix (and, on a case-insensitive
+ * filesystem, its key directory) with an existing caller: see "Caller alias
+ * collisions" in shared/config.ts. Re-issuing an existing caller is refused
+ * only for the later of a colliding pair: its keys may be the earlier one's
+ * key directory, so issuing them would replace the other caller's key.
+ */
+function assertNoAliasCollision(alias: string, config: RemoteServerConfig): void {
+  if (alias in config.callers) {
+    const owner = shadowedCallerAliases(config.callers).get(alias);
+    if (owner !== undefined) {
+      throw new Error(
+        `Caller "${alias}" can't be issued credentials: it collides with caller "${owner}" ` +
+          '(the aliases differ only in letter case or "-" versus "_"). Delete or rename one of them.',
+      );
+    }
+    return;
+  }
+  const existing = collidingCallerAlias(alias, config.callers);
+  if (existing !== undefined) throw new Error(callerCollisionMessage(alias, existing));
+}
+
 /** Clone the `default` caller's connections (the new-caller default access). */
 function defaultConnections(config: RemoteServerConfig): string[] {
   const defaultCaller = config.callers.default as CallerConfig | undefined;
@@ -120,6 +146,7 @@ export function createCallerWithKeys(
   if (alias in config.callers || callerKeyDirExists(alias)) {
     throw new Error(`Caller "${alias}" already exists`);
   }
+  assertNoAliasCollision(alias, config);
 
   // Generate the caller's keypair under keys/callers/<alias>/.
   const { publicKeys, fingerprint: fp } = createCaller(alias);
@@ -201,6 +228,7 @@ export function issueCallerBundle(opts: IssueCallerOptions): CallerBundleV1 {
   }
 
   const config = loadRemoteConfig();
+  assertNoAliasCollision(alias, config);
   const existing = config.callers[alias] as CallerConfig | undefined;
 
   // Mint the keypair in memory and serialize before any disk writes.
@@ -322,6 +350,7 @@ export function issueLocalCaller(opts: IssueLocalCallerOptions): IssueLocalCalle
   assertValidAlias(alias);
 
   const config = loadRemoteConfig();
+  assertNoAliasCollision(alias, config);
   const existing = config.callers[alias] as CallerConfig | undefined;
 
   const bundleKeys = generateKeyBundle();
@@ -412,9 +441,11 @@ export interface DeleteCallerResult {
   /**
    * What happened to `keys/callers/<alias>/`: removed, absent already, or left
    * in place because it is unsafe (a symlink, or the alias is not a valid
-   * caller path). Nothing is ever followed.
+   * caller path). Nothing is ever followed. `left-shared`: kept because it is
+   * also a remaining caller's (aliases differing only in letter case, on a
+   * case-insensitive filesystem).
    */
-  keysDir: 'removed' | 'absent' | 'left-unsafe';
+  keysDir: 'removed' | 'absent' | 'left-unsafe' | 'left-shared';
   /** Set when the key directory was left in place: say so to the operator. */
   warning?: string;
 }
@@ -462,16 +493,27 @@ export function deleteCaller(alias: string): DeleteCallerResult {
     );
   }
 
+  // A remaining caller with the same env prefix (a collision made before
+  // creation refused them) shares this caller's prefixed env vars, and on a
+  // case-insensitive filesystem perhaps its key directory: leave those to it.
+  const prefix = callerEnvPrefix(alias);
+  const sharers = Object.keys(config.callers).filter(
+    (a) => a !== alias && callerEnvPrefix(a) === prefix,
+  );
+
   // Clean up prefixed env vars referenced by this caller's env mapping.
   const caller = config.callers[alias];
   if (caller.env) {
     const envUpdates: Record<string, string> = {};
     for (const mapping of Object.values(caller.env)) {
       const envMatch = /^\$\{(.+)\}$/.exec(mapping);
-      if (envMatch) envUpdates[envMatch[1]] = ''; // empty string = delete
+      if (!envMatch) continue;
+      if (sharers.length > 0 && envMatch[1].startsWith(`${prefix}_`)) continue;
+      envUpdates[envMatch[1]] = ''; // empty string = delete
     }
     if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);
   }
+  const sharedKeyDirWith = keyDirSafe ? sharedKeyDirOwner(callersRoot, alias, sharers) : undefined;
 
   const { [alias]: _removed, ...remainingCallers } = config.callers;
   config.callers = remainingCallers;
@@ -479,6 +521,15 @@ export function deleteCaller(alias: string): DeleteCallerResult {
 
   // Remove the caller's key directory (checked again: never follows a symlink).
   let keysDir: DeleteCallerResult['keysDir'] = 'left-unsafe';
+  if (sharedKeyDirWith !== undefined) {
+    keysDir = 'left-shared';
+    const warning =
+      `Caller "${alias}" was removed from config and vault. Its key directory was left in ` +
+      `place because it is also caller "${sharedKeyDirWith}"'s (the aliases differ only in ` +
+      'letter case on a case-insensitive filesystem).';
+    log.warn(warning);
+    return { alias, keysDir, warning };
+  }
   if (keyDirSafe) {
     try {
       keysDir = removeCallerDir(callersRoot, alias) ? 'removed' : 'absent';
@@ -503,6 +554,24 @@ export function deleteCaller(alias: string): DeleteCallerResult {
   }
   log.info(`Deleted caller "${alias}"`);
   return { alias, keysDir };
+}
+
+/**
+ * Which of `others` has the very same key directory as `alias` (one directory
+ * under two names, on a case-insensitive filesystem), if any.
+ */
+function sharedKeyDirOwner(root: string, alias: string, others: string[]): string | undefined {
+  const id = (a: string): string | undefined => {
+    try {
+      const st = fs.statSync(callerChildPath(root, a));
+      return `${st.dev}:${st.ino}`;
+    } catch {
+      return undefined;
+    }
+  };
+  const mine = id(alias);
+  if (mine === undefined) return undefined;
+  return others.find((a) => id(a) === mine);
 }
 
 /** Re-exported for callers that want to introspect config without re-importing. */

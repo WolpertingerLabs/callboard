@@ -9,7 +9,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import {
+  callerEnvPrefix,
   getEnvFilePath,
+  isCallerEnvShadowed,
+  shadowedCallerAliases,
   writeFileAtomic,
   type RemoteServerConfig,
   type CallerConfig,
@@ -17,14 +20,15 @@ import {
 
 // ── Caller prefix helpers ────────────────────────────────────────────────────
 
-/** Convert caller alias to env var prefix: "default" → "DEFAULT", "my-agent" → "MY_AGENT" */
-export function callerToPrefix(callerAlias: string): string {
-  return callerAlias.toUpperCase().replace(/-/g, '_');
-}
+/**
+ * Convert caller alias to env var prefix: "default" → "DEFAULT", "my-agent" → "MY_AGENT".
+ * Lossy: see "Caller alias collisions" in shared/config.ts.
+ */
+export const callerToPrefix = callerEnvPrefix;
 
 /** Get prefixed env var name: ("default", "GITHUB_TOKEN") → "DEFAULT_GITHUB_TOKEN" */
 export function prefixedEnvVar(callerAlias: string, secretName: string): string {
-  return `${callerToPrefix(callerAlias)}_${secretName}`;
+  return `${callerEnvPrefix(callerAlias)}_${secretName}`;
 }
 
 // ── .env file I/O ────────────────────────────────────────────────────────────
@@ -263,6 +267,9 @@ export function isSecretSetForCaller(
     const mapping = callerEnv[secretName];
     const envMatch = /^\$\{(.+)\}$/.exec(mapping);
     if (envMatch) {
+      // A shadowed caller (see shared/config.ts) resolves no env references:
+      // the var it names may be the other caller's.
+      if (isCallerEnvShadowed(callerAlias)) return false;
       // It's an env var reference — check if that var is set
       const varName = envMatch[1];
       return process.env[varName] !== undefined && process.env[varName] !== '';
@@ -271,7 +278,8 @@ export function isSecretSetForCaller(
     return mapping !== '';
   }
 
-  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN)
+  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN), unless the prefix is another caller's
+  if (isCallerEnvShadowed(callerAlias)) return false;
   const prefixed = prefixedEnvVar(callerAlias, secretName);
   return process.env[prefixed] !== undefined && process.env[prefixed] !== '';
 }
@@ -296,6 +304,15 @@ export function setCallerSecrets(
   const caller = config.callers[callerAlias] as CallerConfig | undefined;
   if (!caller) {
     throw new Error(`Unknown caller: ${callerAlias}`);
+  }
+  // Never write through a prefix another caller owns (see shared/config.ts).
+  const owner = shadowedCallerAliases(config.callers).get(callerAlias);
+  if (owner !== undefined) {
+    throw new Error(
+      `Caller "${callerAlias}" can't set secrets: its secret prefix ` +
+        `${callerEnvPrefix(callerAlias)}_ belongs to caller "${owner}" (the aliases differ only ` +
+        `in letter case or "-" versus "_"). Delete or rename one of them.`,
+    );
   }
 
   const envUpdates: Record<string, string> = {};
