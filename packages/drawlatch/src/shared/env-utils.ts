@@ -186,8 +186,8 @@ export function loadEnvFile(): Record<string, string> {
 
 /**
  * Apply `updates` (empty string = delete) and `keysToRemove` to the .env
- * file and replace it atomically (0600 for a new file, the existing mode
- * otherwise). Validates the values being set first; entries already in the
+ * file and replace it atomically, mode 0600 (a looser existing mode is not
+ * kept). Validates the values being set first; entries already in the
  * file are carried through unchanged. On any error nothing is written. Does
  * not touch process.env. Returns the keys set and the keys removed.
  */

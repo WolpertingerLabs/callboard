@@ -13,6 +13,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { ensureSecretDir, writeSecretFile } from '../secret-file.js';
+
 /** A full identity keypair bundle */
 export interface KeyBundle {
   /** Ed25519 signing keypair */
@@ -131,7 +133,7 @@ export function deserializePublicKeys(data: SerializedPublicKeys): PublicKeyBund
  *   <dir>/exchange.key.pem     (0600)
  */
 export function saveKeyBundle(bundle: KeyBundle, dir: string): void {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureSecretDir(dir);
 
   const serialized = serializeKeyBundle(bundle);
 
@@ -143,13 +145,9 @@ export function saveKeyBundle(bundle: KeyBundle, dir: string): void {
     mode: 0o644,
   });
 
-  // Private keys — owner-only
-  fs.writeFileSync(path.join(dir, 'signing.key.pem'), serialized.signing.privateKey, {
-    mode: 0o600,
-  });
-  fs.writeFileSync(path.join(dir, 'exchange.key.pem'), serialized.exchange.privateKey, {
-    mode: 0o600,
-  });
+  // Private keys — owner-only, exactly 0600 even over an existing looser file
+  writeSecretFile(path.join(dir, 'signing.key.pem'), serialized.signing.privateKey);
+  writeSecretFile(path.join(dir, 'exchange.key.pem'), serialized.exchange.privateKey);
 }
 
 /**

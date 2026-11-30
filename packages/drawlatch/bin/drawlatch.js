@@ -47,6 +47,9 @@ const { readLocalStreamToken, getLocalStreamTokenPath } = await import(
   join(PKG_ROOT, "dist/remote/local-token.js")
 );
 
+// Secret files: 0600 via temp file + rename, whatever the umask or old mode
+const { writeSecretFile } = await import(join(PKG_ROOT, "dist/shared/secret-file.js"));
+
 // Import env utils
 const { isSecretSetForCaller, loadEnvFile: loadEnvFileVars } = await import(
   join(PKG_ROOT, "dist/shared/env-utils.js")
@@ -293,7 +296,7 @@ async function cmdInit() {
       connectTimeout,
       requestTimeout,
     };
-    writeFileSync(proxyConfigPath, JSON.stringify(proxyConfig, null, 2) + "\n", { mode: 0o600 });
+    writeSecretFile(proxyConfigPath, JSON.stringify(proxyConfig, null, 2) + "\n");
     steps.push(`Proxy config: CREATED`);
   }
 
@@ -308,7 +311,7 @@ async function cmdInit() {
       rateLimitPerMinute: 60,
       callers: {},
     };
-    writeFileSync(remoteConfigPath, JSON.stringify(remoteConfig, null, 2) + "\n", { mode: 0o600 });
+    writeSecretFile(remoteConfigPath, JSON.stringify(remoteConfig, null, 2) + "\n");
     steps.push(`Remote config: CREATED`);
   }
 
@@ -322,7 +325,7 @@ async function cmdInit() {
       "# Secrets are prefixed per caller (e.g., DEFAULT_GITHUB_TOKEN)",
       "",
     ];
-    writeFileSync(ENV_FILE, envLines.join("\n") + "\n", { mode: 0o600 });
+    writeSecretFile(ENV_FILE, envLines.join("\n") + "\n");
     steps.push(`.env file: CREATED`);
   }
 
@@ -360,8 +363,8 @@ async function cmdStart() {
   const port = values.port ? parseInt(values.port, 10) : config.port;
   const host = values.host || config.host;
 
-  mkdirSync(LOG_DIR, { recursive: true });
-  const logFd = openSync(LOG_FILE, "a");
+  mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
+  const logFd = openSync(LOG_FILE, "a", 0o600);
 
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     detached: true,
@@ -1090,7 +1093,7 @@ async function cmdIssueCaller() {
 
     if (values.output) {
       const outPath = resolve(values.output);
-      writeFileSync(outPath, json, { mode: 0o600 });
+      writeSecretFile(outPath, json);
       console.error(`\nWrote credential bundle to ${outPath}`);
       console.error(`  Caller:      ${bundle.callerAlias}`);
       console.error(`  Fingerprint: ${bundle.fingerprint}`);

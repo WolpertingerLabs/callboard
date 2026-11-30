@@ -7,7 +7,6 @@
  */
 import {
   readFileSync,
-  writeFileSync,
   existsSync,
   readdirSync,
   mkdirSync,
@@ -15,19 +14,12 @@ import {
   rmSync,
   statSync,
   accessSync,
-  chmodSync,
-  openSync,
-  fsyncSync,
-  closeSync,
-  unlinkSync,
   realpathSync,
   lstatSync,
-  fchownSync,
   constants as fsConstants,
   type Stats,
 } from "fs";
-import { join, dirname, basename } from "path";
-import { randomBytes } from "crypto";
+import { join } from "path";
 import { homedir } from "os";
 import { fingerprint, deserializePublicKeys } from "@wolpertingerlabs/drawlatch/shared/crypto";
 import { migrateKeyLayout } from "@wolpertingerlabs/drawlatch/shared/migrations";
@@ -36,7 +28,7 @@ import { BINARY_OVERRIDE_PHRASING, checkBinaryPath, type BinaryPathCheck } from 
 import { createLogger } from "../utils/logger.js";
 import { createAgent, getAgent, listAgents, readLegacyBinding } from "./agent-file-service.js";
 import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGrantKey, setCallerGrant, type CallerGrants } from "./caller-grants.js";
-import { atomicWriteFileSync } from "../utils/atomic-write.js";
+import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { getLatestAnthropicRoleModels } from "./openrouter-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
@@ -427,15 +419,14 @@ function resolveSettingsWriteTarget(): string | null {
  * - **Links:** the target is resolved through symlinks first. A symlink whose
  *   target does not exist yet is written *through* with a plain write, which
  *   lets the kernel follow the whole chain and create the final file. That is
- *   only ever a first save, with no previous content to protect, and the new
- *   file gets the same mode (0666 less the umask) as any other first save. A
+ *   only ever a first save, with no previous content to protect. A
  *   file with more than one hard link is written in place, since a rename would
  *   split it from its other names. That gives up atomicity, which the old
  *   writer never had either.
- * - **Mode and owner:** the file holds API keys, so the temp file takes the
- *   existing file's exact mode (set with chmod, so the umask cannot strip bits)
- *   and, best effort, its owner and group. A non-root process may not chown;
- *   EPERM is ignored.
+ * - **Mode and owner:** the file holds API keys, so it is always written 0600
+ *   (`utils/secret-file.ts`: fchmod'ed, whatever the umask or the old file's
+ *   mode) and, best effort, keeps the existing file's owner and group. A
+ *   non-root process may not chown; EPERM is ignored.
  * - **Read-only file:** a rename would replace a read-only file that a
  *   truncating write could not, so write access is checked first. A read-only
  *   settings file still refuses the save with EACCES, as before.
@@ -447,7 +438,7 @@ function saveSettings(settings: AgentSettings): void {
   const data = JSON.stringify(settings, null, 2);
   const target = resolveSettingsWriteTarget();
   if (target === null) {
-    writeFileSync(SETTINGS_FILE, data);
+    writeSecretFileInPlaceSync(SETTINGS_FILE, data);
     return;
   }
   let existing: Stats | undefined;
@@ -456,37 +447,10 @@ function saveSettings(settings: AgentSettings): void {
     existing = statSync(target);
   }
   if (existing && existing.nlink > 1) {
-    writeFileSync(target, data);
+    writeSecretFileInPlaceSync(target, data);
     return;
   }
-  const mode = existing ? existing.mode & 0o777 : undefined;
-  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  try {
-    writeFileSync(tmp, data, { flag: "wx", ...(mode !== undefined && { mode }) });
-    // `mode` above is filtered through the umask; set it exactly.
-    if (mode !== undefined) chmodSync(tmp, mode);
-    const fd = openSync(tmp, "r+");
-    try {
-      if (existing) {
-        try {
-          fchownSync(fd, existing.uid, existing.gid);
-        } catch (err: any) {
-          if (err?.code !== "EPERM") throw err;
-        }
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, target);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      /* never created, or already renamed */
-    }
-    throw err;
-  }
+  writeSecretFileSync(target, data, existing ? { owner: { uid: existing.uid, gid: existing.gid } } : {});
 }
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -1071,7 +1035,7 @@ export function migrateCallerBindings(): void {
     return;
   }
   if (callerGrantStoreVerifies()) {
-    atomicWriteFileSync(CALLER_GRANTS_MIGRATED, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    writeSecretFileSync(CALLER_GRANTS_MIGRATED, `${new Date().toISOString()}\n`);
     stripLegacyBindingFields();
     log.info("Caller grant store already present; marked the migration from agent.json as done");
     return;
@@ -1096,7 +1060,7 @@ export function migrateCallerBindings(): void {
     if (grant.local !== undefined || grant.remote !== undefined) grants[alias] = { ...grant, grantedAt };
   }
   initCallerGrants(grants);
-  atomicWriteFileSync(CALLER_GRANTS_MIGRATED, `${grantedAt}\n`, { mode: 0o600 });
+  writeSecretFileSync(CALLER_GRANTS_MIGRATED, `${grantedAt}\n`);
   for (const line of outcomes) log.info(line);
   stripLegacyBindingFields();
   log.info(`Caller grants moved to the operator store (${Object.keys(grants).length} agent(s) bound)`);

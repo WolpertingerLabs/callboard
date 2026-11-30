@@ -456,8 +456,8 @@ async function cmdStart() {
   }
 
   const port = values.port || getConfiguredPort() || DEFAULT_PORT;
-  mkdirSync(LOG_DIR, { recursive: true });
-  const logFd = openSync(LOG_FILE, "a");
+  mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
+  const logFd = openSync(LOG_FILE, "a", 0o600);
 
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     detached: true,
