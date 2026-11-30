@@ -63,13 +63,19 @@ const TEST_SECRETS: Record<string, string> = {
 };
 
 function mockFetchResponse(body: unknown, status = 200): Response {
+  // Bodies are read through the capped stream reader, so the mock needs a
+  // real stream: a fresh one per access, since a mock may be reused.
+  const text = JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? 'OK' : 'Error',
     headers: new Headers({ 'content-type': 'application/json' }),
+    get body() {
+      return new Response(text).body;
+    },
     json: () => Promise.resolve(body),
-    text: () => Promise.resolve(JSON.stringify(body)),
+    text: () => Promise.resolve(text),
   } as unknown as Response;
 }
 

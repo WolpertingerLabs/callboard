@@ -379,14 +379,12 @@ describe('quota markers at shutdown', () => {
     });
   }
 
-  /** An unauthenticated client trickling a large body: close() can't finish. */
+  /** A client still sending its request headers: close() can't finish. (An
+   *  unauthenticated body is refused and its connection closed at once.) */
   async function slowSocket(srv: Server): Promise<net.Socket> {
     const sock = net.connect((srv.address() as AddressInfo).port, '127.0.0.1');
     await once(sock, 'connect');
-    sock.write(
-      'POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\n' +
-        'X-Session-Id: bogus\r\nContent-Length: 1000000\r\n\r\nx',
-    );
+    sock.write('POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\n');
     return sock;
   }
 

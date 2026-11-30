@@ -11,12 +11,32 @@
  * These tests assert the refusals as hard as the admissions.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Workspace } from "shared/types/workspace.js";
 
-const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-repo-scope-"));
+/**
+ * The fixture's world ends at `tmpRoot`. Several rules here walk up for a
+ * `.git`, and `/tmp/.git` appears and disappears under a parallel worker (see
+ * git-ceiling.ts); without a ceiling the "nothing above it is a repo" cases
+ * read `refused` whenever a run overlapped one.
+ */
+const ceiling = vi.hoisted(() => ({ root: undefined as string | undefined }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const { existsSyncUnderCeiling: wrap } = await import("../__tests__/git-ceiling.js");
+  const existsSync = wrap(fs.existsSync, () => ceiling.root);
+  return { ...fs, existsSync, default: { ...fs, existsSync } };
+});
+
+// `outer/.git` is the stray, present on every run rather than on an unlucky
+// one: `tmpRoot`'s parent IS a repository, as `/tmp` is while a Codex turn runs.
+const outer = mkdtempSync(join(tmpdir(), "callboard-repo-scope-"));
+writeFileSync(join(outer, ".git"), "gitdir: /elsewhere\n");
+const tmpRoot = join(outer, "fixture");
+mkdirSync(tmpRoot);
+ceiling.root = tmpRoot;
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
 
 const repo = join(tmpRoot, "callboard");
@@ -45,7 +65,6 @@ const nestedRepoInner = join(nestedRepo, "inner-wt"); // never created
  */
 const repoViaAlias = join(tmpRoot, "callboard-alias");
 
-
 for (const dir of [repo, nested, liveWorktree, neighbour, stranger, nestedRepo]) mkdirSync(dir, { recursive: true });
 symlinkSync(repo, repoViaAlias);
 // `nest` is a repo that contains a repo. Only these two get `.git`, so the
@@ -71,7 +90,19 @@ vi.mock("../utils/git.js", async (importOriginal) => ({
 
 const { createRepoScope, createLiveBranchResolver } = await import("./chat-repo-scope.js");
 
-afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
+afterAll(() => rmSync(outer, { recursive: true, force: true }));
+
+describe("fixture isolation", () => {
+  it("hides a .git above the fixture, and only above it", () => {
+    // Non-vacuous: the stray is really there, and the ceiling is what hides it.
+    expect(statSync(join(outer, ".git")).isFile()).toBe(true);
+    expect(existsSync(join(outer, ".git"))).toBe(false);
+    // Fixture `.git`s are untouched, at any depth.
+    expect(existsSync(join(repo, ".git"))).toBe(true);
+    expect(existsSync(join(nestParent, ".git"))).toBe(true);
+    expect(existsSync(join(tmpRoot, ".git"))).toBe(false);
+  });
+});
 
 function workspace(cwd: string, repoPath: string, branch: string): Workspace {
   return {

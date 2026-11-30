@@ -12,12 +12,40 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { DEFAULT_SPACE_ID, type SpaceListItem, type SpacePatch } from "shared";
-import { spaceOfChat, chatCountsBySpace, emptySpace, folderGroups, moveChatsToSpace, rootsInFolder, spaceContents, SpaceMoveError } from "../services/space-service.js";
-import { createSpace, deleteSpaceRecord, getSpace, isValidSpaceId, listSpaces, reorderSpaces, SpaceValidationError, updateSpace } from "../services/space-store.js";
+import {
+  spaceOfChat,
+  chatCountsBySpace,
+  emptySpace,
+  folderGroups,
+  moveChatsToSpace,
+  rootsInFolder,
+  spaceContents,
+  SpaceMoveError,
+} from "../services/space-service.js";
+import {
+  createSpace,
+  deleteSpaceRecord,
+  getSpace,
+  isValidSpaceId,
+  listSpaces,
+  reorderSpaces,
+  SpaceValidationError,
+  updateSpace,
+} from "../services/space-store.js";
 import { listJobs, updateJob } from "../services/job-store.js";
 import { clearListCaches } from "../services/list-caches.js";
 import { sessionRegistry } from "../services/session-registry.js";
 import { createLogger } from "../utils/logger.js";
+import { narrowsPluginScope, patchChangesHookSet } from "../services/space-agent-scope.js";
+
+/**
+ * A space's plugin scope decides which app plugins, and so which hooks
+ * (guards included), its chats run. Changing it, its folder rules, or moving
+ * chats into a space that leaves a plugin out is the operator's: a logged-in
+ * session only, never a bearer API key.
+ */
+const OPERATOR_ONLY = "Changing which app plugins a space's chats run needs a logged-in session, not an API key.";
+const isSession = (res: Response) => res.locals?.authMethod === "session";
 
 const log = createLogger("spaces");
 
@@ -89,6 +117,7 @@ spacesRouter.post("/", (req: Request, res: Response) => {
   // #swagger.summary = 'Create a space'
   /* #swagger.requestBody = { required: true, content: { "application/json": { schema: { type: "object", required: ["name"], properties: { name: { type: "string" }, emoji: { type: "string" }, color: { type: "string" }, folderRules: { type: "array", items: { type: "string" } }, instructions: { type: "string" } } } } } } */
   const body = (req.body ?? {}) as SpacePatch;
+  if (!isSession(res) && patchChangesHookSet(body as Record<string, unknown>)) return res.status(403).json({ error: OPERATOR_ONLY });
   if (typeof body.name !== "string") return res.status(400).json({ error: "name is required" });
   try {
     const space = createSpace(body as SpacePatch & { name: string });
@@ -139,6 +168,7 @@ spacesRouter.patch("/:id", (req, res) => {
   // #swagger.tags = ['Spaces']
   // #swagger.summary = 'Update a space (delta)'
   // #swagger.description = 'Only the keys present are changed; null clears an optional field. defaults and agentScope merge key by key.'
+  if (!isSession(res) && patchChangesHookSet((req.body ?? {}) as Record<string, unknown>)) return res.status(403).json({ error: OPERATOR_ONLY });
   try {
     const space = updateSpace(req.params.id, (req.body ?? {}) as SpacePatch);
     if (!space) return res.status(404).json({ error: "Space not found" });
@@ -169,6 +199,9 @@ spacesRouter.delete("/:id", (req: Request, res: Response) => {
       // default view, so filing chats there would quietly hide them.
       if (target.archived) return res.status(400).json({ error: `Space "${target.name}" is archived — unarchive it or pick another space` });
     }
+    // Its chats go to moveTo (or the default space): a narrower plugin scope there is the operator's call.
+    if (!isSession(res) && narrowsPluginScope(getSpace(id)?.agentScope, getSpace(moveTo ?? DEFAULT_SPACE_ID)?.agentScope))
+      return res.status(403).json({ error: OPERATOR_ONLY });
     const { members } = spaceContents(id);
     const jobs = listJobs().filter((job) => job.defaults?.spaceId === id);
     if ((members.length || jobs.length) && moveTo === undefined) {
@@ -208,6 +241,10 @@ spacesRouter.post("/:id/move", (req, res) => {
   try {
     const ids: string[] = [...(chatIds ?? [])];
     if (folder) ids.push(...rootsInFolder(folder, typeof fromSpace === "string" && fromSpace ? fromSpace : DEFAULT_SPACE_ID));
+    if (!isSession(res)) {
+      const to = getSpace(target)?.agentScope;
+      if (ids.some((id) => narrowsPluginScope(getSpace(spaceOfChat(id))?.agentScope, to))) return res.status(403).json({ error: OPERATOR_ONLY });
+    }
     const result = ids.length ? moveChatsToSpace(ids, target) : { movedRoots: [], chatCount: 0, failed: [] };
     res.json(result);
   } catch (err) {

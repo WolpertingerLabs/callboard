@@ -191,8 +191,11 @@ describe.skipIf(!processTrackingAvailable())("provider-process (Linux /proc)", (
     const cli = startCli(marker, { tool: true, detached: true });
     const pids = await cliPids(cli);
     extra.push(pids.detached!);
-    expect(await until(() => alive(pids.detached!))).toBe(true);
-    expect(environHasMarker(pids.detached!, marker)).toBe(true);
+    // Polled, not read once: `$!` is the `setsid` that is about to exec
+    // `sleep`, and /proc/<pid>/environ reads empty while an exec is replacing
+    // the address space (~4% of reads under load). The marker is inherited
+    // across the exec, so it does show up; a process without one never would.
+    expect(await until(() => environHasMarker(pids.detached!, marker))).toBe(true);
     const rec = findOwnChildWithMarker(marker)!;
     expect(await terminateOrphan(rec, { graceMs: 2000, pollMs: 25 })).toBe(true);
     expect(await until(() => !alive(pids.tool!))).toBe(true);

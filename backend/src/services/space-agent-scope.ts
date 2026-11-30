@@ -20,3 +20,24 @@ export function appPluginInScope(scope: SpaceAgentScope | undefined, pluginId: s
 export function scopedAppPlugins(scope: SpaceAgentScope | undefined): AppPlugin[] {
   return getEnabledAppPlugins().filter((plugin) => appPluginInScope(scope, plugin.id));
 }
+
+/**
+ * Whether moving a chat from a space with `from` to one with `to` takes any
+ * app plugin away from it (and so any of its hooks, guards included). Absent
+ * `plugins` means every enabled plugin.
+ */
+export function narrowsPluginScope(from: SpaceAgentScope | undefined, to: SpaceAgentScope | undefined): boolean {
+  if (!to?.plugins) return false;
+  if (!from?.plugins) return true;
+  return from.plugins.some((p) => !to.plugins!.includes(p));
+}
+
+/**
+ * The keys of a space patch that change which plugins (and so which hooks) a
+ * chat in it runs: its plugin scope, and its folder rules (which pick the
+ * space, and so the scope, of a new chat). Only a logged-in session may send
+ * them (routes/spaces.ts).
+ */
+export function patchChangesHookSet(patch: Record<string, unknown>): boolean {
+  return Object.keys(patch).some((k) => k.startsWith("agentScope") || k.startsWith("folderRules"));
+}

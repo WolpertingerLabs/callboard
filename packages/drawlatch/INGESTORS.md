@@ -82,10 +82,42 @@ Listeners start when the daemon starts, for every caller connection that has an 
 | --- | --- |
 | `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running (or already starting) returns its status, so a listener never gets a second consumer. A stop that lands while a start is still in progress wins: the start reports that the listener was stopped, and nothing keeps running. An agent can start or restart only what the config defines and doesn't mark `disabled`: an `instance_id` must be an entry in `listenerInstances`, and a disabled instance is refused until the operator removes `disabled`. A connection-level `disabled` (in `ingestorOverrides`) refuses every instance of that connection, named or default. Starting all instances skips disabled ones. The dashboard can also start a disabled or unlisted instance. |
 | `list_listener_configs` | The configurable fields for each connection, and whether it supports multiple instances. |
-| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
-| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. |
+| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. Values are checked against their field (see [Limits](#limits)), and a new instance against the instance ceilings; a refused call saves nothing. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
+| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. An agent can't delete an instance that is `disabled`, or one whose connection's listener is; the dashboard can. |
 | `resolve_listener_options` | Live choices for fields with dynamic options: Discord `guildIds` and Trello `boardId`. |
 | `test_ingestor` | GitHub and Stripe: checks that the signing secret is set. The others, Trello included, make a test request to the service. (Slack's test currently always fails with a header conflict.) |
+
+### Limits
+
+Set by the operator as `listenerLimits` in `remote.config.json`. Every setting is optional and is a positive integer. Anything else, `0` included, falls back to the default with a warning. No setting means "unlimited": to loosen one, set it high. No tool writes `listenerLimits`.
+
+```json
+{ "listenerLimits": { "maxInstancesPerConnection": 20, "maxInstancesGlobal": 200 } }
+```
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `maxInstancesPerConnection` | `10` | Named instances (`listenerInstances` entries) an agent may create on one connection, per caller. |
+| `maxInstancesPerCaller` | `25` | Named instances an agent may create across one caller's connections. |
+| `maxInstancesGlobal` | `100` | Named instances across every caller. Applies to the dashboard too, and to running them: at boot, a config holding more starts only this many (in config order) and logs a warning for each one it skips, and a further start is refused until one stops. `list_listener_instances` gives the reason as `notStarted` on each instance it declined to start. Default (single-instance) listeners don't count. |
+| `maxInstanceIdLength` | `64` | Longest new instance ID. |
+| `maxParamStringLength` | `1024` | Longest string param, or string in a list param. |
+| `maxParamArrayLength` | `100` | Most entries in a `text[]` or `multiselect` param. |
+| `maxParamsBytes` | `16384` | Largest serialized `params` of one listener, after the merge. |
+| `minPollIntervalMs` | `5000` | Smallest `intervalMs` param accepted, whatever the field's own `min`. |
+| `maxEventsPerMinute` | `6000` | Events one instance buffers per fixed one-minute window; the rest are dropped, with a warning in the log. The window carries over when the listener restarts. |
+| `maxEventBytes` | `1048576` | Largest event payload buffered as is (or the per-instance, per-caller or pool budget, if smaller). A bigger one is buffered as `{"_drawlatch": {"dropped": …, "bytes": …, "limit": …}}`. |
+| `maxBufferBytes` | `4194304` | Payload bytes one instance's buffer holds; its oldest events are evicted to stay under it. |
+| `maxCallerEventBytes` | `67108864` | Payload bytes all of one caller's listeners hold together. Over it, that caller's oldest events are evicted. |
+| `maxEventPoolBytes` | `268435456` | Payload bytes every listener holds together. Over it, the oldest events of the caller holding the most are evicted, so a caller filling the pool loses its own events, not another caller's (an operator's default listener, say). |
+
+Event budgets never refuse an event: they make room by evicting. Every buffered copy counts, so one webhook delivered to several matching instances counts once per instance. A stopped or deleted listener gives its bytes back.
+
+`_default` can't be an instance ID (it names the single-instance listener): `set_listener_params` refuses it, and an instance by that name in a hand-edited config isn't started.
+
+The instance ceilings are checked before anything is saved, so a refused `create_instance` leaves the config as it was. The dashboard may exceed the per-connection and per-caller ceilings, not the global one.
+
+`set_listener_params` checks each value against its field, from the agent and the dashboard alike: `text` and `secret` take a string (and must match the field's `pattern`, if any), `text[]` a list of strings, `multiselect` a list of the field's options, `select` one of them (any string or number when the options are fetched), `boolean` `true` or `false`, and `number` a finite number within the field's `min` and `max`. `null` and `""` always pass: they clear the value. An `intervalMs` below the minimum is refused rather than raised to it, so the stored value is always the one asked for.
 
 ### Secret-typed params are write-only
 
@@ -180,7 +212,7 @@ To reply to a slash command or interaction, call `chat.postMessage` (or another 
 
 ## Webhooks
 
-The daemon accepts `POST /webhooks/<path>` (`github`, `stripe`, `trello`), with JSON bodies up to 1 MB and 120 requests per minute per IP. Each delivery goes to every caller's listener on that path:
+The daemon accepts `POST /webhooks/<path>` (`github`, `stripe`, `trello`), with JSON bodies (`Content-Type: application/json`) up to 1 MiB and 120 requests per minute per IP. A path with no listener gets `404`, and a delivery without a signature header the path's listener could accept gets `403`, both before the body is read. Bodies may be `gzip`, `deflate` or `br` encoded (signatures are checked on the decoded body), still capped at 1 MiB decoded and at 100 times the bytes sent; other encodings get `415`. A body must arrive within 5 seconds and can't pause for more than 2. At most 2 deliveries per client per path, 4 per client overall, 16 per path and 64 overall are read at once; past that, `503` with `Retry-After`. One slow sender can't hold a path, so a provider's real deliveries still get through. Each delivery goes to every caller's listener on that path:
 
 - `200` if any listener accepted it (including one that filtered it out)
 - `403` if all rejected it
@@ -213,6 +245,9 @@ Each cycle makes the configured request with the connection's headers, reads the
 - **URL checks:** listener params (which an agent can set with `set_listener_params`) are substituted into the poll URL as written. The result must contain no control characters and no `.` or `..` path segment, and once parsed must match the connection's `allowedEndpoints`; the parsed URL is what is polled. Otherwise the listener goes to `error` without sending anything, and the error says to fix the listener params.
 - **Redirects:** followed only to a URL on the poll URL's own origin (same scheme, host, and port) that also matches the connection's `allowedEndpoints`, exclusions included, and has no `.`/`..` path segment (`..%2F` and `..%5C` included), checked on every hop as for a proxied request; never from `https` to `http`, and at most 5 hops. A redirect anywhere else isn't requested, so the connection's headers never reach another host or a path the allowlist leaves out. It counts as an error, reported as `redirect not followed` with the origin and path of its `Location` (query dropped, secrets shown as `${NAME}`). Webhook auto-registration requests and Slack's Socket Mode connect follow the same rule.
 - **Logs and errors:** the startup line shows the poll URL as the template wrote it (`/bot${TELEGRAM_BOT_TOKEN}/…`), never the resolved URL. A failed request's error names the failure (`request failed: TypeError: fetch failed ← Error: connect ECONNREFUSED …`) with the request URL, any other URL, and every request header value and body cut out, and any remaining secret shown as `${NAME}`. Webhook auto-registration errors and logs are handled the same way.
+- **Scheduling:** one poll at a time. The next starts `intervalMs` after the previous one finished, so a slow upstream delays polls rather than stacking them up. Stopping or restarting the listener cancels the poll in flight; nothing from it is emitted.
+- **Deadlines:** the connection gets 10 s to open, the response headers 15 s (the template's or connector's `headersTimeoutMs`, for long-poll APIs), and the whole poll 30 s, or the headers deadline plus 15 s if that is longer. The whole poll includes minting an OAuth2 token. A poll that runs out is cancelled and counts as an error: `poll timed out waiting for response headers after <n>ms` or `poll timed out after <n>ms`. Webhook auto-registration requests and Slack's `apps.connections.open` each get 15 s, and trigger dispatches 30 s.
+- **Response size:** a poll response is read up to 4 MiB, counted after decompression; a bigger one is cancelled and counts as an error (`response too large …`). See [Response size limits](README.md#response-size-limits).
 - **Errors:** an error sets the state to `reconnecting`. After 10 consecutive errors (non-2xx, or no array at `responsePath`) the listener stops in `error`. A success resets the count.
 - **OAuth2 connections:** on a connection with an [`oauth2`](README.md#oauth2-token-minting) block, each poll gets a managed token from the same token manager (and cache) as `secure_request`, minted for the caller that owns the listener. It replaces any `Authorization` in the poll config's `headers`. A `401` mints a fresh token and polls again once; a second `401` counts as one ordinary error. A terminal token failure (`invalid_grant`, refused scopes, and the other codes listed in the README) stops the listener in `error` at once rather than retrying ten times. Fix the credential, then restart the listener. The listener's own secrets don't include the OAuth2 credentials, so `${VAR}` in a poll `url`, `body`, or `headers` can't reference them, and the token is scrubbed from buffered events and error messages like any withheld secret. A `401` on a token under 30 s old doesn't re-mint and counts as an ordinary error. Only poll listeners get managed tokens: an `oauth2` connection with any other listener type is refused when it loads. No built-in template combines `oauth2` with a listener yet.
 
@@ -241,6 +276,7 @@ These fields go in a connection template's `ingestor` block, or in a custom conn
 | | `eventType` | Default `poll`. |
 | | `headers` | Extra headers; `${VAR}` placeholders resolve from secrets. These override the connection's headers with the same name, except `Authorization` on an `oauth2` connection, which is always the managed token. |
 | | `etag` | Send `If-None-Match`; a `304` counts as an empty success. |
+| | `headersTimeoutMs` | How long to wait for response headers, for long-poll APIs. Default 15000, clamped to 1000–120000. Template or connector config only; per-caller overrides don't set it. |
 
 Listener fields shown in the dashboard come from the template's `listenerConfig`, and `testIngestor` defines what `test_ingestor` does.
 

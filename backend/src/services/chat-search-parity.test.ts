@@ -63,12 +63,23 @@ import { join } from "node:path";
  */
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
+const ceiling = vi.hoisted(() => ({ root: undefined as string | undefined }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const { existsSyncUnderCeiling } = await import("../__tests__/git-ceiling.js");
+  const existsSync = existsSyncUnderCeiling(fs.existsSync, () => ceiling.root);
+  return { ...fs, existsSync, default: { ...fs, existsSync } };
+});
+
 // The project-dir decoder is lossy for most non-alphanumerics, so the fixture
 // root itself must stay within characters it round-trips. macOS's per-user
 // tmpdir (`/var/folders/t2/zwj_rw5x…/T`) has underscores; decoding it fails and
 // the decoy projection below silently never forms. Fall back to /tmp there.
 const fixtureBase = /^[A-Za-z0-9/.-]+$/.test(tmpdir()) ? tmpdir() : "/tmp";
 const tmpRoot = mkdtempSync(join(fixtureBase, "callboard-parity-"));
+// The `unevaluable` row needs nothing above the fixture to be a repository,
+// and `/tmp/.git` comes and goes under a parallel Codex turn (git-ceiling.ts).
+ceiling.root = tmpRoot;
 // paths.js derives CLAUDE_PROJECTS_DIR from homedir() at load, and os.homedir()
 // honours $HOME on POSIX, so both the transcript tree and the data dir land
 // inside the fixture. Set before any dynamic import below.
@@ -340,8 +351,7 @@ vi.mock("../utils/git.js", async (importOriginal) => ({
   },
   resolveWorktreeToMainRepoCached: (folder: string) =>
     folder === live ? { mainRepoPath: repo, isWorktree: true } : { mainRepoPath: folder, isWorktree: false },
-  resolveWorktreeToMainRepo: (folder: string) =>
-    folder === live ? { mainRepoPath: repo, isWorktree: true } : { mainRepoPath: folder, isWorktree: false },
+  resolveWorktreeToMainRepo: (folder: string) => (folder === live ? { mainRepoPath: repo, isWorktree: true } : { mainRepoPath: folder, isWorktree: false }),
 }));
 vi.mock("./claude.js", () => ({ getActiveSession: () => undefined, hasPendingRequest: () => false, getPendingRequest: () => undefined }));
 // Native-lineage discovery reads Codex's home directly. Point it inside the

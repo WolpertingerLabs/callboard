@@ -1,4 +1,5 @@
 import { resolveJobSessionFolder } from "./job-session-folder.js";
+import { runLandingSpace } from "./job-space-scope.js";
 import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
 /**
@@ -1274,8 +1275,10 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
     ...(model && { model }),
     ...(sessionFields?.effort && { effort: sessionFields.effort }),
     // Only consulted when the run has no root to inherit a space from — see
-    // sendMessage's space resolution.
-    ...(defaults.spaceId && { spaceId: defaults.spaceId }),
+    // sendMessage's space resolution. Then the space this step would land in,
+    // unless a folder known only now would take a plugin of the job's own
+    // space away (job-space-scope.ts).
+    ...(run.rootChatId ? defaults.spaceId && { spaceId: defaults.spaceId } : { spaceId: runLandingSpace(run.definition, folder, runId) }),
     jobContext: {
       runId,
       stepId,
