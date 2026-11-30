@@ -20,8 +20,12 @@ name: Publish to npm
 #   plan and tarballs. scripts/publish-tarball.sh skips a version an earlier
 #   attempt already published from this commit, and scripts/push-release-tag.sh
 #   skips a tag already on the right commit, so this finishes the release too.
+# - "Re-run failed jobs" after the bump job failed: the release is done;
+#   scripts/push-version-bump.mjs skips a main already at next_version or
+#   later, so this only finishes the bump.
 #
-# Two jobs, so that no third-party code runs where a credential can be reached:
+# Three jobs, so that no third-party code runs where a credential can be
+# reached:
 # - build: read-only token, not persisted. Installs, runs the gate (every
 #   dependency's install scripts, the whole test suite) and packs both
 #   tarballs.
@@ -30,6 +34,14 @@ name: Publish to npm
 #   tarballs build packed. Restricting the environment's deployments to main is
 #   a repository setting (README → Releasing), not something this file can
 #   enforce.
+# - bump (only when next_version is set, and not in a dry run): after a
+#   successful publish, bumps main's current tip (not the released commit) to
+#   next_version and pushes the commit straight to main, retrying if main moves
+#   meanwhile. A contents: write token only: no environment, no id-token. It
+#   installs nothing but npm itself (the lockfile refresh is lock-only) and runs
+#   no gate or test. A GITHUB_TOKEN push triggers no workflows, so CI doesn't
+#   run on the bump commit either; that is accepted. Pushing straight to main
+#   relies on main's ruleset not requiring a pull request.
 
 on:
   workflow_dispatch:
@@ -42,6 +54,10 @@ on:
         description: "npm dist-tag to publish under (npm requires one for prerelease versions)"
         type: string
         default: latest
+      next_version:
+        description: "After a real release, bump main to this version and push it (e.g. 1.0.72). Empty: no bump"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -53,6 +69,7 @@ concurrency:
 env:
   DRY_RUN: ${{ inputs.dry_run }}
   DIST_TAG: ${{ inputs.dist_tag }}
+  NEXT_VERSION: ${{ inputs.next_version }}
   # One exact npm for both jobs: trusted publishing (OIDC) needs >= 11.5.1, and
   # the dry run's OIDC check matches this version's log wording.
   NPM_VERSION: 11.19.1
@@ -72,6 +89,7 @@ jobs:
       drawlatch_tarball: ${{ steps.pack.outputs.drawlatch_tarball }}
       callboard_action: ${{ steps.plan.outputs.callboard_action }}
       callboard_tarball: ${{ steps.pack.outputs.callboard_tarball }}
+      next_version: ${{ steps.plan.outputs.next_version }}
     steps:
       # The npm environment's deployment-branch rule (a repository setting) is
       # what enforces this; the guard just fails early with a clear message.
@@ -100,8 +118,8 @@ jobs:
           npm install -g "npm@$NPM_VERSION"
           npm --version
 
-      # Before the install, so version drift or a version that needs bumping
-      # fails in seconds.
+      # Before the install, so version drift, a version that needs bumping or a
+      # bad next_version fails in seconds.
       - name: Plan
         id: plan
         run: node scripts/release-plan.mjs
@@ -249,3 +267,38 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
           COMMIT: ${{ needs.build.outputs.tag_commit }}
           MESSAGE: Release v${{ needs.build.outputs.version }} (callboard + drawlatch)
+
+  bump:
+    name: Bump main to the next version
+    needs: [build, publish]
+    if: ${{ !inputs.dry_run && needs.build.outputs.next_version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the bump commit to main
+    steps:
+      # main, not the released commit. The script fetches main's tip again
+      # before bumping it, but the scripts/push-version-bump.mjs and
+      # scripts/versions.mjs that run are main's as of this checkout.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The same npm as the other jobs, so the lockfile refresh writes what
+      # theirs would.
+      - name: Install npm ${{ env.NPM_VERSION }}
+        run: |
+          npm install -g "npm@$NPM_VERSION"
+          npm --version
+
+      # npm version --ignore-scripts, then scripts/versions.mjs's lock-only
+      # sync: no node_modules, no install scripts. Skips (with a notice) a main
+      # already at next_version or later, so "Re-run failed jobs" is safe.
+      - name: Bump and push
+        env:
+          NEXT: ${{ needs.build.outputs.next_version }}
+        run: node scripts/push-version-bump.mjs "$NEXT"

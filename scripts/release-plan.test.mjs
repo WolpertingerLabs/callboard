@@ -9,7 +9,17 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { compareSemver, distTagError, distTagsOf, isSemverRange, planRelease, publishedVersions, releaseTag, repoGit } from "./release-plan.mjs";
+import {
+  compareSemver,
+  distTagError,
+  distTagsOf,
+  isSemverRange,
+  nextVersionError,
+  planRelease,
+  publishedVersions,
+  releaseTag,
+  repoGit,
+} from "./release-plan.mjs";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -26,6 +36,7 @@ function plan({
   callboard = {},
   tagCommit = null,
   ancestors = [OLD, OLDER],
+  nextVersion = "",
 } = {}) {
   return planRelease({
     dryRun,
@@ -33,6 +44,7 @@ function plan({
     distTag,
     version,
     versionErrors,
+    nextVersion,
     drawlatch: { published: false, gitHead: null, ...drawlatch },
     callboard: { published: false, gitHead: null, ...callboard },
     tagCommit,
@@ -395,5 +407,62 @@ describe("isSemverRange / distTagError", () => {
     expect(distTagError(undefined)).toMatch(/empty/);
     expect(distTagError(" next")).toMatch(/whitespace/);
     expect(distTagError("1.x")).toMatch(/valid semver range/);
+  });
+});
+
+describe("next_version", () => {
+  it("empty (or whitespace) means no bump and is fine", () => {
+    expect(nextVersionError(V, "")).toBeNull();
+    expect(nextVersionError(V, "  ")).toBeNull();
+    expect(nextVersionError(V, undefined)).toBeNull();
+  });
+
+  it("accepts a greater version, release or prerelease", () => {
+    expect(nextVersionError("1.0.71", "1.0.72")).toBeNull();
+    expect(nextVersionError("1.0.71", " 1.1.0 ")).toBeNull();
+    expect(nextVersionError(V, "1.0.0-alpha.70")).toBeNull();
+    expect(nextVersionError(V, "1.0.0")).toBeNull(); // a release outranks its prereleases
+  });
+
+  it("refuses anything that isn't a plain semver version", () => {
+    for (const bad of ["v1.0.72", "1.0", "next", "^1.0.72", "1.0.72 1.0.73"]) expect(nextVersionError("1.0.71", bad), bad).toMatch(/isn't a semver version/);
+  });
+
+  it("refuses build metadata, which npm version drops", () => {
+    for (const bad of ["1.0.73+build.5", "1.0.73+1", "1.0.73-rc.1+sha.abc"]) expect(nextVersionError("1.0.71", bad), bad).toMatch(/has build metadata/);
+  });
+
+  it("refuses leading zeros or empty identifiers, which npm version rewrites", () => {
+    for (const bad of ["01.0.72", "1.00.72", "1.0.072", "1.0.72-rc.01", "1.0.72-00", "1.0.72-rc..1", "1.0.72-rc.", "1.0.72-.rc"])
+      expect(nextVersionError("1.0.71", bad), bad).toMatch(/isn't in canonical form/);
+  });
+
+  it("accepts canonical forms that look close to those", () => {
+    for (const ok of ["1.0.100", "10.0.0", "1.0.72-rc.0", "1.0.72-0", "1.0.72-rc.10", "1.0.72-01a", "1.0.72-0a.1", "1.0.72-x-y.z", "1.0.72--"])
+      expect(nextVersionError("1.0.71", ok), ok).toBeNull();
+  });
+
+  it("refuses what npm version would refuse: a part above MAX_SAFE_INTEGER, or over 256 characters", () => {
+    for (const bad of ["9007199254740992.0.0", "99999999999999999999.0.0", "1.9007199254740992.0", "1.0.9007199254740992-rc.1"])
+      expect(nextVersionError("1.0.71", bad), bad).toMatch(/above 9007199254740991, which npm refuses/);
+    expect(nextVersionError("1.0.71", "9007199254740991.0.0")).toBeNull();
+    const at = (n) => `1.0.72-${"a".repeat(n - "1.0.72-".length)}`;
+    expect(nextVersionError("1.0.71", at(257))).toMatch(/^next_version is 257 characters long; npm refuses a version over 256/);
+    expect(nextVersionError("1.0.71", at(256))).toBeNull();
+  });
+
+  it("refuses the version being released, or a lower one", () => {
+    expect(nextVersionError("1.0.71", "1.0.71")).toMatch(/^next_version 1\.0\.71 isn't greater than 1\.0\.71/);
+    expect(nextVersionError("1.0.71", "1.0.70")).toMatch(/isn't greater than/);
+    expect(nextVersionError("1.0.0", "1.0.0-alpha.71")).toMatch(/isn't greater than/);
+  });
+
+  it("doesn't compare against a root version that is already an error", () => {
+    expect(nextVersionError("next", "1.0.72")).toBeNull();
+  });
+
+  it("stops the plan, dry run or not", () => {
+    expect(plan({ nextVersion: "1.0.0-alpha.70" }).errors).toEqual([]);
+    for (const dryRun of [false, true]) expect(plan({ dryRun, nextVersion: V }).errors).toEqual([expect.stringMatching(/^next_version .* isn't greater than/)]);
   });
 });
