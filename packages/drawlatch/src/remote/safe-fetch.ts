@@ -248,6 +248,98 @@ export function redirectTarget(
   return isAllowed(target) ? target : null;
 }
 
+// ── Capped body reads ───────────────────────────────────────────────────────
+
+/**
+ * A response body passed its byte limit. The read was stopped and the stream
+ * cancelled, which closes the upstream connection. Fixed text: it names the
+ * limit only, never the URL or anything from the body.
+ */
+export class ResponseTooLargeError extends Error {
+  readonly limit: number;
+  constructor(limit: number) {
+    super(`response too large: the upstream body exceeds the ${limit}-byte limit`);
+    this.name = 'ResponseTooLargeError';
+    this.limit = limit;
+  }
+}
+
+/** Content codings fetch() decodes. A declared length is the encoded size. */
+function isEncoded(response: Response): boolean {
+  const coding = (response.headers.get('content-encoding') ?? '').trim().toLowerCase();
+  return coding !== '' && coding !== 'identity';
+}
+
+/**
+ * Read a response body, at most `maxBytes` of it.
+ *
+ * The one reader for every upstream body drawlatch reads (proxy, polls,
+ * webhook lifecycle, Slack connect, OAuth2 token endpoints, trigger errors).
+ * fetch() hands over the body already decoded, so what is counted is the
+ * decoded size: a small gzip or brotli body that inflates past the limit is
+ * stopped at the limit, and the decoder never runs ahead of this reader by
+ * more than its own buffer. An unencoded `Content-Length` over the limit is
+ * refused before anything is read.
+ *
+ * On overflow the stream is cancelled, which makes undici destroy the
+ * socket, and ResponseTooLargeError is thrown. A read error (the request's
+ * signal firing mid-body, a reset) propagates as it is, so callers that
+ * classify timeouts keep working.
+ */
+export async function readBodyCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!isEncoded(response)) {
+    const declared = Number(response.headers.get('content-length') ?? NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ResponseTooLargeError(maxBytes);
+    }
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        // Drop what was read before waiting on the cancel.
+        chunks.length = 0;
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/** readBodyCapped(), decoded as `text()` decodes: UTF-8, a leading BOM
+ *  dropped, invalid sequences as U+FFFD. */
+export async function readTextCapped(response: Response, maxBytes: number): Promise<string> {
+  return new TextDecoder().decode(await readBodyCapped(response, maxBytes));
+}
+
+/** readTextCapped(), parsed as JSON. Throws a SyntaxError as `json()` does. */
+export async function readJsonCapped(response: Response, maxBytes: number): Promise<unknown> {
+  return JSON.parse(await readTextCapped(response, maxBytes)) as unknown;
+}
+
+/**
+ * Error-body text for a log line: capped at `maxBytes`, and never throws (an
+ * oversized or unreadable body gives a fixed placeholder).
+ */
+export async function readErrorText(response: Response, maxBytes: number): Promise<string> {
+  try {
+    return await readTextCapped(response, maxBytes);
+  } catch (err) {
+    return err instanceof ResponseTooLargeError ? '(body too large to show)' : '';
+  }
+}
+
 export async function safeFetch(url: string, options: SafeFetchOptions): Promise<SafeFetchResult> {
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
   // An unparseable URL still goes to fetch(), which rejects it with its own

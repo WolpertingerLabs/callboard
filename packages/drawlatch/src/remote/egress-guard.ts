@@ -252,11 +252,21 @@ export async function guardedFetch(
   return response as unknown as Response;
 }
 
+/** Largest message a listener WebSocket (Slack, Discord) accepts, after
+ *  permessage-deflate. undici's own default is 128 MiB. */
+export const WEBSOCKET_MESSAGE_MAX_BYTES = 8 * 1024 * 1024;
+
 /**
  * A WebSocket through the egress guard. `wss:` only: a listener's socket
  * carries a session token, and its URL can come from an upstream response.
  */
-export function guardedWebSocket(url: string, policy: EgressPolicy = PUBLIC_ONLY): WebSocket {
+export function guardedWebSocket(
+  url: string,
+  policy: EgressPolicy = PUBLIC_ONLY,
+  /** Largest message accepted, in bytes after permessage-deflate. A bigger
+   *  one fails the socket with close code 1009, before it is buffered whole. */
+  maxMessageBytes: number = WEBSOCKET_MESSAGE_MAX_BYTES,
+): WebSocket {
   if (!URL.canParse(url) || new URL(url).protocol !== 'wss:') {
     throw new Error('WebSocket URL must be a wss: URL');
   }
@@ -264,16 +274,7 @@ export function guardedWebSocket(url: string, policy: EgressPolicy = PUBLIC_ONLY
   // fires a bare `error` event and drops the connect error. A listener holds
   // one socket at a time, so this costs one connection pool per socket.
   const refusal: { error?: EgressBlockedError } = {};
-  const base = guardedConnector(checkFor(policy));
-  const agent = new Agent({
-    allowH2: false,
-    connect: (opts, callback) =>
-      base(opts, (...args) => {
-        const blocked = args[0] ? findEgressBlocked(args[0]) : undefined;
-        if (blocked) refusal.error = blocked;
-        callback(...args);
-      }),
-  });
+  const agent = webSocketAgent(policy, maxMessageBytes, refusal);
   const ws = new UndiciWebSocket(url, { dispatcher: agent }) as unknown as WebSocket;
   ws.addEventListener('close', () => void agent.close().catch(() => undefined));
   refusals.set(ws, refusal);
@@ -281,6 +282,31 @@ export function guardedWebSocket(url: string, policy: EgressPolicy = PUBLIC_ONLY
 }
 
 const refusals = new WeakMap<WebSocket, { error?: EgressBlockedError }>();
+
+/**
+ * The dispatcher guardedWebSocket gives each socket: the egress guard, and a
+ * message size limit. Exported for tests, which run plain `ws:` servers.
+ */
+export function webSocketAgent(
+  policy: EgressPolicy,
+  maxMessageBytes: number,
+  refusal: { error?: EgressBlockedError } = {},
+): Agent {
+  const base = guardedConnector(checkFor(policy));
+  return new Agent({
+    allowH2: false,
+    // undici's default is 128 MiB. Checked as each frame header arrives and
+    // again while inflating, so an oversize or deflate-bomb message is
+    // refused without being held in memory.
+    webSocket: { maxPayloadSize: maxMessageBytes },
+    connect: (opts, callback) =>
+      base(opts, (...args) => {
+        const blocked = args[0] ? findEgressBlocked(args[0]) : undefined;
+        if (blocked) refusal.error = blocked;
+        callback(...args);
+      }),
+  });
+}
 
 /**
  * Why the egress guard refused a socket from guardedWebSocket, if it did.

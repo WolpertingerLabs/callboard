@@ -15,9 +15,9 @@
 
 import type { IngestedEvent } from '../ingestors/types.js';
 import type { TriggerRule, TriggerDispatchResult } from './types.js';
-import { scrubSecrets } from '../../shared/config.js';
+import { ERROR_BODY_MAX_BYTES, scrubSecrets } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
-import { safeFetch, sameOriginAs } from '../safe-fetch.js';
+import { readErrorText, safeFetch, sameOriginAs } from '../safe-fetch.js';
 
 const log = createLogger('trigger-engine');
 
@@ -229,6 +229,8 @@ export class TriggerRuleEngine {
       });
 
       if (response.ok) {
+        // The success body is never read; free the connection.
+        await response.body?.cancel().catch(() => undefined);
         this.logDispatch({
           rule: rule.name,
           success: true,
@@ -240,7 +242,10 @@ export class TriggerRuleEngine {
       } else {
         // An upstream error body can echo the request, API key included.
         // Scrubbed whole, then cut, so a secret straddling the cut is gone too.
-        const errorBody = scrubSecrets(await response.text().catch(() => ''), this.secrets);
+        const errorBody = scrubSecrets(
+          await readErrorText(response, ERROR_BODY_MAX_BYTES),
+          this.secrets,
+        );
         this.logDispatch({
           rule: rule.name,
           success: false,
