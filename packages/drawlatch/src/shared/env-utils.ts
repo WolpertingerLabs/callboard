@@ -9,7 +9,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import {
+  callerEnvPrefix,
+  envKeyBlockedFor,
+  envKeyOwnership,
   getEnvFilePath,
+  isEnvKeyBlockedFor,
+  SECRET_NAME_REGEX,
   writeFileAtomic,
   type RemoteServerConfig,
   type CallerConfig,
@@ -17,14 +22,15 @@ import {
 
 // ── Caller prefix helpers ────────────────────────────────────────────────────
 
-/** Convert caller alias to env var prefix: "default" → "DEFAULT", "my-agent" → "MY_AGENT" */
-export function callerToPrefix(callerAlias: string): string {
-  return callerAlias.toUpperCase().replace(/-/g, '_');
-}
+/**
+ * Convert caller alias to env var prefix: "default" → "DEFAULT", "my-agent" → "MY_AGENT".
+ * Lossy: see "Caller alias collisions" in shared/config.ts.
+ */
+export const callerToPrefix = callerEnvPrefix;
 
 /** Get prefixed env var name: ("default", "GITHUB_TOKEN") → "DEFAULT_GITHUB_TOKEN" */
 export function prefixedEnvVar(callerAlias: string, secretName: string): string {
-  return `${callerToPrefix(callerAlias)}_${secretName}`;
+  return `${callerEnvPrefix(callerAlias)}_${secretName}`;
 }
 
 // ── .env file I/O ────────────────────────────────────────────────────────────
@@ -263,25 +269,24 @@ export function isSecretSetForCaller(
     const mapping = callerEnv[secretName];
     const envMatch = /^\$\{(.+)\}$/.exec(mapping);
     if (envMatch) {
-      // It's an env var reference — check if that var is set
+      // It's an env var reference — check if that var is set, unless another
+      // caller could own it too (see "Caller alias collisions" in shared/config.ts)
       const varName = envMatch[1];
+      if (isEnvKeyBlockedFor(callerAlias, varName)) return false;
       return process.env[varName] !== undefined && process.env[varName] !== '';
     }
     // It's a literal value
     return mapping !== '';
   }
 
-  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN)
+  // 2. Check prefixed env var (e.g., DEFAULT_GITHUB_TOKEN), on the same terms
   const prefixed = prefixedEnvVar(callerAlias, secretName);
+  if (isEnvKeyBlockedFor(callerAlias, prefixed)) return false;
   return process.env[prefixed] !== undefined && process.env[prefixed] !== '';
 }
 
-/**
- * Regex for valid secret names: uppercase letters, digits, and underscores;
- * must start with a letter. Prevents injection of system env vars
- * (e.g., PATH, NODE_OPTIONS, LD_PRELOAD).
- */
-export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
+/** Valid secret names (defined in shared/config.ts, which also uses it). */
+export { SECRET_NAME_REGEX } from './config.js';
 
 /**
  * Set secrets for a caller with prefixed env vars.
@@ -297,7 +302,6 @@ export function setCallerSecrets(
   if (!caller) {
     throw new Error(`Unknown caller: ${callerAlias}`);
   }
-
   const envUpdates: Record<string, string> = {};
   const status: Record<string, boolean> = {};
 
@@ -311,6 +315,21 @@ export function setCallerSecrets(
       );
     }
     if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
+  }
+
+  // Never create, change or delete an env var another caller could own:
+  // one in a namespace shared with an overlapping alias, or one another
+  // caller claims (see "Caller alias collisions" and "Env key claims" in
+  // shared/config.ts). The other caller isn't named: the agent path gets here.
+  const { owners } = envKeyOwnership(config);
+  for (const secretName of Object.keys(secrets)) {
+    const key = prefixedEnvVar(callerAlias, secretName);
+    if (envKeyBlockedFor(config, callerAlias, key, owners)) {
+      throw new Error(
+        `Secret "${secretName}" can't be set or deleted for caller "${callerAlias}": its env ` +
+          `var ${key} is already used by another caller, or could be. Nothing was changed.`,
+      );
+    }
   }
 
   // The caller's new env mapping; applied only once .env has been written.

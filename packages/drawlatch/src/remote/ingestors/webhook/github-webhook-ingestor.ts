@@ -181,6 +181,22 @@ export class GitHubWebhookIngestor extends WebhookIngestor {
   }
 
   /**
+   * The delivery's replay identity: its `X-GitHub-Delivery` ID, which is
+   * required. GitHub's HMAC covers only the body, so the header is unsigned;
+   * the replay store binds it to the body hash, so a captured body can't be
+   * replayed with the header removed or changed (replay-store.ts).
+   */
+  protected override deliveryIdentity(
+    headers: Record<string, string | string[] | undefined>,
+    _body: unknown,
+  ): { id: string } | { refuse: string } {
+    const deliveryId = extractGitHubHeaders(headers).deliveryId;
+    if (!deliveryId) return { refuse: 'Missing delivery ID' };
+    if (!/^[\x21-\x7e]{1,128}$/.test(deliveryId)) return { refuse: 'Malformed delivery ID' };
+    return { id: `github:${deliveryId}` };
+  }
+
+  /**
    * Extract the GitHub delivery ID as the idempotency key.
    *
    * Each webhook delivery from GitHub carries a unique `X-GitHub-Delivery`
