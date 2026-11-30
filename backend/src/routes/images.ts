@@ -2,6 +2,8 @@ import { Router, type Request, type RequestHandler } from "express";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
 import { ImageStorageService, type StoredImage } from "../services/image-storage.js";
+import { admitUpload, uploadStorage, type UploadedFile } from "../services/upload-quota.js";
+import { markUploadsReferenced } from "../services/upload-retention.js";
 import { chatFileService } from "../services/chat-file-service.js";
 import { updateChatWithImages } from "../services/image-metadata.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
@@ -13,12 +15,14 @@ const log = createLogger("images");
 
 export const imagesRouter = Router();
 
-// Configure multer for memory storage. Any type is accepted: images are sent
-// to the model as images, everything else as a file attachment (see
-// shared/types/attachment.ts). This is the ceiling for the larger, non-image
-// limit; storeImage enforces the per-type one.
+// Files stream to bounded temporary files, never into memory, and count
+// against the per-request total and the store quota as they arrive (see
+// services/upload-quota.ts). Any type is accepted: images are sent to the
+// model as images, everything else as a file attachment (see
+// shared/types/attachment.ts). fileSize is the ceiling for the larger,
+// non-image limit; the per-type one is checked below.
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: uploadStorage,
   limits: {
     fileSize: MAX_FILE_ATTACHMENT_BYTES,
     files: 10, // Max 10 files per request
@@ -35,7 +39,8 @@ const parseUploads = withUploadErrors(upload.array("images", 10), {
 
 // multer only knows the larger ceiling. Images are held to theirs here, so an
 // oversized one is the same 413 it always was rather than a 200 listing an
-// error, and nothing in the request is stored.
+// error, and nothing in the request is stored: its temporary files go when the
+// response closes (admitUpload).
 const uploadImages: RequestHandler = (req, res, next) =>
   parseUploads(req, res, () => {
     const files = (req.files as Express.Multer.File[] | undefined) ?? [];
@@ -46,6 +51,18 @@ const uploadImages: RequestHandler = (req, res, next) =>
     next();
   });
 
+/** Move each uploaded temporary file into the store. */
+function storeUploads(req: Request, files: UploadedFile[]): { stored: StoredImage[]; errors: string[] } {
+  const stored: StoredImage[] = [];
+  const errors: string[] = [];
+  for (const file of files) {
+    const result = ImageStorageService.storeUpload(req, file);
+    if (result.success && result.image) stored.push(result.image);
+    else errors.push(result.error || "Unknown error");
+  }
+  return { stored, errors };
+}
+
 /**
  * Upload images for a chat
  * POST /api/chats/:chatId/images
@@ -53,7 +70,7 @@ const uploadImages: RequestHandler = (req, res, next) =>
 // The params type is asserted, not inferred: TypeScript takes `P` from this
 // annotation before it looks at the path, so it must match the route string by
 // hand (a typo would still compile).
-imagesRouter.post("/:chatId/images", uploadImages, async (req: Request<{ chatId: string }>, res) => {
+imagesRouter.post("/:chatId/images", admitUpload, uploadImages, async (req: Request<{ chatId: string }>, res) => {
   // #swagger.tags = ['Images']
   // #swagger.summary = 'Upload images for a chat'
   // #swagger.description = 'Upload up to 10 files for a chat: PNG, JPEG, GIF and WebP images (max 10MB each, sent to the model as images) or any other file (max 25MB each, inlined into the prompt when small text, otherwise referenced by its stored path). Uses multipart/form-data with field name "images".'
@@ -74,29 +91,18 @@ imagesRouter.post("/:chatId/images", uploadImages, async (req: Request<{ chatId:
   /* #swagger.responses[200] = { description: "Upload results with image metadata and any errors" } */
   /* #swagger.responses[400] = { description: "No images provided" } */
   const { chatId } = req.params;
-  const files = req.files as Express.Multer.File[];
+  const files = req.files as UploadedFile[];
 
   if (!files || files.length === 0) {
     return res.status(400).json({ error: "No images provided" });
   }
 
   try {
-    const uploadResults: StoredImage[] = [];
-    const errors: string[] = [];
-
-    // Process each uploaded file
-    for (const file of files) {
-      const result = await ImageStorageService.storeImage(file.buffer, file.originalname, file.mimetype);
-
-      if (result.success && result.image) {
-        uploadResults.push(result.image);
-      } else {
-        errors.push(result.error || "Unknown error");
-      }
-    }
+    const { stored: uploadResults, errors } = storeUploads(req, files);
 
     // Store image metadata in chat metadata
     if (uploadResults.length > 0) {
+      markUploadsReferenced(uploadResults.map((image) => image.id));
       await updateChatWithImages(chatId, uploadResults);
     }
 
@@ -118,7 +124,7 @@ imagesRouter.post("/:chatId/images", uploadImages, async (req: Request<{ chatId:
  * Upload images without associating them to a chat (e.g. for new chat creation).
  * POST /api/images/upload
  */
-imagesRouter.post("/upload", uploadImages, async (req, res) => {
+imagesRouter.post("/upload", admitUpload, uploadImages, async (req, res) => {
   // #swagger.tags = ['Images']
   // #swagger.summary = 'Upload images (no chat required)'
   // #swagger.description = 'Upload up to 10 files without associating them to a chat. Returns IDs that can be passed to /new/message as imageIds. Images (PNG, JPEG, GIF, WebP; max 10MB) are sent as images, any other file (max 25MB) as a file attachment. Uses multipart/form-data with field name "images".'
@@ -137,25 +143,14 @@ imagesRouter.post("/upload", uploadImages, async (req, res) => {
   } */
   /* #swagger.responses[200] = { description: "Upload results with image metadata and any errors" } */
   /* #swagger.responses[400] = { description: "No images provided" } */
-  const files = req.files as Express.Multer.File[];
+  const files = req.files as UploadedFile[];
 
   if (!files || files.length === 0) {
     return res.status(400).json({ error: "No images provided" });
   }
 
   try {
-    const uploadResults: StoredImage[] = [];
-    const errors: string[] = [];
-
-    for (const file of files) {
-      const result = await ImageStorageService.storeImage(file.buffer, file.originalname, file.mimetype);
-
-      if (result.success && result.image) {
-        uploadResults.push(result.image);
-      } else {
-        errors.push(result.error || "Unknown error");
-      }
-    }
+    const { stored: uploadResults, errors } = storeUploads(req, files);
 
     res.json({
       success: true,

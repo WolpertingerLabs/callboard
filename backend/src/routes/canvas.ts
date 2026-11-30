@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { createReadStream, readFileSync, statSync } from "fs";
-import { resolveSnapshot } from "../services/canvas-service.js";
+import { canvasStoreUsage, deleteCanvas, resolveSnapshot } from "../services/canvas-service.js";
 import { SIZE_REPORTER_SCRIPT, injectBeforeBodyClose } from "../services/html-injection.js";
 import { setSandboxedContentHeaders } from "../utils/served-content.js";
 
@@ -77,4 +77,35 @@ canvasRouter.get("/:canvasId/:version", (req, res) => {
       res.status(500).json({ error: "Failed to read snapshot" });
     }
   });
+});
+
+/**
+ * GET /api/canvas
+ *
+ * How much disk every canvas takes together, and the quota.
+ */
+canvasRouter.get("/", (_req, res) => {
+  // #swagger.tags = ['Canvas']
+  // #swagger.summary = 'Canvas storage usage'
+  res.json(canvasStoreUsage());
+});
+
+/**
+ * DELETE /api/canvas/:canvasId
+ *
+ * Deletes a canvas and every version it keeps, freeing their space toward the
+ * canvas storage quota. Renders of it in chats show it as missing afterwards.
+ */
+canvasRouter.delete("/:canvasId", (req, res) => {
+  // #swagger.tags = ['Canvas']
+  // #swagger.summary = 'Delete a canvas'
+  // #swagger.description = 'Delete a canvas and all its kept versions. Files the canvas service did not write are left in place and listed in leftovers.'
+  /* #swagger.parameters['canvasId'] = { in: 'path', required: true, type: 'string', description: 'Canvas ID' } */
+  const { canvasId } = req.params;
+  if (!canvasId || !CANVAS_ID_REGEX.test(canvasId)) {
+    return res.status(400).json({ error: "Invalid canvas ID" });
+  }
+  const result = deleteCanvas(canvasId);
+  if (result.error) return res.status(404).json({ error: result.error });
+  res.json({ success: true, ...result.result });
 });
