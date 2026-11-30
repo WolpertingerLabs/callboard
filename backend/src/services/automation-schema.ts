@@ -16,15 +16,18 @@
  *   today. An entry that fails is skipped with a warning; it never takes the
  *   agent's other entries, or any other agent's, down with it.
  */
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import cron from "node-cron";
 import type { CronAction, CronJob, FilterCondition, QuietHours, Trigger, TriggerDebounce } from "shared";
 import { createLogger } from "../utils/logger.js";
+import { regexConditionProblem } from "../utils/safe-regex.js";
 
 const log = createLogger("automation-schema");
 
 /** Most entries one imported file may carry. */
 export const MAX_IMPORTED_ENTRIES = 500;
+/** Largest an agent's cron-jobs.json or triggers.json may be, imported or written. */
+export const MAX_AUTOMATION_FILE_BYTES = 1024 * 1024;
 /** Longest prompt (template) one imported action may carry, in characters. */
 export const MAX_PROMPT_LENGTH = 200_000;
 const MAX_SHORT_STRING = 1_000;
@@ -138,11 +141,8 @@ function checkFilter(p: Problems, filter: unknown): void {
     p.string(c, "value", { max: MAX_LONG_STRING });
     if (p.list.length > before) return;
     if (c.operator === "matches") {
-      try {
-        new RegExp(String(c.value ?? ""));
-      } catch {
-        p.add(`filter.conditions[${i}].value is not a valid regular expression`);
-      }
+      const problem = regexConditionProblem(String(c.value ?? ""));
+      if (problem) p.add(`filter.conditions[${i}].value ${problem}`);
     }
   });
 }
@@ -167,6 +167,56 @@ function checkEntries(kind: string, raw: unknown, checkOne: (p: Problems, entry:
     problems.push(...p.list);
   });
   return problems;
+}
+
+/**
+ * Every problem with a trigger filter, or `[]`. Used by the trigger routes and
+ * agent tools as well as import, so an unsafe `matches` pattern is refused
+ * wherever a trigger is saved.
+ */
+export function validateTriggerFilter(filter: unknown): string[] {
+  const p = new Problems("filter");
+  checkFilter(p, filter);
+  return p.list;
+}
+
+/** Whether `tz` is an IANA time zone this runtime (and so node-cron) accepts. */
+export function isValidTimezone(tz: unknown): tz is string {
+  if (typeof tz !== "string" || tz === "" || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A cron-jobs.json or triggers.json write that would exceed {@link MAX_AUTOMATION_FILE_BYTES}. */
+export class AutomationFileTooLargeError extends Error {
+  constructor(readonly bytes: number) {
+    super(`would be ${bytes} bytes; the limit is ${MAX_AUTOMATION_FILE_BYTES}`);
+    this.name = "AutomationFileTooLargeError";
+  }
+}
+
+/**
+ * Serialize an automation file for writing, refusing one that would grow past
+ * the size cap. A file already over it (written before the cap existed) can
+ * still be rewritten no larger, so it can be cleaned up.
+ */
+export function serializeAutomationFile(entries: unknown[], path: string): string {
+  const text = JSON.stringify(entries, null, 2);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > MAX_AUTOMATION_FILE_BYTES && bytes > fileSize(path)) throw new AutomationFileTooLargeError(bytes);
+  return text;
+}
+
+function fileSize(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
 }
 
 /** Every problem with an imported `cron-jobs.json`, or `[]` when it is well formed. */

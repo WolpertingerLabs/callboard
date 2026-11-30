@@ -32,6 +32,7 @@ import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./age
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { scheduleJob, cancelJob } from "./cron-scheduler.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
+import { validateTriggerFilter } from "./automation-schema.js";
 import { getActivity, appendActivity } from "./agent-activity.js";
 import { providerModelSchema, resolveProviderModelArgs } from "./tool-provider-args.js";
 import { themeFileService } from "./theme-file-service.js";
@@ -511,15 +512,18 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
+            const filter = {
+              ...(args.source && { source: args.source }),
+              ...(args.eventType && { eventType: args.eventType }),
+              ...(args.conditions?.length && { conditions: args.conditions }),
+            };
+            const filterProblems = validateTriggerFilter(filter);
+            if (filterProblems.length > 0) return textResult(`Error creating trigger: ${filterProblems.join("; ")}`);
             const trigger = createTrigger(agentAlias, {
               name: args.name,
               description: args.description || "",
               status: "active",
-              filter: {
-                ...(args.source && { source: args.source }),
-                ...(args.eventType && { eventType: args.eventType }),
-                ...(args.conditions?.length && { conditions: args.conditions }),
-              },
+              filter,
               action: { type: "start_session", prompt: args.prompt },
               triggerCount: 0,
             });
@@ -573,6 +577,11 @@ export function buildAgentToolsSpec(
                 ...(args.eventType !== undefined && { eventType: args.eventType || undefined }),
                 ...(args.conditions !== undefined && { conditions: args.conditions.length ? args.conditions : undefined }),
               };
+            }
+
+            if (updates.filter) {
+              const filterProblems = validateTriggerFilter(updates.filter);
+              if (filterProblems.length > 0) return textResult(`Error updating trigger: ${filterProblems.join("; ")}`);
             }
 
             if (args.prompt !== undefined) {

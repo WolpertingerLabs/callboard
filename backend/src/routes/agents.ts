@@ -21,7 +21,7 @@ import { agentCronJobsRouter } from "./agent-cron-jobs.js";
 import { agentActivityRouter } from "./agent-activity.js";
 import { agentTriggersRouter } from "./agent-triggers.js";
 import { agentExportImportRouter } from "./agent-export-import.js";
-import { CorruptAutomationFileError } from "../services/automation-schema.js";
+import { AutomationFileTooLargeError, CorruptAutomationFileError, isValidTimezone } from "../services/automation-schema.js";
 import { cancelAllJobsForAgent, scheduleAgentJobs, scheduleJob } from "../services/cron-scheduler.js";
 import { ensureDefaultCronJobs } from "../services/agent-cron-jobs.js";
 import { appendActivity } from "../services/agent-activity.js";
@@ -249,6 +249,12 @@ agentsRouter.put("/:alias", (req: Request, res: Response): void => {
     return;
   }
 
+  // Cron schedules run in this zone; an unknown one would fail every job.
+  if (typeof userTimezone === "string" && userTimezone.trim() !== "" && !isValidTimezone(userTimezone.trim())) {
+    res.status(400).json({ error: "userTimezone must be a valid IANA time zone (e.g. Europe/London)" });
+    return;
+  }
+
   // Build updated config — only override fields present in request body
   const updated: AgentConfig = {
     ...existing,
@@ -381,6 +387,10 @@ agentsRouter.use((err: unknown, _req: Request, res: Response, next: NextFunction
   // A cron/trigger file that is not a JSON array is left on disk for repair, not overwritten.
   if (err instanceof CorruptAutomationFileError) {
     res.status(409).json({ error: "This agent's stored cron jobs or triggers are corrupt and must be repaired before they can be changed" });
+    return;
+  }
+  if (err instanceof AutomationFileTooLargeError) {
+    res.status(413).json({ error: `This agent's cron jobs or triggers would exceed the size limit (${err.message})` });
     return;
   }
   next(err);

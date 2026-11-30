@@ -8,6 +8,7 @@ import { backtestFilter } from "../services/trigger-dispatcher.js";
 import { getAllEvents } from "../services/event-log.js";
 import { resolveAgentKeyAlias } from "../services/agent-settings.js";
 import type { Trigger, TriggerDebounce, TriggerFilter, CronAction, QuietHours } from "shared";
+import { validateTriggerFilter } from "../services/automation-schema.js";
 
 export const agentTriggersRouter = Router({ mergeParams: true });
 
@@ -105,6 +106,12 @@ agentTriggersRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
+  const filterProblems = validateTriggerFilter(filter);
+  if (filterProblems.length > 0) {
+    res.status(400).json({ error: filterProblems.join("; ") });
+    return;
+  }
+
   const qhError = validateQuietHours(quietHours);
   if (qhError) {
     res.status(400).json({ error: qhError });
@@ -151,6 +158,14 @@ agentTriggersRouter.put("/:triggerId", async (req: Request, res: Response): Prom
   const triggerId = req.params.triggerId as string;
 
   const updates = req.body as Partial<Trigger>;
+
+  if (updates.filter !== undefined) {
+    const filterProblems = validateTriggerFilter(updates.filter);
+    if (filterProblems.length > 0) {
+      res.status(400).json({ error: filterProblems.join("; ") });
+      return;
+    }
+  }
 
   const qhError = validateQuietHours(updates.quietHours);
   if (qhError) {

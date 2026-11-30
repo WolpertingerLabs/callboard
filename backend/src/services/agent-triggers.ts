@@ -2,7 +2,7 @@ import { writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
-import { CorruptAutomationFileError, isRunnableTrigger, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
+import { CorruptAutomationFileError, serializeAutomationFile, isRunnableTrigger, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
 import type { Trigger } from "shared";
 
 function triggersPath(alias: string): string {
@@ -30,7 +30,8 @@ function loadTriggersForWrite(alias: string): LoadedAutomation<Trigger> {
 
 function writeTriggers(alias: string, triggers: unknown[]): void {
   ensureAgentDir(alias);
-  writeFileSync(triggersPath(alias), JSON.stringify(triggers, null, 2));
+  const path = triggersPath(alias);
+  writeFileSync(path, serializeAutomationFile(triggers, path));
 }
 
 /** The agent's usable triggers. A corrupt file reads as none, and malformed entries are skipped; both are logged. */

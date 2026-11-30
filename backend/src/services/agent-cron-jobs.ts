@@ -2,7 +2,7 @@ import { writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
-import { CorruptAutomationFileError, isRunnableCronJob, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
+import { CorruptAutomationFileError, serializeAutomationFile, isRunnableCronJob, loadAutomationFile, type LoadedAutomation } from "./automation-schema.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob } from "shared";
 
@@ -33,7 +33,8 @@ function loadJobsForWrite(alias: string): LoadedAutomation<CronJob> {
 
 function writeJobs(alias: string, jobs: unknown[]): void {
   ensureAgentDir(alias);
-  writeFileSync(cronJobsPath(alias), JSON.stringify(jobs, null, 2));
+  const path = cronJobsPath(alias);
+  writeFileSync(path, serializeAutomationFile(jobs, path));
 }
 
 /** The agent's usable jobs. A corrupt file reads as none, and malformed entries are skipped; both are logged. */

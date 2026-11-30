@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import AdmZip from "adm-zip";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CronJob, Trigger } from "shared";
@@ -46,21 +46,28 @@ vi.mock("node-cron", async (importOriginal) => {
 });
 const executeAgent = vi.hoisted(() => vi.fn(async (_opts: Record<string, unknown>) => ({ chatId: "chat-1" })));
 vi.mock("../services/agent-executor.js", () => ({ executeAgent }));
-vi.mock("../services/reasoning-capabilities.js", () => ({ assertStoredReasoningEffort: vi.fn(async () => {}) }));
+const effortCheck = vi.hoisted(() => ({ delayMs: 0 }));
+vi.mock("../services/reasoning-capabilities.js", () => ({
+  assertStoredReasoningEffort: vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, effortCheck.delayMs))),
+  assertReasoningEffort: vi.fn(async () => {}),
+}));
 
-const { agentExportImportRouter } = await import("./agent-export-import.js");
+const { agentExportImportRouter, workspaceFs } = await import("./agent-export-import.js");
 const { createAgent } = await import("../services/agent-file-service.js");
 const { createCronJob, listCronJobs } = await import("../services/agent-cron-jobs.js");
 const { createTrigger, listTriggers } = await import("../services/agent-triggers.js");
 const scheduler = await import("../services/cron-scheduler.js");
 const { dispatchEvent } = await import("../services/trigger-dispatcher.js");
 const { WORKSPACES_DIR } = await import("../utils/paths.js");
+const { agentTriggersRouter } = await import("./agent-triggers.js");
 
 let server: RawServer;
 
 beforeAll(async () => {
   const app = express();
+  app.use(express.json());
   app.use("/api/agents", agentExportImportRouter);
+  app.use("/api/agents/:alias/triggers", agentTriggersRouter);
   server = await listenRaw(app);
 });
 
@@ -74,6 +81,7 @@ beforeEach(() => {
   scheduler.shutdownScheduler();
   cronStub.tasks.length = 0;
   cronStub.failAfter = Infinity;
+  effortCheck.delayMs = 0;
   executeAgent.mockClear();
   rmSync(join(DATA, "agents"), { recursive: true, force: true });
   rmSync(WORKSPACES_DIR, { recursive: true, force: true });
@@ -104,9 +112,9 @@ const trigger = (overrides: Partial<Trigger> = {}): Trigger => ({
   ...overrides,
 });
 
-function archive(alias: string, files: { cron?: unknown; triggers?: unknown; raw?: Record<string, string> } = {}): Buffer {
+function archive(alias: string, files: { cron?: unknown; triggers?: unknown; raw?: Record<string, string>; agent?: Record<string, unknown> } = {}): Buffer {
   const zip = new AdmZip();
-  zip.addFile("agent.json", Buffer.from(JSON.stringify({ name: "Imported", alias, description: "d" })));
+  zip.addFile("agent.json", Buffer.from(JSON.stringify({ name: "Imported", alias, description: "d", ...files.agent })));
   zip.addFile("workspace/SOUL.md", Buffer.from("# soul\n"));
   if (files.cron !== undefined) zip.addFile("cron-jobs.json", Buffer.from(JSON.stringify(files.cron)));
   if (files.triggers !== undefined) zip.addFile("triggers.json", Buffer.from(JSON.stringify(files.triggers)));
@@ -149,6 +157,9 @@ describe("agent import: malformed automation is refused with nothing written", (
     ["a trigger with no filter", { triggers: [{ ...trigger(), filter: undefined }] }],
     ["a trigger condition with a numeric field", { triggers: [trigger({ filter: { conditions: [{ field: 3 as unknown as string, operator: "exists" }] } })] }],
     ["a trigger with an invalid regex", { triggers: [trigger({ filter: { conditions: [{ field: "x", operator: "matches", value: "(" }] } })] }],
+    ["a trigger with a nested-quantifier regex", { triggers: [trigger({ filter: { conditions: [{ field: "x", operator: "matches", value: "^(a+)+$" }] } })] }],
+    ["a trigger with a backreference regex", { triggers: [trigger({ filter: { conditions: [{ field: "x", operator: "matches", value: "(a)\\1" }] } })] }],
+    ["an agent.json with an invalid time zone", { cron: [job()], agent: { userTimezone: "Not/AZone" } }],
     ["a trigger with a bad debounce window", { triggers: [trigger({ debounce: { enabled: true, windowMs: 5 } })] }],
     ["valid cron jobs but a malformed triggers.json", { cron: [job()], triggers: [{ id: "t" }] }],
   ])("%s", async (_label, files) => {
@@ -325,5 +336,115 @@ describe("a corrupt automation file on disk affects only its own agent", () => {
     dispatchEvent({ id: 1, source: "ci", eventType: "deploy", receivedAt: new Date().toISOString(), data: { env: "prod" } } as never);
     expect(executeAgent).toHaveBeenCalledTimes(1);
     expect(executeAgent).toHaveBeenCalledWith(expect.objectContaining({ agentAlias: "healthy" }));
+  });
+});
+
+describe("agent import: concurrent imports of one alias", () => {
+  it("exactly one succeeds, and only the winner's jobs are scheduled", async () => {
+    effortCheck.delayMs = 50; // both requests are inside the effort check at once
+    const withEffort = (prompt: string) => [job({ action: { type: "start_session", prompt, provider: "codex", effort: "high" } })];
+    const results = await Promise.all([upload(archive("race", { cron: withEffort("first") })), upload(archive("race", { cron: withEffort("second") }))]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+
+    const stored = listCronJobs("race");
+    expect(stored).toHaveLength(3);
+    expect(liveTasks()).toHaveLength(3);
+    for (const j of stored) expect(scheduler.isJobScheduled("race", j.id)).toBe(true);
+
+    // Every live task runs a stored job: fire them all and check the prompts.
+    for (const task of liveTasks()) await task.fire();
+    const winnerPrompt = stored.find((j) => !j.isDefault)!.action.prompt;
+    const fired = executeAgent.mock.calls.map(([opts]) => opts.prompt as string);
+    expect(fired).toContain(winnerPrompt);
+    expect(fired).not.toContain(winnerPrompt === "first" ? "second" : "first");
+  });
+});
+
+describe("agent import: size, time zone and data-dir checks", () => {
+  it("refuses an automation file over the byte cap", async () => {
+    const random = (n: number) =>
+      Array.from({ length: n }, () => Math.random().toString(36).slice(2))
+        .join("")
+        .slice(0, n);
+    const cron = Array.from({ length: 6 }, (_, i) => job({ id: `j${i}`, action: { type: "start_session", prompt: random(190_000) } }));
+    const { status, body } = await upload(archive("probe", { cron }));
+    expect(status).toBe(400);
+    expect(body.error).toMatch(/limit is 1048576/);
+    expectNothingWritten("probe");
+  });
+
+  it("imports an agent with a valid time zone", async () => {
+    expect((await upload(archive("probe", { cron: [job()], agent: { userTimezone: "Europe/London" } }))).status).toBe(201);
+    expect(liveTasks()).toHaveLength(3);
+  });
+
+  it("refuses to adopt a leftover data dir holding a symlink, and never follows it", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "callboard-import-automation-outside-"));
+    try {
+      writeFileSync(join(outside, "victim.json"), "untouched");
+      mkdirSync(agentDir("probe"), { recursive: true });
+      symlinkSync(join(outside, "victim.json"), join(agentDir("probe"), "cron-jobs.json"));
+      const { status } = await upload(archive("probe", { cron: [job()] }));
+      expect(status).toBe(400);
+      expect(readFileSync(join(outside, "victim.json"), "utf8")).toBe("untouched");
+      expect(existsSync(join(agentDir("probe"), "agent.json"))).toBe(false);
+      expect(cronStub.tasks).toHaveLength(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("a rollback of a new data dir leaves anything unexpected in place rather than deleting recursively", async () => {
+    cronStub.failAfter = 0;
+    const unlink = workspaceFs.unlinkSync;
+    // Something else appears in the dir mid-import (simulated at the first rollback unlink).
+    let planted = false;
+    workspaceFs.unlinkSync = ((path: string) => {
+      if (!planted && path.startsWith(agentDir("probe"))) {
+        planted = true;
+        writeFileSync(join(agentDir("probe"), "stray.txt"), "stray");
+      }
+      return unlink(path);
+    }) as typeof unlink;
+    try {
+      expect((await upload(archive("probe", { cron: [job()] }))).status).toBe(500);
+    } finally {
+      workspaceFs.unlinkSync = unlink;
+    }
+    expect(readdirSync(agentDir("probe"))).toEqual(["stray.txt"]);
+  });
+});
+
+describe("trigger routes refuse unsafe regexes", () => {
+  const post = (alias: string, body: unknown, method = "POST", id = "") =>
+    fetch(`${server.origin}/api/agents/${alias}/triggers${id}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  it.each(["^(a+)+$", "(x|x)*y", "(a)\\1", "("])("refuses %s on create and on update", async (pattern) => {
+    createAgent({ name: "t", alias: "tr", description: "d", createdAt: 1 });
+    const filter = { conditions: [{ field: "x", operator: "matches", value: pattern }] };
+    const created = await post("tr", { name: "n", filter });
+    expect(created.status).toBe(400);
+    expect(listTriggers("tr")).toEqual([]);
+
+    const ok = await post("tr", { name: "n", filter: { conditions: [{ field: "x", operator: "matches", value: "^deploy-[a-z]+$" }] } });
+    expect(ok.status).toBe(201);
+    const { trigger: saved } = (await ok.json()) as { trigger: Trigger };
+    const updated = await post("tr", { filter }, "PUT", `/${saved.id}`);
+    expect(updated.status).toBe(400);
+    expect(getTriggerFilter("tr", saved.id)).toEqual({ conditions: [{ field: "x", operator: "matches", value: "^deploy-[a-z]+$" }] });
+  });
+
+  const getTriggerFilter = (alias: string, id: string) => listTriggers(alias).find((t) => t.id === id)?.filter;
+
+  it("a stored unsafe pattern (from before the check) never runs, and dispatch carries on", () => {
+    createAgent({ name: "t", alias: "tr", description: "d", createdAt: 1 });
+    writeFileSync(
+      join(agentDir("tr"), "triggers.json"),
+      JSON.stringify([trigger({ filter: { conditions: [{ field: "body", operator: "matches", value: "^(a+)+$" }] } })]),
+    );
+    const started = Date.now();
+    dispatchEvent({ id: 1, source: "ci", eventType: "deploy", receivedAt: new Date().toISOString(), data: { body: "a".repeat(40) + "!" } } as never);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(executeAgent).not.toHaveBeenCalled();
   });
 });

@@ -14,6 +14,7 @@ import { enqueueEvent } from "./trigger-debounce.js";
 import { appendActivity } from "./agent-activity.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
+import { boundedRegexTest } from "../utils/safe-regex.js";
 import type { AgentConfig, TriggerFilter, FilterCondition } from "shared";
 import type { StoredEvent } from "./event-log.js";
 
@@ -104,11 +105,16 @@ function dispatchToAgent(agent: AgentConfig, event: StoredEvent): void {
       continue;
     }
 
-    // Update trigger stats
-    updateTrigger(agent.alias, trigger.id, {
-      lastTriggered: Date.now(),
-      triggerCount: trigger.triggerCount + 1,
-    });
+    // Update trigger stats. Informational: a failed write (corrupt or
+    // oversized file) must not stop the trigger from firing.
+    try {
+      updateTrigger(agent.alias, trigger.id, {
+        lastTriggered: Date.now(),
+        triggerCount: trigger.triggerCount + 1,
+      });
+    } catch (err) {
+      log.error(`Could not update stats for trigger ${agent.alias}/${trigger.id}: ${(err as Error).message}`);
+    }
 
     // Interpolate prompt template and fire agent session
     const prompt = interpolatePrompt(trigger.action.prompt || "", event);
@@ -181,11 +187,9 @@ function evaluateCondition(data: unknown, condition: FilterCondition): boolean {
 
     case "matches":
       if (typeof value !== "string" || !condition.value) return false;
-      try {
-        return new RegExp(condition.value).test(value);
-      } catch {
-        return false; // Invalid regex — fail gracefully
-      }
+      // Event data can come from external webhooks: an invalid or unsafe
+      // pattern never matches, and a match runs under a time budget.
+      return boundedRegexTest(condition.value, value);
 
     default:
       return false;

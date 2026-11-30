@@ -149,7 +149,12 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
 
     // Update lastRun timestamp
     const now = Date.now();
-    updateCronJob(alias, job.id, { lastRun: now });
+    // Informational: a failed write (corrupt or oversized file) must not stop the run.
+    try {
+      updateCronJob(alias, job.id, { lastRun: now });
+    } catch (error) {
+      log.error(`Could not record lastRun for cron job ${job.id} of agent ${alias}: ${(error as Error).message}`);
+    }
 
     // Execute the agent. Provider/model/effort, when set on the action,
     // override the agent's default — that's how a single agent can have
@@ -177,8 +182,12 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     // For one-off jobs, mark as completed after first execution
     if (job.type === "one-off") {
       log.info(`One-off cron job completed: ${job.name} (${job.id})`);
-      updateCronJob(alias, job.id, { status: "completed" });
-      cancelJob(alias, job.id);
+      try {
+        updateCronJob(alias, job.id, { status: "completed" });
+      } finally {
+        // Never fire a one-off twice, even if its status could not be saved.
+        cancelJob(alias, job.id);
+      }
     }
 
     // Compute and store nextRun
