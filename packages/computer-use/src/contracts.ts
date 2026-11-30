@@ -103,7 +103,15 @@ export type Action =
   | { type: "navigate"; url: string }
   | { type: "wait"; durationMs: number };
 export interface DriverSession {
-  observe(signal: AbortSignal): Promise<Frame>;
+  /**
+   * With `identity`, also attach what a screen check needs (`fingerprint`,
+   * `captureId`); without it, a driver should skip that work, which can be
+   * costly (a DOM snapshot of a large page). See `ServiceOptions.verifiableCaptures`.
+   * `transient` marks a screen check's own capture: it is compared and
+   * dropped, never acted on, so it needs the fingerprint but no `captureId`
+   * (and must not displace what an actionable frame's `captureId` refers to).
+   */
+  observe(signal: AbortSignal, options?: { identity?: boolean; transient?: boolean }): Promise<Frame>;
   act(action: Action, signal: AbortSignal): Promise<void>;
   /** MUST release owned input on abort; must not kill pre-existing native apps. */
   releaseInput(): Promise<void>;
@@ -186,6 +194,15 @@ export interface ServiceOptions {
    * {@link FRAME_EXPIRED}.
    */
   verifiedFrameMaxAgeMs?: number;
+  /**
+   * Host decision, per observation: will an action aimed at this frame be
+   * approved later and run with `verifyScreen`? If so the driver attaches its
+   * fingerprint and keeps what its hit test needs (for the browser, a DOM
+   * snapshot: about a second on a page of ~150k nodes). Otherwise none of that
+   * is done, and a `verifyScreen` action aimed at the frame fails closed. A
+   * screen check's own captures always take it. Default: never. A throw is false.
+   */
+  verifiableCaptures?: (request: Readonly<AuthorizationRequest>) => boolean;
 }
 /** Per-session options of `ComputerUseService.open`, set by the host, never by a model. */
 export interface OpenOptions {
@@ -229,6 +246,14 @@ export interface ActionRequest extends LeaseRef {
    * control and are not otherwise compared. See the README for the limits.
    */
   verifyScreen?: boolean;
+  /**
+   * The id {@link ComputerUseService.pinAction} returned when the host asked a
+   * human about this action. With it the action must find exactly that pin on
+   * its frame, for exactly this action, or it is refused (`stale_frame`); a
+   * host that always pins should always pass it, so a lost pin cannot quietly
+   * weaken the check.
+   */
+  pinId?: string;
 }
 export type SessionState = "starting" | "ready" | "stopped" | "revoked" | "failed";
 export interface SessionStatus extends SessionRef {

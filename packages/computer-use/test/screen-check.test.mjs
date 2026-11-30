@@ -143,8 +143,9 @@ function fixture(t, { options = {}, image = screen(), fingerprint, hitTest } = {
           open: async (context) => {
             state.changed = context.onTargetChanged;
             return {
-              observe: async () => {
+              observe: async (_signal, options) => {
                 state.observes++;
+                (state.identity ??= []).push(options?.identity === true);
                 return {
                   data: state.image.toString("base64"),
                   mimeType: "image/png",
@@ -456,4 +457,71 @@ test("a hit test that fails refuses the action without ending the session", asyn
   await assert.rejects(service.act(agent, act(lease, observation)), stale());
   assert.equal(state.acts, 0);
   assert.equal(service.status(agent, lease.sessionId)[0].state, "ready");
+});
+
+test("a required pin that is missing, replaced or for another action refuses", async (t) => {
+  const { service, state } = fixture(t);
+  const { lease, observation } = await observed(service);
+  const click = { type: "click", x: 60, y: 50 };
+  const pinned = (frame, action = click) => service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: frame.frameId, action });
+  const { pinId } = await pinned(observation);
+  // A pin id that was never taken.
+  await assert.rejects(service.act(agent, { ...act(lease, observation, click), pinId: "11111111-1111-4111-8111-111111111111" }), stale());
+  assert.equal(state.acts, 0);
+  // The frame was consumed by that refusal; a fresh one, pinned for another action.
+  let frame = await service.observe(agent, ref(lease));
+  const other = await pinned(frame, { type: "click", x: 61, y: 50 });
+  await assert.rejects(service.act(agent, { ...act(lease, frame, click), pinId: other.pinId }), stale());
+  assert.equal(state.acts, 0);
+  // Pinned for this very action: runs, and a pinId alone implies verifyScreen.
+  frame = await service.observe(agent, ref(lease));
+  const mine = await pinned(frame);
+  const observes = state.observes;
+  await service.act(agent, { ...act(lease, frame, click, false), pinId: mine.pinId });
+  assert.equal(state.acts, 1);
+  assert.equal(state.observes, observes + 2, "verified");
+  void pinId;
+});
+
+test("a box moving only when pinned is compared with the pin's last capture", () => {
+  const still = decoded(screen());
+  const red = decoded(screen(200, 120, (x, y) => (x >= 40 && x < 80 && y >= 40 && y < 60 ? [200, 30, 30] : undefined)));
+  const pinMask = new Uint8Array(GRID * GRID);
+  // The cells around the click were moving when the action was pinned.
+  for (let y = 10; y < 16; y++) for (let x = 8; x < 14; x++) pinMask[y * GRID + x] = 1;
+  assert.equal(compareScreens(still, still, at, { pinMask, pinFinal: still }).match, true, "unchanged since the pin");
+  assert.deepEqual(compareScreens(still, red, at, { pinMask, pinFinal: still }), { match: false, reason: "region" }, "changed since the pin");
+  assert.deepEqual(compareScreens(still, still, at, { pinMask }), { match: false, reason: "motion" }, "no pin capture to compare with");
+});
+
+test("observe asks the driver for identity only when the host will verify the frame", async (t) => {
+  const asked = [];
+  const { service, state } = fixture(t, {
+    options: {
+      verifiableCaptures: (request) => {
+        asked.push(request.principal.role);
+        return true;
+      },
+    },
+  });
+  const { lease } = await observed(service);
+  assert.deepEqual(state.identity, [true]);
+  assert.deepEqual(asked, ["agent"]);
+  const quiet = fixture(t);
+  await observed(quiet.service);
+  assert.deepEqual(quiet.state.identity, [false], "default: never");
+  const throwing = fixture(t, {
+    options: {
+      verifiableCaptures: () => {
+        throw new Error("host fault");
+      },
+    },
+  });
+  await observed(throwing.service);
+  assert.deepEqual(throwing.state.identity, [false], "a throw is false");
+  // A screen check's own captures always take it.
+  const frame = await service.observe(agent, ref(lease));
+  state.identity.length = 0;
+  await service.act(agent, act(lease, frame));
+  assert.deepEqual(state.identity, [true, true]);
 });

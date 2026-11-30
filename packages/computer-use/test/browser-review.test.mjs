@@ -123,8 +123,8 @@ test("actual Chromium: the review's in-place changes are refused, a playing vide
     const s = await open(...args);
     const observe = s.observe.bind(s),
       act = s.act.bind(s);
-    s.observe = async (sig) => {
-      const frame = await observe(sig);
+    s.observe = async (sig, options) => {
+      const frame = await observe(sig, options);
       lastObserve = performance.now();
       return frame;
     };
@@ -134,7 +134,7 @@ test("actual Chromium: the review's in-place changes are refused, a playing vide
     };
     return s;
   };
-  const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow" });
+  const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow", verifiableCaptures: () => true });
   t.after(async () => {
     await service.dispose();
     await new Promise((r) => http.close(r));
@@ -227,8 +227,10 @@ test("actual Chromium: the review's in-place changes are refused, a playing vide
   await delay(300);
   assert.deepEqual(events, ["click:ok"], "the video did not block the click");
 
-  // Documented limit: a small change away from the point passes.
-  assert.equal(await scenario("amount", click), "ran");
+  // A small change away from the point: on this page the button has no row,
+  // so its nearest context is the (short) page itself, and the amount is part
+  // of what it means. On a page with more text than that it passes: README Limits.
+  assert.equal(await scenario("amount", click), "refused");
 
   assert.equal(service.status(agent, lease.sessionId)[0].state, "ready", "refusals never fence the session");
   window.sort((a, b) => a - b);

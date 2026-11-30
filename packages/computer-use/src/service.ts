@@ -86,7 +86,14 @@ interface ActionableFrame {
   /** The driver's reference to what it kept of this capture, for hitTest. Service-internal. */
   captureId?: string;
   /** What {@link ComputerUseService.pinAction} recorded for one exact action aimed at this frame. */
-  pin?: { action: string; ids?: string[]; mask?: MotionMask };
+  pin?: {
+    id: string;
+    action: string;
+    ids?: string[];
+    mask?: MotionMask;
+    /** The pin's last capture, which a box moving then but still at verify time is compared with. */
+    finalData?: string;
+  };
 }
 /**
  * How long apart the two captures of a screen check are: long enough to see
@@ -130,6 +137,7 @@ export class ComputerUseService {
   private retention: number;
   private maxFrameAge: number;
   private comparer = new ScreenComparer();
+  private verifiableCaptures: NonNullable<ServiceOptions["verifiableCaptures"]>;
   private disposed = false;
   constructor(options: ServiceOptions = {}) {
     this.authorize = options.authorize ?? (() => "deny");
@@ -175,6 +183,7 @@ export class ComputerUseService {
       .min(1000)
       .max(3600000)
       .parse(options.verifiedFrameMaxAgeMs ?? 300000);
+    this.verifiableCaptures = options.verifiableCaptures ?? (() => false);
     for (const t of options.targets ?? []) {
       if (
         !t.id ||
@@ -340,7 +349,7 @@ export class ComputerUseService {
     points: readonly { x: number; y: number }[],
     signal: AbortSignal,
     pin?: ActionableFrame["pin"],
-  ): Promise<{ ids?: string[]; mask?: MotionMask }> {
+  ): Promise<{ ids?: string[]; mask?: MotionMask; finalData: string }> {
     const driver = s.driver!;
     const refuse = (): never => {
       if (s.frame === approved) this.invalidateFrame(s);
@@ -386,16 +395,16 @@ export class ComputerUseService {
       return result.ids;
     };
     const started = Date.now();
-    const first = await driver.observe(signal);
+    const first = await driver.observe(signal, { identity: true, transient: true });
     signal.throwIfAborted();
     if (!same(first)) refuse();
     const firstIds = await hits(true);
-    const job = await this.comparer.prepare(approved.data, first.data, approved.width, approved.height);
+    const job = await this.comparer.prepare(approved.data, first.data, approved.width, approved.height, pin?.finalData);
     if (job === undefined) refuse();
     let finished = false;
     try {
       await delay(Math.max(0, MOTION_INTERVAL_MS - (Date.now() - started)), undefined, { signal });
-      const final = await driver.observe(signal);
+      const final = await driver.observe(signal, { identity: true, transient: true });
       signal.throwIfAborted();
       if (!same(final)) refuse();
       finished = true;
@@ -406,7 +415,7 @@ export class ComputerUseService {
       // (whose placement was checked then), and so as when it was pinned.
       const lastIds = await hits(false);
       if (firstIds && lastIds && !sameIds(firstIds, lastIds)) refuse();
-      return { ...(lastIds ? { ids: lastIds } : {}), ...(result.mask ? { mask: result.mask } : {}) };
+      return { ...(lastIds ? { ids: lastIds } : {}), ...(result.mask ? { mask: result.mask } : {}), finalData: final.data };
     } finally {
       if (!finished) this.comparer.drop(job!);
     }
@@ -421,9 +430,11 @@ export class ComputerUseService {
    * It also runs the screen check against the frame, so a screen that already
    * changed since the capture is refused (`stale_frame`) before anyone is
    * asked. Nothing is dispatched and the frame is not consumed. An action
-   * with no input point (`wait`, `navigate`) has nothing to pin.
+   * with no input point (`wait`, `navigate`) has no targets to record, but is
+   * pinned all the same. Resolves to the pin's id, which the approved action
+   * passes as {@link ActionRequest.pinId} so a lost pin refuses it.
    */
-  async pinAction(principal: Principal, request: Omit<ActionRequest, "actionId" | "verifyScreen">, signal?: AbortSignal): Promise<void> {
+  async pinAction(principal: Principal, request: Omit<ActionRequest, "actionId" | "verifyScreen" | "pinId">, signal?: AbortSignal): Promise<{ pinId: string }> {
     const p = identity(principal);
     const parsed = z
       .object({ ...leaseShape, ...frameShape, action: actionSchema })
@@ -438,7 +449,11 @@ export class ComputerUseService {
       this.assertFrame(p, ref, { verifyScreen: true });
     };
     preflight();
-    if (!points) return;
+    const pinId = randomUUID();
+    if (!points) {
+      s.frame!.pin = { id: pinId, action: JSON.stringify(action) };
+      return { pinId };
+    }
     await this.queue(
       p,
       s,
@@ -447,11 +462,13 @@ export class ComputerUseService {
       async (sig) => {
         const approved = s.frame!;
         const result = await this.screenCheck(s, approved, points, sig);
-        if (s.frame === approved) approved.pin = { action: JSON.stringify(action), ...result };
+        if (s.frame !== approved) fail("stale_frame");
+        approved.pin = { id: pinId, action: JSON.stringify(action), ...result };
       },
       signal,
       preflight,
     );
+    return { pinId };
   }
   private cleanup(s: Session): Promise<void> {
     return (s.cleanup ??= (async () => {
@@ -703,7 +720,25 @@ export class ComputerUseService {
         this.check(s, ref);
         this.observer(s, p);
         const revision = s.revision;
-        const f = await s.driver!.observe(sig);
+        // Only the controller's own capture can be acted on, so only it is worth the identity work.
+        let verifiable = false;
+        if (s.controller.actorId === p.actorId && s.controller.role === p.role)
+          try {
+            verifiable =
+              this.verifiableCaptures(
+                Object.freeze({
+                  principal: p,
+                  operation: "observe",
+                  targetId: s.target.id,
+                  kind: s.target.driver.kind,
+                  sessionId: s.id,
+                  generation: s.generation,
+                }),
+              ) === true;
+          } catch {
+            verifiable = false;
+          }
+        const f = await s.driver!.observe(sig, { identity: verifiable });
         if (
           !Number.isInteger(f.width) ||
           !Number.isInteger(f.height) ||
@@ -769,12 +804,21 @@ export class ComputerUseService {
   async act(principal: Principal, request: ActionRequest, signal?: AbortSignal): Promise<SessionStatus> {
     const p = identity(principal);
     request = z
-      .object({ ...leaseShape, ...frameShape, actionId: z.string().min(1).max(128), action: actionSchema, verifyScreen: z.boolean().optional() })
+      .object({
+        ...leaseShape,
+        ...frameShape,
+        actionId: z.string().min(1).max(128),
+        action: actionSchema,
+        verifyScreen: z.boolean().optional(),
+        pinId: z.string().uuid().optional(),
+      })
       .strict()
       .parse(request);
     const s = this.own(p, request.sessionId);
     const a = request.action;
-    const verify = request.verifyScreen === true;
+    // A required pin is a verified action whatever else the request says.
+    const verify = request.verifyScreen === true || request.pinId !== undefined;
+    const actionKey = JSON.stringify(a);
     const points = verify ? inputPoints(a) : undefined;
     // Runs at enqueue and again at dequeue (the frame may have been consumed
     // meanwhile). Everything here is a request rejection, never a driver fault.
@@ -782,6 +826,11 @@ export class ComputerUseService {
       this.lease(s, p, request);
       this.assertFrame(p, { sessionId: request.sessionId, generation: request.generation, frameId: request.frameId }, { verifyScreen: verify });
       const frame = s.frame!;
+      // A host that pinned this action says so: its pin, for this action, or nothing runs.
+      if (request.pinId !== undefined && (frame.pin?.id !== request.pinId || frame.pin.action !== actionKey)) {
+        this.invalidateFrame(s);
+        fail("stale_frame");
+      }
       if (a.type === "navigate" && s.target.driver.kind !== "browser") fail("unsupported");
       if ("x" in a && (a.x >= frame.width || a.y >= frame.height)) fail("invalid_request");
       if (a.type === "drag" && (a.toX >= frame.width || a.toY >= frame.height)) fail("invalid_request");
@@ -799,7 +848,7 @@ export class ComputerUseService {
       async (sig) => {
         if (points) {
           const approved = s.frame!;
-          const pin = approved.pin?.action === JSON.stringify(a) ? approved.pin : undefined;
+          const pin = approved.pin?.action === actionKey ? approved.pin : undefined;
           await this.screenCheck(s, approved, points, sig, pin);
         }
         // Consume before dispatch, including actions that partially mutate and then fail.

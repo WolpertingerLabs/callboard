@@ -79,7 +79,7 @@ test("actual Chromium: in-place page changes refuse an approved action; benign m
   await new Promise((r) => http.listen(0, "127.0.0.1", r));
   const origin = `http://127.0.0.1:${http.address().port}/`;
   const driver = createBrowserDriver({ executablePath, network: "unrestricted", viewport: { width: 640, height: 480 } });
-  const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow" });
+  const service = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver }], authorize: () => "allow", verifiableCaptures: () => true });
   t.after(async () => {
     await service.dispose();
     if (http.listening) await new Promise((r) => http.close(r));

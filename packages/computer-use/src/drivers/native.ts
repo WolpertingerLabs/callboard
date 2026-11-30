@@ -98,7 +98,9 @@ function windowAt(stack: readonly StackedWindow[], x: number, y: number): string
   return "root";
 }
 /** Window stacks of this many recent captures are kept, for hitTest. */
-const KEPT_CAPTURES = 4;
+const KEPT_CAPTURES = 2;
+/** At most this many client windows are read from the window manager's list (the topmost). */
+const MAX_CLIENTS = 64;
 /** Fixed executables and argument vectors; no shell, eval, app launcher, clipboard or file transfer. */
 export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = {}): Driver {
   const config = { ...options, permissions: options.permissions ? { ...options.permissions } : undefined };
@@ -113,7 +115,11 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
   const delegate = config.driver;
   const domain = delegate?.lockDomain ?? `native-x11:${userInfo().uid}:${display?.replace(/\.\d+$/, "") ?? "unconfigured"}`;
   const env = { ...process.env, DISPLAY: display ?? "" };
-  const run = (binary: "/usr/bin/xdotool" | "/usr/bin/import", args: string[], signal?: AbortSignal): Promise<Buffer> =>
+  const run = (
+    binary: "/usr/bin/xdotool" | "/usr/bin/import" | "/usr/bin/xprop" | "/usr/bin/xwininfo",
+    args: string[],
+    signal?: AbortSignal,
+  ): Promise<Buffer> =>
     new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new ComputerUseError("cancelled"));
@@ -181,7 +187,53 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
       const heldButtons = new Set<string>(),
         heldKeys = new Set<string>();
       const captures = new Map<string, StackedWindow[]>();
-      const stack = async (sig: AbortSignal) => parseStack((await run("/usr/bin/xdotool", WINDOW_STACK, sig)).toString("utf8"));
+      /**
+       * The window stack. Under a window manager, its own list of client
+       * windows in stacking order (`_NET_CLIENT_LIST_STACKING`, bottom first),
+       * each with its absolute geometry and only if viewable: a reparenting
+       * window manager puts every client inside a frame, so the root's own
+       * children are frames, not the windows input reaches. Needs xprop and
+       * xwininfo (optional: not checked by the probe). Without a window
+       * manager, or without them, the root's visible children as xdotool
+       * lists them. At most MAX_CLIENTS windows.
+       */
+      const stack = async (sig: AbortSignal): Promise<StackedWindow[]> => {
+        const clients = await clientStack(sig).catch((error) => {
+          if (sig.aborted) throw error;
+          return undefined;
+        });
+        return clients ?? parseStack((await run("/usr/bin/xdotool", WINDOW_STACK, sig)).toString("utf8"));
+      };
+      let clientTools: Promise<boolean> | undefined;
+      const clientStack = async (sig: AbortSignal): Promise<StackedWindow[] | undefined> => {
+        clientTools ??= Promise.all([access("/usr/bin/xprop", constants.X_OK), access("/usr/bin/xwininfo", constants.X_OK)]).then(
+          () => true,
+          () => false,
+        );
+        if (!(await clientTools)) return undefined;
+        const list = /window id # ([0-9a-fx, ]+)/i.exec((await run("/usr/bin/xprop", ["-root", "_NET_CLIENT_LIST_STACKING"], sig)).toString("utf8"));
+        if (!list) return undefined;
+        const ids = list[1]!
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => /^0x[0-9a-f]+$/i.test(id))
+          .slice(-MAX_CLIENTS);
+        const windows: StackedWindow[] = [];
+        for (const id of ids) {
+          const info = (await run("/usr/bin/xwininfo", ["-id", id], sig)).toString("utf8");
+          if (!/Map State:\s+IsViewable/.test(info)) continue;
+          const field = (name: string) => Number(new RegExp(`${name}:\\s+(-?\\d+)`).exec(info)?.[1]);
+          const w = {
+            id: String(parseInt(id, 16)),
+            x: field("Absolute upper-left X"),
+            y: field("Absolute upper-left Y"),
+            width: field("Width"),
+            height: field("Height"),
+          };
+          if ([w.x, w.y, w.width, w.height].every(Number.isFinite)) windows.push(w);
+        }
+        return windows;
+      };
       const input = (args: string[], sig?: AbortSignal) => {
         if (closed) throw new ComputerUseError("stopped");
         return run("/usr/bin/xdotool", args, sig);
@@ -211,9 +263,16 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
           closed = true;
           await lock.release();
         },
-        async observe(sig) {
+        async observe(sig, options) {
           sig.throwIfAborted();
           if (closed) throw new ComputerUseError("stopped");
+          if (!options?.identity) {
+            // Not to be verified: just the pixels.
+            const png = await run("/usr/bin/import", ["-silent", "-window", "root", "-strip", "png:-"], sig);
+            sig.throwIfAborted();
+            if (png.length < 24 || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") throw new ComputerUseError("driver_error", "Invalid PNG capture");
+            return { data: png.toString("base64"), mimeType: "image/png", width: png.readUInt32BE(16), height: png.readUInt32BE(20), capturedAt: Date.now() };
+          }
           // The focused window and its geometry, read before and after the
           // capture (see Frame.fingerprint). Not its title: clocks and unread
           // counts change titles constantly. Unreadable both times (no focus
@@ -235,14 +294,15 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
           // The window stack paired with this capture; unreadable leaves no
           // captureId, so a hitTest against it fails closed.
           let captureId: string | undefined;
-          try {
-            const windows = await stack(sig);
-            captureId = randomUUID();
-            captures.set(captureId, windows);
-            while (captures.size > KEPT_CAPTURES) captures.delete(captures.keys().next().value!);
-          } catch {
-            sig.throwIfAborted();
-          }
+          if (!options.transient)
+            try {
+              const windows = await stack(sig);
+              captureId = randomUUID();
+              captures.set(captureId, windows);
+              while (captures.size > KEPT_CAPTURES) captures.delete(captures.keys().next().value!);
+            } catch {
+              sig.throwIfAborted();
+            }
           return {
             ...(captureId ? { captureId } : {}),
             data: png.toString("base64"),

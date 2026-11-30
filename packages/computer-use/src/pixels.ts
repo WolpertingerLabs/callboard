@@ -317,11 +317,22 @@ export function compareScreens(
   before: DecodedImage,
   after: DecodedImage,
   points: readonly { x: number; y: number }[],
-  options: { mask?: MotionMask; identity?: boolean; beforeGrid?: LumaGrid; afterGrid?: LumaGrid } = {},
+  options: {
+    /** Cells moving now (between a check's two captures). */
+    mask?: MotionMask;
+    /** Cells that were moving when the action was pinned; left out of the whole-screen comparison too. */
+    pinMask?: MotionMask;
+    /** The pin's last capture: a box moving then but still now is compared with it instead. */
+    pinFinal?: DecodedImage;
+    identity?: boolean;
+    beforeGrid?: LumaGrid;
+    afterGrid?: LumaGrid;
+  } = {},
 ): ScreenVerdict {
   if (before.width !== after.width || before.height !== after.height) return { match: false, reason: "size" };
   const { width, height } = before;
   const mask = options.mask;
+  const pinMask = options.pinMask;
   const cellOf = (x: number, y: number) => Math.floor((y * GRID) / height) * GRID + Math.floor((x * GRID) / width);
   for (const { x, y } of points) {
     if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) return { match: false, reason: "region" };
@@ -329,23 +340,31 @@ export function compareScreens(
       x1 = Math.min(width, x + REGION_RADIUS),
       y0 = Math.max(0, y - REGION_RADIUS),
       y1 = Math.min(height, y + REGION_RADIUS);
-    let moving = false;
-    if (mask)
-      for (let yy = y0; yy < y1 && !moving; yy += 4)
-        for (let xx = x0; xx < x1 && !moving; xx += 4)
-          if (mask[cellOf(xx, yy)] || mask[cellOf(Math.min(x1 - 1, xx + 3), Math.min(y1 - 1, yy + 3))]) moving = true;
-    if (moving) {
+    const overlaps = (m: MotionMask | undefined) => {
+      if (!m) return false;
+      for (let yy = y0; yy < y1; yy += 4)
+        for (let xx = x0; xx < x1; xx += 4) if (m[cellOf(xx, yy)] || m[cellOf(Math.min(x1 - 1, xx + 3), Math.min(y1 - 1, yy + 3))]) return true;
+      return false;
+    };
+    if (overlaps(mask)) {
       if (options.identity) continue;
       return { match: false, reason: "motion" };
+    }
+    // Moving when pinned but still now: compare with what the pin last saw,
+    // not skip it — a change to the target after the motion stopped is seen.
+    let reference = before;
+    if (overlaps(pinMask)) {
+      if (!options.pinFinal || options.pinFinal.width !== width || options.pinFinal.height !== height) return { match: false, reason: "motion" };
+      reference = options.pinFinal;
     }
     let changed = 0;
     for (let yy = y0; yy < y1; yy++) {
       for (let xx = x0; xx < x1; xx++) {
         const o = (yy * width + xx) * 3;
         if (
-          Math.abs(before.rgb[o]! - after.rgb[o]!) > REGION_CHANNEL_TOLERANCE ||
-          Math.abs(before.rgb[o + 1]! - after.rgb[o + 1]!) > REGION_CHANNEL_TOLERANCE ||
-          Math.abs(before.rgb[o + 2]! - after.rgb[o + 2]!) > REGION_CHANNEL_TOLERANCE
+          Math.abs(reference.rgb[o]! - after.rgb[o]!) > REGION_CHANNEL_TOLERANCE ||
+          Math.abs(reference.rgb[o + 1]! - after.rgb[o + 1]!) > REGION_CHANNEL_TOLERANCE ||
+          Math.abs(reference.rgb[o + 2]! - after.rgb[o + 2]!) > REGION_CHANNEL_TOLERANCE
         )
           changed++;
       }
@@ -359,7 +378,7 @@ export function compareScreens(
     changed = 0;
   for (let i = 0; i < a.length; i++) {
     if (Number.isNaN(a[i]!)) continue;
-    if (mask?.[i]) {
+    if (mask?.[i] || pinMask?.[i]) {
       masked++;
       continue;
     }

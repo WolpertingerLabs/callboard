@@ -53,9 +53,9 @@ export class ScreenComparer {
     });
   }
   /** Start a comparison: the approved frame and a first capture, decoded now. Resolves to a job id, or undefined if either cannot be decoded. */
-  async prepare(approved: string, first: string, width: number, height: number): Promise<number | undefined> {
+  async prepare(approved: string, first: string, width: number, height: number, pinFinal?: string): Promise<number | undefined> {
     const job = ++this.nextJob;
-    const reply = await this.call({ op: "prepare", job, approved, first, width, height });
+    const reply = await this.call({ op: "prepare", job, approved, first, width, height, ...(pinFinal !== undefined ? { pinFinal } : {}) });
     return reply.ok === true ? job : undefined;
   }
   /** Finish one: decode the final capture and compare it with the approved frame. */

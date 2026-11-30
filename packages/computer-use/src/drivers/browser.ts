@@ -43,8 +43,154 @@ interface CdpNode {
   frameId?: string;
   shadowRoots?: { backendNodeId: number; shadowRootType?: string }[];
 }
-/** The layouts of this many recent captures are kept, for hitTest. */
-const KEPT_CAPTURES = 4;
+/** The DOM snapshots of this many recent captures are kept, for hitTest (only the newest frame is actionable). */
+const KEPT_CAPTURES = 2;
+/**
+ * What an element means, for the hit test: its own text and labelling
+ * attributes, and the text of its nearest row, cell or item — or, failing
+ * that, of the nearest ancestor that adds anything to its own text, if that
+ * is short. An index-keyed list or a recycled table row re-rendered in place
+ * keeps the button's node and box but not this; nor does a button relabelled
+ * in place. Bounded: own text to OWN_TEXT characters (longer is cut), the
+ * container to CONTAINER_TEXT (longer is no container), at most
+ * CONTAINER_DEPTH ancestors.
+ */
+const OWN_TEXT = 256;
+const CONTAINER_TEXT = 1024;
+const CONTAINER_DEPTH = 12;
+const LABEL_ATTRIBUTES = ["role", "aria-label", "aria-labelledby", "title", "alt", "type", "name", "placeholder", "href"];
+/**
+ * State an element carries outside its text: `class`, `style` and every
+ * `data-*` attribute, sorted, at most STATE_TEXT characters. A button turned
+ * into a red "danger" one, or re-pointed at another record by a data
+ * attribute, without a word of text changing.
+ */
+const STATE_TEXT = 512;
+const ROW_TAGS = ["TR", "LI", "TD", "TH", "OPTION", "DT", "DD"];
+const ROW_ROLES = ["row", "listitem", "gridcell", "cell", "option", "treeitem", "menuitem", "tab", "article"];
+const SKIP_TEXT = ["STYLE", "SCRIPT", "TEMPLATE", "NOSCRIPT"];
+/** The same reading, run on the live node in an isolated world. Compared only with itself. */
+const MEANING_FUNCTION = `function () {
+  const OWN = ${OWN_TEXT}, CONTAINER = ${CONTAINER_TEXT}, DEPTH = ${CONTAINER_DEPTH};
+  const LABELS = ${JSON.stringify(LABEL_ATTRIBUTES)}, ROW_TAGS = ${JSON.stringify(ROW_TAGS)}, ROW_ROLES = ${JSON.stringify(ROW_ROLES)}, SKIP = ${JSON.stringify(SKIP_TEXT)};
+  const text = (node, max) => {
+    let out = "";
+    const walk = (n) => {
+      if (out.length > max * 4) return;
+      if (n.nodeType === 3) { out += n.nodeValue; return; }
+      if (n.nodeType === 1 && SKIP.includes(n.nodeName)) return;
+      for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+    };
+    walk(node);
+    return out.replace(/\\s+/g, " ").trim();
+  };
+  const parent = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const el = this.nodeType === 1 ? this : parent(this);
+  if (!el) return "";
+  const own = text(el, OWN).slice(0, OWN);
+  const labels = LABELS.map((a) => el.getAttribute(a) || "");
+  const state = Array.from(el.attributes, (a) => a.name)
+    .filter((n) => n === "class" || n === "style" || n.startsWith("data-"))
+    .sort()
+    .map((n) => n + "=" + el.getAttribute(n))
+    .join("\\n")
+    .slice(0, ${STATE_TEXT});
+  let container = null;
+  let n = parent(el);
+  for (let d = 0; n && d < DEPTH; d++, n = parent(n)) {
+    const t = text(n, CONTAINER);
+    if (t.length > CONTAINER) break;
+    if (ROW_TAGS.includes(n.nodeName) || ROW_ROLES.includes(n.getAttribute("role") || "") || t !== own) { container = [n.nodeName, t]; break; }
+  }
+  return JSON.stringify([el.nodeName, labels, state, own, container]);
+}`;
+/** A DOM snapshot, kept per capture: each document's nodes, with their boxes. */
+interface SnapshotDocument {
+  nodes: { parentIndex?: number[]; nodeType?: number[]; nodeName?: number[]; nodeValue?: number[]; backendNodeId?: number[]; attributes?: number[][] };
+  layout: { nodeIndex: number[]; bounds: number[][] };
+  frameId: number;
+}
+interface Snapshot {
+  strings: string[];
+  documents: SnapshotDocument[];
+  /** `frame:backendNodeId` → [document, node index, box]. */
+  index: Map<string, [number, number, string]>;
+  children: Map<number, number[][]>;
+}
+function indexSnapshot(raw: { documents: SnapshotDocument[]; strings: string[] }): Snapshot {
+  const index = new Map<string, [number, number, string]>();
+  raw.documents.forEach((doc, d) => {
+    const frame = raw.strings[doc.frameId] ?? "";
+    const ids = doc.nodes.backendNodeId ?? [];
+    doc.layout.nodeIndex.forEach((node, i) => {
+      const key = `${frame}:${ids[node]}`;
+      if (!index.has(key)) index.set(key, [d, node, (doc.layout.bounds[i] ?? []).map((v) => Math.round(v)).join(",")]);
+    });
+  });
+  return { strings: raw.strings, documents: raw.documents, index, children: new Map() };
+}
+/** {@link MEANING_FUNCTION}'s reading of a node, from a snapshot instead of the live DOM. */
+function snapshotMeaning(snap: Snapshot, d: number, node: number): string {
+  const doc = snap.documents[d]!;
+  const str = (i: number | undefined) => (i === undefined || i < 0 ? "" : (snap.strings[i] ?? ""));
+  const type = (i: number) => doc.nodes.nodeType?.[i];
+  const name = (i: number) => str(doc.nodes.nodeName?.[i]).toUpperCase();
+  const parentOf = (i: number) => doc.nodes.parentIndex?.[i] ?? -1;
+  let children = snap.children.get(d);
+  if (!children) {
+    children = [];
+    (doc.nodes.parentIndex ?? []).forEach((p, i) => {
+      if (p >= 0) (children![p] ??= []).push(i);
+    });
+    snap.children.set(d, children);
+  }
+  const text = (i: number, max: number) => {
+    let out = "";
+    const walk = (n: number) => {
+      if (out.length > max * 4) return;
+      if (type(n) === 3) {
+        out += str(doc.nodes.nodeValue?.[n]);
+        return;
+      }
+      if (type(n) === 1 && SKIP_TEXT.includes(name(n))) return;
+      for (const c of children![n] ?? []) walk(c);
+    };
+    walk(i);
+    return out.replace(/\s+/g, " ").trim();
+  };
+  const attribute = (i: number, wanted: string) => {
+    const pairs = doc.nodes.attributes?.[i] ?? [];
+    for (let k = 0; k + 1 < pairs.length; k += 2) if (str(pairs[k]) === wanted) return str(pairs[k + 1]);
+    return "";
+  };
+  const el = type(node) === 1 ? node : parentOf(node);
+  if (el < 0) return "";
+  const own = text(el, OWN_TEXT).slice(0, OWN_TEXT);
+  const labels = LABEL_ATTRIBUTES.map((a) => attribute(el, a));
+  const pairs = doc.nodes.attributes?.[el] ?? [];
+  const names: string[] = [];
+  for (let k = 0; k + 1 < pairs.length; k += 2) {
+    const n = str(pairs[k]);
+    if (n === "class" || n === "style" || n.startsWith("data-")) names.push(n);
+  }
+  const state = names
+    .sort()
+    .map((n) => `${n}=${attribute(el, n)}`)
+    .join("\n")
+    .slice(0, STATE_TEXT);
+  let container: [string, string] | null = null;
+  let n = parentOf(el);
+  for (let depth = 0; n >= 0 && depth < CONTAINER_DEPTH; depth++, n = parentOf(n)) {
+    if (type(n) !== 1) continue;
+    const t = text(n, CONTAINER_TEXT);
+    if (t.length > CONTAINER_TEXT) break;
+    if (ROW_TAGS.includes(name(n)) || ROW_ROLES.includes(attribute(n, "role")) || t !== own) {
+      container = [name(n), t];
+      break;
+    }
+  }
+  return JSON.stringify([name(el), labels, state, own, container]);
+}
 /** Frame id → document identity (loader id and URL), every in-process frame of a frame tree. */
 function framesOf(tree: CdpFrameTree, into = new Map<string, string>()): Map<string, string> {
   into.set(tree.frame.id, `${tree.frame.loaderId}|${tree.frame.url}`);
@@ -309,28 +455,17 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
             .digest("hex");
         };
         /**
-         * Every laid-out node's box, keyed by frame and backend node id, from a
-         * DOM snapshot. Kept per capture so hitTest can ask: was what is under
-         * this point now already there, in the same place, when the frame was
-         * captured? A keyed reorder of identical rows moves the boxes; an
-         * overlay added later was not there at all.
+         * A DOM snapshot: every laid-out node's box, and the tree with its
+         * text, keyed by frame and backend node id. Kept per capture so
+         * hitTest can ask: was what is under this point now already there, in
+         * the same place and meaning the same, when the frame was captured? A
+         * keyed reorder of identical rows moves the boxes; an overlay added
+         * later was not there at all; a row re-rendered in place changes what
+         * its button means. About a second on a page of ~150k nodes, so it is
+         * taken only for a verifiable capture.
          */
-        const layout = async (cdp: CDPSession): Promise<Map<string, string>> => {
-          const snapshot = (await cdp.send("DOMSnapshot.captureSnapshot", { computedStyles: [] })) as {
-            documents: { frameId: number; nodes: { backendNodeId?: number[] }; layout: { nodeIndex: number[]; bounds: number[][] } }[];
-            strings: string[];
-          };
-          const boxes = new Map<string, string>();
-          for (const doc of snapshot.documents) {
-            const frame = snapshot.strings[doc.frameId] ?? "";
-            const ids = doc.nodes.backendNodeId ?? [];
-            doc.layout.nodeIndex.forEach((index, i) => {
-              const key = `${frame}:${ids[index]}`;
-              if (!boxes.has(key)) boxes.set(key, (doc.layout.bounds[i] ?? []).map((v) => Math.round(v)).join(","));
-            });
-          }
-          return boxes;
-        };
+        const snapshot = async (cdp: CDPSession): Promise<Snapshot> =>
+          indexSnapshot((await cdp.send("DOMSnapshot.captureSnapshot", { computedStyles: [] })) as { documents: SnapshotDocument[]; strings: string[] });
         /**
          * One CDP session per page for hit tests, kept open (with the DOM
          * domain enabled) so the last hit test before an input costs a couple
@@ -349,10 +484,10 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
           }
           return session;
         };
-        const captures = new Map<string, Map<string, string>>();
-        const keep = (boxes: Map<string, string>): string => {
+        const captures = new Map<string, Snapshot>();
+        const keep = (snap: Snapshot): string => {
           const id = randomUUID();
-          captures.set(id, boxes);
+          captures.set(id, snap);
           while (captures.size > KEPT_CAPTURES) captures.delete(captures.keys().next().value!);
           return id;
         };
@@ -393,9 +528,21 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
         const session: DriverSession = {
           releaseInput,
           close,
-          observe: (sig) =>
+          observe: (sig, options) =>
             run(sig, async () => {
               const p = page();
+              if (!options?.identity) {
+                // Not to be verified: just the pixels, as before any of this.
+                const png = await p.screenshot({ type: "png", timeout: 10000 });
+                return {
+                  data: png.toString("base64"),
+                  mimeType: "image/png",
+                  width: config.viewport.width,
+                  height: config.viewport.height,
+                  capturedAt: Date.now(),
+                  url: p.url(),
+                };
+              }
               // Read before and after the capture: if they differ, the pixels
               // are paired with neither, so the fingerprint is one nothing will
               // ever match. A failure to read it fails closed the same way; the
@@ -415,7 +562,7 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
               try {
                 if (cdp && before) {
                   const after = await state(p, cdp);
-                  captureId = keep(await layout(cdp));
+                  if (!options.transient) captureId = keep(await snapshot(cdp));
                   if (after === before) fingerprint = before;
                 }
               } catch {
@@ -438,12 +585,26 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
             sig.throwIfAborted();
             const p = page();
             const cdp = await hitSession(p);
+            const opened: CDPSession[] = [];
             try {
               const { frameTree } = (await cdp.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
               const frames = framesOf(frameTree);
               const then = captureId ? captures.get(captureId) : undefined;
-              // The layout is needed only to check placement against a capture.
-              const now = captureId ? await layout(cdp) : undefined;
+              // The snapshot is needed only to check placement against a capture.
+              const now = captureId ? await snapshot(cdp) : undefined;
+              /** The live reading of a node's meaning, in an isolated world of its frame on `session`. */
+              const meaning = async (session: CDPSession, frameId: string, backendNodeId: number): Promise<string> => {
+                const { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: "computer-use-identity" });
+                const { object } = await session.send("DOM.resolveNode", { backendNodeId, executionContextId });
+                if (!object.objectId) return "";
+                const read = await session.send("Runtime.callFunctionOn", {
+                  objectId: object.objectId,
+                  functionDeclaration: MEANING_FUNCTION,
+                  returnByValue: true,
+                });
+                if (read.exceptionDetails || typeof read.result.value !== "string") throw new Error("meaning unavailable");
+                return read.result.value;
+              };
               const ids: string[] = [];
               const placed: boolean[] = [];
               for (const { x, y } of points) {
@@ -453,31 +614,43 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
                 const hit = await cdp.send("DOM.getNodeForLocation", { x, y, includeUserAgentShadowDOM: false, ignorePointerEventsNone: false });
                 const { node } = (await cdp.send("DOM.describeNode", { backendNodeId: hit.backendNodeId })) as { node: CdpNode };
                 const key = `${hit.frameId}:${hit.backendNodeId}`;
-                // A frame under the point: which document it holds, reachable or not.
-                let content = "";
-                if ((node.nodeName === "IFRAME" || node.nodeName === "FRAME") && node.frameId) {
-                  content = frames.get(node.frameId) ?? "";
-                  if (!content) {
-                    const child = await frameSession(p, node.frameId);
-                    if (child) {
-                      try {
-                        const tree = (await child.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
-                        content = `${tree.frameTree.frame.loaderId}|${tree.frameTree.frame.url}`;
-                      } finally {
-                        await child.detach().catch(() => {});
-                      }
-                    }
+                const parts: unknown[] = [
+                  pageId(p),
+                  key,
+                  node.nodeName,
+                  frames.get(hit.frameId ?? "") ?? "",
+                  await meaning(cdp, hit.frameId!, hit.backendNodeId),
+                ];
+                // A cross-origin frame under the point: its document, and the element
+                // inside it at the same point, read through the frame's own session.
+                if ((node.nodeName === "IFRAME" || node.nodeName === "FRAME") && node.frameId && !frames.has(node.frameId)) {
+                  const child = await frameSession(p, node.frameId);
+                  if (!child) parts.push(`${node.frameId}:unreachable`);
+                  else {
+                    opened.push(child);
+                    const tree = (await child.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+                    const box = await cdp.send("DOM.getBoxModel", { backendNodeId: hit.backendNodeId });
+                    const [cx, cy] = box.model.content;
+                    await child.send("DOM.enable");
+                    const inner = await child.send("DOM.getNodeForLocation", {
+                      x: Math.round(x - cx!),
+                      y: Math.round(y - cy!),
+                      includeUserAgentShadowDOM: false,
+                      ignorePointerEventsNone: false,
+                    });
+                    parts.push(
+                      `${node.frameId}:${tree.frameTree.frame.loaderId}|${tree.frameTree.frame.url}`,
+                      `${inner.frameId}:${inner.backendNodeId}`,
+                      await meaning(child, inner.frameId!, inner.backendNodeId),
+                    );
                   }
-                  content = `${node.frameId}:${content || "unreachable"}`;
                 }
-                ids.push(
-                  createHash("sha256")
-                    .update(JSON.stringify([pageId(p), key, node.nodeName, frames.get(hit.frameId ?? "") ?? "", content]))
-                    .digest("hex"),
-                );
+                ids.push(createHash("sha256").update(JSON.stringify(parts)).digest("hex"));
                 if (now) {
-                  const box = now.get(key);
-                  placed.push(box !== undefined && then?.get(key) === box);
+                  // Placed: the same node, in the same box and meaning the same thing, in the capture.
+                  const was = then?.index.get(key);
+                  const is = now.index.get(key);
+                  placed.push(!!was && !!is && was[2] === is[2] && snapshotMeaning(then!, was[0], was[1]) === snapshotMeaning(now, is[0], is[1]));
                 }
               }
               return now ? { ids, placed } : { ids };
@@ -486,6 +659,8 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
               if (hitSessions.get(p) !== undefined) hitSessions.delete(p);
               await cdp.detach().catch(() => {});
               throw error;
+            } finally {
+              for (const child of opened) await child.detach().catch(() => {});
             }
           },
           act: (raw: Action, sig) =>

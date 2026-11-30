@@ -353,6 +353,27 @@ describe("computer-use human grants", () => {
     expect(notices[0]).toContain("no longer current");
     expect(act).not.toHaveBeenCalled();
   });
+  it("asks for verifiable captures only for the agent of a chat whose axis is Ask", async () => {
+    const ask = fixture("ask");
+    const allow = fixture("allow");
+    const request = (role: "agent" | "human", targetId = "managed-browser") =>
+      ({ principal: controlPrincipal("a", role), operation: "observe", targetId, kind: "browser" }) as const;
+    expect(ask.host.verifiableCapture(request("agent"))).toBe(true);
+    expect(ask.host.verifiableCapture(request("human"))).toBe(false);
+    expect(allow.host.verifiableCapture(request("agent"))).toBe(false);
+  });
+  it("the approved action carries the pin taken when the card was raised, so a lost pin refuses it", async () => {
+    const { host, service, act, person, notices, frame } = fixture("ask");
+    const opened = await enable(host);
+    const pinAction = vi.spyOn(service, "pinAction");
+    const actSpy = vi.spyOn(service, "act");
+    await host.requestAgentAction("a", opened.id, opened.generation, await frame(opened), { type: "click", x: 5, y: 5 }, vi.fn());
+    const { pinId } = await pinAction.mock.results[0]!.value;
+    person.approve();
+    await vi.waitFor(() => expect(notices).toEqual([expect.stringContaining("was performed")]));
+    expect(actSpy.mock.calls[0]![1]).toMatchObject({ pinId, verifyScreen: true });
+    expect(act).toHaveBeenCalledOnce();
+  });
   it("a pending action whose frame is more than 5 minutes old is withdrawn as expired", async () => {
     const { host, act, person, rides, frame } = fixture("ask");
     const opened = await enable(host);

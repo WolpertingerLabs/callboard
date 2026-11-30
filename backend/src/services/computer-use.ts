@@ -460,6 +460,8 @@ interface ActionRequest {
   /** Which target, so its own axis (`browserControl`/`computerControl`/`sandboxControl`) is the one re-read. */
   kind: ComputerTargetKind;
   approval?: OpenHumanApproval;
+  /** The service's pin for this action, taken when the card was raised; the approved action must find it. */
+  pinId?: string;
 }
 
 /** What `cu_action` returns under Ask: the request is open, and the agent will be told. */
@@ -1837,11 +1839,12 @@ export class ComputerUseHost {
     // a screen that already changed since the agent's capture never reaches
     // the human.
     try {
-      await this.service.pinAction(
+      const { pinId } = await this.service.pinAction(
         controlPrincipal(chatId, "agent"),
         { ...this.agentLease(chatId, id, generation), frameId, action: request as Action },
         options?.signal,
       );
+      record.pinId = pinId;
       if (this.actionRequests.get(chatId) !== record) throw controlError("stale_frame", SCREEN_MOVED_BEFORE_ASKING);
     } catch (error) {
       if (this.actionRequests.get(chatId) === record) this.actionRequests.delete(chatId);
@@ -2005,7 +2008,7 @@ export class ComputerUseHost {
       this.service.assertFrame(controlPrincipal(chatId, "agent"), { sessionId, generation, frameId }, { verifyScreen: true });
       await this.service.act(
         controlPrincipal(chatId, "agent"),
-        { ...lease, frameId, actionId: randomUUID(), action: record.action as Action, verifyScreen: true },
+        { ...lease, frameId, actionId: randomUUID(), action: record.action as Action, verifyScreen: true, ...(record.pinId ? { pinId: record.pinId } : {}) },
         AbortSignal.timeout(APPROVED_ACTION_TIMEOUT_MS),
       );
       log.info(
@@ -2044,6 +2047,22 @@ export class ComputerUseHost {
     const action = this.actionRequests.get(chatId);
     if (action) open.push({ requestId: action.id, type: "gui_action", summary: action.summary });
     return open;
+  }
+  /**
+   * The service's `verifiableCaptures`: is this an agent's capture in a chat
+   * whose axis for the target is Ask? Only then can an action aimed at it be
+   * approved later, so only then is the screen check's identity work (a DOM
+   * snapshot of the page) worth doing. A frame captured under Allow that the
+   * chat then switches to Ask is refused when the card is raised, and the
+   * agent observes again.
+   */
+  verifiableCapture(request: Readonly<AuthorizationRequest>): boolean {
+    if (request.principal.role !== "agent") return false;
+    try {
+      return levelFor(kindOfTarget(request.targetId), this.readPolicy(request.principal.ownerId).policy) === "ask";
+    } catch {
+      return false;
+    }
   }
   agentLease(chatId: string, id: string, generation: number) {
     const grant = this.grant(chatId, id);
@@ -2355,6 +2374,7 @@ export function getComputerUseHost(): Promise<ComputerUseHost> {
       // A sandbox profile's session length comes from its recipe, clamped to the Settings cap (at most 8 hours); every other session keeps 15 minutes.
       maxSessionTtlMs: SANDBOX_DESKTOP_BOUNDS.profileMaxSessionMinutes.max * 60_000,
       verifiedFrameMaxAgeMs: APPROVED_FRAME_MAX_AGE_MS,
+      verifiableCaptures: (request) => host?.verifiableCapture(request) ?? false,
       authorize: (request) => host?.authorize(request) ?? "deny",
     });
     const host: ComputerUseHost = new ComputerUseHost(service, drivers);
