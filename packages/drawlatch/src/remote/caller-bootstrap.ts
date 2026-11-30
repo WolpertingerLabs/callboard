@@ -23,6 +23,16 @@ import {
   getCallerKeysDir,
   CALLER_ALIAS_REGEX,
   NO_CALLER_ALIAS,
+  callerCollisionMessage,
+  callerEnvPrefix,
+  collidingCallerAlias,
+  samePrefixCallerAlias,
+  newCallerEnvKeyCollision,
+  envKeyBlockedFor,
+  contestedKeysFreedByDeleting,
+  newEnvKeyConflicts,
+  envKeyConflictError,
+  envKeyOwnership,
   type RemoteServerConfig,
   type CallerConfig,
 } from '../shared/config.js';
@@ -57,7 +67,7 @@ import {
   replaceFile,
   replaceFiles,
 } from '../shared/caller-paths.js';
-import { setEnvVars } from '../shared/env-utils.js';
+import { loadEnvFile, setEnvVars } from '../shared/env-utils.js';
 import { createLogger } from '../shared/logger.js';
 import { purgeCaller } from './vault/service.js';
 
@@ -97,6 +107,49 @@ function assertValidAlias(alias: string): void {
   }
 }
 
+/**
+ * Refuse a NEW alias whose env vars an existing caller could reach (equal or
+ * overlapping prefixes: see "Caller alias collisions" in shared/config.ts),
+ * checked against configured callers and against the names already under
+ * keys/callers (a case variant there is the same directory on a
+ * case-insensitive filesystem). Re-issuing an existing caller is refused when
+ * another caller has the very same prefix (its key directory may be that
+ * caller's), or when changed connections would contest an env var.
+ */
+function assertNoAliasCollision(
+  alias: string,
+  config: RemoteServerConfig,
+  connections: string[],
+): void {
+  if (alias in config.callers) {
+    const twin = samePrefixCallerAlias(alias, config.callers);
+    if (twin !== undefined) {
+      throw new Error(
+        `Caller "${alias}" can't be issued credentials: it collides with caller "${twin}" ` +
+          '(the aliases differ only in letter case or "-" versus "_"). Delete or rename one of them.',
+      );
+    }
+    const after: RemoteServerConfig = {
+      ...config,
+      callers: { ...config.callers, [alias]: { ...config.callers[alias], connections } },
+    };
+    const added = newEnvKeyConflicts(config, after);
+    if (added.length > 0) throw envKeyConflictError(added);
+    return;
+  }
+  const known: Record<string, true> = Object.create(null) as Record<string, true>;
+  for (const a of Object.keys(config.callers)) known[a] = true;
+  try {
+    for (const entry of fs.readdirSync(getCallerKeysDir())) known[entry] = true;
+  } catch {
+    // No keys/callers yet.
+  }
+  const existing = collidingCallerAlias(alias, known);
+  if (existing !== undefined) throw new Error(callerCollisionMessage(alias, existing));
+  const clash = newCallerEnvKeyCollision(config, alias, { connections });
+  if (clash !== undefined) throw new Error(clash);
+}
+
 /** Clone the `default` caller's connections (the new-caller default access). */
 function defaultConnections(config: RemoteServerConfig): string[] {
   const defaultCaller = config.callers.default as CallerConfig | undefined;
@@ -120,6 +173,7 @@ export function createCallerWithKeys(
   if (alias in config.callers || callerKeyDirExists(alias)) {
     throw new Error(`Caller "${alias}" already exists`);
   }
+  assertNoAliasCollision(alias, config, opts.connections ?? defaultConnections(config));
 
   // Generate the caller's keypair under keys/callers/<alias>/.
   const { publicKeys, fingerprint: fp } = createCaller(alias);
@@ -202,6 +256,11 @@ export function issueCallerBundle(opts: IssueCallerOptions): CallerBundleV1 {
 
   const config = loadRemoteConfig();
   const existing = config.callers[alias] as CallerConfig | undefined;
+  assertNoAliasCollision(
+    alias,
+    config,
+    opts.connections ?? existing?.connections ?? defaultConnections(config),
+  );
 
   // Mint the keypair in memory and serialize before any disk writes.
   const bundleKeys = generateKeyBundle();
@@ -323,6 +382,11 @@ export function issueLocalCaller(opts: IssueLocalCallerOptions): IssueLocalCalle
 
   const config = loadRemoteConfig();
   const existing = config.callers[alias] as CallerConfig | undefined;
+  assertNoAliasCollision(
+    alias,
+    config,
+    opts.connections ?? existing?.connections ?? defaultConnections(config),
+  );
 
   const bundleKeys = generateKeyBundle();
   const serialized = serializeKeyBundle(bundleKeys);
@@ -412,11 +476,19 @@ export interface DeleteCallerResult {
   /**
    * What happened to `keys/callers/<alias>/`: removed, absent already, or left
    * in place because it is unsafe (a symlink, or the alias is not a valid
-   * caller path). Nothing is ever followed.
+   * caller path). Nothing is ever followed. `left-shared`: kept because it is
+   * also a remaining caller's (aliases differing only in letter case, on a
+   * case-insensitive filesystem).
    */
-  keysDir: 'removed' | 'absent' | 'left-unsafe';
+  keysDir: 'removed' | 'absent' | 'left-unsafe' | 'left-shared';
   /** Set when the key directory was left in place: say so to the operator. */
   warning?: string;
+  /**
+   * Names (never values) of the env vars cleared because this deletion ended
+   * an overlap with another caller's prefix: their owner was ambiguous, so
+   * the remaining caller's values must be entered again. Absent when none.
+   */
+  clearedEnvVars?: string[];
 }
 
 /**
@@ -462,16 +534,48 @@ export function deleteCaller(alias: string): DeleteCallerResult {
     );
   }
 
-  // Clean up prefixed env vars referenced by this caller's env mapping.
+  // A remaining caller with the same env prefix (a collision made before
+  // creation refused them) may share this caller's key directory on a
+  // case-insensitive filesystem: leave that to it.
+  const prefix = callerEnvPrefix(alias);
+  const sharers = Object.keys(config.callers).filter(
+    (a) => a !== alias && callerEnvPrefix(a) === prefix,
+  );
+
+  // Clean up prefixed env vars referenced by this caller's env mapping, but
+  // none a remaining caller claims (see "Env key claims" in shared/config.ts).
   const caller = config.callers[alias];
+  const { [alias]: _gone, ...others } = config.callers;
+  const envUpdates: Record<string, string> = {};
   if (caller.env) {
-    const envUpdates: Record<string, string> = {};
+    const stillClaimed = envKeyOwnership({ ...config, callers: others }).owners;
     for (const mapping of Object.values(caller.env)) {
       const envMatch = /^\$\{(.+)\}$/.exec(mapping);
-      if (envMatch) envUpdates[envMatch[1]] = ''; // empty string = delete
+      if (!envMatch) continue;
+      // Contested (an overlapping alias could own it) or still claimed: leave it.
+      if (envKeyBlockedFor(config, alias, envMatch[1])) continue;
+      if (stillClaimed.has(envMatch[1])) continue;
+      envUpdates[envMatch[1]] = ''; // empty string = delete
     }
-    if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);
   }
+  // If this deletion ends an overlap, nobody can tell who wrote the vars that
+  // were contested, and the survivor would read them as its own: clear them
+  // all, whoever's `env` named them. Same write as above, before the config
+  // changes: if it fails, the caller (and so the block) stays.
+  const cleared = contestedKeysFreedByDeleting(config, alias, [
+    ...Object.keys(loadEnvFile()),
+    ...Object.keys(process.env),
+  ]);
+  for (const key of cleared) envUpdates[key] = '';
+  if (Object.keys(envUpdates).length > 0) setEnvVars(envUpdates);
+  if (cleared.length > 0) {
+    log.warn(
+      `Deleting caller "${alias}" ended an overlap with another caller's secret prefix; ` +
+        `cleared ${cleared.length} contested variable(s) from .env, since their owner was ` +
+        `ambiguous: ${cleared.join(', ')}. Enter the remaining caller's values again.`,
+    );
+  }
+  const sharedKeyDirWith = keyDirSafe ? sharedKeyDirOwner(callersRoot, alias, sharers) : undefined;
 
   const { [alias]: _removed, ...remainingCallers } = config.callers;
   config.callers = remainingCallers;
@@ -479,6 +583,15 @@ export function deleteCaller(alias: string): DeleteCallerResult {
 
   // Remove the caller's key directory (checked again: never follows a symlink).
   let keysDir: DeleteCallerResult['keysDir'] = 'left-unsafe';
+  if (sharedKeyDirWith !== undefined) {
+    keysDir = 'left-shared';
+    const warning =
+      `Caller "${alias}" was removed from config and vault. Its key directory was left in ` +
+      `place because it is also caller "${sharedKeyDirWith}"'s (the aliases differ only in ` +
+      'letter case on a case-insensitive filesystem).';
+    log.warn(warning);
+    return { alias, keysDir, warning, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
+  }
   if (keyDirSafe) {
     try {
       keysDir = removeCallerDir(callersRoot, alias) ? 'removed' : 'absent';
@@ -499,10 +612,28 @@ export function deleteCaller(alias: string): DeleteCallerResult {
       'in place because it is unsafe (a symlink, or not a valid caller path). Nothing was ' +
       'followed; remove it by hand.';
     log.warn(warning);
-    return { alias, keysDir, warning };
+    return { alias, keysDir, warning, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
   }
   log.info(`Deleted caller "${alias}"`);
-  return { alias, keysDir };
+  return { alias, keysDir, ...(cleared.length > 0 && { clearedEnvVars: cleared }) };
+}
+
+/**
+ * Which of `others` has the very same key directory as `alias` (one directory
+ * under two names, on a case-insensitive filesystem), if any.
+ */
+function sharedKeyDirOwner(root: string, alias: string, others: string[]): string | undefined {
+  const id = (a: string): string | undefined => {
+    try {
+      const st = fs.statSync(callerChildPath(root, a));
+      return `${st.dev}:${st.ino}`;
+    } catch {
+      return undefined;
+    }
+  };
+  const mine = id(alias);
+  if (mine === undefined) return undefined;
+  return others.find((a) => id(a) === mine);
 }
 
 /** Re-exported for callers that want to introspect config without re-importing. */
