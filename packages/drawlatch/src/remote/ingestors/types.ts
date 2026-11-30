@@ -81,6 +81,10 @@ export interface WebhookIngestorConfig {
    *  When present, the ingestor will automatically list, register, and unregister
    *  webhooks with the external service at the appropriate lifecycle moments. */
   lifecycle?: WebhookLifecycleConfig;
+
+  /** Event types to buffer. Empty or omitted = all. A caller sets it with the
+   *  `eventFilter` override or listener param. */
+  eventFilter?: string[];
 }
 
 /** Configuration for polling-based ingestors (e.g., Notion search). */

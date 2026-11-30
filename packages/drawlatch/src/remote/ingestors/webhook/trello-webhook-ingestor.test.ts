@@ -31,7 +31,7 @@ function makeTrelloPayload(actionType = 'updateCard', actionId = 'action-123'): 
     action: {
       id: actionId,
       type: actionType,
-      date: '2026-02-18T12:00:00.000Z',
+      date: new Date().toISOString(),
       idMemberCreator: 'member-456',
       data: {
         board: { id: 'board-789', name: 'Test Board' },
