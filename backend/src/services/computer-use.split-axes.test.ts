@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ComputerUseService, type Driver, type Probe } from "@wolpertingerlabs/computer-use";
 import { ComputerUseHost, controlPrincipal, type HostPolicy, type RaiseHumanApproval } from "./computer-use.js";
 import { readComputerUsePolicy } from "./computer-use-policy.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const hosts: ComputerUseHost[] = [];
 afterEach(async () => {
@@ -40,7 +41,7 @@ function fixture(levels: { browserControl: string; computerControl: string }) {
     lockDomain: kind === "native-desktop" ? "split-axes-test" : undefined,
     probe: vi.fn(async (): Promise<Probe> => ({ kind, available: true, capabilities: ["screenshot"] })),
     open: async () => ({
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
       act: async () => {},
       close: async () => {},
       releaseInput: async () => {},

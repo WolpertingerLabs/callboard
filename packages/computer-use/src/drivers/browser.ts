@@ -18,46 +18,38 @@ export interface BrowserDriverOptions {
   allowRequest?: (url: string) => boolean | Promise<boolean>;
 }
 /**
- * Runs in an isolated world, so the page's own script cannot patch what it
- * reads (each world has its own DOM prototypes). Which element has focus —
- * followed through shadow roots and same-origin frames, as a structural path
- * plus id/name/type — and where the document and visual viewport are scrolled.
+ * Where the document and the visual viewport are scrolled. Runs in an
+ * isolated world, so the page's own script cannot patch what it reads (each
+ * world has its own DOM prototypes).
  */
-const STATE_SCRIPT = `(() => {
-  const path = (el) => {
-    const parts = [];
-    let n = el;
-    for (let d = 0; n && n.nodeType === 1 && d < 64; d++) {
-      let i = 0, s = n;
-      while ((s = s.previousElementSibling)) i++;
-      parts.push(n.localName + ":" + i);
-      const p = n.parentNode;
-      if (p && p.nodeType === 11) { parts.push("#shadow"); n = p.host; } else n = n.parentElement;
-    }
-    return parts.reverse().join("/");
-  };
-  const focus = [];
-  let el = document.activeElement;
-  for (let depth = 0; el && depth < 8; depth++) {
-    focus.push([path(el), el.id || "", el.getAttribute("name") || "", el.getAttribute("type") || ""]);
-    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
-    if (el.localName === "iframe" || el.localName === "frame") {
-      let inner = null;
-      try { inner = el.contentDocument; } catch {}
-      if (inner) { el = inner.activeElement; continue; }
-    }
-    break;
-  }
+const SCROLL_SCRIPT = `(() => {
   const se = document.scrollingElement;
   const vv = window.visualViewport;
-  return JSON.stringify({
-    focus,
-    scroll: [window.scrollX, window.scrollY, se ? se.scrollLeft : 0, se ? se.scrollTop : 0],
-    visual: vv ? [vv.offsetLeft, vv.offsetTop, vv.scale] : null,
-  });
+  return JSON.stringify([window.scrollX, window.scrollY, se ? se.scrollLeft : 0, se ? se.scrollTop : 0, vv ? [vv.offsetLeft, vv.offsetTop, vv.scale] : null]);
 })()`;
+const ACTIVE_ELEMENT = "function () { return this.activeElement; }";
+interface CdpFrame {
+  id: string;
+  loaderId: string;
+  url: string;
+}
 interface CdpFrameTree {
-  frame: { id: string; loaderId: string; url: string };
+  frame: CdpFrame;
+  childFrames?: CdpFrameTree[];
+}
+interface CdpNode {
+  backendNodeId: number;
+  nodeName: string;
+  frameId?: string;
+  shadowRoots?: { backendNodeId: number; shadowRootType?: string }[];
+}
+/** The layouts of this many recent captures are kept, for hitTest. */
+const KEPT_CAPTURES = 4;
+/** Frame id → document identity (loader id and URL), every in-process frame of a frame tree. */
+function framesOf(tree: CdpFrameTree, into = new Map<string, string>()): Map<string, string> {
+  into.set(tree.frame.id, `${tree.frame.loaderId}|${tree.frame.url}`);
+  for (const child of tree.childFrames ?? []) framesOf(child, into);
+  return into;
 }
 export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver {
   const config = { ...options, viewport: { ...(options.viewport ?? { width: 1280, height: 800 }) } };
@@ -219,21 +211,150 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
           return id;
         };
         /**
+         * A CDP session on a cross-origin (out-of-process) frame of `p`, by
+         * frame id, for what the page's own session cannot see into. Playwright
+         * gives a session only to such frames, and its frame objects don't
+         * carry CDP ids, so each candidate is asked for its own id.
+         */
+        const frameSession = async (p: Page, frameId: string): Promise<CDPSession | undefined> => {
+          for (const frame of p.frames()) {
+            if (frame === p.mainFrame()) continue;
+            let session: CDPSession | undefined;
+            try {
+              session = await context!.newCDPSession(frame);
+              const { frameTree } = (await session.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+              if (frameTree.frame.id === frameId) return session;
+            } catch {
+              /* Not an out-of-process frame. */
+            }
+            await session?.detach().catch(() => {});
+          }
+          return undefined;
+        };
+        /**
+         * The element with focus, followed down through shadow roots (open and
+         * closed alike: CDP is not bound by "closed"), same-origin frames and
+         * cross-origin frames, as the chain of backend node ids — an identity
+         * the page cannot forge, and which a keyed re-render or a structurally
+         * identical twin does not share.
+         */
+        const focusChain = async (p: Page, root: CDPSession, frames: Map<string, string>): Promise<string[]> => {
+          const chain: string[] = [];
+          const opened: CDPSession[] = [];
+          try {
+            let session = root;
+            let frameId = [...frames.keys()][0]!;
+            let { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: "computer-use-identity" });
+            let current = (await session.send("Runtime.evaluate", { expression: "document.activeElement", contextId: executionContextId })).result;
+            for (let depth = 0; current?.objectId && depth < 16; depth++) {
+              const { node } = (await session.send("DOM.describeNode", { objectId: current.objectId, pierce: true, depth: 1 })) as { node: CdpNode };
+              chain.push(`${frameId}:${node.backendNodeId}:${node.nodeName}`);
+              const shadow = node.shadowRoots?.find((r) => r.shadowRootType !== "user-agent");
+              if (shadow) {
+                const resolved = await session.send("DOM.resolveNode", { backendNodeId: shadow.backendNodeId, executionContextId });
+                const inner = resolved.object.objectId
+                  ? (await session.send("Runtime.callFunctionOn", { objectId: resolved.object.objectId, functionDeclaration: ACTIVE_ELEMENT })).result
+                  : undefined;
+                if (inner?.objectId) {
+                  current = inner;
+                  continue;
+                }
+              }
+              if ((node.nodeName === "IFRAME" || node.nodeName === "FRAME") && node.frameId) {
+                frameId = node.frameId;
+                chain.push(`frame:${frameId}:${frames.get(frameId) ?? ""}`);
+                try {
+                  // In-process: an isolated world in the child frame, on the same session.
+                  ({ executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: "computer-use-identity" }));
+                } catch {
+                  const child = await frameSession(p, frameId);
+                  if (!child) {
+                    chain.push("unreachable");
+                    break;
+                  }
+                  opened.push(child);
+                  session = child;
+                  const { frameTree } = (await session.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+                  chain.push(`document:${frameTree.frame.loaderId}|${frameTree.frame.url}`);
+                  ({ executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: "computer-use-identity" }));
+                }
+                current = (await session.send("Runtime.evaluate", { expression: "document.activeElement", contextId: executionContextId })).result;
+                continue;
+              }
+              break;
+            }
+          } finally {
+            for (const session of opened) await session.detach().catch(() => {});
+          }
+          return chain;
+        };
+        /**
          * The document identity a frame is paired with (see Frame.fingerprint):
          * the page, the main frame's document (its loader id changes on every
          * new document, which page script cannot forge, unlike a marker it
          * could read and copy), its URL (a same-document route change counts),
-         * focus and scroll. Child frames are left out on purpose: ad and embed
-         * iframes reload on their own, and their pixels are compared anyway.
+         * focus and scroll. Other child frames are left out on purpose: ad and
+         * embed iframes reload on their own, and their pixels are compared
+         * anyway — and what is under an input point is checked by hitTest.
          */
         const state = async (p: Page, cdp: CDPSession): Promise<string> => {
           const { frameTree } = (await cdp.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
-          const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "computer-use-fingerprint" });
-          const evaluated = await cdp.send("Runtime.evaluate", { expression: STATE_SCRIPT, contextId: executionContextId, returnByValue: true });
-          if (evaluated.exceptionDetails || typeof evaluated.result.value !== "string") throw new Error("state unavailable");
+          const frames = framesOf(frameTree);
+          const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "computer-use-identity" });
+          const scroll = await cdp.send("Runtime.evaluate", { expression: SCROLL_SCRIPT, contextId: executionContextId, returnByValue: true });
+          if (scroll.exceptionDetails || typeof scroll.result.value !== "string") throw new Error("state unavailable");
+          const focus = await focusChain(p, cdp, frames);
           return createHash("sha256")
-            .update(JSON.stringify([pageId(p), frameTree.frame.id, frameTree.frame.loaderId, frameTree.frame.url, evaluated.result.value]))
+            .update(JSON.stringify([pageId(p), frameTree.frame.id, frameTree.frame.loaderId, frameTree.frame.url, scroll.result.value, focus]))
             .digest("hex");
+        };
+        /**
+         * Every laid-out node's box, keyed by frame and backend node id, from a
+         * DOM snapshot. Kept per capture so hitTest can ask: was what is under
+         * this point now already there, in the same place, when the frame was
+         * captured? A keyed reorder of identical rows moves the boxes; an
+         * overlay added later was not there at all.
+         */
+        const layout = async (cdp: CDPSession): Promise<Map<string, string>> => {
+          const snapshot = (await cdp.send("DOMSnapshot.captureSnapshot", { computedStyles: [] })) as {
+            documents: { frameId: number; nodes: { backendNodeId?: number[] }; layout: { nodeIndex: number[]; bounds: number[][] } }[];
+            strings: string[];
+          };
+          const boxes = new Map<string, string>();
+          for (const doc of snapshot.documents) {
+            const frame = snapshot.strings[doc.frameId] ?? "";
+            const ids = doc.nodes.backendNodeId ?? [];
+            doc.layout.nodeIndex.forEach((index, i) => {
+              const key = `${frame}:${ids[index]}`;
+              if (!boxes.has(key)) boxes.set(key, (doc.layout.bounds[i] ?? []).map((v) => Math.round(v)).join(","));
+            });
+          }
+          return boxes;
+        };
+        /**
+         * One CDP session per page for hit tests, kept open (with the DOM
+         * domain enabled) so the last hit test before an input costs a couple
+         * of round trips rather than a new session.
+         */
+        const hitSessions = new WeakMap<Page, Promise<CDPSession>>();
+        const hitSession = (p: Page): Promise<CDPSession> => {
+          let session = hitSessions.get(p);
+          if (!session) {
+            session = context!.newCDPSession(p).then(async (s) => {
+              await s.send("DOM.enable");
+              return s;
+            });
+            session.catch(() => hitSessions.delete(p));
+            hitSessions.set(p, session);
+          }
+          return session;
+        };
+        const captures = new Map<string, Map<string, string>>();
+        const keep = (boxes: Map<string, string>): string => {
+          const id = randomUUID();
+          captures.set(id, boxes);
+          while (captures.size > KEPT_CAPTURES) captures.delete(captures.keys().next().value!);
+          return id;
         };
         const page = () => {
           if (closed) throw new ComputerUseError("stopped");
@@ -284,23 +405,27 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
               let before: string | undefined;
               try {
                 cdp = await context!.newCDPSession(p);
+                await cdp.send("DOM.enable");
                 before = await state(p, cdp);
               } catch {
                 /* Fails closed below. */
               }
               const png = await p.screenshot({ type: "png", timeout: 10000 });
+              let captureId: string | undefined;
               try {
                 if (cdp && before) {
                   const after = await state(p, cdp);
+                  captureId = keep(await layout(cdp));
                   if (after === before) fingerprint = before;
                 }
               } catch {
-                /* Stays unavailable. */
+                /* Stays unavailable; no layout kept, so a hitTest against this capture fails closed. */
               } finally {
                 await cdp?.detach().catch(() => {});
               }
               return {
                 fingerprint,
+                ...(captureId ? { captureId } : {}),
                 data: png.toString("base64"),
                 mimeType: "image/png",
                 width: config.viewport.width,
@@ -309,6 +434,60 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
                 url: p.url(),
               };
             }),
+          hitTest: async (points, captureId, sig) => {
+            sig.throwIfAborted();
+            const p = page();
+            const cdp = await hitSession(p);
+            try {
+              const { frameTree } = (await cdp.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+              const frames = framesOf(frameTree);
+              const then = captureId ? captures.get(captureId) : undefined;
+              // The layout is needed only to check placement against a capture.
+              const now = captureId ? await layout(cdp) : undefined;
+              const ids: string[] = [];
+              const placed: boolean[] = [];
+              for (const { x, y } of points) {
+                sig.throwIfAborted();
+                // The element a click there would reach: author shadow roots (closed
+                // too) are pierced, and pointer-events: none is honoured as input is.
+                const hit = await cdp.send("DOM.getNodeForLocation", { x, y, includeUserAgentShadowDOM: false, ignorePointerEventsNone: false });
+                const { node } = (await cdp.send("DOM.describeNode", { backendNodeId: hit.backendNodeId })) as { node: CdpNode };
+                const key = `${hit.frameId}:${hit.backendNodeId}`;
+                // A frame under the point: which document it holds, reachable or not.
+                let content = "";
+                if ((node.nodeName === "IFRAME" || node.nodeName === "FRAME") && node.frameId) {
+                  content = frames.get(node.frameId) ?? "";
+                  if (!content) {
+                    const child = await frameSession(p, node.frameId);
+                    if (child) {
+                      try {
+                        const tree = (await child.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+                        content = `${tree.frameTree.frame.loaderId}|${tree.frameTree.frame.url}`;
+                      } finally {
+                        await child.detach().catch(() => {});
+                      }
+                    }
+                  }
+                  content = `${node.frameId}:${content || "unreachable"}`;
+                }
+                ids.push(
+                  createHash("sha256")
+                    .update(JSON.stringify([pageId(p), key, node.nodeName, frames.get(hit.frameId ?? "") ?? "", content]))
+                    .digest("hex"),
+                );
+                if (now) {
+                  const box = now.get(key);
+                  placed.push(box !== undefined && then?.get(key) === box);
+                }
+              }
+              return now ? { ids, placed } : { ids };
+            } catch (error) {
+              // A session that broke (the page went away) is not reused.
+              if (hitSessions.get(p) !== undefined) hitSessions.delete(p);
+              await cdp.detach().catch(() => {});
+              throw error;
+            }
+          },
           act: (raw: Action, sig) =>
             run(sig, async () => {
               const action = actionSchema.parse(raw),

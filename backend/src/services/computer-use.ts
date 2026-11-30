@@ -679,6 +679,10 @@ export type NotifyAgent = (chatId: string, text: string, options?: { wake?: bool
  */
 export { CU_ACTION_TOOL_NAME };
 
+/** `cu_action` under Ask when the screen check at request time already failed. */
+const SCREEN_MOVED_BEFORE_ASKING =
+  "The screen changed since the frame you aimed this at (or what is under the point moved), so nobody was asked and nothing was done. Call cu_observe for a fresh frame, check the action still makes sense, and request it again.";
+
 /** The human refused — final. Worded so it is never read as an invitation to retry. */
 const ACTION_DENIED = "The human refused this GUI action, so it was NOT performed. Do not repeat it or try a variation of it; ask them what to do instead.";
 
@@ -1825,7 +1829,25 @@ export class ComputerUseHost {
       target,
       kind,
     };
+    // Held while the screen is checked, so nothing the agent sends meanwhile replaces it.
     this.actionRequests.set(chatId, record);
+    // Pin it before anyone is asked: what is under each input point now (the
+    // element or window the human will be approving input to), checked again
+    // just before it runs. This is also a screen check against the frame, so
+    // a screen that already changed since the agent's capture never reaches
+    // the human.
+    try {
+      await this.service.pinAction(
+        controlPrincipal(chatId, "agent"),
+        { ...this.agentLease(chatId, id, generation), frameId, action: request as Action },
+        options?.signal,
+      );
+      if (this.actionRequests.get(chatId) !== record) throw controlError("stale_frame", SCREEN_MOVED_BEFORE_ASKING);
+    } catch (error) {
+      if (this.actionRequests.get(chatId) === record) this.actionRequests.delete(chatId);
+      if (controlCode(error) === "stale_frame") throw controlError("stale_frame", SCREEN_MOVED_BEFORE_ASKING);
+      throw error;
+    }
     // `kind` travels with the prompt so the stream can keep a sandbox prompt
     // from a tab that does not know the sandbox (utils/sse.ts).
     record.approval = this.raiseApproval(

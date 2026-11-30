@@ -50,16 +50,21 @@ const COLOUR_TYPES: Record<number, { channels: number; depths: readonly number[]
   6: { channels: 4, depths: [8, 16] },
 };
 
-/** Decode a PNG to 8-bit RGB, or `undefined` if it is malformed, unsupported or over the limits. */
-export function decodePng(png: Uint8Array): DecodedImage | undefined {
+/**
+ * Decode a PNG to 8-bit RGB, or `undefined` if it is malformed, unsupported or
+ * over the limits. With `expected`, a header declaring any other dimensions is
+ * refused before anything is inflated: a hostile driver cannot make the caller
+ * allocate for a size the frame it is compared with does not have.
+ */
+export function decodePng(png: Uint8Array, expected?: { width: number; height: number }): DecodedImage | undefined {
   try {
-    return decode(Buffer.from(png.buffer, png.byteOffset, png.byteLength));
+    return decode(Buffer.from(png.buffer, png.byteOffset, png.byteLength), expected);
   } catch {
     return undefined;
   }
 }
 
-function decode(buf: Buffer): DecodedImage | undefined {
+function decode(buf: Buffer, dims?: { width: number; height: number }): DecodedImage | undefined {
   if (buf.length < 8 + 25 || !buf.subarray(0, 8).equals(SIGNATURE)) return undefined;
   let offset = 8;
   let header: { width: number; height: number; depth: number; colour: number } | undefined;
@@ -87,6 +92,7 @@ function decode(buf: Buffer): DecodedImage | undefined {
           depth = data[8]!,
           colour = data[9]!;
         if (width < 1 || height < 1 || width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION) return undefined;
+        if (dims && (width !== dims.width || height !== dims.height)) return undefined;
         if (!COLOUR_TYPES[colour]?.depths.includes(depth)) return undefined;
         // Compression and filter method 0 are the only ones defined; interlacing is refused.
         if (data[10] !== 0 || data[11] !== 0 || data[12] !== 0) return undefined;
@@ -128,56 +134,70 @@ function decode(buf: Buffer): DecodedImage | undefined {
   const raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
   if (raw.length !== expected) return undefined;
   const bpp = Math.max(1, bitsPerPixel >> 3);
-  const rows = Buffer.alloc(height * stride);
+  // Unfiltered in place, one tight loop per filter type: this runs on every
+  // pixel of every capture a screen check compares, inside its time window.
+  // Rows are kept with their filter byte; `Uint8Array` stores wrap mod 256.
+  const line = stride + 1;
   for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)]!;
-    const src = y * (stride + 1) + 1;
-    const dst = y * stride;
-    const prev = y > 0 ? dst - stride : -1;
-    for (let i = 0; i < stride; i++) {
-      const x = raw[src + i]!;
-      const a = i >= bpp ? rows[dst + i - bpp]! : 0;
-      const b = prev >= 0 ? rows[prev + i]! : 0;
-      const c = i >= bpp && prev >= 0 ? rows[prev + i - bpp]! : 0;
-      let v: number;
-      switch (filter) {
-        case 0:
-          v = x;
-          break;
-        case 1:
-          v = x + a;
-          break;
-        case 2:
-          v = x + b;
-          break;
-        case 3:
-          v = x + ((a + b) >> 1);
-          break;
-        case 4: {
-          const p = a + b - c,
-            pa = Math.abs(p - a),
-            pb = Math.abs(p - b),
-            pc = Math.abs(p - c);
-          v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
-          break;
-        }
-        default:
-          return undefined;
-      }
-      rows[dst + i] = v & 0xff;
+    const start = y * line + 1;
+    const filter = raw[start - 1]!;
+    const end = start + stride;
+    switch (filter) {
+      case 0:
+        break;
+      case 1:
+        for (let i = start + bpp; i < end; i++) raw[i] = raw[i]! + raw[i - bpp]!;
+        break;
+      case 2:
+        if (y > 0) for (let i = start; i < end; i++) raw[i] = raw[i]! + raw[i - line]!;
+        break;
+      case 3:
+        if (y > 0) {
+          for (let i = start; i < start + bpp; i++) raw[i] = raw[i]! + (raw[i - line]! >> 1);
+          for (let i = start + bpp; i < end; i++) raw[i] = raw[i]! + ((raw[i - bpp]! + raw[i - line]!) >> 1);
+        } else for (let i = start + bpp; i < end; i++) raw[i] = raw[i]! + (raw[i - bpp]! >> 1);
+        break;
+      case 4:
+        if (y > 0) {
+          for (let i = start; i < start + bpp; i++) raw[i] = raw[i]! + raw[i - line]!;
+          for (let i = start + bpp; i < end; i++) {
+            const a = raw[i - bpp]!,
+              b = raw[i - line]!,
+              c = raw[i - line - bpp]!;
+            const pa = b > c ? b - c : c - b,
+              pb = a > c ? a - c : c - a,
+              pc = a + b - 2 * c > 0 ? a + b - 2 * c : 2 * c - a - b;
+            raw[i] = raw[i]! + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+          }
+        } else for (let i = start + bpp; i < end; i++) raw[i] = raw[i]! + raw[i - bpp]!;
+        break;
+      default:
+        return undefined;
     }
   }
   const rgb = new Uint8Array(width * height * 3);
+  if (depth === 8 && (colour === 2 || colour === 6)) {
+    // The common case (every browser screenshot): straight copies.
+    for (let y = 0, o = 0; y < height; y++) {
+      let i = y * line + 1;
+      for (let x = 0; x < width; x++, i += channels, o += 3) {
+        rgb[o] = raw[i]!;
+        rgb[o + 1] = raw[i + 1]!;
+        rgb[o + 2] = raw[i + 2]!;
+      }
+    }
+    return { width, height, rgb };
+  }
   const sample = (row: number, index: number): number => {
     // The index-th sample of a row, scaled to 8 bits (16-bit takes the high byte).
-    if (depth === 8) return rows[row + index]!;
-    if (depth === 16) return rows[row + index * 2]!;
+    if (depth === 8) return raw[row + index]!;
+    if (depth === 16) return raw[row + index * 2]!;
     const bit = index * depth;
-    const v = (rows[row + (bit >> 3)]! >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+    const v = (raw[row + (bit >> 3)]! >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
     return colour === 3 ? v : Math.round((v * 255) / ((1 << depth) - 1));
   };
   for (let y = 0; y < height; y++) {
-    const row = y * stride;
+    const row = y * line + 1;
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 3;
       if (colour === 3) {
@@ -209,24 +229,115 @@ export const REGION_MAX_CHANGED = 0.02;
 export const GRID = 32;
 /** A grid cell differs when its mean luminance moves by more than this (0–255). */
 export const GRID_LUMA_TOLERANCE = 10;
-/** The screen fails when more than this share of grid cells differ. */
+/** The screen fails when more than this share of the (unmasked) grid cells differ. */
 export const GRID_MAX_CHANGED = 0.03;
+/** A cell is moving when its mean luminance moves by more than this between two captures moments apart. */
+export const MOTION_LUMA_TOLERANCE = 2;
+/** Past this share of cells moving, too little of the screen is left to compare: refused. */
+export const MOTION_MAX_MASKED = 0.5;
+
+/** Mean luminance per grid cell; NaN for a cell no pixel falls in (a screen smaller than the grid). */
+export type LumaGrid = Float64Array;
+/** One byte per grid cell: 1 where the screen was seen moving. */
+export type MotionMask = Uint8Array;
+
+export function lumaGrid(image: DecodedImage): LumaGrid {
+  const { width, height, rgb } = image;
+  const sums = new Float64Array(GRID * GRID),
+    counts = new Float64Array(GRID * GRID);
+  const column = new Uint16Array(width);
+  for (let x = 0; x < width; x++) column[x] = Math.floor((x * GRID) / width);
+  // Integer luma (×1000), summed per row segment before touching the cell arrays.
+  const row = new Float64Array(GRID);
+  const rowCount = new Uint32Array(GRID);
+  for (let y = 0, o = 0; y < height; y++) {
+    row.fill(0);
+    rowCount.fill(0);
+    for (let x = 0; x < width; x++, o += 3) {
+      const c = column[x]!;
+      row[c]! += 299 * rgb[o]! + 587 * rgb[o + 1]! + 114 * rgb[o + 2]!;
+      rowCount[c]!++;
+    }
+    const base = Math.floor((y * GRID) / height) * GRID;
+    for (let c = 0; c < GRID; c++) {
+      sums[base + c]! += row[c]!;
+      counts[base + c]! += rowCount[c]!;
+    }
+  }
+  for (let i = 0; i < sums.length; i++) sums[i] = counts[i] ? sums[i]! / 1000 / counts[i]! : Number.NaN;
+  return sums;
+}
 
 /**
- * Is `after` still the screen `before` was? Every point's surrounding box must
- * match almost exactly, and the screen as a whole must match within a small
- * tolerance — so a blinking caret or a spinner elsewhere passes, but a control
- * swapped under the point, a dialog, a scroll or a layout shift does not.
+ * The cells that changed between two captures taken moments apart — a video,
+ * an animation, a carousel — widened by one cell each way, since what moves
+ * does not stay inside the cells it happened to be in.
  */
-export function sameScreen(before: DecodedImage, after: DecodedImage, points: readonly { x: number; y: number }[]): boolean {
-  if (before.width !== after.width || before.height !== after.height) return false;
+export function motionMask(a: LumaGrid, b: LumaGrid): MotionMask {
+  const moving = new Uint8Array(GRID * GRID);
+  for (let i = 0; i < moving.length; i++) if (Math.abs(a[i]! - b[i]!) > MOTION_LUMA_TOLERANCE) moving[i] = 1;
+  const mask = new Uint8Array(GRID * GRID);
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++) {
+      if (!moving[y * GRID + x]) continue;
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++) {
+          const yy = y + dy,
+            xx = x + dx;
+          if (yy >= 0 && yy < GRID && xx >= 0 && xx < GRID) mask[yy * GRID + xx] = 1;
+        }
+    }
+  return mask;
+}
+
+export function unionMask(a: MotionMask | undefined, b: MotionMask | undefined): MotionMask {
+  const out = new Uint8Array(GRID * GRID);
+  for (let i = 0; i < out.length; i++) out[i] = (a?.[i] ?? 0) | (b?.[i] ?? 0);
+  return out;
+}
+
+export interface ScreenVerdict {
+  match: boolean;
+  /** Why not: a size change, a changed region at an input point, a changed screen, or too much of it moving to tell. */
+  reason?: "size" | "region" | "grid" | "motion";
+}
+
+/**
+ * Is `after` still the screen `before` was?
+ *
+ * - **Input points:** the box around each must match almost exactly. If the
+ *   box overlaps cells seen moving, its pixels cannot tell a swap from a
+ *   video frame, so it is left to the identity of what is under the point —
+ *   and when the caller has no such identity (`identity: false`), refused.
+ * - **The screen:** every cell not seen moving is compared, within a small
+ *   tolerance; more than half the screen moving leaves too little to compare,
+ *   and is refused.
+ */
+export function compareScreens(
+  before: DecodedImage,
+  after: DecodedImage,
+  points: readonly { x: number; y: number }[],
+  options: { mask?: MotionMask; identity?: boolean; beforeGrid?: LumaGrid; afterGrid?: LumaGrid } = {},
+): ScreenVerdict {
+  if (before.width !== after.width || before.height !== after.height) return { match: false, reason: "size" };
   const { width, height } = before;
+  const mask = options.mask;
+  const cellOf = (x: number, y: number) => Math.floor((y * GRID) / height) * GRID + Math.floor((x * GRID) / width);
   for (const { x, y } of points) {
-    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) return false;
+    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) return { match: false, reason: "region" };
     const x0 = Math.max(0, x - REGION_RADIUS),
       x1 = Math.min(width, x + REGION_RADIUS),
       y0 = Math.max(0, y - REGION_RADIUS),
       y1 = Math.min(height, y + REGION_RADIUS);
+    let moving = false;
+    if (mask)
+      for (let yy = y0; yy < y1 && !moving; yy += 4)
+        for (let xx = x0; xx < x1 && !moving; xx += 4)
+          if (mask[cellOf(xx, yy)] || mask[cellOf(Math.min(x1 - 1, xx + 3), Math.min(y1 - 1, yy + 3))]) moving = true;
+    if (moving) {
+      if (options.identity) continue;
+      return { match: false, reason: "motion" };
+    }
     let changed = 0;
     for (let yy = y0; yy < y1; yy++) {
       for (let xx = x0; xx < x1; xx++) {
@@ -239,34 +350,27 @@ export function sameScreen(before: DecodedImage, after: DecodedImage, points: re
           changed++;
       }
     }
-    if (changed > (x1 - x0) * (y1 - y0) * REGION_MAX_CHANGED) return false;
+    if (changed > (x1 - x0) * (y1 - y0) * REGION_MAX_CHANGED) return { match: false, reason: "region" };
   }
-  const a = lumaGrid(before),
-    b = lumaGrid(after);
+  const a = options.beforeGrid ?? lumaGrid(before),
+    b = options.afterGrid ?? lumaGrid(after);
   let cells = 0,
+    masked = 0,
     changed = 0;
   for (let i = 0; i < a.length; i++) {
     if (Number.isNaN(a[i]!)) continue;
+    if (mask?.[i]) {
+      masked++;
+      continue;
+    }
     cells++;
     if (Math.abs(a[i]! - b[i]!) > GRID_LUMA_TOLERANCE) changed++;
   }
-  return changed <= cells * GRID_MAX_CHANGED;
+  if (masked > (cells + masked) * MOTION_MAX_MASKED) return { match: false, reason: "motion" };
+  return changed <= cells * GRID_MAX_CHANGED ? { match: true } : { match: false, reason: "grid" };
 }
 
-function lumaGrid(image: DecodedImage): Float64Array {
-  const { width, height, rgb } = image;
-  const sums = new Float64Array(GRID * GRID),
-    counts = new Float64Array(GRID * GRID);
-  for (let y = 0; y < height; y++) {
-    const gy = Math.floor((y * GRID) / height);
-    for (let x = 0; x < width; x++) {
-      const o = (y * width + x) * 3;
-      const cell = gy * GRID + Math.floor((x * GRID) / width);
-      sums[cell]! += 0.299 * rgb[o]! + 0.587 * rgb[o + 1]! + 0.114 * rgb[o + 2]!;
-      counts[cell]!++;
-    }
-  }
-  // A screen narrower or shorter than GRID leaves some cells empty: NaN, skipped.
-  for (let i = 0; i < sums.length; i++) sums[i] = counts[i] ? sums[i]! / counts[i]! : Number.NaN;
-  return sums;
+/** {@link compareScreens} with nothing seen moving and no identity: every point's box and the whole screen must match. */
+export function sameScreen(before: DecodedImage, after: DecodedImage, points: readonly { x: number; y: number }[]): boolean {
+  return compareScreens(before, after, points).match;
 }

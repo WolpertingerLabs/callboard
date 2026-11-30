@@ -3,9 +3,10 @@
 // untrusted bytes, so its limits are pinned here too.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { deflateSync } from "node:zlib";
 import { ComputerUseService, FRAME_EXPIRED, createMcpServer } from "../dist/index.js";
-import { decodePng, sameScreen, MAX_INFLATED_BYTES } from "../dist/pixels.js";
+import { decodePng, sameScreen, compareScreens, lumaGrid, motionMask, MAX_INFLATED_BYTES, GRID } from "../dist/pixels.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { SIGNATURE, chunk, ihdr, encodePng, screen } from "./png-fixtures.mjs";
@@ -128,8 +129,8 @@ test("tolerates a blinking caret and far-away animation, not a changed target or
 const agent = Object.freeze({ ownerId: "owner", actorId: "agent", role: "agent" });
 const ref = (l) => ({ sessionId: l.sessionId, generation: l.generation });
 const SECRET_FINGERPRINT = "f".repeat(64);
-function fixture(t, { options = {}, image = screen(), fingerprint } = {}) {
-  const state = { image, fingerprint, acts: 0, observes: 0, changed: undefined };
+function fixture(t, { options = {}, image = screen(), fingerprint, hitTest } = {}) {
+  const state = { image, fingerprint, acts: 0, observes: 0, changed: undefined, hits: [], captures: 0 };
   const service = new ComputerUseService({
     authorize: () => "allow",
     targets: [
@@ -151,8 +152,17 @@ function fixture(t, { options = {}, image = screen(), fingerprint } = {}) {
                   height: 120,
                   capturedAt: Date.now(),
                   ...(state.fingerprint !== undefined ? { fingerprint: state.fingerprint } : {}),
+                  ...(hitTest && !state.noCapture ? { captureId: `capture-${++state.captures}` } : {}),
                 };
               },
+              ...(hitTest
+                ? {
+                    hitTest: async (points, captureId) => {
+                      state.hits.push(captureId);
+                      return hitTest(points, captureId, state);
+                    },
+                  }
+                : {}),
               act: async () => {
                 state.acts++;
               },
@@ -189,7 +199,7 @@ test("an unchanged screen dispatches the approved action", async (t) => {
   const { lease, observation } = await observed(service);
   await service.act(agent, act(lease, observation));
   assert.equal(state.acts, 1);
-  assert.equal(state.observes, 2, "one fresh capture before dispatch");
+  assert.equal(state.observes, 3, "two fresh captures before dispatch, a moment apart");
 });
 
 test("an in-place change with no driver callback is refused, nothing is dispatched, the session stays usable", async (t) => {
@@ -263,6 +273,10 @@ test("wait and navigate put no input on a control and are not compared", async (
   await service.act(agent, act(lease, observation, { type: "wait", durationMs: 0 }));
   assert.equal(state.acts, 1);
   assert.equal(state.observes, 1);
+  // pinAction has nothing to pin for them either.
+  const fresh = await service.observe(agent, ref(lease));
+  await service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: fresh.frameId, action: { type: "wait", durationMs: 0 } });
+  assert.equal(state.observes, 2);
 });
 
 test("a verified action's frame expires after verifiedFrameMaxAgeMs", async (t) => {
@@ -280,6 +294,13 @@ test("a verified action's frame expires after verifiedFrameMaxAgeMs", async (t) 
   assert.throws(() => service.assertFrame(agent, frame, { verifyScreen: true }), stale(FRAME_EXPIRED));
   service.assertFrame(agent, frame);
   await assert.rejects(service.act(agent, act(lease, observation)), stale(FRAME_EXPIRED));
+  assert.equal(state.acts, 0);
+  // wait and navigate are not compared, but they are approved actions too: the same bound.
+  await assert.rejects(service.act(agent, act(lease, observation, { type: "wait", durationMs: 0 })), stale(FRAME_EXPIRED));
+  await assert.rejects(
+    service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: observation.frameId, action: { type: "click", x: 1, y: 1 } }),
+    stale(FRAME_EXPIRED),
+  );
   assert.equal(state.acts, 0);
   // The age bound is for approved actions only.
   await service.act(agent, act(lease, observation, undefined, false));
@@ -312,4 +333,127 @@ test("the fingerprint never leaves the service: observation, events, MCP results
   });
   assert.equal(rejected.isError, true);
   assert.equal(JSON.stringify(rejected).includes(SECRET_FINGERPRINT), false);
+});
+
+// ------------------------------------------------- motion and identity
+
+/** A screen with a 64×36 "video" in the bottom-right corner whose content depends on `frame`. */
+const video = (frame, edit) =>
+  screen(
+    200,
+    120,
+    (x, y, rgb) => edit?.(x, y, rgb) ?? (x >= 130 && y >= 80 ? [(x * 7 + frame * 40) & 255, (y * 5 + frame * 90) & 255, (frame * 60) & 255] : undefined),
+  );
+
+test("a moving region is left out of the screen comparison, not anything near the input point", () => {
+  const before = decoded(video(0)),
+    first = decoded(video(1)),
+    final = decoded(video(2));
+  assert.equal(sameScreen(before, final, at), false, "without a mask the video fails the whole-screen check");
+  const mask = motionMask(lumaGrid(first), lumaGrid(final));
+  assert.ok(mask.some(Boolean), "the video is seen moving");
+  assert.equal(compareScreens(before, final, at, { mask }).match, true, "video far from the click");
+  const swapped = decoded(video(2, (x, y) => (x >= 40 && x < 80 && y >= 40 && y < 60 ? [200, 30, 30] : undefined)));
+  assert.deepEqual(compareScreens(before, swapped, at, { mask }), { match: false, reason: "region" }, "a swap at the click still fails");
+  const dialog = decoded(video(2, (x, y) => (x >= 100 && x < 125 && y < 40 ? [20, 20, 20] : undefined)));
+  assert.equal(compareScreens(before, dialog, [], { mask }).match, false, "a change outside the moving part still fails");
+  // A click inside the moving region: pixels cannot tell, identity must.
+  const inVideo = [{ x: 160, y: 100 }];
+  assert.deepEqual(compareScreens(before, final, inVideo, { mask }), { match: false, reason: "motion" });
+  assert.equal(compareScreens(before, final, inVideo, { mask, identity: true }).match, true);
+  // Most of the screen moving leaves too little to compare.
+  assert.deepEqual(compareScreens(before, before, [], { mask: new Uint8Array(GRID * GRID).fill(1) }), { match: false, reason: "motion" });
+});
+
+test("the decoder refuses dimensions other than the frame's before inflating", () => {
+  const big = Buffer.concat([SIGNATURE, chunk("IHDR", ihdr(8192, 8192, 8, 6)), chunk("IDAT", deflateSync(Buffer.alloc(1024))), chunk("IEND")]);
+  const started = performance.now();
+  assert.equal(decodePng(big, { width: 200, height: 120 }), undefined);
+  assert.ok(performance.now() - started < 50, "refused without work");
+  assert.equal(decodePng(screen(), { width: 200, height: 121 }), undefined);
+  assert.ok(decodePng(screen(), { width: 200, height: 120 }));
+});
+
+test("a moving video far from the click does not block an approved action", async (t) => {
+  let frame = 0;
+  const { service, state } = fixture(t, { image: video(frame) });
+  const { lease, observation } = await observed(service);
+  Object.defineProperty(state, "image", { configurable: true, get: () => video(++frame) });
+  await service.act(agent, act(lease, observation));
+  assert.equal(state.acts, 1);
+});
+
+test("identical-looking controls: what is under the point must be what was there", async (t) => {
+  // Rows reordered: the same pixels, a different element under the point.
+  {
+    const { service, state } = fixture(t, {
+      hitTest: (points, captureId) => ({ ids: points.map(() => "row-4"), ...(captureId ? { placed: points.map(() => false) } : {}) }),
+    });
+    const { lease, observation } = await observed(service);
+    await assert.rejects(service.act(agent, act(lease, observation)), stale());
+    assert.equal(state.acts, 0);
+    assert.equal(state.hits[0], "capture-1", "placement is checked against the approved frame's capture");
+  }
+  // Placed, and unchanged: it runs; the last check (no capture) only compares identities.
+  {
+    const { service, state } = fixture(t, {
+      hitTest: (points, captureId) => ({ ids: points.map(() => "row-2"), ...(captureId ? { placed: points.map(() => true) } : {}) }),
+    });
+    const { lease, observation } = await observed(service);
+    await service.act(agent, act(lease, observation));
+    assert.equal(state.acts, 1);
+    assert.deepEqual(state.hits, ["capture-1", undefined]);
+  }
+  // A frame with no capture to check placement against, from a driver that hit-tests: refused.
+  {
+    const { service, state } = fixture(t, { hitTest: (points) => ({ ids: points.map(() => "x"), placed: points.map(() => true) }) });
+    state.noCapture = true;
+    const { lease, observation } = await observed(service);
+    await assert.rejects(service.act(agent, act(lease, observation)), stale());
+    assert.equal(state.acts, 0);
+  }
+});
+
+test("pinAction binds the approval to the element under the point when the human is asked", async (t) => {
+  let under = "row-2";
+  const { service, state } = fixture(t, {
+    hitTest: (points, captureId) => ({ ids: points.map(() => under), ...(captureId ? { placed: points.map(() => true) } : {}) }),
+  });
+  const { lease, observation } = await observed(service);
+  const request = { ...ref(lease), leaseId: lease.leaseId, frameId: observation.frameId, action: { type: "click", x: 60, y: 50 } };
+  await service.pinAction(agent, request);
+  assert.equal(state.acts, 0, "pinning dispatches nothing");
+  // Between asking and approving, another element takes the point — placed where
+  // something was in the frame, but not the element that was pinned.
+  under = "row-4";
+  await assert.rejects(service.act(agent, act(lease, observation)), stale());
+  assert.equal(state.acts, 0);
+  // A pin is for one exact action: a different action on a fresh frame is not held to it.
+  const fresh = await service.observe(agent, ref(lease));
+  await service.pinAction(agent, { ...request, frameId: fresh.frameId });
+  await service.act(agent, act(lease, fresh, { type: "click", x: 61, y: 50 }));
+  assert.equal(state.acts, 1);
+});
+
+test("pinAction refuses a screen that already changed, before anyone is asked", async (t) => {
+  const { service, state } = fixture(t);
+  const { lease, observation } = await observed(service);
+  state.image = screen(200, 120, (x, y) => (x >= 40 && x < 80 && y >= 40 && y < 60 ? [200, 30, 30] : undefined));
+  await assert.rejects(
+    service.pinAction(agent, { ...ref(lease), leaseId: lease.leaseId, frameId: observation.frameId, action: { type: "click", x: 60, y: 50 } }),
+    stale(),
+  );
+  assert.equal(service.status(agent, lease.sessionId)[0].state, "ready");
+});
+
+test("a hit test that fails refuses the action without ending the session", async (t) => {
+  const { service, state } = fixture(t, {
+    hitTest: () => {
+      throw new Error("CDP went away");
+    },
+  });
+  const { lease, observation } = await observed(service);
+  await assert.rejects(service.act(agent, act(lease, observation)), stale());
+  assert.equal(state.acts, 0);
+  assert.equal(service.status(agent, lease.sessionId)[0].state, "ready");
 });

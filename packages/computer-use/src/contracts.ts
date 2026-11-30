@@ -75,6 +75,23 @@ export interface Frame {
    * in an observation, a result, an event or a log. At most 256 characters.
    */
   fingerprint?: string;
+  /**
+   * The driver's own reference to what it kept of this capture (the browser's
+   * layout, the X11 window stack), which {@link DriverSession.hitTest} checks
+   * against. Service-internal like `fingerprint`. At most 128 characters.
+   */
+  captureId?: string;
+}
+/** What {@link DriverSession.hitTest} found under each point. */
+export interface HitTestResult {
+  /** Per point: an opaque identity of what input there would reach now (the same element or window ⇒ the same string). */
+  ids: string[];
+  /**
+   * Per point: what is under it now was there, in the same place, in the
+   * capture `captureId` names. Unknown capture ⇒ false. Omitted when no
+   * `captureId` was given: the caller only wants the identities.
+   */
+  placed?: boolean[];
 }
 export type Action =
   | { type: "click"; x: number; y: number; button?: "left" | "middle" | "right" }
@@ -90,6 +107,13 @@ export interface DriverSession {
   act(action: Action, signal: AbortSignal): Promise<void>;
   /** MUST release owned input on abort; must not kill pre-existing native apps. */
   releaseInput(): Promise<void>;
+  /**
+   * Optional: what input at each point would reach now — the element (with
+   * its frame) in a browser, the window on a desktop — without moving the
+   * pointer or sending input. Used by `verifyScreen` to tell apart controls
+   * that look alike. A driver without it is compared by pixels alone.
+   */
+  hitTest?(points: readonly { x: number; y: number }[], captureId: string | undefined, signal: AbortSignal): Promise<HitTestResult>;
   close(): Promise<void>;
 }
 export interface Driver {
@@ -192,17 +216,17 @@ export interface ActionRequest extends LeaseRef {
   /**
    * Re-check the screen immediately before dispatch, for an action a human
    * approved some time after the frame was captured. Inside the session's
-   * serialized queue the service captures again and refuses (`stale_frame`,
-   * frame consumed, nothing dispatched) unless the new capture still matches
-   * the approved frame: the same driver fingerprint, the region around every
-   * input point nearly pixel-identical, and the screen as a whole within a
-   * small tolerance. Anything it cannot compare fails closed. The frame must
-   * also be younger than `verifiedFrameMaxAgeMs`. `wait` and `navigate` put no
-   * input on a control and are not compared.
-   *
-   * Limits: a change in the few milliseconds between that capture and the
-   * input is not seen, and a driver without a fingerprint (remote and sandbox
-   * drivers today) is compared by pixels alone.
+   * serialized queue the service captures twice (a moment apart, to see what
+   * is moving) and refuses (`stale_frame`, frame consumed, nothing dispatched)
+   * unless the screen still matches the approved frame: the same driver
+   * fingerprint; under every input point the same element or window, placed
+   * where it was in that frame (and, after {@link ComputerUseService.pinAction},
+   * the very one recorded then); the region around every point nearly
+   * pixel-identical unless it is moving; and the rest of the screen, outside
+   * what is moving, within a small tolerance. Anything it cannot compare fails
+   * closed. Every action, `wait` and `navigate` included, also needs the frame
+   * to be younger than `verifiedFrameMaxAgeMs`; those two put no input on a
+   * control and are not otherwise compared. See the README for the limits.
    */
   verifyScreen?: boolean;
 }

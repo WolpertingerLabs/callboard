@@ -13,6 +13,7 @@ import { ComputerUseHost, controlPrincipal, WITHDRAW_TEXT, WITHDRAWN } from "./c
 import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { clearOpenApprovalsForTest, getPendingRequest, respondToPermission } from "./pending-requests.js";
 import { sessionRegistry } from "./session-registry.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 const CHAT = "enable-control-test";
 let host: ComputerUseHost;
@@ -30,7 +31,7 @@ function fixture(level: "ask" | "allow" | "deny" = "ask", kind: "browser" | "des
   emitter.on("event", (event) => events.push(event));
   sessionRegistry.register(CHAT, { type: "web", emitter, abortController: turnController });
   const close = vi.fn(async () => {});
-  const observe = vi.fn(async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }));
+  const observe = vi.fn(async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }));
   const handle = { close, observe, releaseInput: async () => {}, act: async () => {} };
   const driver: Driver = {
     kind: driverKind,

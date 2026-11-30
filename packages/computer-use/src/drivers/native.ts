@@ -70,6 +70,35 @@ function typeChunks(characters: string[]): string[][] {
 }
 const keysymFor = (character: string) =>
   character === "\n" ? "Return" : character === "\t" ? "Tab" : `U${character.codePointAt(0)!.toString(16).padStart(4, "0")}`;
+/**
+ * Every visible top-level window with its geometry, in the order X stacks
+ * them (bottom first): one exec, no pointer movement. Used to say which
+ * window input at a point would reach.
+ */
+const WINDOW_STACK = ["search", "--onlyvisible", "--maxdepth", "1", "--name", ".*", "getwindowgeometry", "%@"];
+interface StackedWindow {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+function parseStack(out: string): StackedWindow[] {
+  const windows: StackedWindow[] = [];
+  for (const m of out.matchAll(/Window (\d+)\s+Position: (-?\d+),(-?\d+)[^\n]*\s+Geometry: (\d+)x(\d+)/g))
+    windows.push({ id: m[1]!, x: Number(m[2]), y: Number(m[3]), width: Number(m[4]), height: Number(m[5]) });
+  return windows;
+}
+/** The topmost window containing the point, as `id@x,y,w×h`; `root` when none does. */
+function windowAt(stack: readonly StackedWindow[], x: number, y: number): string {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const w = stack[i]!;
+    if (x >= w.x && y >= w.y && x < w.x + w.width && y < w.y + w.height) return `${w.id}@${w.x},${w.y},${w.width}x${w.height}`;
+  }
+  return "root";
+}
+/** Window stacks of this many recent captures are kept, for hitTest. */
+const KEPT_CAPTURES = 4;
 /** Fixed executables and argument vectors; no shell, eval, app launcher, clipboard or file transfer. */
 export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = {}): Driver {
   const config = { ...options, permissions: options.permissions ? { ...options.permissions } : undefined };
@@ -151,6 +180,8 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
       let closed = false;
       const heldButtons = new Set<string>(),
         heldKeys = new Set<string>();
+      const captures = new Map<string, StackedWindow[]>();
+      const stack = async (sig: AbortSignal) => parseStack((await run("/usr/bin/xdotool", WINDOW_STACK, sig)).toString("utf8"));
       const input = (args: string[], sig?: AbortSignal) => {
         if (closed) throw new ComputerUseError("stopped");
         return run("/usr/bin/xdotool", args, sig);
@@ -201,7 +232,19 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
           const after = await focus();
           sig.throwIfAborted();
           const fingerprint = before === after ? before : `unstable:${randomUUID()}`;
+          // The window stack paired with this capture; unreadable leaves no
+          // captureId, so a hitTest against it fails closed.
+          let captureId: string | undefined;
+          try {
+            const windows = await stack(sig);
+            captureId = randomUUID();
+            captures.set(captureId, windows);
+            while (captures.size > KEPT_CAPTURES) captures.delete(captures.keys().next().value!);
+          } catch {
+            sig.throwIfAborted();
+          }
           return {
+            ...(captureId ? { captureId } : {}),
             data: png.toString("base64"),
             mimeType: "image/png",
             width: png.readUInt32BE(16),
@@ -209,6 +252,15 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
             capturedAt: Date.now(),
             ...(fingerprint ? { fingerprint } : {}),
           };
+        },
+        async hitTest(points, captureId, sig) {
+          sig.throwIfAborted();
+          if (closed) throw new ComputerUseError("stopped");
+          const now = await stack(sig);
+          const then = captureId ? captures.get(captureId) : undefined;
+          const ids = points.map(({ x, y }) => windowAt(now, x, y));
+          if (!captureId) return { ids };
+          return { ids, placed: points.map(({ x, y }, i) => then !== undefined && windowAt(then, x, y) === ids[i]) };
         },
         async act(raw: Action, sig) {
           const a = actionSchema.parse(raw);

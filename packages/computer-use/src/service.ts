@@ -7,6 +7,7 @@ import {
   type ActionRequest,
   type Authorizer,
   type DriverSession,
+  type Frame,
   type Lease,
   type LeaseRef,
   type Observation,
@@ -21,7 +22,9 @@ import {
   type Target,
 } from "./contracts.js";
 import { actionSchema, leaseShape, refShape, frameShape } from "./validation.js";
-import { decodePng, sameScreen } from "./pixels.js";
+import { setTimeout as delay } from "node:timers/promises";
+import type { MotionMask } from "./pixels.js";
+import { ScreenComparer } from "./screen-compare.js";
 
 const domains = new Map<string, string>();
 const principalSchema = z.object({ ownerId: z.string().min(1).max(256), actorId: z.string().min(1).max(256), role: z.enum(["agent", "human"]) }).strict();
@@ -80,7 +83,18 @@ interface ActionableFrame {
   data: string;
   /** Service-internal; never returned, emitted or logged. */
   fingerprint?: string;
+  /** The driver's reference to what it kept of this capture, for hitTest. Service-internal. */
+  captureId?: string;
+  /** What {@link ComputerUseService.pinAction} recorded for one exact action aimed at this frame. */
+  pin?: { action: string; ids?: string[]; mask?: MotionMask };
 }
+/**
+ * How long apart the two captures of a screen check are: long enough to see
+ * a video or animation move, so it is left out of the comparison instead of
+ * refusing every action on the page.
+ */
+const MOTION_INTERVAL_MS = 200;
+const sameIds = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
 /** The input points of an action, whose surroundings must match. `undefined`: the action puts no input on a control and is not compared. */
 function inputPoints(a: Action): { x: number; y: number }[] | undefined {
   switch (a.type) {
@@ -115,6 +129,7 @@ export class ComputerUseService {
   private maxSessions: number;
   private retention: number;
   private maxFrameAge: number;
+  private comparer = new ScreenComparer();
   private disposed = false;
   constructor(options: ServiceOptions = {}) {
     this.authorize = options.authorize ?? (() => "deny");
@@ -307,31 +322,136 @@ export class ComputerUseService {
     if (options.verifyScreen === true && Date.now() - f.observedAt >= this.maxFrameAge) throw new ComputerUseError("stale_frame", FRAME_EXPIRED);
   }
   /**
-   * The `verifyScreen` check, inside the session's queue right before dispatch:
-   * capture again and compare with the approved frame. Fails closed — any
-   * capture it cannot decode or compare is a mismatch. On a mismatch the frame
-   * is consumed (it is known stale) and nothing is dispatched.
+   * The screen check, inside the session's queue: is the screen still the one
+   * `approved` was? Run when an action is pinned and again immediately before
+   * an approved action is dispatched. On any mismatch the frame is consumed
+   * (it is known stale) and this throws `stale_frame`; anything it cannot
+   * compare is a mismatch.
+   *
+   * Ordered cheapest first and slowest away from the input: the fingerprint
+   * and what is under each point (no decoding) before any pixels; the approved
+   * frame and a first capture decoded, off the event loop, while it waits to
+   * take the final one; then only the final capture to decode, and the hit
+   * test once more, last, right before the input.
    */
-  private async verifyScreen(s: Session, approved: ActionableFrame, points: readonly { x: number; y: number }[], signal: AbortSignal): Promise<void> {
-    const now = await s.driver!.observe(signal);
-    signal.throwIfAborted();
-    const matches = (() => {
-      // A target change reported during the capture, or a frame replaced meanwhile.
-      if (s.frame !== approved || approved.revision !== s.revision) return false;
-      if (now.mimeType !== "image/png" || approved.mimeType !== "image/png") return false;
-      if (now.width !== approved.width || now.height !== approved.height) return false;
-      // Present on one side only is a difference too.
-      if ((now.fingerprint ?? null) !== (approved.fingerprint ?? null)) return false;
-      if (typeof now.data !== "string" || now.data.length === 0 || now.data.length > 12 * 1024 * 1024) return false;
-      const before = decodePng(Buffer.from(approved.data, "base64"));
-      if (!before || before.width !== approved.width || before.height !== approved.height) return false;
-      const after = decodePng(Buffer.from(now.data, "base64"));
-      return !!after && sameScreen(before, after, points);
-    })();
-    if (!matches) {
+  private async screenCheck(
+    s: Session,
+    approved: ActionableFrame,
+    points: readonly { x: number; y: number }[],
+    signal: AbortSignal,
+    pin?: ActionableFrame["pin"],
+  ): Promise<{ ids?: string[]; mask?: MotionMask }> {
+    const driver = s.driver!;
+    const refuse = (): never => {
       if (s.frame === approved) this.invalidateFrame(s);
       fail("stale_frame");
+    };
+    const same = (f: Frame) =>
+      s.frame === approved &&
+      approved.revision === s.revision &&
+      approved.mimeType === "image/png" &&
+      f.mimeType === "image/png" &&
+      f.width === approved.width &&
+      f.height === approved.height &&
+      // Present on one side only is a difference too.
+      (f.fingerprint ?? null) === (approved.fingerprint ?? null) &&
+      typeof f.data === "string" &&
+      f.data.length > 0 &&
+      f.data.length <= 12 * 1024 * 1024;
+    const identity = typeof driver.hitTest === "function";
+    /** What is under each point; with `placement`, also that it was there, in place, in the approved frame. */
+    const hits = async (placement: boolean): Promise<string[] | undefined> => {
+      if (!identity || points.length === 0) return undefined;
+      // No capture to check against is a failed placement, not a skipped one.
+      if (placement && !approved.captureId) refuse();
+      let result: Awaited<ReturnType<NonNullable<DriverSession["hitTest"]>>> | undefined;
+      try {
+        result = await driver.hitTest!(points, placement ? approved.captureId : undefined, signal);
+      } catch (error) {
+        // Not knowing what is under a point is a refusal, not a driver fault
+        // that should end the session — unless the session itself went away.
+        if (signal.aborted || (error instanceof ComputerUseError && FENCING_CODES.has(error.code))) throw error;
+        return refuse();
+      }
+      signal.throwIfAborted();
+      if (
+        !result ||
+        !Array.isArray(result.ids) ||
+        result.ids.length !== points.length ||
+        !result.ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 512) ||
+        (placement && (!Array.isArray(result.placed) || result.placed.length !== points.length || !result.placed.every((placed) => placed === true)))
+      )
+        return refuse();
+      if (pin?.ids && !sameIds(pin.ids, result.ids)) refuse();
+      return result.ids;
+    };
+    const started = Date.now();
+    const first = await driver.observe(signal);
+    signal.throwIfAborted();
+    if (!same(first)) refuse();
+    const firstIds = await hits(true);
+    const job = await this.comparer.prepare(approved.data, first.data, approved.width, approved.height);
+    if (job === undefined) refuse();
+    let finished = false;
+    try {
+      await delay(Math.max(0, MOTION_INTERVAL_MS - (Date.now() - started)), undefined, { signal });
+      const final = await driver.observe(signal);
+      signal.throwIfAborted();
+      if (!same(final)) refuse();
+      finished = true;
+      const result = await this.comparer.finish(job!, final.data, points, pin?.mask, identity);
+      signal.throwIfAborted();
+      if (!result.match || s.frame !== approved) refuse();
+      // Last, right before the input: the same targets as at the first capture
+      // (whose placement was checked then), and so as when it was pinned.
+      const lastIds = await hits(false);
+      if (firstIds && lastIds && !sameIds(firstIds, lastIds)) refuse();
+      return { ...(lastIds ? { ids: lastIds } : {}), ...(result.mask ? { mask: result.mask } : {}) };
+    } finally {
+      if (!finished) this.comparer.drop(job!);
     }
+  }
+  /**
+   * Record, for one exact action aimed at a frame, what the screen check
+   * should hold it to: what is under each input point now (the element or
+   * window, from {@link DriverSession.hitTest}) and which parts of the screen
+   * are moving. A host calls it when it asks a human to approve the action,
+   * since that is when the points are known; the approved action
+   * (`verifyScreen`) must then find the very same targets under its points.
+   * It also runs the screen check against the frame, so a screen that already
+   * changed since the capture is refused (`stale_frame`) before anyone is
+   * asked. Nothing is dispatched and the frame is not consumed. An action
+   * with no input point (`wait`, `navigate`) has nothing to pin.
+   */
+  async pinAction(principal: Principal, request: Omit<ActionRequest, "actionId" | "verifyScreen">, signal?: AbortSignal): Promise<void> {
+    const p = identity(principal);
+    const parsed = z
+      .object({ ...leaseShape, ...frameShape, action: actionSchema })
+      .strict()
+      .parse(request);
+    const s = this.own(p, parsed.sessionId);
+    const action = parsed.action as Action;
+    const points = inputPoints(action);
+    const ref = { sessionId: parsed.sessionId, generation: parsed.generation, frameId: parsed.frameId };
+    const preflight = () => {
+      this.lease(s, p, parsed);
+      this.assertFrame(p, ref, { verifyScreen: true });
+    };
+    preflight();
+    if (!points) return;
+    await this.queue(
+      p,
+      s,
+      parsed,
+      "observe",
+      async (sig) => {
+        const approved = s.frame!;
+        const result = await this.screenCheck(s, approved, points, sig);
+        if (s.frame === approved) approved.pin = { action: JSON.stringify(action), ...result };
+      },
+      signal,
+      preflight,
+    );
   }
   private cleanup(s: Session): Promise<void> {
     return (s.cleanup ??= (async () => {
@@ -597,7 +717,8 @@ export class ComputerUseService {
           !/^[A-Za-z0-9+/]*={0,2}$/.test(f.data) ||
           !Number.isFinite(f.capturedAt) ||
           !["image/png", "image/jpeg"].includes(f.mimeType) ||
-          (f.fingerprint !== undefined && (typeof f.fingerprint !== "string" || f.fingerprint.length > 256))
+          (f.fingerprint !== undefined && (typeof f.fingerprint !== "string" || f.fingerprint.length > 256)) ||
+          (f.captureId !== undefined && (typeof f.captureId !== "string" || f.captureId.length > 128))
         )
           fail("driver_error");
         await this.allowed(p, "observe", s.target, s);
@@ -620,6 +741,7 @@ export class ComputerUseService {
             mimeType: f.mimeType,
             data: f.data,
             ...(f.fingerprint !== undefined ? { fingerprint: f.fingerprint } : {}),
+            ...(f.captureId !== undefined ? { captureId: f.captureId } : {}),
           };
         return {
           frameId,
@@ -652,12 +774,13 @@ export class ComputerUseService {
       .parse(request);
     const s = this.own(p, request.sessionId);
     const a = request.action;
-    const points = request.verifyScreen === true ? inputPoints(a) : undefined;
+    const verify = request.verifyScreen === true;
+    const points = verify ? inputPoints(a) : undefined;
     // Runs at enqueue and again at dequeue (the frame may have been consumed
     // meanwhile). Everything here is a request rejection, never a driver fault.
     const preflight = () => {
       this.lease(s, p, request);
-      this.assertFrame(p, { sessionId: request.sessionId, generation: request.generation, frameId: request.frameId }, { verifyScreen: points !== undefined });
+      this.assertFrame(p, { sessionId: request.sessionId, generation: request.generation, frameId: request.frameId }, { verifyScreen: verify });
       const frame = s.frame!;
       if (a.type === "navigate" && s.target.driver.kind !== "browser") fail("unsupported");
       if ("x" in a && (a.x >= frame.width || a.y >= frame.height)) fail("invalid_request");
@@ -674,7 +797,11 @@ export class ComputerUseService {
       request,
       "act",
       async (sig) => {
-        if (points) await this.verifyScreen(s, s.frame!, points, sig);
+        if (points) {
+          const approved = s.frame!;
+          const pin = approved.pin?.action === JSON.stringify(a) ? approved.pin : undefined;
+          await this.screenCheck(s, approved, points, sig, pin);
+        }
         // Consume before dispatch, including actions that partially mutate and then fail.
         this.invalidateFrame(s);
         try {
@@ -762,6 +889,7 @@ export class ComputerUseService {
     }
     await Promise.all([...this.sessions.values()].map((s) => this.cleanup(s)));
     this.listeners.clear();
+    await this.comparer.dispose();
   }
 }
 export function createComputerUseService(options: ServiceOptions = {}): ComputerUseService {
