@@ -366,11 +366,7 @@ it("admits synthetic entries only for native descendants and the filesystem-only
   rollout(ROOT, null); // anchors CHILD
   rollout();
   rollout(SIBLING, null); // an ordinary CLI session
-  expect(
-    withNativeCodexChats([])
-      .map((chat) => chat.id)
-      .sort(),
-  ).toEqual([CHILD, ROOT].sort());
+  expect(withNativeCodexChats([]).map((chat) => chat.id).sort()).toEqual([CHILD, ROOT].sort());
   expect(buildChatTree(SIBLING)).toBeNull();
   expect(buildChatTree(CHILD)?.rootChatId).toBe(ROOT);
 });
@@ -425,7 +421,8 @@ it.each(["stored-missing", "linked-descendant", "active", "complete-live-parent"
     const { quarantineDirectory } = await import("../utils/worktree-trash.js");
     const { sessionRegistry } = await import("./session-registry.js");
     const { cwd, workspace } = await nativeWorkspace();
-    if (mode === "stored-missing") state.chats = [storedChat(CHILD, CHILD, cwd, workspace.id, { provider: "codex", nativeAgent: { parentThreadId: ROOT } })];
+    if (mode === "stored-missing")
+      state.chats = [storedChat(CHILD, CHILD, cwd, workspace.id, { provider: "codex", nativeAgent: { parentThreadId: ROOT } })];
     else if (mode === "linked-descendant") {
       state.chats = [storedChat(ROOT, ROOT, cwd, workspace.id)];
       rollout(CHILD, ROOT, [event("task_complete")], { cwd: "/different/child/cwd" });
@@ -434,11 +431,7 @@ it.each(["stored-missing", "linked-descendant", "active", "complete-live-parent"
       rollout(CHILD, ROOT, [{ ...event("task_started"), timestamp: new Date().toISOString() }], { cwd });
     } else if (mode === "complete-live-parent") {
       state.chats = [storedChat("stored-root", ROOT, "/elsewhere", "other-workspace")];
-      sessionRegistry.register("stored-root", {
-        type: "web",
-        abortController: new AbortController(),
-        emitter: new (await import("node:events")).EventEmitter(),
-      });
+      sessionRegistry.register("stored-root", { type: "web", abortController: new AbortController(), emitter: new (await import("node:events")).EventEmitter() });
       rollout(CHILD, ROOT, [event("task_complete")], { cwd });
     } else {
       state.chats = [storedChat(CHILD, CHILD, cwd, workspace.id)];
@@ -466,16 +459,9 @@ it.each(["complete", "interrupted"])("releases a native child whose last child-l
   const { cwd, workspace } = await nativeWorkspace();
   state.chats = [storedChat("stored-root", ROOT, "/elsewhere", "other-workspace")];
   rollout(CHILD, ROOT, [event("task_started"), event(terminal === "complete" ? "task_complete" : "turn_aborted")], { cwd });
-  expect(
-    evaluateWorktreeRemoval(workspace)
-      .blockers.map((reason) => reason.detail)
-      .filter((detail) => /Codex/.test(detail)),
-  ).toEqual([]);
+  expect(evaluateWorktreeRemoval(workspace).blockers.map((reason) => reason.detail).filter((detail) => /Codex/.test(detail))).toEqual([]);
   // A follow-up turn takes the release back.
-  appendFileSync(
-    new CodexSessionProvider().resolveSession(CHILD)!.logPath,
-    JSON.stringify({ ...event("task_started"), timestamp: new Date().toISOString() }) + "\n",
-  );
+  appendFileSync(new CodexSessionProvider().resolveSession(CHILD)!.logPath, JSON.stringify({ ...event("task_started"), timestamp: new Date().toISOString() }) + "\n");
   expect(evaluateWorktreeRemoval(workspace).blockers.some((reason) => reason.detail.includes("ownership release"))).toBe(true);
 });
 
@@ -485,15 +471,9 @@ it("scopes unverifiable rollouts to the workspaces their lineage touches", async
   // An unreadable header anywhere under $CODEX_HOME used to block every workspace on the machine.
   writeFileSync(rollout(SIBLING, null), "{");
   rollout(LEAF, ROOT, [event("task_complete")], { id: CHILD, cwd: "/unrelated" }); // header id mismatches the filename
-  expect(
-    evaluateWorktreeRemoval(workspace)
-      .blockers.map((reason) => reason.detail)
-      .filter((detail) => /Codex/.test(detail)),
-  ).toEqual([]);
+  expect(evaluateWorktreeRemoval(workspace).blockers.map((reason) => reason.detail).filter((detail) => /Codex/.test(detail))).toEqual([]);
   state.chats = [storedChat("linked", SIBLING, "/anywhere", workspace.id)];
-  expect(evaluateWorktreeRemoval(workspace).blockers.map((reason) => reason.detail)).toContain(
-    `Cannot establish native ownership or cwd for Codex thread ${SIBLING}`,
-  );
+  expect(evaluateWorktreeRemoval(workspace).blockers.map((reason) => reason.detail)).toContain(`Cannot establish native ownership or cwd for Codex thread ${SIBLING}`);
 });
 
 it("bounds directory enumeration itself and refuses incomplete ownership discovery", async () => {

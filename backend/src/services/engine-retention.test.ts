@@ -25,13 +25,7 @@ afterEach(() => {
 describe("getClaudeRetention", () => {
   it("reports the default when there is no settings file", async () => {
     const r = await getClaudeRetention(deps());
-    expect(r).toMatchObject({
-      configuredDays: null,
-      defaultDays: 30,
-      effectiveDays: 30,
-      settingsPath: settingsFile(),
-      storagePath: join(claudeDir, "projects"),
-    });
+    expect(r).toMatchObject({ configuredDays: null, defaultDays: 30, effectiveDays: 30, settingsPath: settingsFile(), storagePath: join(claudeDir, "projects") });
     expect(r.managedBy).toBeUndefined();
     expect(r.unreadable).toBeUndefined();
   });

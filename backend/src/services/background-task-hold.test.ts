@@ -604,6 +604,7 @@ describe("HeldPrompt", () => {
     expect(held.closed).toBe(false);
   });
 
+
   it("ignores an arm request after close", () => {
     vi.useFakeTimers();
     try {

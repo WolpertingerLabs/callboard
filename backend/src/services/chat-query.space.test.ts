@@ -81,8 +81,7 @@ describe("searchChats space scope", () => {
 
 describe("search_chats tool default", () => {
   const tool = (getSpace?: () => string) => buildChatQueryTools(undefined, getSpace).find((t) => t.name === "search_chats")!;
-  const run = async (t: ReturnType<typeof tool>, args: Record<string, unknown>) =>
-    JSON.parse(((await t.handler(args as any)).content[0] as { text: string }).text);
+  const run = async (t: ReturnType<typeof tool>, args: Record<string, unknown>) => JSON.parse(((await t.handler(args as any)).content[0] as { text: string }).text);
 
   it("defaults to the calling chat's space", async () => {
     const body = await run(

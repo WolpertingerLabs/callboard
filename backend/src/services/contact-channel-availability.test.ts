@@ -75,13 +75,7 @@ describe("getUserContactAvailability", () => {
     resolveDefaultCaller.mockReturnValue("default");
     listEnrolledCallers.mockReturnValue([
       { alias: "dormant", agents: [{ alias: "retired", enabled: false }] },
-      {
-        alias: "notifier",
-        agents: [
-          { alias: "off", enabled: false },
-          { alias: "scout", enabled: true },
-        ],
-      },
+      { alias: "notifier", agents: [{ alias: "off", enabled: false }, { alias: "scout", enabled: true }] },
     ]);
     fetchProxyRoutes.mockImplementation(async (alias: string) => listing(alias === "notifier" ? "telegram" : "discord-bot"));
 

@@ -469,12 +469,7 @@ describe("the spawn itself", () => {
   it("announces what it is about to run before it runs it", async () => {
     const { events, started } = await runInstall();
     expect(started.ok).toBe(true);
-    expect(events[0]).toMatchObject({
-      type: "install_started",
-      engineId: "claude-code",
-      package: "@anthropic-ai/claude-code",
-      command: "npm install -g @anthropic-ai/claude-code",
-    });
+    expect(events[0]).toMatchObject({ type: "install_started", engineId: "claude-code", package: "@anthropic-ai/claude-code", command: "npm install -g @anthropic-ai/claude-code" });
   });
 });
 
@@ -725,16 +720,7 @@ describe("assertSpawnable — defence in depth, tested so that deleting it fails
    * function would change nothing observable, and the second layer would quietly
    * become one layer. Importing it here means deletion breaks the build.
    */
-  const good = {
-    engineId: "claude-code",
-    method: "npm-global",
-    label: "npm (global)",
-    package: "@anthropic-ai/claude-code",
-    argv: ["npm", "install", "-g", "@anthropic-ai/claude-code"],
-    command: "npm install -g @anthropic-ai/claude-code",
-    docsUrl: "https://x",
-    visibleAfterRecheck: true,
-  } as const;
+  const good = { engineId: "claude-code", method: "npm-global", label: "npm (global)", package: "@anthropic-ai/claude-code", argv: ["npm", "install", "-g", "@anthropic-ai/claude-code"], command: "npm install -g @anthropic-ai/claude-code", docsUrl: "https://x", visibleAfterRecheck: true } as const;
 
   it("accepts the shape the registry actually produces", () => {
     expect(assertSpawnable(good)).toEqual({ argv: ["npm", "install", "-g", "@anthropic-ai/claude-code"], package: "@anthropic-ai/claude-code" });

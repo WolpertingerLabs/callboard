@@ -93,14 +93,7 @@ describe("scanPrLinks", () => {
 
   it("skips an entry GitHub could not be asked about: a number past an Int, a repository named like a path, no timestamp", async () => {
     const entry = (fields: Record<string, unknown>) =>
-      JSON.stringify({
-        type: "pr-link",
-        prUrl: "https://github.com/acme/app/pull/1",
-        prRepository: "acme/app",
-        prNumber: 1,
-        timestamp: "2026-06-01T00:00:00Z",
-        ...fields,
-      });
+      JSON.stringify({ type: "pr-link", prUrl: "https://github.com/acme/app/pull/1", prRepository: "acme/app", prNumber: 1, timestamp: "2026-06-01T00:00:00Z", ...fields });
     const path = transcript(
       lines(
         entry({ prNumber: 1e21 }), // spliced into the query as `1e+21`, failing every PR asked about with it
@@ -122,14 +115,7 @@ describe("scanPrLinks", () => {
     const READ = 1 << 20;
     // `{"pad":"…","type":"pr-link",…}`: the marker starts 10 bytes plus the padding into the line.
     const padded = (prNumber: number, markerAt: number) =>
-      JSON.stringify({
-        pad: "x".repeat(markerAt - 10),
-        type: "pr-link",
-        prNumber,
-        prUrl: `https://github.com/acme/app/pull/${prNumber}`,
-        prRepository: "acme/app",
-        timestamp: "2026-06-01T00:00:00Z",
-      });
+      JSON.stringify({ pad: "x".repeat(markerAt - 10), type: "pr-link", prNumber, prUrl: `https://github.com/acme/app/pull/${prNumber}`, prRepository: "acme/app", timestamp: "2026-06-01T00:00:00Z" });
     const first = padded(1, READ - 5); // the marker itself is split across the first two reads
     const second = padded(2, 3 * READ + 100); // the marker is whole, three reads into its line
     const path = transcript(lines(first, JSON.stringify({ type: "assistant", message: { content: "y".repeat(2 * READ) } }), second, prLink(3)));
@@ -169,11 +155,7 @@ describe("syncChatPrLinks", () => {
 
     expect((await syncChatPrLinks(chat, d)).map((l) => l.number).sort()).toEqual([1, 2]);
     const stored = metaOf(chat.id);
-    expect(
-      parsePrLinks(stored.prLinks)
-        .map((l) => l.number)
-        .sort(),
-    ).toEqual([1, 2]);
+    expect(parsePrLinks(stored.prLinks).map((l) => l.number).sort()).toEqual([1, 2]);
     expect(stored.prLinkScan).toEqual({ "old-session": statSync(old).size, [chat.session_id]: statSync(live).size });
     expect(stored.title).toBe("kept");
 

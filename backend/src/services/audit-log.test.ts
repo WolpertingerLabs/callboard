@@ -30,30 +30,15 @@ import {
 } from "./audit-log.js";
 
 /** drawlatch's allowed keys (strict: anything else rejects the record). */
-const LOG_RECORD_KEYS = new Set([
-  "timeUnixNano",
-  "observedTimeUnixNano",
-  "severityNumber",
-  "severityText",
-  "eventName",
-  "body",
-  "attributes",
-  "droppedAttributesCount",
-  "flags",
-  "traceId",
-  "spanId",
-  "parentSpanId",
-]);
+const LOG_RECORD_KEYS = new Set(["timeUnixNano", "observedTimeUnixNano", "severityNumber", "severityText", "eventName", "body", "attributes", "droppedAttributesCount", "flags", "traceId", "spanId", "parentSpanId"]);
 
-const rec =
-  (n: number, extra: Partial<AuditRecordInput> = {}): (() => AuditRecordInput) =>
-  () => ({
-    eventName: "test.event",
-    severity: "INFO",
-    body: `record ${n}`,
-    attributes: { n },
-    ...extra,
-  });
+const rec = (n: number, extra: Partial<AuditRecordInput> = {}): (() => AuditRecordInput) => () => ({
+  eventName: "test.event",
+  severity: "INFO",
+  body: `record ${n}`,
+  attributes: { n },
+  ...extra,
+});
 
 let now = 1_760_000_000_000;
 const sleep = vi.fn(async (_ms: number) => {});
@@ -226,6 +211,7 @@ describe("emit never throws and never blocks", () => {
 });
 
 describe("loss is visible downstream", () => {
+
   it("drops counted while a tally-carrying batch is in flight survive that batch's success (review B1)", async () => {
     // 1. Hub down: the first batch exhausts its retries → send_failed=1 (its
     //    report fails too and backs off).
@@ -274,9 +260,7 @@ describe("loss is visible downstream", () => {
       const records = recordsOf(input);
       const refused = hub.refuseDropped ? records.filter((r) => r.eventName === AUDIT_DROPPED_EVENT) : [];
       hub.stored.push(...records.filter((r) => !refused.includes(r)));
-      return refused.length
-        ? { partialSuccess: { rejectedLogRecords: refused.length, errorMessage: "rejected: audit byte budget exhausted for this caller; retry later" } }
-        : {};
+      return refused.length ? { partialSuccess: { rejectedLogRecords: refused.length, errorMessage: "rejected: audit byte budget exhausted for this caller; retry later" } } : {};
     });
     return { hub, ...fake };
   }
@@ -544,9 +528,7 @@ describe("loss is visible downstream", () => {
   });
 
   it("partialSuccess with rejectedLogRecords: 0 (drawlatch's lenient 'kept' warnings) is a clean success", async () => {
-    const { calls, callTool } = setup(async () => ({
-      partialSuccess: { rejectedLogRecords: 0, errorMessage: "kept: record 0 has unknown field 'x' (stored under extra)" },
-    }));
+    const { calls, callTool } = setup(async () => ({ partialSuccess: { rejectedLogRecords: 0, errorMessage: "kept: record 0 has unknown field 'x' (stored under extra)" } }));
     emitAuditRecord("alice", rec(1));
     await flushAuditLog();
     expect(callTool).toHaveBeenCalledTimes(1); // no retry
@@ -648,8 +630,7 @@ describe("report retries run on their own timer", () => {
             hub.unsupportedDataOnce = false;
             throw new Error("Unknown tool: ingest_logs"); // e.g. the hub was rolled back, then forward again
           }
-          if (hub.refuseReports && isReportCall(body))
-            return { partialSuccess: { rejectedLogRecords: 1, errorMessage: "rejected: audit byte budget exhausted" } };
+          if (hub.refuseReports && isReportCall(body)) return { partialSuccess: { rejectedLogRecords: 1, errorMessage: "rejected: audit byte budget exhausted" } };
           hub.stored.push(...recordsOf(body));
           return {};
         },

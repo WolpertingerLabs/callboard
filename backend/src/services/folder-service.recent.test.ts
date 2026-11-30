@@ -34,10 +34,7 @@ vi.mock("../agents/factory.js", () => ({
   getSessionProviders: () => [
     {
       kind: "claude-code",
-      discoverSessions: ({ limit, offset }: { limit: number; offset: number }) => ({
-        sessions: sessions.slice(offset, offset + limit),
-        total: sessions.length,
-      }),
+      discoverSessions: ({ limit, offset }: { limit: number; offset: number }) => ({ sessions: sessions.slice(offset, offset + limit), total: sessions.length }),
     },
   ],
 }));
