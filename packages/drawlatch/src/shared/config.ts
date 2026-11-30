@@ -531,6 +531,10 @@ export const MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_FILE_BYTES;
  */
 export const REQUEST_BODY_MAX_BYTES = 36 * 1024 * 1024;
 
+/** Set (to `1`) on the daemon's 503 when it was too busy to start reading a
+ *  request's body. Nothing was read, so the client may resend it as is. */
+export const BUSY_HEADER = 'X-Drawlatch-Busy';
+
 /** Longest (ms) one token-endpoint request may take. A request's own
  *  remaining budget can make it shorter. */
 export const OAUTH2_TOKEN_TIMEOUT_MS = 10_000;

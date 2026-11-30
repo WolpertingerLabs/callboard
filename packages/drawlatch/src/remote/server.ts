@@ -78,7 +78,12 @@ import {
   readBody,
   refuseUnread,
   REQUEST_BODY_DEADLINE_MS,
+  REQUEST_BODY_IDLE_MS,
   REQUEST_BODY_MAX_BYTES,
+  REQUEST_BODY_MIN_BYTES_PER_SEC,
+  SMALL_BODY_DEADLINE_MS,
+  SMALL_BODY_IDLE_MS,
+  SMALL_REQUEST_BYTES,
   WEBHOOK_BODY_MAX_BYTES,
   WindowCounterStore,
 } from './admission.js';
@@ -517,27 +522,83 @@ export function createApp(options: CreateAppOptions = {}) {
       ? ipRateLimiter(ipCounters, max, (req) => `${name}:${clientKey(req)}`)
       : (_req, _res, next) => next();
 
-  // Bodies being read at once. /request is keyed by session; the pre-auth
-  // surfaces by client. A slot is released as soon as the body is in, so
-  // long-held tools (wait_for_events) don't occupy one.
-  const requestGate = new ConcurrencyGate({
-    max: 16,
-    maxPerKey: 4,
-    maxBytes: 4 * REQUEST_BODY_MAX_BYTES,
+  // Bodies being read at once. A slot is released as soon as the body is in,
+  // so long-held tools (wait_for_events) don't occupy one. Every surface is
+  // capped per key at a small fraction of its total, so one client (or one
+  // session or caller) can't refuse everyone else.
+  //
+  // /request: per session (4 bodies, 2 max-size bodies' worth of bytes), per
+  // caller (16 bodies, 4 max-size bodies' worth: sessions are cheap to mint)
+  // and overall (64 bodies, 8 max-size bodies' worth). Bodies of at most
+  // SMALL_REQUEST_BYTES reserve no bytes, so ordinary calls get in however
+  // many uploads are running.
+  const requestBytes = {
     bodyLimit: REQUEST_BODY_MAX_BYTES,
+    smallBytes: SMALL_REQUEST_BYTES,
+  };
+  const requestSessionGate = new ConcurrencyGate({
+    maxPerKey: 4,
+    maxBytesPerKey: 2 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
   });
-  const preAuthGate = new ConcurrencyGate({ max: 32, maxPerKey: 8 });
-  // Per ingestor path, so one noisy path can't take every slot.
-  const webhookGate = new ConcurrencyGate({ max: 32, maxPerKey: 8 });
+  const requestCallerGate = new ConcurrencyGate({
+    maxPerKey: 16,
+    maxBytesPerKey: 4 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
+  });
+  const requestGlobalGate = new ConcurrencyGate({
+    max: 64,
+    maxBytes: 8 * REQUEST_BODY_MAX_BYTES,
+    ...requestBytes,
+  });
+  const sessionOf = (req: express.Request): string => req.headers['x-session-id'] as string;
+  const callerOf = (req: express.Request): string =>
+    sessions.get(sessionOf(req))?.callerAlias ?? sessionOf(req);
+  const admitRequest = admit([
+    [requestSessionGate, sessionOf],
+    [requestCallerGate, callerOf],
+    [requestGlobalGate, () => ''],
+  ]);
 
+  // Handshakes and dashboard auth have separate gates, and a direct local
+  // client skips them: remote clients can't keep a local caller from
+  // connecting or the operator from signing in.
+  const handshakeGate = new ConcurrencyGate({ max: 32, maxPerKey: 4 });
+  const authGateSlots = new ConcurrencyGate({ max: 16, maxPerKey: 4 });
+  const skipLocal = { skip: isDirectLoopbackClient };
+
+  // Webhooks: per client within a path (2), per client overall (4 of 64),
+  // and per path as a backstop (16), so slow senders can't refuse a real
+  // provider's deliveries.
+  const webhookClientGate = new ConcurrencyGate({ max: 64, maxPerKey: 4 });
+  const webhookPathClientGate = new ConcurrencyGate({ maxPerKey: 2 });
+  const webhookPathGate = new ConcurrencyGate({ maxPerKey: 16 });
+  const webhookPathOf = (req: express.Request): string => req.params.path as string;
+  const admitWebhook = admit([
+    [webhookClientGate, (req) => clientKey(req)],
+    [webhookPathClientGate, (req) => `${webhookPathOf(req)} ${clientKey(req)}`],
+    [webhookPathGate, webhookPathOf],
+  ]);
+
+  const smallBody = { deadlineMs: SMALL_BODY_DEADLINE_MS, idleMs: SMALL_BODY_IDLE_MS };
   const handshakeBody = readBody({
     limit: HANDSHAKE_BODY_MAX_BYTES,
     type: 'application/json',
     json: true,
+    ...smallBody,
   });
-  const authBody = readBody({ limit: AUTH_BODY_MAX_BYTES, type: 'application/json', json: true });
+  const authBody = readBody({
+    limit: AUTH_BODY_MAX_BYTES,
+    type: 'application/json',
+    json: true,
+    ...smallBody,
+  });
 
-  app.use('/handshake', limitByIp('handshake', 30), admit(preAuthGate));
+  app.use(
+    '/handshake',
+    limitByIp('handshake', 30),
+    admit(handshakeGate, (req) => clientKey(req), skipLocal),
+  );
   app.use('/webhooks', limitByIp('webhooks', 120));
   app.use('/health', limitByIp('health', 60));
   // /api/admin is password-gated but the dashboard polls — give it more headroom than /health
@@ -782,10 +843,12 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post(
     '/request',
     requireRequestSession,
-    admit(requestGate, (req) => req.headers['x-session-id'] as string),
+    admitRequest,
     readBody({
       limit: REQUEST_BODY_MAX_BYTES,
       deadlineMs: REQUEST_BODY_DEADLINE_MS,
+      idleMs: REQUEST_BODY_IDLE_MS,
+      minBytesPerSec: REQUEST_BODY_MIN_BYTES_PER_SEC,
       type: 'application/octet-stream',
     }),
     async (req, res) => {
@@ -961,7 +1024,7 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   const loginLimiter = authLimiter(3, 'Too many attempts. Try again in a minute.');
   const checkLimiter = authLimiter(20, 'Too many requests. Try again in a minute.');
-  const authGate = admit(preAuthGate);
+  const authGate = admit(authGateSlots, (req) => clientKey(req), skipLocal);
 
   app.post('/api/auth/login', loginLimiter, authGate, authBody, loginHandler);
   app.post('/api/auth/logout', checkLimiter, authGate, authBody, logoutHandler);
@@ -1068,16 +1131,24 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // Webhooks are public by design: the path must belong to a registered
-  // ingestor before the body is read, and each path has its own concurrency
-  // cap (webhookGate) and body limit.
+  // Webhooks are public by design: before the body is read, the path must
+  // belong to a registered ingestor and carry a plausible signature header
+  // for one of them, and the delivery must get a slot (admitWebhook). The
+  // body is capped at 1 MiB, decompressed or not.
   const requireWebhookIngestor: express.RequestHandler = (req, res, next) => {
     const webhookPath = req.params.path as string;
     const mgr = app.locals.ingestorManager as IngestorManager;
-    if (mgr.getWebhookIngestors(webhookPath).length === 0) {
+    const ingestors = mgr.getWebhookIngestors(webhookPath);
+    if (ingestors.length === 0) {
       refuseUnread(req, res, 404, {
         error: `No webhook ingestor registered for path: ${webhookPath}`,
       });
+      return;
+    }
+    // No listener on the path could accept a delivery without a signature
+    // header: refuse it unread, with the same answer as a failed signature.
+    if (!ingestors.some((ingestor) => ingestor.mayHaveValidSignature(req.headers))) {
+      refuseUnread(req, res, 403, { error: 'Webhook rejected' });
       return;
     }
     next();
@@ -1086,8 +1157,13 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post(
     '/webhooks/:path',
     requireWebhookIngestor,
-    admit(webhookGate, (req) => req.params.path as string),
-    readBody({ limit: WEBHOOK_BODY_MAX_BYTES, type: 'application/json' }),
+    admitWebhook,
+    readBody({
+      limit: WEBHOOK_BODY_MAX_BYTES,
+      type: 'application/json',
+      decompress: true,
+      ...smallBody,
+    }),
     (req, res) => {
       const webhookPath = req.params.path as string;
       const mgr = app.locals.ingestorManager as IngestorManager;

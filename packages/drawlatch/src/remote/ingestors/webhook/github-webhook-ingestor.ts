@@ -14,7 +14,11 @@
 import { registerIngestorFactory } from '../registry.js';
 import type { WebhookIngestorConfig } from '../types.js';
 import { WebhookIngestor } from './base-webhook-ingestor.js';
-import { verifyGitHubSignature, extractGitHubHeaders } from './github-types.js';
+import {
+  GITHUB_SIGNATURE_HEADER,
+  verifyGitHubSignature,
+  extractGitHubHeaders,
+} from './github-types.js';
 import { createLogger } from '../../../shared/logger.js';
 
 const log = createLogger('webhook');
@@ -104,6 +108,10 @@ export class GitHubWebhookIngestor extends WebhookIngestor {
     const repo = payload.repository?.full_name;
     // Events without a repository (e.g., org-level events) pass through when no filter
     return repo ? this.repoFilter.includes(repo) : true;
+  }
+
+  protected override signatureHeaderName(): string {
+    return GITHUB_SIGNATURE_HEADER.toLowerCase();
   }
 
   /**

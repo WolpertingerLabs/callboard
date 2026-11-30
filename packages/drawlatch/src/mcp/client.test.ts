@@ -12,7 +12,7 @@ import path from 'node:path';
 
 import { CALLER_ALIAS_REGEX, NO_CALLER_ALIAS, assertUsableCallerAlias } from '../shared/config.js';
 import { CALLER_ALIAS_REGEX as BOOTSTRAP_REGEX } from '../remote/caller-bootstrap.js';
-import { createChannelClient } from './client.js';
+import { busyRetryDelayMs, createChannelClient, withBusyRetry } from './client.js';
 
 const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-client-'));
 const originalEnv = { ...process.env };
@@ -97,5 +97,45 @@ describe('caller key directory', () => {
       fs.rmSync(path.join(configDir, 'keys', 'callers', 'linked'), { force: true });
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+});
+
+describe('withBusyRetry', () => {
+  const busy = (retryAfter = '1') =>
+    new Response('{"error":"Server busy"}', {
+      status: 503,
+      headers: { 'Retry-After': retryAfter, 'X-Drawlatch-Busy': '1' },
+    });
+
+  it('resends once after a busy 503 and returns the second answer', async () => {
+    const answers = [busy(), new Response('ok')];
+    const attempt = vi.fn(() => Promise.resolve(answers.shift()!));
+    const waits: number[] = [];
+    const resp = await withBusyRetry(attempt, (ms) => {
+      waits.push(ms);
+      return Promise.resolve();
+    });
+    expect(attempt).toHaveBeenCalledTimes(2);
+    expect(await resp.text()).toBe('ok');
+    expect(waits).toEqual([1000]);
+  });
+
+  it('retries only once', async () => {
+    const attempt = vi.fn(() => Promise.resolve(busy()));
+    const resp = await withBusyRetry(attempt, () => Promise.resolve());
+    expect(attempt).toHaveBeenCalledTimes(2);
+    expect(resp.status).toBe(503);
+  });
+
+  it('does not retry a 503 without the busy marker (the body may have been read)', async () => {
+    const attempt = vi.fn(() => Promise.resolve(new Response('', { status: 503 })));
+    await withBusyRetry(attempt, () => Promise.resolve());
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the wait between 250 ms and 2 s', () => {
+    expect(busyRetryDelayMs(busy('0'))).toBe(500);
+    expect(busyRetryDelayMs(busy('30'))).toBe(2000);
+    expect(busyRetryDelayMs(new Response(''))).toBe(500);
   });
 });

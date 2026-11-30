@@ -6,6 +6,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import express from 'express';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -153,6 +154,55 @@ describe('ConcurrencyGate', () => {
   });
 });
 
+describe('ConcurrencyGate shares', () => {
+  it('caps reserved bytes per key, so one key cannot take the whole budget', () => {
+    const gate = new ConcurrencyGate({ maxBytes: 400, maxBytesPerKey: 200, bodyLimit: 100 });
+    const held = [gate.tryAcquire('a'), gate.tryAcquire('a')];
+    expect(gate.tryAcquire('a')).toBeNull();
+    expect(gate.tryAcquire('b')).not.toBeNull();
+    for (const r of held) r?.();
+    expect(gate.reservedBytes).toBe(100);
+  });
+
+  it('admits small declared bodies whatever the byte budget', () => {
+    const gate = new ConcurrencyGate({ maxBytes: 100, bodyLimit: 100, smallBytes: 10 });
+    gate.tryAcquire('a');
+    expect(gate.tryAcquire('b', 50)).toBeNull();
+    expect(gate.tryAcquire('b', 10)).not.toBeNull();
+  });
+
+  it('admit() takes all gates or none', async () => {
+    const a = new ConcurrencyGate({ max: 5 });
+    const b = new ConcurrencyGate({ max: 0 });
+    const app = express();
+    app.post(
+      '/x',
+      admit([
+        [a, () => 'k'],
+        [b, () => 'k'],
+      ]),
+      (_req, res) => res.send('ok'),
+    );
+    const port = await serve(app);
+    const resp = await fetch(`http://127.0.0.1:${port}/x`, { method: 'POST' });
+    expect(resp.status).toBe(503);
+    expect(resp.headers.get('x-drawlatch-busy')).toBe('1');
+    expect(a.inFlight).toBe(0);
+  });
+
+  it('skips the gates for requests the skip option picks', async () => {
+    const gate = new ConcurrencyGate({ max: 0 });
+    const app = express();
+    app.post(
+      '/x',
+      admit(gate, () => 'k', { skip: () => true }),
+      (_req, res) => res.send('ok'),
+    );
+    const port = await serve(app);
+    expect((await fetch(`http://127.0.0.1:${port}/x`, { method: 'POST' })).status).toBe(200);
+  });
+});
+
 // ── readBody over HTTP ───────────────────────────────────────────────────
 
 let server: Server | undefined;
@@ -265,6 +315,65 @@ describe('readBody', () => {
     );
     expect(response).toMatch(/^HTTP\/1\.1 408/);
     expect(closed).toBe(true);
+  });
+
+  it('drops a body averaging below minBytesPerSec after the grace period', async () => {
+    const port = await serve(
+      bodyApp({
+        limit: 1024,
+        deadlineMs: 10_000,
+        idleMs: 5_000,
+        minBytesPerSec: 100,
+        graceMs: 200,
+      }),
+    );
+    let timer: NodeJS.Timeout | undefined;
+    const { response, closed } = await rawRequest(
+      port,
+      'POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n',
+      (sock) => {
+        timer = setInterval(() => sock.write('a'), 100); // 10 B/s
+      },
+    );
+    clearInterval(timer);
+    expect(response).toMatch(/^HTTP\/1\.1 408/);
+    expect(closed).toBe(true);
+  });
+
+  it('decodes gzip when asked, counting the decoded size', async () => {
+    const port = await serve(bodyApp({ limit: 1024, decompress: true }));
+    const ok = await fetch(`http://127.0.0.1:${port}/x`, {
+      method: 'POST',
+      headers: { 'Content-Encoding': 'gzip' },
+      body: new Uint8Array(zlib.gzipSync(Buffer.alloc(1000, 0x61))),
+    });
+    expect(await ok.json()).toEqual({ bytes: 1000 });
+    const big = await fetch(`http://127.0.0.1:${port}/x`, {
+      method: 'POST',
+      headers: { 'Content-Encoding': 'gzip' },
+      body: new Uint8Array(zlib.gzipSync(Buffer.alloc(4096, 0x61))),
+    });
+    expect(big.status).toBe(413);
+  });
+
+  it('caps the decoded-to-sent ratio', async () => {
+    const port = await serve(bodyApp({ limit: 1024 * 1024, decompress: true, maxRatio: 4 }));
+    const resp = await fetch(`http://127.0.0.1:${port}/x`, {
+      method: 'POST',
+      headers: { 'Content-Encoding': 'gzip' },
+      body: new Uint8Array(zlib.gzipSync(Buffer.alloc(512 * 1024, 0x61))),
+    });
+    expect(resp.status).toBe(413);
+  });
+
+  it('refuses an encoded body unless asked to decode it', async () => {
+    const port = await serve(bodyApp({ limit: 1024 }));
+    const resp = await fetch(`http://127.0.0.1:${port}/x`, {
+      method: 'POST',
+      headers: { 'Content-Encoding': 'gzip' },
+      body: new Uint8Array(zlib.gzipSync(Buffer.from('hi'))),
+    });
+    expect(resp.status).toBe(415);
   });
 
   it('refuses the wrong media type without reading', async () => {

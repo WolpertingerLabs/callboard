@@ -22,9 +22,10 @@
  */
 
 import type express from 'express';
+import zlib from 'node:zlib';
 import { ipKeyGenerator, type Store, type ClientRateLimitInfo } from 'express-rate-limit';
 
-import { REQUEST_BODY_MAX_BYTES } from '../shared/config.js';
+import { BUSY_HEADER, REQUEST_BODY_MAX_BYTES } from '../shared/config.js';
 import { getTunnelUrl } from './tunnel-state.js';
 
 export { REQUEST_BODY_MAX_BYTES };
@@ -40,10 +41,19 @@ export const AUTH_BODY_MAX_BYTES = 16 * 1024;
 
 /** A body must finish arriving within this long of the request reaching its reader. */
 export const BODY_DEADLINE_MS = 10_000;
-/** `/request` bodies may be a large upload, so they get longer. */
-export const REQUEST_BODY_DEADLINE_MS = 120_000;
 /** Abort a body that sends nothing for this long, whatever its deadline. */
 export const BODY_IDLE_MS = 10_000;
+/** Small pre-auth bodies (handshake, login: 16 KiB) and webhooks (1 MiB) arrive in a few seconds. */
+export const SMALL_BODY_DEADLINE_MS = 5_000;
+export const SMALL_BODY_IDLE_MS = 2_000;
+/** `/request` bodies may be a large upload, so they get longer… */
+export const REQUEST_BODY_DEADLINE_MS = 180_000;
+/** …but must keep moving: idle at most this long… */
+export const REQUEST_BODY_IDLE_MS = 5_000;
+/** …and average at least this after the first 5 s (a 36 MiB body at this rate takes 2.4 minutes). */
+export const REQUEST_BODY_MIN_BYTES_PER_SEC = 256 * 1024;
+/** Request bodies at most this size reserve nothing against the byte budgets. */
+export const SMALL_REQUEST_BYTES = 1024 * 1024;
 
 /** Bodies below this size are drained normally when refused (keeps keep-alive for small clients). */
 const DRAIN_SMALL_BYTES = 64 * 1024;
@@ -291,14 +301,22 @@ export function ipRateLimiter(
 // ── Concurrency ──────────────────────────────────────────────────────────
 
 export interface ConcurrencyGateOptions {
-  /** Most admitted at once overall. */
-  max: number;
+  /** Most admitted at once overall. Default: no overall cap. */
+  max?: number;
   /** Most admitted at once for one key. Default: no per-key cap. */
   maxPerKey?: number;
-  /** Total declared body bytes admitted at once. A body with no length counts as `bodyLimit`. */
+  /** Total reserved body bytes admitted at once. */
   maxBytes?: number;
-  /** Bytes a lengthless body reserves against `maxBytes`. */
+  /** Reserved body bytes admitted at once for one key, so one key can't take the whole budget. */
+  maxBytesPerKey?: number;
+  /** Bytes a body with no declared length reserves. */
   bodyLimit?: number;
+  /**
+   * A body declaring at most this many bytes reserves nothing against the
+   * byte budgets (only the counts apply), so small requests are admitted
+   * however many large uploads are in flight. Default 0.
+   */
+  smallBytes?: number;
 }
 
 /**
@@ -309,12 +327,16 @@ export interface ConcurrencyGateOptions {
 export class ConcurrencyGate {
   private active = 0;
   private bytes = 0;
-  private readonly perKey = new Map<string, number>();
+  private readonly perKey = new Map<string, { count: number; bytes: number }>();
 
   constructor(private readonly options: ConcurrencyGateOptions) {}
 
   get inFlight(): number {
     return this.active;
+  }
+
+  get reservedBytes(): number {
+    return this.bytes;
   }
 
   get keys(): number {
@@ -323,47 +345,80 @@ export class ConcurrencyGate {
 
   /** Reserve a slot, or return null when a cap is reached. */
   tryAcquire(key: string, declaredBytes?: number): (() => void) | null {
-    const { max, maxPerKey, maxBytes, bodyLimit } = this.options;
-    if (this.active >= max) return null;
-    const forKey = this.perKey.get(key) ?? 0;
-    if (maxPerKey !== undefined && forKey >= maxPerKey) return null;
-    const reserve = maxBytes === undefined ? 0 : (declaredBytes ?? bodyLimit ?? 0);
+    const { max, maxPerKey, maxBytes, maxBytesPerKey, bodyLimit, smallBytes = 0 } = this.options;
+    if (max !== undefined && this.active >= max) return null;
+    const forKey = this.perKey.get(key) ?? { count: 0, bytes: 0 };
+    if (maxPerKey !== undefined && forKey.count >= maxPerKey) return null;
+
+    const countsBytes = maxBytes !== undefined || maxBytesPerKey !== undefined;
+    const size = declaredBytes ?? bodyLimit ?? 0;
+    const reserve =
+      countsBytes && !(declaredBytes !== undefined && declaredBytes <= smallBytes) ? size : 0;
     if (maxBytes !== undefined && this.bytes + reserve > maxBytes) return null;
+    if (maxBytesPerKey !== undefined && forKey.bytes + reserve > maxBytesPerKey) return null;
 
     this.active++;
     this.bytes += reserve;
-    this.perKey.set(key, forKey + 1);
+    this.perKey.set(key, { count: forKey.count + 1, bytes: forKey.bytes + reserve });
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.active--;
       this.bytes -= reserve;
-      const n = (this.perKey.get(key) ?? 1) - 1;
-      if (n <= 0) this.perKey.delete(key);
-      else this.perKey.set(key, n);
+      const entry = this.perKey.get(key);
+      if (!entry) return;
+      entry.count--;
+      entry.bytes -= reserve;
+      if (entry.count <= 0) this.perKey.delete(key);
     };
   }
 }
 
+/** One gate and how a request is keyed in it, for {@link admit}. */
+export type GateAndKey = [ConcurrencyGate, (req: express.Request) => string];
+
+export interface AdmitOptions {
+  /** Requests this returns true for skip the gates (still read by {@link readBody}). */
+  skip?: (req: express.Request) => boolean;
+}
+
 /**
- * Middleware: hold a {@link ConcurrencyGate} slot from here until the body has
- * been read ({@link readBody} releases it) or the response closes, whichever
- * is first. Refuses with 503 when the gate is full.
+ * Middleware: hold a slot in every given gate (all or none) from here until
+ * the body has been read ({@link readBody} releases them) or the response
+ * closes, whichever is first. Refuses with 503 and `Retry-After` when any
+ * gate is full.
  */
 export function admit(
-  gate: ConcurrencyGate,
+  gates: ConcurrencyGate | GateAndKey[],
   keyOf: (req: express.Request) => string = (req) => clientKey(req),
+  options: AdmitOptions = {},
 ): express.RequestHandler {
+  const list: GateAndKey[] = Array.isArray(gates) ? gates : [[gates, keyOf]];
   return (req, res, next) => {
-    const release = gate.tryAcquire(keyOf(req), declaredLength(req));
-    if (!release) {
-      res.setHeader('Retry-After', '1');
-      refuseUnread(req, res, 503, { error: 'Server busy' });
+    if (options.skip?.(req)) {
+      next();
       return;
     }
-    res.locals.releaseAdmission = release;
-    res.once('close', release);
+    const declared = declaredLength(req);
+    const held: (() => void)[] = [];
+    for (const [gate, key] of list) {
+      const release = gate.tryAcquire(key(req), declared);
+      if (!release) {
+        for (const r of held) r();
+        res.setHeader('Retry-After', '1');
+        // Marks a refusal that read nothing, so a client may resend as is.
+        res.setHeader(BUSY_HEADER, '1');
+        refuseUnread(req, res, 503, { error: 'Server busy' });
+        return;
+      }
+      held.push(release);
+    }
+    const releaseAll = (): void => {
+      for (const r of held) r();
+    };
+    res.locals.releaseAdmission = releaseAll;
+    res.once('close', releaseAll);
     next();
   };
 }
@@ -371,38 +426,80 @@ export function admit(
 // ── Streaming body reader ────────────────────────────────────────────────
 
 export interface ReadBodyOptions {
-  /** Largest body accepted, in bytes. */
+  /** Largest body accepted, in bytes (as sent, and after decompression). */
   limit: number;
   /** The whole body must arrive within this long. */
   deadlineMs?: number;
   /** Abort if no data arrives for this long. */
   idleMs?: number;
+  /**
+   * Abort a body arriving slower than this on average, once `graceMs` has
+   * passed, so a trickle can't hold its slot until the deadline.
+   */
+  minBytesPerSec?: number;
+  /** See `minBytesPerSec`. Default 5 s. */
+  graceMs?: number;
   /** Required media type (`type/subtype`, parameters ignored). Omit to accept any. */
   type?: string;
   /** Parse as JSON into `req.body` (an empty body becomes `{}`). Default: raw Buffer. */
   json?: boolean;
+  /**
+   * Accept `Content-Encoding: gzip`, `deflate` or `br` and decode it, still
+   * capped at `limit` decoded bytes and at `maxRatio` decoded bytes per byte
+   * sent. Without it, an encoded body is refused with 415.
+   */
+  decompress?: boolean;
+  /** Decoded-to-sent ratio allowed when decompressing. Default 100 (JSON often compresses 10–30×). */
+  maxRatio?: number;
 }
+
+/** Decoded size below which the ratio cap doesn't apply (small JSON compresses well). */
+const RATIO_FLOOR_BYTES = 64 * 1024;
 
 function mediaType(req: express.Request): string {
   return (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+}
+
+function contentCoding(req: express.Request): string {
+  return (req.headers['content-encoding'] ?? '').trim().toLowerCase();
+}
+
+function decoderFor(coding: string): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null {
+  switch (coding) {
+    case 'gzip':
+    case 'x-gzip':
+      return zlib.createGunzip();
+    case 'deflate':
+      return zlib.createInflate();
+    case 'br':
+      return zlib.createBrotliDecompress();
+    default:
+      return null;
+  }
 }
 
 /**
  * Read the request body into `req.body` with a size cap and a deadline.
  *
  * A declared `Content-Length` over the limit is refused before a byte is read.
- * A body that grows past the limit while streaming, stalls for `idleMs`, or
- * isn't complete within `deadlineMs` is aborted: the response is a 413 or 408
- * and the connection is closed so the client can't keep sending. Releases the
- * slot taken by {@link admit} as soon as the body is in.
+ * A body that grows past the limit while streaming (or, decompressed, past the
+ * limit or the ratio), stalls for `idleMs`, arrives slower than
+ * `minBytesPerSec`, or isn't complete within `deadlineMs` is aborted: the
+ * response is a 413 or 408 and the connection is closed so the client can't
+ * keep sending. Releases the slots taken by {@link admit} as soon as the body
+ * is in.
  */
 export function readBody(options: ReadBodyOptions): express.RequestHandler {
   const {
     limit,
     deadlineMs = BODY_DEADLINE_MS,
     idleMs = BODY_IDLE_MS,
+    minBytesPerSec,
+    graceMs = 5_000,
     type,
     json = false,
+    decompress = false,
+    maxRatio = 100,
   } = options;
 
   return (req, res, next) => {
@@ -419,6 +516,13 @@ export function readBody(options: ReadBodyOptions): express.RequestHandler {
       refuseUnread(req, res, 415, { error: `Content-Type must be ${type}` });
       return;
     }
+    const coding = contentCoding(req);
+    const decoder = coding === '' || coding === 'identity' ? null : decoderFor(coding);
+    if (coding !== '' && coding !== 'identity' && (!decompress || !decoder)) {
+      release();
+      refuseUnread(req, res, 415, { error: 'Unsupported Content-Encoding' });
+      return;
+    }
     const declared = declaredLength(req);
     if (declared !== undefined && declared > limit) {
       release();
@@ -428,19 +532,25 @@ export function readBody(options: ReadBodyOptions): express.RequestHandler {
 
     const chunks: Buffer[] = [];
     let received = 0;
+    let decoded = 0;
     let done = false;
+    const started = Date.now();
 
     const finish = (err?: { status: number; message: string }): void => {
       if (done) return;
       done = true;
       clearTimeout(deadline);
       clearTimeout(idle);
+      clearInterval(pace);
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
       req.off('close', onClose);
+      decoder?.removeAllListeners('data');
       release();
       if (!err) return;
+      chunks.length = 0;
+      decoder?.destroy();
       req.pause();
       if (res.headersSent || res.writableEnded) {
         req.socket.destroy();
@@ -450,19 +560,13 @@ export function readBody(options: ReadBodyOptions): express.RequestHandler {
       res.once('finish', () => setImmediate(() => req.socket.destroy()));
       res.status(err.status).json({ error: err.message });
     };
+    const tooLarge = (): void => finish({ status: 413, message: 'Request body too large' });
+    const tooSlow = (): void =>
+      finish({ status: 408, message: 'Request body not received in time' });
 
-    const onData = (chunk: Buffer): void => {
-      received += chunk.length;
-      if (received > limit) {
-        finish({ status: 413, message: 'Request body too large' });
-        return;
-      }
-      chunks.push(chunk);
-      armIdle();
-    };
-    const onEnd = (): void => {
+    const complete = (): void => {
       if (done) return;
-      const raw = Buffer.concat(chunks, received);
+      const raw = Buffer.concat(chunks, decoder ? decoded : received);
       finish();
       if (json) {
         if (raw.length === 0) {
@@ -480,26 +584,63 @@ export function readBody(options: ReadBodyOptions): express.RequestHandler {
       }
       next();
     };
+
+    if (decoder) {
+      decoder.on('data', (chunk: Buffer) => {
+        if (done) return;
+        decoded += chunk.length;
+        if (decoded > limit || (decoded > RATIO_FLOOR_BYTES && decoded > received * maxRatio)) {
+          tooLarge();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      decoder.on('end', complete);
+      decoder.on('error', () =>
+        finish({ status: 400, message: 'Request body could not be decoded' }),
+      );
+    }
+
+    const onData = (chunk: Buffer): void => {
+      received += chunk.length;
+      if (received > limit) {
+        tooLarge();
+        return;
+      }
+      if (decoder) decoder.write(chunk);
+      else chunks.push(chunk);
+      armIdle();
+    };
+    const onEnd = (): void => {
+      if (done) return;
+      if (decoder) decoder.end();
+      else complete();
+    };
     const onError = (): void => {
       finish({ status: 400, message: 'Request body could not be read' });
     };
     const onClose = (): void => {
-      if (done) return;
+      if (done || req.readableEnded) return;
       finish();
       req.socket.destroy();
     };
 
-    const deadline = setTimeout(() => {
-      finish({ status: 408, message: 'Request body not received in time' });
-    }, deadlineMs);
+    const deadline = setTimeout(tooSlow, deadlineMs);
     let idle: NodeJS.Timeout | undefined;
     const armIdle = (): void => {
       clearTimeout(idle);
-      idle = setTimeout(() => {
-        finish({ status: 408, message: 'Request body not received in time' });
-      }, idleMs);
+      idle = setTimeout(tooSlow, idleMs);
     };
     armIdle();
+    const pace =
+      minBytesPerSec === undefined
+        ? undefined
+        : setInterval(() => {
+            const elapsed = Date.now() - started;
+            if (elapsed > graceMs && received < ((elapsed - graceMs) / 1000) * minBytesPerSec) {
+              tooSlow();
+            }
+          }, 1_000);
 
     req.on('data', onData);
     req.on('end', onEnd);

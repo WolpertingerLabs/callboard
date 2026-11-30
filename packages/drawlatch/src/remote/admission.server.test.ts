@@ -5,9 +5,10 @@
  * Boots createApp() on an ephemeral port with an injected config, so nothing
  * touches a real config directory.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -28,29 +29,51 @@ import {
   type ProxyResponse,
 } from '../shared/protocol/index.js';
 import { IngestorManager } from './ingestors/manager.js';
+import { GitHubWebhookIngestor } from './ingestors/webhook/github-webhook-ingestor.js';
+import { setTunnelUrl } from './tunnel-state.js';
 
 let server: Server;
 let port: number;
 let baseUrl: string;
 let clientKeys: KeyBundle;
+let otherKeys: KeyBundle;
 let serverPub: PublicKeyBundle;
+let github: GitHubWebhookIngestor;
+
+const WEBHOOK_SECRET = 'admission-test-secret';
 
 beforeAll(async () => {
   clientKeys = generateKeyBundle();
+  otherKeys = generateKeyBundle();
   const serverKeys = generateKeyBundle();
   serverPub = extractPublicKeys(serverKeys);
   const config: RemoteServerConfig = {
     host: '127.0.0.1',
     port: 0,
     connectors: [],
-    callers: { 'test-client': { connections: [] } },
+    callers: { 'test-client': { connections: [] }, 'other-client': { connections: [] } },
     rateLimitPerMinute: 1000,
   };
+  // One GitHub webhook listener on /webhooks/gh, verifying signatures.
+  github = new GitHubWebhookIngestor(
+    'github',
+    { GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET },
+    {
+      path: 'gh',
+      signatureHeader: 'X-Hub-Signature-256',
+      signatureSecret: 'GITHUB_WEBHOOK_SECRET',
+    },
+  );
+  const mgr = new IngestorManager(config);
+  vi.spyOn(mgr, 'getWebhookIngestors').mockImplementation((p) => (p === 'gh' ? [github] : []));
   const app = createApp({
     config,
     ownKeys: serverKeys,
-    authorizedPeers: [{ alias: 'test-client', keys: extractPublicKeys(clientKeys) }],
-    ingestorManager: new IngestorManager(config),
+    authorizedPeers: [
+      { alias: 'test-client', keys: extractPublicKeys(clientKeys) },
+      { alias: 'other-client', keys: extractPublicKeys(otherKeys) },
+    ],
+    ingestorManager: mgr,
   });
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => {
@@ -66,18 +89,25 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-async function handshake(): Promise<EncryptedChannel> {
-  const initiator = new HandshakeInitiator(clientKeys, serverPub);
+async function handshake(
+  keys0: KeyBundle = clientKeys,
+  extraHeaders: Record<string, string> = {},
+): Promise<EncryptedChannel> {
+  const initiator = new HandshakeInitiator(keys0, serverPub);
   const initResp = await fetch(`${baseUrl}/handshake/init`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...extraHeaders },
     body: JSON.stringify(initiator.createInit()),
   });
   expect(initResp.status).toBe(200);
   const keys = initiator.processReply((await initResp.json()) as HandshakeReply);
   const finishResp = await fetch(`${baseUrl}/handshake/finish`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Session-Id': keys.sessionId },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Session-Id': keys.sessionId,
+      ...extraHeaders,
+    },
     body: JSON.stringify(initiator.createFinish(keys)),
   });
   expect(finishResp.status).toBe(200);
@@ -287,5 +317,205 @@ describe('unfinished handshakes', () => {
     cleanupSessions(sessions, pending, 1_000 + HANDSHAKE_TTL + 1);
     expect(pending.size).toBe(0);
     expect(sessions.size).toBe(0);
+  });
+});
+
+// ── Fair shares (review blockers) ────────────────────────────────────────
+
+/** Hold a `/request` body open: headers plus one byte of a chunked body. */
+async function holdRequestBody(sessionId: string) {
+  const held = await partialRequest(
+    'POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\n' +
+      `X-Session-Id: ${sessionId}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n`,
+    0,
+  );
+  return held;
+}
+
+async function settle(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 100));
+}
+
+function sendRequest(channel: EncryptedChannel, toolInput: Record<string, unknown> = {}) {
+  return fetch(`${baseUrl}/request`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Session-Id': channel.sessionId },
+    body: new Uint8Array(encrypted(channel, toolInput)),
+  });
+}
+
+describe('one caller cannot block another caller on /request', () => {
+  const held: { sock: net.Socket; closed: Promise<void> }[] = [];
+  afterEach(async () => {
+    for (const h of held) h.sock.destroy();
+    await Promise.all(held.map((h) => h.closed));
+    held.length = 0;
+    await settle();
+  });
+
+  it('caps one session at two max-size bodies held at once', async () => {
+    const attacker = await handshake();
+    // A lengthless body reserves the full cap: two fill this session's share.
+    held.push(await holdRequestBody(attacker.sessionId));
+    held.push(await holdRequestBody(attacker.sessionId));
+    await settle();
+    const third = await holdRequestBody(attacker.sessionId);
+    held.push(third);
+    expect(await third.response).toMatch(/^HTTP\/1\.1 503/);
+    expect(await third.response).toMatch(/x-drawlatch-busy: 1/i);
+  });
+
+  it("serves another caller's upload and small calls while one caller holds its whole share", async () => {
+    // Before per-session and per-caller shares, four lengthless bodies from
+    // one session took the whole byte budget and everyone else got 503.
+    const sessions = await Promise.all([handshake(), handshake(), handshake()]);
+    for (const s of sessions) {
+      held.push(await holdRequestBody(s.sessionId));
+      held.push(await holdRequestBody(s.sessionId));
+    }
+    await settle();
+
+    // Same caller, small call: admitted (small bodies reserve no bytes).
+    const small = await sendRequest(sessions[0]);
+    expect(small.status).toBe(200);
+
+    // Another caller's large upload: admitted.
+    const victim = await handshake(otherKeys);
+    const file = crypto.randomBytes(20 * 1024 * 1024).toString('base64');
+    const upload = await sendRequest(victim, {
+      files: [{ field: 'f', data: file, filename: 'f.bin', contentType: 'application/pdf' }],
+    });
+    expect(upload.status).toBe(200);
+    expect((await upload.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  }, 30_000);
+
+  it('drops a /request body that trickles below the minimum rate, freeing its share', async () => {
+    const attacker = await handshake();
+    const h = await holdRequestBody(attacker.sessionId);
+    held.push(h);
+    const timer = setInterval(() => h.sock.write('1\r\na\r\n'), 500);
+    try {
+      expect(await h.response).toMatch(/^HTTP\/1\.1 408/);
+      await h.closed;
+    } finally {
+      clearInterval(timer);
+    }
+  }, 15_000);
+});
+
+function signed(body: Buffer): string {
+  return `sha256=${crypto.createHmac('sha256', WEBHOOK_SECRET).update(body).digest('hex')}`;
+}
+
+/** Hold a webhook body open from the tunnelled client `ip`. */
+async function holdWebhook(ip: string) {
+  return partialRequest(
+    'POST /webhooks/gh HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+      `CF-Connecting-IP: ${ip}\r\nX-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=${'0'.repeat(64)}\r\n` +
+      'Content-Length: 1000\r\n\r\n{',
+    0,
+  );
+}
+
+function deliver(
+  body: Buffer,
+  headers: Record<string, string> = {},
+  signature: string = signed(body),
+): Promise<Response> {
+  return fetch(`${baseUrl}/webhooks/gh`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.200',
+      'X-GitHub-Event': 'push',
+      'X-GitHub-Delivery': crypto.randomUUID(),
+      'X-Hub-Signature-256': signature,
+      ...headers,
+    },
+    body: new Uint8Array(body),
+  });
+}
+
+describe('one client cannot block a webhook path', () => {
+  const held: { sock: net.Socket; closed: Promise<void> }[] = [];
+  beforeAll(() => setTunnelUrl('https://admission-test.trycloudflare.com'));
+  afterAll(() => setTunnelUrl(null));
+  afterEach(async () => {
+    for (const h of held) h.sock.destroy();
+    await Promise.all(held.map((h) => h.closed));
+    held.length = 0;
+    await settle();
+  });
+
+  it('caps one client at two slow bodies per path', async () => {
+    held.push(await holdWebhook('203.0.113.50'), await holdWebhook('203.0.113.50'));
+    await settle();
+    const third = await holdWebhook('203.0.113.50');
+    held.push(third);
+    expect(await third.response).toMatch(/^HTTP\/1\.1 503/);
+  });
+
+  it('accepts a real delivery while another client holds eight slow bodies', async () => {
+    // Before per-client keying, eight slow bodies on a path refused every
+    // delivery to it with 503.
+    for (let i = 0; i < 8; i++) held.push(await holdWebhook('203.0.113.60'));
+    await settle();
+    const resp = await deliver(Buffer.from(JSON.stringify({ hello: 'world' })));
+    expect(resp.status).toBe(200);
+  });
+
+  it('refuses a delivery without a signature header before reading its body', async () => {
+    const { response, closed } = await partialRequest(
+      'POST /webhooks/gh HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+        `Content-Length: ${FIFTY_MB}\r\n\r\n`,
+      1024,
+    );
+    expect(await response).toMatch(/^HTTP\/1\.1 403/);
+    await closed;
+  });
+
+  it('accepts a gzip-encoded delivery, signed over the decoded body', async () => {
+    const body = Buffer.from(JSON.stringify({ zipped: true }));
+    const resp = await deliver(zlib.gzipSync(body), { 'Content-Encoding': 'gzip' }, signed(body));
+    expect(resp.status).toBe(200);
+  });
+
+  it('refuses a compressed body that inflates past the cap', async () => {
+    const bomb = zlib.gzipSync(Buffer.alloc(8 * 1024 * 1024, 0x20));
+    expect(bomb.length).toBeLessThan(64 * 1024);
+    const resp = await deliver(bomb, { 'Content-Encoding': 'gzip' }, signed(Buffer.alloc(1)));
+    expect(resp.status).toBe(413);
+  });
+
+  it('refuses an encoding it does not decode', async () => {
+    const resp = await deliver(Buffer.from('{}'), { 'Content-Encoding': 'zstd' });
+    expect(resp.status).toBe(415);
+  });
+});
+
+describe('remote handshakes cannot block local ones', () => {
+  it('admits a direct local handshake while forwarded clients hold the gate', async () => {
+    const held = [];
+    for (let i = 0; i < 4; i++) {
+      held.push(
+        await partialRequest(
+          'POST /handshake/init HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+            'X-Forwarded-For: 198.51.100.77\r\nContent-Length: 1000\r\n\r\n{',
+          0,
+        ),
+      );
+    }
+    await settle();
+    // A fifth forwarded handshake from the same client is refused…
+    const fifth = await partialRequest(
+      'POST /handshake/init HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+        'X-Forwarded-For: 198.51.100.77\r\nContent-Length: 1000\r\n\r\n{',
+      0,
+    );
+    expect(await fifth.response).toMatch(/^HTTP\/1\.1 503/);
+    // …but a local one still completes.
+    await handshake();
+    for (const h of [...held, fifth]) h.sock.destroy();
+    await Promise.all([...held, fifth].map((h) => h.closed));
   });
 });

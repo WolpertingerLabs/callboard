@@ -231,6 +231,32 @@ export abstract class WebhookIngestor extends BaseIngestor {
     return status;
   }
 
+  // ── Pre-body header check ─────────────────────────────────────────────
+
+  /**
+   * Whether a delivery with these headers could pass {@link verifySignature}.
+   * Checked before the body is read, so a sender without a signature can't
+   * make the daemon read its body: when verification is configured, the
+   * signature header must be present and plausible (printable ASCII, at most
+   * 4 KiB). Nothing is verified here; the HMAC is checked once the body is in.
+   */
+  mayHaveValidSignature(headers: Record<string, string | string[] | undefined>): boolean {
+    if (!this.signatureSecretName || !this.signatureHeader) return true;
+    const raw = headers[this.signatureHeaderName()];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return (
+      typeof value === 'string' &&
+      value.length > 0 &&
+      value.length <= 4096 &&
+      /^[\x20-\x7e]+$/.test(value)
+    );
+  }
+
+  /** The (lower-case) header {@link verifySignature} reads the signature from. */
+  protected signatureHeaderName(): string {
+    return (this.signatureHeader ?? '').toLowerCase();
+  }
+
   // ── Abstract methods for subclasses ───────────────────────────────────
 
   /**

@@ -22,6 +22,7 @@ import {
   resolveLocalTimeout,
   resolveOutboundBudget,
   REQUEST_BODY_MAX_BYTES,
+  BUSY_HEADER,
 } from '../shared/config.js';
 import {
   loadKeyBundle,
@@ -65,6 +66,31 @@ const defaultLog = (message: string): void => {
 };
 
 /** A client that opens the channel lazily and re-opens it when the session expires. */
+/** Wait before resending a request the daemon was too busy to read:
+ *  its `Retry-After`, kept between 250 ms and 2 s. */
+export function busyRetryDelayMs(resp: Pick<Response, 'headers'>): number {
+  const seconds = Number(resp.headers.get('retry-after'));
+  const ms = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 500;
+  return Math.min(2_000, Math.max(250, ms));
+}
+
+/**
+ * Send once, and once more after a short wait if the daemon answered that it
+ * was too busy to start reading the body (503 with {@link BUSY_HEADER}).
+ * Nothing was read, so resending the same encrypted bytes is safe. Any other
+ * answer, including a second busy one, is returned as is.
+ */
+export async function withBusyRetry(
+  attempt: () => Promise<Response>,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<Response> {
+  const first = await attempt();
+  if (first.status !== 503 || first.headers.get(BUSY_HEADER) !== '1') return first;
+  await first.body?.cancel().catch(() => undefined);
+  await sleep(busyRetryDelayMs(first));
+  return attempt();
+}
+
 export function createChannelClient(opts: ChannelClientOptions = {}): ChannelClient {
   const log = opts.log ?? defaultLog;
   let channel: EncryptedChannel | null = null;
@@ -233,17 +259,21 @@ export function createChannelClient(opts: ChannelClientOptions = {}): ChannelCli
       );
     }
 
+    // One deadline for the call, across a busy retry.
+    const signal = AbortSignal.timeout(localTimeout);
     let resp: Response;
     try {
-      resp = await fetch(`${remoteUrl}/request`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Session-Id': ch.sessionId,
-        },
-        body: new Uint8Array(encrypted),
-        signal: AbortSignal.timeout(localTimeout),
-      });
+      resp = await withBusyRetry(() =>
+        fetch(`${remoteUrl}/request`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Session-Id': ch.sessionId,
+          },
+          body: new Uint8Array(encrypted),
+          signal,
+        }),
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('ECONNREFUSED')) {
