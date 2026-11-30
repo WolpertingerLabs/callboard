@@ -24,6 +24,10 @@ import {
   getCallerKeysDir,
   getServerKeysDir,
   getConfigDir,
+  loadRemoteConfig,
+  callerCollisionMessage,
+  collidingCallerAlias,
+  newCallerEnvKeyCollision,
   CALLER_ALIAS_REGEX,
 } from '../shared/config.js';
 import { callerChildPath, ensureCallerDir, replaceFiles } from '../shared/caller-paths.js';
@@ -134,6 +138,30 @@ if (args[0] === 'caller') {
       `Invalid caller alias "${alias}": must start with a letter or number and contain only letters, numbers, hyphens, and underscores`,
     );
     process.exit(1);
+  }
+  // Refuse an alias that shares its secret prefix, or on a case-insensitive
+  // filesystem its key directory, with a configured caller or an existing key
+  // directory (see "Caller alias collisions" in shared/config.ts).
+  const known: Record<string, true> = Object.create(null) as Record<string, true>;
+  for (const a of Object.keys(loadRemoteConfig().callers)) known[a] = true;
+  try {
+    for (const entry of fs.readdirSync(getCallerKeysDir())) known[entry] = true;
+  } catch {
+    // No keys/callers yet.
+  }
+  const existing = collidingCallerAlias(alias, known);
+  if (existing !== undefined) {
+    console.error(callerCollisionMessage(alias, existing));
+    process.exit(1);
+  }
+  // And full env keys: a new alias whose namespace holds another caller's secret.
+  const remoteConfig = loadRemoteConfig();
+  if (!(alias in remoteConfig.callers)) {
+    const clash = newCallerEnvKeyCollision(remoteConfig, alias, { connections: [] });
+    if (clash !== undefined) {
+      console.error(clash);
+      process.exit(1);
+    }
   }
   let callerDir: string;
   try {
