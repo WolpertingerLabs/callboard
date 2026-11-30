@@ -82,10 +82,42 @@ Listeners start when the daemon starts, for every caller connection that has an 
 | --- | --- |
 | `control_listener` | `start`, `stop`, or `restart`, for one `instance_id` or all instances. Starting one that is already running (or already starting) returns its status, so a listener never gets a second consumer. A stop that lands while a start is still in progress wins: the start reports that the listener was stopped, and nothing keeps running. An agent can start or restart only what the config defines and doesn't mark `disabled`: an `instance_id` must be an entry in `listenerInstances`, and a disabled instance is refused until the operator removes `disabled`. A connection-level `disabled` (in `ingestorOverrides`) refuses every instance of that connection, named or default. Starting all instances skips disabled ones. The dashboard can also start a disabled or unlisted instance. |
 | `list_listener_configs` | The configurable fields for each connection, and whether it supports multiple instances. |
-| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
-| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. |
+| `get_listener_params` / `set_listener_params` | Read or merge `params`. Unknown keys are rejected. With `instance_id` it writes `listenerInstances` (pass `create_instance: true` to add one); without, it writes `ingestorOverrides`. An instance can be created only on a connection whose listener supports several (`supportsMultiInstance`), and an agent can't create one while the connection's listener is `disabled`. Values are checked against their field (see [Limits](#limits)), and a new instance against the instance ceilings; a refused call saves nothing. A running listener is restarted to apply the change; if that restart is refused (the listener was disabled meanwhile) or fails, the params are still saved and the result carries a `warning`. A newly created instance is not started; use `control_listener`. Secret-typed fields are write-only (see below). |
+| `list_listener_instances` / `delete_listener_instance` | List instances, or stop one, remove it from config, and unregister its webhook. An agent can't delete an instance that is `disabled`, or one whose connection's listener is; the dashboard can. |
 | `resolve_listener_options` | Live choices for fields with dynamic options: Discord `guildIds` and Trello `boardId`. |
 | `test_ingestor` | GitHub and Stripe: checks that the signing secret is set. The others, Trello included, make a test request to the service. (Slack's test currently always fails with a header conflict.) |
+
+### Limits
+
+Set by the operator as `listenerLimits` in `remote.config.json`. Every setting is optional and is a positive integer. Anything else, `0` included, falls back to the default with a warning. No setting means "unlimited": to loosen one, set it high. No tool writes `listenerLimits`.
+
+```json
+{ "listenerLimits": { "maxInstancesPerConnection": 20, "maxInstancesGlobal": 200 } }
+```
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `maxInstancesPerConnection` | `10` | Named instances (`listenerInstances` entries) an agent may create on one connection, per caller. |
+| `maxInstancesPerCaller` | `25` | Named instances an agent may create across one caller's connections. |
+| `maxInstancesGlobal` | `100` | Named instances across every caller. Applies to the dashboard too, and to running them: at boot, a config holding more starts only this many (in config order) and logs a warning for each one it skips, and a further start is refused until one stops. `list_listener_instances` gives the reason as `notStarted` on each instance it declined to start. Default (single-instance) listeners don't count. |
+| `maxInstanceIdLength` | `64` | Longest new instance ID. |
+| `maxParamStringLength` | `1024` | Longest string param, or string in a list param. |
+| `maxParamArrayLength` | `100` | Most entries in a `text[]` or `multiselect` param. |
+| `maxParamsBytes` | `16384` | Largest serialized `params` of one listener, after the merge. |
+| `minPollIntervalMs` | `5000` | Smallest `intervalMs` param accepted, whatever the field's own `min`. |
+| `maxEventsPerMinute` | `6000` | Events one instance buffers per fixed one-minute window; the rest are dropped, with a warning in the log. The window carries over when the listener restarts. |
+| `maxEventBytes` | `1048576` | Largest event payload buffered as is (or the per-instance, per-caller or pool budget, if smaller). A bigger one is buffered as `{"_drawlatch": {"dropped": …, "bytes": …, "limit": …}}`. |
+| `maxBufferBytes` | `4194304` | Payload bytes one instance's buffer holds; its oldest events are evicted to stay under it. |
+| `maxCallerEventBytes` | `67108864` | Payload bytes all of one caller's listeners hold together. Over it, that caller's oldest events are evicted. |
+| `maxEventPoolBytes` | `268435456` | Payload bytes every listener holds together. Over it, the oldest events of the caller holding the most are evicted, so a caller filling the pool loses its own events, not another caller's (an operator's default listener, say). |
+
+Event budgets never refuse an event: they make room by evicting. Every buffered copy counts, so one webhook delivered to several matching instances counts once per instance. A stopped or deleted listener gives its bytes back.
+
+`_default` can't be an instance ID (it names the single-instance listener): `set_listener_params` refuses it, and an instance by that name in a hand-edited config isn't started.
+
+The instance ceilings are checked before anything is saved, so a refused `create_instance` leaves the config as it was. The dashboard may exceed the per-connection and per-caller ceilings, not the global one.
+
+`set_listener_params` checks each value against its field, from the agent and the dashboard alike: `text` and `secret` take a string (and must match the field's `pattern`, if any), `text[]` a list of strings, `multiselect` a list of the field's options, `select` one of them (any string or number when the options are fetched), `boolean` `true` or `false`, and `number` a finite number within the field's `min` and `max`. `null` and `""` always pass: they clear the value. An `intervalMs` below the minimum is refused rather than raised to it, so the stored value is always the one asked for.
 
 ### Secret-typed params are write-only
 

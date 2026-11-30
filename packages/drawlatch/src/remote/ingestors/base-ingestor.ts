@@ -14,6 +14,7 @@ import { EventEmitter } from 'node:events';
 
 import type { IngestedEvent, IngestorState, IngestorStatus } from './types.js';
 import { RingBuffer } from './ring-buffer.js';
+import type { EventBytePool, PoolMember } from './event-pool.js';
 import { DEFAULT_BUFFER_SIZE } from './types.js';
 import { createLogger } from '../../shared/logger.js';
 import {
@@ -45,7 +46,35 @@ const MAX_SEEN_KEYS = 2000;
 let nextEpoch = Math.floor(Date.now() / 1000);
 const ID_MULTIPLIER = 1_000_000;
 
-export abstract class BaseIngestor extends EventEmitter {
+/**
+ * Per-instance event budgets, set by IngestorManager from `listenerLimits`
+ * (listener-limits.ts), all positive. An ingestor the manager didn't start
+ * (a test's, say) has none.
+ */
+export interface EventBudget {
+  /** Events buffered per fixed one-minute window; the rest are dropped. */
+  maxEventsPerMinute: number;
+  /** Largest payload (serialized bytes) buffered as is; a bigger one is
+   *  replaced by a stub that says so. */
+  maxEventBytes: number;
+  /** Payload bytes the buffer may hold; the oldest events are evicted to stay under. */
+  maxBufferBytes: number;
+}
+
+const RATE_WINDOW_MS = 60_000;
+
+/**
+ * A fixed one-minute rate window: when it began, events let through in it,
+ * and events dropped. The manager keeps one per listener key and hands it to
+ * each new ingestor for that key, so a restart doesn't reset the count.
+ */
+export interface RateWindow {
+  start: number;
+  count: number;
+  dropped: number;
+}
+
+export abstract class BaseIngestor extends EventEmitter implements PoolMember {
   protected state: IngestorState = 'stopped';
   protected buffer: RingBuffer<IngestedEvent>;
   protected counter = 0;
@@ -69,6 +98,14 @@ export abstract class BaseIngestor extends EventEmitter {
 
   /** Recently seen idempotency keys for deduplication. */
   private readonly seenKeys = new Set<string>();
+
+  private budget?: EventBudget;
+  private window: RateWindow = { start: 0, count: 0, dropped: 0 };
+  /** The daemon-wide byte pool this ingestor's events count against, if any. */
+  private pool?: EventBytePool;
+  /** Serialized payload size of each buffered event, and their total. */
+  private readonly eventBytes = new WeakMap<IngestedEvent, number>();
+  private bufferedBytes = 0;
 
   constructor(
     /** The connection alias (e.g., 'discord-bot'). */
@@ -110,6 +147,100 @@ export abstract class BaseIngestor extends EventEmitter {
   setWithheldSecrets(values: Record<string, string>): void {
     this.withheldValues = values;
     this.scrubWithheld = Object.keys(values).length > 0 ? compileSecretScrubber(values) : undefined;
+  }
+
+  /**
+   * Set this instance's event budgets (see EventBudget). `window`, when
+   * given, is the rate window to count in, shared with this listener's
+   * earlier ingestors.
+   */
+  setBudget(budget: EventBudget, window?: RateWindow): void {
+    this.budget = { ...budget };
+    if (window) this.window = window;
+  }
+
+  /**
+   * Count this ingestor's buffered events against a daemon-wide pool. Call
+   * after `callerAlias` is set, before any event. `releaseEvents()` undoes it.
+   */
+  attachEventPool(pool: EventBytePool): void {
+    this.pool = pool;
+    pool.join(this);
+  }
+
+  /**
+   * Drop every buffered event and give their bytes back to the pool. For an
+   * ingestor the manager no longer tracks: nothing can read its events.
+   */
+  releaseEvents(): void {
+    if (this.pool) {
+      this.pool.release(this, this.bufferedBytes);
+      this.pool.leave(this);
+      this.pool = undefined;
+    }
+    this.buffer.clear();
+    this.bufferedBytes = 0;
+  }
+
+  /** PoolMember: when the oldest buffered event arrived. */
+  oldestEventAt(): number | undefined {
+    return this.buffer.oldest()?.receivedAtMs;
+  }
+
+  /** PoolMember: evict the oldest buffered event. */
+  evictOldest(): void {
+    this.forget(this.buffer.shift());
+  }
+
+  /** Whether the rate budget lets one more event through now; logs drops once per window. */
+  private withinRate(now: number): boolean {
+    if (!this.budget) return true;
+    const max = this.budget.maxEventsPerMinute;
+    const w = this.window;
+    if (now - w.start >= RATE_WINDOW_MS || now < w.start) {
+      if (w.dropped > 0) {
+        log.warn(
+          `${this.connectionAlias}${this.instanceId ? `:${this.instanceId}` : ''} dropped ` +
+            `${w.dropped} event(s) over its budget of ${max} per minute`,
+        );
+      }
+      w.start = now;
+      w.count = 0;
+      w.dropped = 0;
+    }
+    if (w.count >= max) {
+      w.dropped++;
+      return false;
+    }
+    w.count++;
+    return true;
+  }
+
+  /** The largest payload buffered as is: none may exceed any budget it counts against. */
+  private largestPayload(): number {
+    let max = Infinity;
+    if (this.budget) max = Math.min(this.budget.maxEventBytes, this.budget.maxBufferBytes);
+    if (this.pool) max = Math.min(max, this.pool.largestReservation);
+    return max;
+  }
+
+  /** Make room for an event of `bytes`: in this buffer, then in the pool. */
+  private makeRoom(bytes: number): void {
+    // The ring buffer evicts its oldest on a full push: account for it.
+    if (this.buffer.full) this.forget(this.buffer.shift());
+    const max = this.budget?.maxBufferBytes ?? Infinity;
+    while (this.buffer.size > 0 && this.bufferedBytes + bytes > max) {
+      this.forget(this.buffer.shift());
+    }
+    this.pool?.reserve(this, bytes);
+  }
+
+  private forget(event: IngestedEvent | undefined): void {
+    if (!event) return;
+    const bytes = this.eventBytes.get(event) ?? 0;
+    this.bufferedBytes -= bytes;
+    this.eventBytes.delete(event);
+    this.pool?.release(this, bytes);
   }
 
   /**
@@ -157,6 +288,26 @@ export abstract class BaseIngestor extends EventEmitter {
     }
 
     const now = new Date();
+    if (!this.withinRate(now.getTime())) return;
+
+    let payload = this.scrubEventData(data);
+    let bytes = serializedBytes(payload);
+    const limit = this.largestPayload();
+    if (bytes > limit) {
+      log.warn(
+        `${this.connectionAlias} event ${eventType} of ${bytes} bytes replaced by a stub: ` +
+          `over the per-event limit of ${limit}`,
+      );
+      payload = {
+        _drawlatch: {
+          dropped: 'payload over the per-event size limit',
+          bytes,
+          limit,
+        },
+      };
+      bytes = serializedBytes(payload);
+    }
+
     const id = this.bootEpoch * ID_MULTIPLIER + this.counter++;
     const key = idempotencyKey ?? `${this.connectionAlias}:${crypto.randomUUID()}`;
 
@@ -169,9 +320,12 @@ export abstract class BaseIngestor extends EventEmitter {
       source: this.connectionAlias,
       ...(this.instanceId !== undefined && { instanceId: this.instanceId }),
       eventType,
-      data: this.scrubEventData(data),
+      data: payload,
     };
+    this.makeRoom(bytes);
     this.buffer.push(event);
+    this.eventBytes.set(event, bytes);
+    this.bufferedBytes += bytes;
     this.lastEventAt = event.receivedAt;
 
     // Track the key for future dedup checks
@@ -181,10 +335,7 @@ export abstract class BaseIngestor extends EventEmitter {
     }
 
     log.info(`${this.connectionAlias} event #${event.id}: ${eventType}`);
-    log.debug(
-      `${this.connectionAlias} event #${event.id} payload size:`,
-      JSON.stringify(data).length,
-    );
+    log.debug(`${this.connectionAlias} event #${event.id} payload size:`, bytes);
     this.emit('event', event);
   }
 
@@ -225,5 +376,16 @@ export abstract class BaseIngestor extends EventEmitter {
       // the agent through ingestor_status, so scrub every secret from it.
       ...(this.errorMessage && { error: scrubSecrets(this.errorMessage, this.secrets) }),
     };
+  }
+}
+
+/** UTF-8 size of a payload's JSON, or 0 if it doesn't serialize. */
+function serializedBytes(value: unknown): number {
+  try {
+    // undefined for undefined, a function or a symbol, despite the declared type.
+    const json = JSON.stringify(value) as string | undefined;
+    return json === undefined ? 0 : Buffer.byteLength(json, 'utf8');
+  } catch {
+    return 0;
   }
 }

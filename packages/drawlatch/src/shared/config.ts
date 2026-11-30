@@ -893,6 +893,28 @@ export interface RemoteServerConfig {
    *  Equivalent to setting DRAWLATCH_TUNNEL=1. Not a control surface — just a
    *  config flag. Default: false. */
   tunnel?: boolean;
+  /** Ceilings on listener instances, limits on listener param values, and
+   *  per-instance event budgets. Each setting is optional; see
+   *  DEFAULT_LISTENER_LIMITS in remote/ingestors/listener-limits.ts. Operator
+   *  only: no tool writes it. */
+  listenerLimits?: Partial<ListenerLimitsConfig>;
+}
+
+/** The settings of `listenerLimits` (all positive integers). */
+export interface ListenerLimitsConfig {
+  maxInstancesPerConnection: number;
+  maxInstancesPerCaller: number;
+  maxInstancesGlobal: number;
+  maxInstanceIdLength: number;
+  maxParamStringLength: number;
+  maxParamArrayLength: number;
+  maxParamsBytes: number;
+  minPollIntervalMs: number;
+  maxEventsPerMinute: number;
+  maxEventBytes: number;
+  maxBufferBytes: number;
+  maxCallerEventBytes: number;
+  maxEventPoolBytes: number;
 }
 
 // ── Nested request deadlines ─────────────────────────────────────────────────

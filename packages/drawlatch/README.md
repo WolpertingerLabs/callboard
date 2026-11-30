@@ -150,6 +150,7 @@ Each key directory holds `signing.{pub,key}.pem` and `exchange.{pub,key}.pem`. P
 | `callers` | `{}` | Caller aliases and what each may use (see below). |
 | `connectors` | `[]` | Custom connector definitions (see below). |
 | `tunnel` | `false` | Start a Cloudflare quick tunnel at boot. Env override: `DRAWLATCH_TUNNEL=1`, or `--tunnel`. |
+| `listenerLimits` | see [INGESTORS.md](INGESTORS.md#limits) | Ceilings on listener instances, limits on listener param values, and event budgets (per instance, per caller and daemon-wide). Operator only: no tool writes it. |
 
 `LOG_LEVEL` in `.env` or the environment sets daemon log verbosity: `error`, `warn`, `info` (default), or `debug`.
 

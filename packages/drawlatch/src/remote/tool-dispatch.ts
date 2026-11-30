@@ -70,6 +70,12 @@ import {
 import { OAuth2ScopeError } from './oauth/token-manager.js';
 import type { IngestorManager } from './ingestors/index.js';
 import { listenerDisabled } from './ingestors/listener-disabled.js';
+import {
+  instanceCeilingRefusal,
+  invalidListenerParams,
+  oversizedParams,
+  resolveListenerLimits,
+} from './ingestors/listener-limits.js';
 import { egressPolicyFor } from '../shared/egress-policy.js';
 import { endpointPolicy, readTextCapped, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
@@ -1873,6 +1879,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
       };
     }
 
+    // Typed values and sizes, for the operator too: they are the schema's.
+    const limits = resolveListenerLimits(config);
+    const paramError = invalidListenerParams(incoming, route.listenerConfig.fields, limits);
+    if (paramError) {
+      return { success: false, connection, ...(instance_id && { instance_id }), error: paramError };
+    }
+
     let mergedParams: Record<string, unknown>;
 
     if (instance_id) {
@@ -1922,6 +1935,32 @@ export const toolHandlers: Record<string, ToolHandler> = {
               'Instances can be created only once the operator enables it.',
           };
         }
+        // The manager keys the single-instance listener as `_default`.
+        if (instance_id === '_default') {
+          return {
+            success: false,
+            connection,
+            error: 'instance_id "_default" is reserved. Choose another.',
+          };
+        }
+        if (instance_id.length > limits.maxInstanceIdLength) {
+          return {
+            success: false,
+            connection,
+            error: `instance_id is ${instance_id.length} characters, the limit is ${limits.maxInstanceIdLength}.`,
+          };
+        }
+        // Ceilings before anything is written (listener-limits.ts). The
+        // operator may exceed the per-connection and per-caller ones, not
+        // the global one.
+        const ceiling = instanceCeilingRefusal(
+          config,
+          context.callerAlias,
+          connection,
+          context.origin === 'admin',
+          limits,
+        );
+        if (ceiling) return { success: false, connection, instance_id, error: ceiling };
       }
 
       if (existing) {
@@ -1939,6 +1978,12 @@ export const toolHandlers: Record<string, ToolHandler> = {
         (callerConfig.ingestorOverrides[connection] = {});
       overrides.params = { ...(overrides.params ?? {}), ...incoming };
       mergedParams = overrides.params;
+    }
+
+    // The merge is in memory only: refusing here leaves the file untouched.
+    const sizeError = oversizedParams(mergedParams, limits);
+    if (sizeError) {
+      return { success: false, connection, ...(instance_id && { instance_id }), error: sizeError };
     }
 
     saveRemoteConfig(config);
@@ -2031,14 +2076,23 @@ export const toolHandlers: Record<string, ToolHandler> = {
     }
 
     const instanceMap = ownEntry(callerConfig.listenerInstances, connection) ?? {};
-    const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => ({
-      instanceId,
-      disabled: listenerDisabled(
-        overrides.disabled,
-        `${context.callerAlias}:${connection}:${instanceId}`,
-      ),
-      params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
-    }));
+    const instances = Object.entries(instanceMap).map(([instanceId, overrides]) => {
+      // Why it isn't running, when the manager declined to start it.
+      const notStarted = context.ingestorManager.notStartedReason(
+        context.callerAlias,
+        connection,
+        instanceId,
+      );
+      return {
+        instanceId,
+        disabled: listenerDisabled(
+          overrides.disabled,
+          `${context.callerAlias}:${connection}:${instanceId}`,
+        ),
+        params: projectListenerParams(overrides.params, route.listenerConfig!.fields),
+        ...(notStarted && { notStarted }),
+      };
+    });
 
     return Promise.resolve({
       success: true,
@@ -2079,6 +2133,33 @@ export const toolHandlers: Record<string, ToolHandler> = {
         instance_id,
         error: `Instance "${instance_id}" not found for connection "${connection}".`,
       };
+    }
+
+    // An agent may not delete what the operator disabled, the instance or the
+    // connection's whole listener: deleting it would discard the operator's
+    // configuration of it.
+    if (context.origin !== 'admin') {
+      const disabledBy = listenerDisabled(
+        ownEntry(callerConfig.ingestorOverrides, connection)?.disabled,
+        `${context.callerAlias}:${connection}`,
+      )
+        ? `the listener for connection "${connection}"`
+        : listenerDisabled(
+              ownEntry(instances, instance_id)?.disabled,
+              `${context.callerAlias}:${connection}:${instance_id}`,
+            )
+          ? `instance "${instance_id}"`
+          : undefined;
+      if (disabledBy) {
+        return {
+          success: false,
+          connection,
+          instance_id,
+          error:
+            `Listener instance "${instance_id}" can't be deleted: ${disabledBy} is disabled ` +
+            'by the operator. Only the operator can delete it.',
+        };
+      }
     }
 
     // Stop the running ingestor if active
