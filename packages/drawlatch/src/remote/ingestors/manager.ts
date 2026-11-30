@@ -14,11 +14,7 @@
  * `ingestor_status` tool handlers.
  */
 
-import crypto from 'node:crypto';
-import path from 'node:path';
-
 import {
-  getConfigDir,
   resolveCallerRoutes,
   resolveCallerRoutesChecked,
   resolveRoutes,
@@ -50,7 +46,7 @@ import { listenerDisabled } from './listener-disabled.js';
 import { resolveListenerLimits, type ListenerLimits } from './listener-limits.js';
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
-import { ReplayStore } from './webhook/replay-store.js';
+import { ReplayStore, webhookReplayFile } from './webhook/replay-store.js';
 import { applyConnectionFloor, effectiveOverrides, unmappedFields } from './listener-fields.js';
 
 // Import providers so they self-register their factories.
@@ -1346,10 +1342,7 @@ export class IngestorManager {
     if (!(ingestor instanceof WebhookIngestor)) return;
     let store = this.replayStores.get(key);
     if (!store) {
-      const name = crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
-      store = new ReplayStore({
-        file: path.join(getConfigDir(), 'webhook-replay', `${name}.jsonl`),
-      });
+      store = new ReplayStore({ file: webhookReplayFile(key) });
       this.replayStores.set(key, store);
     }
     ingestor.attachReplayStore(store);

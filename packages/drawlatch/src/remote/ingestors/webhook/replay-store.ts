@@ -24,12 +24,29 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { getConfigDir } from '../../../shared/config.js';
 import { createLogger } from '../../../shared/logger.js';
+import { SECRET_FILE_MODE, ensureSecretDir, writeSecretFile } from '../../../shared/secret-file.js';
 
 const log = createLogger('webhook');
 
 /** How long a delivery binding is kept: 72 hours. */
 export const DEFAULT_REPLAY_RETENTION_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * Where listeners' replay files live (one per listener key). Owner-only like
+ * the rest of the config dir's ingested data: 0700, files 0600, and in the
+ * daemon's startup repair inventory (remote/secret-inventory.ts).
+ */
+export function webhookReplayDir(): string {
+  return path.join(getConfigDir(), 'webhook-replay');
+}
+
+/** The replay file for a listener key (`caller:connection:instance`). */
+export function webhookReplayFile(listenerKey: string): string {
+  const name = crypto.createHash('sha256').update(listenerKey).digest('hex').slice(0, 32);
+  return path.join(webhookReplayDir(), `${name}.jsonl`);
+}
 
 /** The most delivery bindings one listener keeps. */
 export const DEFAULT_REPLAY_MAX_ENTRIES = 20_000;
@@ -98,16 +115,17 @@ export class ReplayStore {
     if (!this.file) return;
     try {
       this.ensureDir(this.file);
-      // O_NOFOLLOW: never append through a symlink planted at the file's path.
+      // Append-only, which writeSecretFile (a whole-file replace) doesn't do:
+      // O_NOFOLLOW so a symlink planted at the path is never written through,
+      // and fchmod so the mode is exactly 0600 whatever the umask or an older
+      // file's mode.
       const fd = fs.openSync(
         this.file,
-        fs.constants.O_WRONLY |
-          fs.constants.O_APPEND |
-          fs.constants.O_CREAT |
-          fs.constants.O_NOFOLLOW,
-        0o600,
+        fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | noFollow(),
+        SECRET_FILE_MODE,
       );
       try {
+        fs.fchmodSync(fd, SECRET_FILE_MODE);
         fs.writeSync(fd, JSON.stringify({ i: id, h: hash, t: at }) + '\n');
       } finally {
         fs.closeSync(fd);
@@ -160,7 +178,7 @@ export class ReplayStore {
     let text: string;
     try {
       // O_NOFOLLOW: a symlink at the path is not read (ELOOP, below).
-      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow());
       try {
         text = fs.readFileSync(fd, 'utf-8');
       } finally {
@@ -221,33 +239,25 @@ export class ReplayStore {
       lines.push(JSON.stringify({ i: id, h: entry.hash, t: entry.at }) + '\n');
     }
     this.ensureDir(file);
-    // Write a fresh file beside it and rename it over the path: atomic, and a
-    // symlink at the path is replaced rather than written through.
-    const tmp = path.join(
-      path.dirname(file),
-      `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
-    );
-    const fd = fs.openSync(
-      tmp,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
-      0o600,
-    );
-    try {
-      fs.writeSync(fd, lines.join(''));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    try {
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      fs.rmSync(tmp, { force: true });
-      throw err;
-    }
+    // writeSecretFile replaces a symlink's target, not the link: remove a
+    // link planted at the path first, so it is never written through.
+    if (isSymlink(file)) fs.rmSync(file, { force: true });
+    writeSecretFile(file, lines.join(''));
     this.fileLines = lines.length;
   }
 
   private ensureDir(file: string): void {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    ensureSecretDir(path.dirname(file));
+  }
+}
+
+// Undefined on Windows, whatever the typings say.
+const noFollow = (): number => ('O_NOFOLLOW' in fs.constants ? fs.constants.O_NOFOLLOW : 0);
+
+function isSymlink(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
   }
 }

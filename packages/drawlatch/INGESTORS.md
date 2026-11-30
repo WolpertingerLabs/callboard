@@ -234,7 +234,7 @@ The daemon must be reachable from the service. Use `drawlatch start --tunnel` (n
 - **Stripe:** `Stripe-Signature`, HMAC-SHA256 of `<timestamp>.<body>`. Any `v1` signature may match, and timestamps older than 5 minutes are rejected.
 - **Trello:** `X-Trello-Webhook`, base64 HMAC-SHA1 of the body followed by the callback URL. The callback URL must exactly match the one registered.
 
-**Replay protection.** A signature proves who built a body, not that it is arriving for the first time. For signature-verified deliveries, each listener keeps a binding of every accepted delivery's ID to the SHA-256 of its body, for 72 hours and up to 20,000 deliveries (the oldest go first), in `<config dir>/webhook-replay/` so it survives a daemon restart:
+**Replay protection.** A signature proves who built a body, not that it is arriving for the first time. For signature-verified deliveries, each listener keeps a binding of every accepted delivery's ID to the SHA-256 of its body, for 72 hours and up to 20,000 deliveries (the oldest go first), in `<config dir>/webhook-replay/` (owner-only: the directory 0700, its files 0600, tightened at daemon startup like the other credential paths) so it survives a daemon restart:
 
 - **GitHub:** the ID is `X-GitHub-Delivery`, which is required. It isn't covered by the signature, so a delivery reusing a known body under a different (or no) ID, or a known ID with a different body, is rejected.
 - **Stripe:** the ID is the event `id` in the signed body. The signed timestamp must be within 5 minutes.

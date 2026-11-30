@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ReplayStore, bodyHash } from './replay-store.js';
+import { repairConfigDirSecretModes } from '../../secret-inventory.js';
+import { ReplayStore, bodyHash, webhookReplayDir, webhookReplayFile } from './replay-store.js';
 
 const dirs: string[] = [];
 function tempFile(): string {
@@ -106,5 +107,57 @@ describe('ReplayStore', () => {
     store.destroy();
     expect(fs.existsSync(file)).toBe(false);
     expect(store.check('a', h('one'))).toBe('new');
+  });
+});
+
+describe('replay file modes', () => {
+  const mode = (p: string): number => fs.statSync(p).mode & 0o777;
+
+  it('creates its directory 0700 and its file 0600 under a loose umask', () => {
+    const previous = process.umask(0o002);
+    try {
+      const file = tempFile();
+      const store = new ReplayStore({ file, maxEntries: 2 });
+      store.record('a', h('one'));
+      expect(mode(path.dirname(file))).toBe(0o700);
+      expect(mode(file)).toBe(0o600);
+      // Compaction (writeSecretFile) keeps it 0600.
+      for (let i = 0; i < 10; i++) store.record(`id-${i}`, h(`b-${i}`));
+      expect(mode(file)).toBe(0o600);
+    } finally {
+      process.umask(previous);
+    }
+  });
+
+  it('tightens a loose existing file on its next append', () => {
+    const file = tempFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '');
+    fs.chmodSync(file, 0o644);
+    new ReplayStore({ file }).record('a', h('one'));
+    expect(mode(file)).toBe(0o600);
+  });
+
+  it('is in the startup repair inventory', () => {
+    const previous = process.env.MCP_CONFIG_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-replay-inventory-'));
+    dirs.push(dir);
+    process.env.MCP_CONFIG_DIR = dir;
+    try {
+      const file = webhookReplayFile('c:github:_default');
+      expect(path.dirname(file)).toBe(webhookReplayDir());
+      fs.mkdirSync(webhookReplayDir(), { recursive: true });
+      fs.chmodSync(webhookReplayDir(), 0o755);
+      fs.writeFileSync(file, '');
+      fs.chmodSync(file, 0o644);
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const report = repairConfigDirSecretModes(log);
+      expect(report.repaired).toEqual(expect.arrayContaining([webhookReplayDir(), file]));
+      expect(mode(webhookReplayDir())).toBe(0o700);
+      expect(mode(file)).toBe(0o600);
+    } finally {
+      if (previous === undefined) delete process.env.MCP_CONFIG_DIR;
+      else process.env.MCP_CONFIG_DIR = previous;
+    }
   });
 });

@@ -27,6 +27,7 @@ import {
 } from '../shared/secret-file.js';
 import { auditRootDir } from './audit-log.js';
 import { getLocalStreamTokenPath } from './local-token.js';
+import { webhookReplayDir } from './ingestors/webhook/replay-store.js';
 import { vaultFile } from './vault/store.js';
 
 /** Public keys stay readable; everything else in a key tree is owner-only. */
@@ -48,6 +49,7 @@ export function secretInventory(): SecretPathEntry[] {
     tree(path.join(configDir, 'data')), // dashboard sessions
     tree(auditRootDir()), // ingested event logs
     tree(path.join(configDir, 'logs')),
+    tree(webhookReplayDir()), // webhook delivery IDs bound to body hashes
   ];
 }
 
