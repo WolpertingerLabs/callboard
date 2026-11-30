@@ -15,8 +15,8 @@
  *  - if a force flag is ever introduced anywhere in the removal path, the
  *    assertion fails;
  *  - if the removal path is deleted or stops running, the anti-vacuity
- *    assertions (a `git worktree prune` was executed, and the directory really
- *    is in the trash) fail instead of passing quietly.
+ *    assertions (the worktree listing that verifies the unregistration ran,
+ *    and the directory really is in the trash) fail instead of passing quietly.
  *
  * Nothing in this file may call `git worktree remove` itself, or the spy would
  * be recording the test's own fixtures.
@@ -106,14 +106,18 @@ describe("a worktree is never force-removed", () => {
     expect(existsSync(result!.worktree.trashPath!)).toBe(true);
     const gitCalls = invocations.filter(isGit);
     expect(gitCalls.length).toBeGreaterThan(0);
-    expect(gitCalls.some((inv) => inv.kind === "file" && inv.args.includes("worktree") && inv.args.includes("prune"))).toBe(true);
+    // And never a repository-wide prune: it would unregister unrelated missing worktrees too.
+    expect(gitCalls.filter((inv) => inv.kind === "file" && inv.args.includes("worktree") && inv.args.includes("prune")).map(describeInv)).toEqual([]);
 
     // The guarantee. Holds for every call site, present and future: any
     // invocation that asks git to remove a worktree must not be forced.
     expect(invocations.filter(asksToRemoveAWorktree).filter(carriesForce).map(describeInv)).toEqual([]);
-    // And in the current design there is no such invocation at all — removal is
-    // a move into the trash, so git is never asked to delete the directory.
+    // And in the current design there is no such invocation at all: removal is
+    // a move into the trash, and the registration goes by moving that one admin
+    // dir — git's path matching (case folding, suffixes) is never asked to pick it.
     expect(invocations.filter(asksToRemoveAWorktree).map(describeInv)).toEqual([]);
+    // The registration really went, which is what the listing calls above check.
+    expect(gitCalls.some((inv) => inv.kind === "file" && inv.args.includes("worktree") && inv.args.includes("list"))).toBe(true);
     // No force flag reaches git anywhere in the archive path.
     expect(gitCalls.filter(carriesForce).map(describeInv)).toEqual([]);
   });
