@@ -686,12 +686,32 @@ export async function deleteStorageItem(key: string, name: string): Promise<void
   });
 }
 
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+/**
+ * True when `s` is canonical padded base64: length a multiple of 4, only the
+ * standard alphabet, and at most two `=`, only at the end.
+ *
+ * A single linear scan. The regex this replaces,
+ * `^(?:[A-Za-z0-9+/]{4})*(?:…)?$`, recursed once per quantified group in V8's
+ * backtracking engine and overflowed the stack on inputs above about 8 MB, so
+ * a 20 MB item answered 500 instead of saving.
+ */
+function isStrictBase64(s: string): boolean {
+  const n = s.length;
+  if (n % 4 !== 0) return false;
+  let pad = 0;
+  if (n > 0 && s.charCodeAt(n - 1) === 0x3d) pad = s.charCodeAt(n - 2) === 0x3d ? 2 : 1;
+  for (let i = 0; i < n - pad; i++) {
+    const c = s.charCodeAt(i);
+    const ok = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2f;
+    if (!ok) return false;
+  }
+  return true;
+}
 
 /** Strictly decode base64 (whitespace tolerated), or throw. */
 export function decodeBase64Strict(value: string): Buffer {
   const compact = value.replace(/\s+/g, "");
-  if (!BASE64.test(compact)) throw new StorageError("invalid", "content_base64 is not valid base64");
+  if (!isStrictBase64(compact)) throw new StorageError("invalid", "content_base64 is not valid base64");
   return Buffer.from(compact, "base64");
 }
 

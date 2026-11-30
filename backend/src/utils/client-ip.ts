@@ -1,3 +1,4 @@
+import { isIPv4, isIPv6 } from "node:net";
 import type { Request } from "express";
 import { isPrivateOrLoopback } from "./ip-allowlist.js";
 
@@ -63,6 +64,63 @@ export function getClientKey(req: Request): string {
   }
 
   return socketIp;
+}
+
+/**
+ * The bucket an address belongs to for per-client limits: the login throttle
+ * and the per-client connection cap both key on this, and nothing else should
+ * invent its own grouping.
+ *
+ * - **Global unicast IPv6 (`2000::/3`)** is grouped by its /64, written
+ *   `<first four hextets>::/64`. A /64 is the smallest block a network hands one
+ *   site, so a single client can cycle through 2^64 addresses; keying on the
+ *   full address would give it as many buckets.
+ * - **Every other IPv6 range is per address**, in canonical form: unique-local
+ *   (`fc00::/7`), link-local (`fe80::/10`), loopback, and the rest. These /64s
+ *   are not one client's. Every node on a tailnet shares one ULA /64, and every
+ *   device on a LAN shares `fe80::/64`, so grouping them would let one peer's
+ *   failed logins or open connections lock out all the others.
+ * - **IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`)** addresses carry
+ *   an IPv4 client, and are keyed by that IPv4 address, as IPv4 always is.
+ *
+ * Anything that is not an IP address ("unknown") is returned unchanged.
+ */
+export function addressBucket(addr: string): string {
+  const raw = addr.trim();
+  if (isIPv4(raw)) return raw;
+  const ip = raw.replace(/%.*$/, ""); // zone index (fe80::1%eth0)
+  if (!isIPv6(ip)) return raw;
+  const h = expandIPv6(ip).map((x) => parseInt(x, 16));
+  const embeddedV4 = () => `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+  // ::ffff:a.b.c.d
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) return embeddedV4();
+  // 64:ff9b::a.b.c.d
+  if (h[0] === 0x64 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) return embeddedV4();
+  const hex = h.map((x) => x.toString(16));
+  // 2000::/3: the top three bits are 001.
+  if ((h[0] & 0xe000) === 0x2000) return `${hex.slice(0, 4).join(":")}::/64`;
+  return hex.join(":");
+}
+
+/** The eight hextets of a valid IPv6 address, lower-case, without leading zeros. */
+function expandIPv6(ip: string): string[] {
+  let text = ip.toLowerCase();
+  // A trailing dotted IPv4 (::ffff:1.2.3.4, 64:ff9b::1.2.3.4) is two hextets.
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    text = `${text.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = text.includes("::") ? text.split("::") : [text, undefined];
+  const left = head ? head.split(":") : [];
+  const right = tail === undefined ? [] : tail ? tail.split(":") : [];
+  const fill = tail === undefined ? [] : new Array(8 - left.length - right.length).fill("0");
+  return [...left, ...fill, ...right].map((h) => parseInt(h, 16).toString(16));
+}
+
+/** {@link getClientKey}, bucketed by {@link addressBucket}: what the login throttle keys on. */
+export function getClientBucket(req: Request): string {
+  return addressBucket(getClientKey(req));
 }
 
 /**

@@ -90,7 +90,7 @@ describe("same-origin writes", () => {
     const before = calls(index.slice(0, gate)).map(({ method, first }) => `${method} ${first}`);
     expect(before).toEqual([
       "use cookieParser(",
-      'use jsonBody({ limit: "50mb" }',
+      "use closeUnreadBodies",
       'use "/api"',
       'use "/api/auth/login"',
       'use "/api/auth/logout"',
@@ -105,7 +105,8 @@ describe("same-origin writes", () => {
   });
 
   it("registers no write route, router mount or app.route outside /api", () => {
-    const after = calls(index.slice(gate)).filter(({ method }) => method !== "get");
+    // `refuseUnmatched` is the final 404 (utils/body-admission.ts): it only refuses.
+    const after = calls(index.slice(gate)).filter(({ method, first }) => method !== "get" && !(method === "use" && first === "refuseUnmatched"));
     const offenders = after
       .filter(({ method, first }) => method === "route" || !pathOf(first)?.startsWith("/api"))
       .map(({ method, first }) => `${method} ${first}`);
@@ -134,5 +135,62 @@ describe("same-origin writes", () => {
       .filter((file) => parser.test(stripComments(readFileSync(file, "utf8"))))
       .map((file) => relative(SRC, file));
     expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * No body is read before admission (see utils/body-admission.ts). The wire
+ * behaviour is in `body-admission.wire.test.ts`, against an app assembled in
+ * this order; these pin that `index.ts` really is in that order.
+ */
+describe("body admission", () => {
+  const index = stripComments(readFileSync(join(SRC, "index.ts"), "utf8"));
+  const at = (needle: string) => {
+    const i = index.indexOf(needle);
+    expect(i, needle).toBeGreaterThan(-1);
+    return i;
+  };
+
+  it("mounts no app-wide body parser", () => {
+    expect(index).not.toMatch(/\b(?:jsonBody|express\s*\.\s*(?:json|raw)|bodyParser\s*\.\s*\w+)\s*\(/);
+  });
+
+  it("closes unread bodies before any gate, and parses only after the gates", () => {
+    const close = at("app.use(closeUnreadBodies)");
+    const allowlist = at('app.use("/api", requireAllowedIp)');
+    const loginLimiter = at('app.use("/api/auth/login", publicLimiter)');
+    const auth = at('app.use("/api", requireAuth)');
+    const apiLimiter = at('app.use("/api", apiLimiter)');
+    const body = at('app.use("/api", apiBody())');
+    expect(close).toBeLessThan(allowlist);
+    expect(allowlist).toBeLessThan(loginLimiter);
+    expect(auth).toBeLessThan(apiLimiter);
+    expect(apiLimiter).toBeLessThan(body);
+    // Nothing between the gates and apiBody that could read a body.
+    expect(index.slice(auth, body)).not.toMatch(/app\s*\.\s*(post|put|patch|delete|all)\s*\(/);
+  });
+
+  it("gives login, and only login, a parser before requireAuth", () => {
+    const auth = at('app.use("/api", requireAuth)');
+    const login = index.indexOf('app.post(\n  "/api/auth/login"');
+    expect(login).toBeGreaterThan(at('app.use("/api/auth/login", publicLimiter)'));
+    expect(login).toBeLessThan(auth);
+    expect(index.slice(0, auth).match(/loginJsonBody\(\)/g)).toHaveLength(1);
+    expect(index.slice(login, auth).indexOf("loginJsonBody()")).toBeLessThan(index.slice(login, auth).indexOf("loginHandler"));
+  });
+
+  it("ends with refuseUnmatched, after the SPA, so Express's draining final handler is never reached", () => {
+    const spa = at("serveSpa(app, frontendDist)");
+    const last = at("app.use(refuseUnmatched)");
+    expect(last).toBeGreaterThan(spa);
+    expect(index.slice(last + 1)).not.toMatch(/\bapp\s*\.\s*(use|get|post|put|patch|delete|all|route)\s*\(/);
+  });
+
+  it("caps connections per remote client", () => {
+    expect(index.indexOf("limitConnectionsPerClient(server)")).toBeGreaterThan(at("const server = app.listen(PORT)"));
+  });
+
+  it("bounds the server's header and request time", () => {
+    expect(index.indexOf("applyServerTimeouts(server)")).toBeGreaterThan(at("const server = app.listen(PORT)"));
   });
 });

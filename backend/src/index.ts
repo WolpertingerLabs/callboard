@@ -49,7 +49,8 @@ import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } from "./utils/client-ip.js";
 import { applyHttpHardening } from "./utils/security-headers.js";
-import { jsonBody } from "./utils/json-body.js";
+import { apiBody, applyServerTimeouts, closeUnreadBodies, loginJsonBody, refuseUnmatched } from "./utils/body-admission.js";
+import { limitConnectionsPerClient } from "./utils/connection-limit.js";
 import { serveSpa } from "./utils/spa.js";
 import { chatsRouter } from "./routes/chats.js";
 import { streamRouter } from "./routes/stream.js";
@@ -124,7 +125,11 @@ const PORT = (!isProduction && process.env.DEV_PORT_SERVER) || process.env.PORT 
 applyHttpHardening(app);
 app.use(cookieParser());
 
-app.use(jsonBody({ limit: "50mb" }));
+// No body is read before a request is admitted: the allowlist, the rate
+// limiters and authentication all come first, and then each route gets a
+// parser sized for it. A refusal sent while the body is still unread closes the
+// connection rather than draining it. See utils/body-admission.ts.
+app.use(closeUnreadBodies);
 
 // ── Rate limiting ──────────────────────────────────────────────────
 // Strict limiter for public/unauthenticated endpoints
@@ -195,6 +200,8 @@ app.post(
   /* #swagger.responses[200] = { description: "Login successful" } */
   /* #swagger.responses[401] = { description: "Invalid password" } */
   /* #swagger.responses[429] = { description: "Rate limited — too many attempts" } */
+  // The only body read before authentication: a few KB, a short deadline.
+  loginJsonBody(),
   loginHandler,
 );
 app.post(
@@ -218,6 +225,9 @@ app.get(
 // mounted further up, so that it also covers the auth routes above.)
 app.use("/api", requireAuth);
 app.use("/api", apiLimiter);
+// Authenticated bodies: a per-route limit (1 MB unless the route needs more)
+// and a per-request deadline. Must stay below requireAuth and the limiter.
+app.use("/api", apiBody());
 
 // Serve OpenAPI spec (requires auth)
 app.get("/api/docs", (_req, res) => {
@@ -451,6 +461,9 @@ app.post(
 // Serve frontend static files in production
 const frontendDist = path.join(__pkgRoot, "frontend/dist");
 serveSpa(app, frontendDist);
+// Last: Express's own final handler reads an unmatched request's whole body
+// before its 404. This answers at once and closes the connection instead.
+app.use(refuseUnmatched);
 
 // One-time cards-as-entity → cards-as-metadata migration. Must run before the
 // server accepts requests and before initJobRunner resumes runs — both would
@@ -508,6 +521,9 @@ setChatArchivedCheck(isChatArchived);
 // the process guard logs it and exits as under Express 4: `callboard start`
 // reads EADDRINUSE from the log.
 const server = app.listen(PORT);
+applyServerTimeouts(server);
+// Per remote client (see addressBucket: a global IPv6 /64, otherwise one address); loopback is never counted.
+limitConnectionsPerClient(server);
 server.on("error", (err) => {
   throw err;
 });

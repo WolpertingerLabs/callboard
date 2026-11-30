@@ -3,11 +3,12 @@ import { getSession, createSession, deleteSession, extendSession, cleanupExpired
 import { verifyApiToken } from "./services/api-keys.js";
 import { verifyPassword, hashPassword, generateSalt, validateNewPassword } from "./utils/password.js";
 import { updateEnvFile } from "./utils/env-writer.js";
-import { allowlistSubject, arrivedOverHttps, getClientKey } from "./utils/client-ip.js";
+import { allowlistSubject, arrivedOverHttps, getClientBucket, getClientKey } from "./utils/client-ip.js";
 import { isIpAllowed } from "./utils/ip-allowlist.js";
 import { readAgentSettings } from "./services/agent-settings.js";
 import { createLogger } from "./utils/logger.js";
 import { isUnsafeMethod, sameOriginError } from "./utils/same-origin.js";
+import { AttemptStore } from "./utils/attempt-store.js";
 
 const log = createLogger("auth");
 
@@ -46,9 +47,16 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 // ── Rate limiting ───────────────────────────────────────────────────
 
-const attempts = new Map<string, { count: number; resetAt: number }>();
 const MAX_ATTEMPTS = 3;
 const WINDOW_MS = 60 * 1000; // 1 minute
+/**
+ * Bounded and expiring: an address's entry lives one window, and at the cap the
+ * least recently used address is forgotten, never a new one refused, so a flood
+ * of addresses cannot lock the operator out. See utils/attempt-store.ts.
+ */
+export const LOGIN_ATTEMPT_MAX_ENTRIES = 10_000;
+const attempts = new AttemptStore({ maxAttempts: MAX_ATTEMPTS, windowMs: WINDOW_MS, maxEntries: LOGIN_ATTEMPT_MAX_ENTRIES });
+attempts.startSweeping();
 
 function getClientIp(req: Request): string {
   // Loopback-gated: trusts forwarding headers only from a local reverse proxy,
@@ -56,16 +64,20 @@ function getClientIp(req: Request): string {
   return getClientKey(req);
 }
 
-function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = attempts.get(ip);
-  if (!entry || now > entry.resetAt) {
-    attempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-    return true;
-  }
-  if (entry.count >= MAX_ATTEMPTS) return false;
-  entry.count++;
-  return true;
+/**
+ * Login's throttle is per client bucket (`addressBucket` in utils/client-ip.ts,
+ * shared with the connection cap): a global IPv6 client by its /64, so it
+ * cannot buy fresh attempts by rotating its interface id; IPv4, ULA (tailnet),
+ * link-local and other local IPv6 per address, so one peer cannot lock out
+ * the others on its network.
+ */
+function checkRateLimit(req: Request): boolean {
+  return attempts.hit(getClientBucket(req));
+}
+
+/** For tests: how many addresses the login throttle is holding. */
+export function loginAttemptEntryCount(): number {
+  return attempts.size;
 }
 
 // ── Session helpers ─────────────────────────────────────────────────
@@ -157,7 +169,7 @@ export async function loginHandler(req: Request, res: Response) {
   }
 
   const ip = getClientIp(req);
-  if (!checkRateLimit(ip)) {
+  if (!checkRateLimit(req)) {
     return res.status(429).json({ error: "Too many attempts. Try again in a minute." });
   }
 
@@ -248,7 +260,7 @@ export async function changePasswordHandler(req: Request, res: Response) {
     return res.status(400).json({ error: strength.error });
   }
 
-  if (!checkRateLimit(getClientIp(req))) {
+  if (!checkRateLimit(req)) {
     return res.status(429).json({ error: "Too many attempts. Try again in a minute." });
   }
 

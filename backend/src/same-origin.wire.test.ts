@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express } from "express";
 import cookieParser from "cookie-parser";
-import { jsonBody } from "./utils/json-body.js";
+import { apiBody, closeUnreadBodies, loginJsonBody } from "./utils/body-admission.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-same-origin-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
@@ -57,12 +57,13 @@ function buildApp(): Express {
   const app = express();
   applyHttpHardening(app);
   app.use(cookieParser());
-  app.use(jsonBody());
+  app.use(closeUnreadBodies);
   app.use("/api", requireAllowedIp);
-  app.post("/api/auth/login", loginHandler);
+  app.post("/api/auth/login", loginJsonBody(), loginHandler);
   app.post("/api/auth/logout", logoutHandler);
   app.get("/api/auth/check", checkAuthHandler);
   app.use("/api", requireAuth);
+  app.use("/api", apiBody());
   // As index.ts mounts restart: session-only, no body.
   app.post("/api/restart", requireSessionAuth, hit("restart"));
   // Stand-ins for body-less run controls (cancel/pause/resume/retry) and an install.
