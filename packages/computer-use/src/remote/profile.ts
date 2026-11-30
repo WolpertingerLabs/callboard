@@ -186,6 +186,88 @@ export const PROFILE_RECIPE_LIMITS = Object.freeze({
   description: 300,
 });
 
+/**
+ * The build's resource envelope (DS-05 / M-23): what one profile build may
+ * use, whatever the recipe asks. Part of the compiler (the in-build scripts
+ * are generated from it), so changing it changes the compiler digest.
+ *
+ * Extraction is checked twice: before anything is written, against what each
+ * archive's own listing declares (entries, bytes, depth, expansion ratio); and
+ * while it is written, against the disk it actually uses, so an archive that
+ * lies in its listing is stopped mid-way, not after. Setup runs under a
+ * deadline and the same disk watch over every place it can write. Every step
+ * a recipe influences has a deadline, and the docker build itself gets cgroup
+ * and rlimit bounds ({@link profileBuildResourceArgs}).
+ */
+export const PROFILE_BUILD_LIMITS = Object.freeze({
+  /** All downloads together, unpacked: declared bytes before, disk use during. */
+  expandedBytes: 8 * 1024 ** 3,
+  /** Entries in all archives together. */
+  entries: 200_000,
+  /** Path components in any one archive entry. */
+  depth: 48,
+  /** Declared unpacked size over archive size, for an archive that unpacks past `ratioFloorBytes`. */
+  ratio: 100,
+  ratioFloorBytes: 64 * 1024 ** 2,
+  /** Listing and unpacking one download. */
+  unpackSeconds: 15 * 60,
+  /** The setup script. */
+  setupSeconds: 30 * 60,
+  /** apt-get update, and apt-get install, each. */
+  packagesSeconds: 30 * 60,
+  /** What setup may write, across every place the desktop user can write in the build. */
+  setupDiskBytes: 8 * 1024 ** 3,
+  /** Each RUN step's memory (no swap beyond it) and CPUs. */
+  memoryMb: 4096,
+  cpus: 2,
+  /** RLIMIT_NPROC for the build's unprivileged steps (root is exempt). Counted per user, across the Docker host. */
+  processes: 4096,
+  /** RLIMIT_FSIZE: the largest file any step may write. */
+  fileBytes: 8 * 1024 ** 3,
+});
+
+const L = PROFILE_BUILD_LIMITS;
+
+/**
+ * `docker build` flags bounding every RUN step: memory (and no extra swap),
+ * CPU quota, processes and file size. The legacy builder (Docker without
+ * buildx) applies all of them. BuildKit applies the `--ulimit`s and accepts
+ * but ignores the cgroup flags (its workers' limits are buildkitd's config);
+ * the in-build deadlines and disk watches apply either way.
+ */
+/** Overrides of the build's cgroup and rlimit bounds; each defaults to {@link PROFILE_BUILD_LIMITS}. */
+export interface ProfileBuildResources {
+  memoryMb?: number;
+  cpus?: number;
+  processes?: number;
+  fileBytes?: number;
+}
+export function profileBuildResourceArgs(limits: ProfileBuildResources = {}): string[] {
+  const memoryMb = limits.memoryMb ?? PROFILE_BUILD_LIMITS.memoryMb;
+  const cpus = limits.cpus ?? PROFILE_BUILD_LIMITS.cpus;
+  const processes = limits.processes ?? PROFILE_BUILD_LIMITS.processes;
+  const fileBytes = limits.fileBytes ?? PROFILE_BUILD_LIMITS.fileBytes;
+  const ok = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+  if (!ok(memoryMb, 256, 1024 * 1024) || !Number.isInteger(memoryMb)) throw new ComputerUseError("invalid_request", "Invalid build memory limit");
+  if (!ok(cpus, 0.1, 1024)) throw new ComputerUseError("invalid_request", "Invalid build CPU limit");
+  if (!ok(processes, 64, 4_194_304) || !Number.isInteger(processes)) throw new ComputerUseError("invalid_request", "Invalid build process limit");
+  if (!ok(fileBytes, 1024 ** 2, 2 ** 52) || !Number.isInteger(fileBytes)) throw new ComputerUseError("invalid_request", "Invalid build file-size limit");
+  return [
+    "--memory",
+    `${memoryMb}m`,
+    "--memory-swap",
+    `${memoryMb}m`,
+    "--cpu-period",
+    "100000",
+    "--cpu-quota",
+    String(Math.round(cpus * 100_000)),
+    "--ulimit",
+    `nproc=${processes}:${processes}`,
+    "--ulimit",
+    `fsize=${fileBytes}:${fileBytes}`,
+  ];
+}
+
 /** A recipe that failed validation, with one line per problem: `path: what is wrong`. */
 export class ProfileRecipeError extends ComputerUseError {
   constructor(readonly issues: readonly string[]) {
@@ -692,7 +774,7 @@ if grep -nvxE '[a-z0-9][a-z0-9+.-]*[a-z0-9]' "$list" >&2; then
 fi
 if [ -s "$list" ]; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
+  timeout -k 10 ${L.packagesSeconds} apt-get update || { echo "install-packages: apt-get update failed or took longer than ${L.packagesSeconds} seconds" >&2; exit 1; }
   known=/tmp/callboard-pkgnames
   apt-cache pkgnames | LC_ALL=C sort -u > "$known"
   missing="$(LC_ALL=C sort -u "$list" | LC_ALL=C comm -23 - "$known")"
@@ -706,7 +788,8 @@ if [ -s "$list" ]; then
   apt-mark showmanual | LC_ALL=C sort -u > "$before"
   LC_ALL=C sort -u "$list" > "$listed"
   # --no-remove: a package that would take another away (xvfb, tini, ...) fails the build.
-  xargs apt-get install -y --no-install-recommends --no-remove < "$list"
+  timeout -k 10 ${L.packagesSeconds} xargs apt-get install -y --no-install-recommends --no-remove < "$list" ||
+    { echo "install-packages: apt-get install failed or took longer than ${L.packagesSeconds} seconds" >&2; exit 1; }
   extra="$(apt-mark showmanual | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$before" | LC_ALL=C comm -23 - "$listed")"
   if [ -n "$extra" ]; then
     echo "install-packages: apt installed packages the recipe did not name:" >&2
@@ -720,6 +803,40 @@ if [ -s "$list" ]; then
 fi
 rm -rf /var/lib/apt/lists/* /callboard-recipe /callboard-build
 `;
+
+/**
+ * \`guarded <KiB> <seconds> <label> <dir>... -- <command...>\`: run a command
+ * under \`timeout\` (its own process group, killed with it), in the
+ * background, and check the disk the given directories use every second;
+ * past <KiB>, it is killed. Fails, saying which bound, if either is hit.
+ */
+const GUARD_SH = `# sh has no local variables: everything here is g_-prefixed.
+guarded() {
+  g_allow="$1"; g_seconds="$2"; g_label="$3"; shift 3
+  g_dirs=""
+  while [ "$1" != -- ]; do g_dirs="$g_dirs $1"; shift; done
+  shift
+  timeout -k 10 "$g_seconds" "$@" &
+  g_pid=$!
+  g_over=0
+  while kill -0 "$g_pid" 2>/dev/null; do
+    # shellcheck disable=SC2086
+    g_used="$(du -skxc $g_dirs 2>/dev/null | tail -n 1 | cut -f1)"
+    if [ "\${g_used:-0}" -gt "$g_allow" ]; then
+      g_over=1
+      # It may have exited meanwhile; either way it is over.
+      if kill -TERM "$g_pid" 2>/dev/null; then :; fi
+      break
+    fi
+    sleep 1
+  done
+  g_status=0
+  wait "$g_pid" || g_status=$?
+  if [ "$g_over" = 1 ]; then echo "$g_label: wrote more than $((g_allow / 1024)) MiB; stopped" >&2; return 1; fi
+  if [ "$g_status" = 124 ]; then echo "$g_label: took longer than $g_seconds seconds; stopped" >&2; return 1; fi
+  if [ "$g_status" = 137 ]; then echo "$g_label: killed (its deadline, or the build's memory limit)" >&2; return 1; fi
+  return "$g_status"
+}`;
 
 const UNPACK_SH = `#!/bin/sh
 # Callboard: unpack a profile's downloads. \`verify <sums> <dir>\` checks
@@ -779,19 +896,73 @@ if [ "$1" = prepare ]; then
 fi
 [ "$(id -u)" = 10001 ] || { echo "unpack: must run as the desktop user" >&2; exit 1; }
 umask 022
+# The build's extraction budget, for all downloads together (PROFILE_BUILD_LIMITS).
+max_bytes=${L.expandedBytes}
+max_entries=${L.entries}
+max_depth=${L.depth}
+max_ratio=${L.ratio}
+ratio_floor=${L.ratioFloorBytes}
+seconds=${L.unpackSeconds}
+${GUARD_SH}
+# What an archive declares: "<entries> <bytes> <deepest path>", or nothing if it cannot be listed
+# in time. Listing decompresses but writes nothing; awk stops counting past the entry budget.
+declared() {
+  case "$1" in
+    tar.gz | tar.xz)
+      [ "$1" = tar.gz ] && z=-z || z=-J
+      { timeout -k 10 "$seconds" tar -t -v --numeric-owner "$z" -f "$2" 2>/dev/null; echo "@@status $?"; } | awk -v max="$max_entries" '
+        /^@@status / { status = $2; next }
+        n > max { next }
+        {
+          n++
+          if ($3 ~ /^[0-9]+$/) bytes += $3
+          line = $0
+          sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", line)
+          sub(/ -> .*$/, "", line); sub(/ link to .*$/, "", line); sub(/\\/+$/, "", line)
+          d = gsub(/\\//, "/", line) + 1
+          if (d > depth) depth = d
+        }
+        END { if (status == 0) printf "%d %.0f %d\\n", n, bytes, depth }'
+      ;;
+    zip)
+      totals="$(timeout -k 10 "$seconds" zipinfo -t "$2" 2>/dev/null)" || { [ "$totals" = "Empty zipfile." ] && { echo "0 0 0"; return; }; return 0; }
+      depth="$(timeout -k 10 "$seconds" zipinfo -1 "$2" 2>/dev/null | awk '{ sub(/\\/+$/, ""); d = gsub(/\\//, "/") + 1; if (d > m) m = d } END { print m + 0 }')"
+      echo "$totals" | awk -v depth="$depth" '{ printf "%d %.0f %d\\n", $1, $3, depth }'
+      ;;
+    file) echo "1 $(stat -c %s "$2") 1" ;;
+  esac
+}
+entries=0
+bytes=0
 while IFS="$tab" read -r index dest unpack strip filename executable; do
   row_ok "$index" "$dest" "$unpack" "$strip" "$filename" "$executable" || { echo "unpack: invalid row" >&2; exit 1; }
   src="/callboard-downloads/$index"
   out="/callboard-opt/$dest"
+  set -- $(declared "$unpack" "$src")
+  [ $# = 3 ] || { echo "unpack: download $index could not be listed as $unpack within $seconds seconds" >&2; exit 1; }
+  entries=$((entries + $1))
+  bytes=$((bytes + $2))
+  size="$(stat -c %s "$src")"
+  [ "$entries" -le "$max_entries" ] || { echo "unpack: the downloads hold more than $max_entries entries" >&2; exit 1; }
+  [ "$bytes" -le "$max_bytes" ] || { echo "unpack: the downloads unpack to more than $((max_bytes / 1048576)) MiB" >&2; exit 1; }
+  [ "$3" -le "$max_depth" ] || { echo "unpack: download $index has a path $3 levels deep (at most $max_depth)" >&2; exit 1; }
+  if [ "$2" -gt "$ratio_floor" ] && [ "$2" -gt $((size * max_ratio)) ]; then
+    echo "unpack: download $index unpacks to more than $max_ratio times its size" >&2
+    exit 1
+  fi
+  # Now written, watching the disk it really takes (a listing can lie), under the same deadline.
+  allow=$((max_bytes / 1024))
   case "$unpack" in
-    tar.gz) tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    tar.xz) tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    zip) unzip -q "$src" -d "$out" ;;
+    tar.gz) guarded "$allow" "$seconds" unpack /callboard-opt -- tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    tar.xz) guarded "$allow" "$seconds" unpack /callboard-opt -- tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    zip) guarded "$allow" "$seconds" unpack /callboard-opt -- unzip -q "$src" -d "$out" ;;
     file)
-      cp "$src" "$out/$filename"
+      guarded "$allow" "$seconds" unpack /callboard-opt -- cp "$src" "$out/$filename"
       if [ "$executable" = 1 ]; then chmod 0755 "$out/$filename"; else chmod 0644 "$out/$filename"; fi
       ;;
   esac
+  written="$(find /callboard-opt -xdev | wc -l)"
+  [ "$written" -le $((max_entries + 64)) ] || { echo "unpack: the downloads wrote more than $max_entries entries" >&2; exit 1; }
   echo "unpack: /opt/$dest ($unpack)"
 done < "$tsv"
 `;
@@ -812,7 +983,10 @@ fi
 [ "$(id -u)" = 10001 ] || { echo "run-setup: must run as the desktop user" >&2; exit 1; }
 [ -s /callboard-recipe/setup.sh ] || { echo "run-setup: no setup script"; exit 0; }
 cd /home/desktop
-exec /usr/bin/env -i HOME=/home/desktop USER=desktop LOGNAME=desktop SHELL=/bin/bash LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \\
+${GUARD_SH}
+# Under a deadline, watching the disk of every place the desktop user can write here.
+guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupSeconds} setup /opt/profile /home/desktop /tmp /var/tmp -- \\
+  /usr/bin/env -i HOME=/home/desktop USER=desktop LOGNAME=desktop SHELL=/bin/bash LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \\
   /bin/sh /usr/local/lib/computer-use/profile-env /callboard-recipe/profile.env \\
   /bin/bash -euo pipefail /callboard-recipe/setup.sh
 `;
@@ -1003,10 +1177,11 @@ const checkRef = (what: string, ref: string) => {
 };
 
 /** `docker build` arguments (after `docker`) for a profile's first build: its packages, with the network. */
-export function profilePackagesBuildArgs(options: { context: string; builderImage: string; tag: string }): string[] {
+export function profilePackagesBuildArgs(options: { context: string; builderImage: string; tag: string; resources?: ProfileBuildResources }): string[] {
   return [
     "build",
     "--force-rm",
+    ...profileBuildResourceArgs(options.resources),
     "--build-arg",
     `CALLBOARD_BUILDER=${checkRef("builder", options.builderImage)}`,
     "-t",
@@ -1031,6 +1206,7 @@ export function profileImageBuildArgs(options: {
   digest: string;
   gl: ProfileGl;
   tag: string;
+  resources?: ProfileBuildResources;
 }): string[] {
   if (options.gl !== "none" && options.gl !== "software") throw new ComputerUseError("invalid_request", "Invalid GL mode");
   const scope = options.scope ?? "global";
@@ -1041,6 +1217,7 @@ export function profileImageBuildArgs(options: {
     "build",
     "--force-rm",
     "--network=none",
+    ...profileBuildResourceArgs(options.resources),
     "--build-arg",
     `CALLBOARD_BUILDER=${checkRef("builder", options.builderImage)}`,
     "--build-arg",

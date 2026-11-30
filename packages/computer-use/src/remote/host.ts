@@ -82,6 +82,14 @@ export interface DriverHostOptions {
   bodyTimeoutMs?: number;
   /** An outbox file changed more recently than this is listed with `sha256: null`, as still being written (default 1s). */
   outboxSettleMs?: number;
+  /**
+   * Most bytes one listing hashes (default 4 × the largest file served, never
+   * less than one such file). Files past it are listed with `sha256: null`
+   * and hashed by a later listing; digests already known cost nothing.
+   */
+  maxOutboxHashBytes?: number;
+  /** Outbox requests worked on at once (default 2); a few more wait, within their deadline, and the rest are refused `queue_full`. */
+  maxOutboxConcurrency?: number;
 }
 
 export interface DriverHost {
@@ -240,19 +248,84 @@ async function openOutboxFile(dir: OutboxDir, name: string): Promise<{ handle: F
  *   began just before the first `fstat` and is still copying while we read
  *   would pass the after-check unseen; the settle window covers it.
  */
-async function hashFile(handle: FileHandle, before: Stats, settleMs: number): Promise<string | undefined> {
+async function hashFile(handle: FileHandle, before: Stats, settleMs: number, signal: AbortSignal): Promise<string | undefined> {
   if (Date.now() - before.ctimeMs < settleMs) return undefined;
   const hash = createHash("sha256");
-  let read = 0;
-  for await (const chunk of handle.createReadStream({ start: 0, autoClose: false }) as AsyncIterable<Buffer>) {
-    read += chunk.length;
-    if (read > before.size) return undefined;
-    hash.update(chunk);
-  }
+  // Never more than one byte past the size it had: a file still growing is not read to its end.
+  const read = await readUpTo(handle, before.size + 1, signal, (chunk) => hash.update(chunk));
   if (read !== before.size) return undefined;
+  return (await unchanged(handle, before)) ? hash.digest("hex") : undefined;
+}
+
+const CHUNK_BYTES = 256 * 1024;
+/**
+ * Read an open file from its start, at most `limit` bytes, in fixed chunks
+ * (one buffer, reused: memory never grows with the file), checking `signal`
+ * between chunks. `each` sees every chunk before the next read and may
+ * return a promise (backpressure). Returns how many bytes it read.
+ */
+async function readUpTo(handle: FileHandle, limit: number, signal: AbortSignal, each: (chunk: Buffer) => unknown): Promise<number> {
+  const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(CHUNK_BYTES, limit)));
+  let position = 0;
+  while (position < limit) {
+    signal.throwIfAborted();
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, limit - position), position);
+    if (bytesRead === 0) break;
+    position += bytesRead;
+    await each(buffer.subarray(0, bytesRead));
+  }
+  signal.throwIfAborted();
+  return position;
+}
+/** No write landed since `before`: same size, mtime and ctime. */
+async function unchanged(handle: FileHandle, before: Stats): Promise<boolean> {
   const after = await handle.stat();
-  if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return undefined;
-  return hash.digest("hex");
+  return after.size === before.size && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs;
+}
+
+/**
+ * At most `limit` holders at once; up to `maxWaiting` more wait their turn (in
+ * order, each until its own signal aborts) and any beyond that are refused
+ * `queue_full`. A slot is released by whoever holds it, when its work has
+ * really ended, so work that outlived its response still blocks the next.
+ */
+function slots(limit: number, maxWaiting: number) {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  };
+  return {
+    async acquire(signal: AbortSignal): Promise<() => void> {
+      signal.throwIfAborted();
+      if (active < limit) active++;
+      else {
+        if (waiting.length >= maxWaiting) throw new HttpError("queue_full");
+        await new Promise<void>((resolve, reject) => {
+          const go = () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          };
+          const onAbort = () => {
+            const at = waiting.indexOf(go);
+            if (at !== -1) waiting.splice(at, 1);
+            reject(signal.reason);
+          };
+          waiting.push(go);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      let released = false;
+      return () => {
+        if (!released) {
+          released = true;
+          release();
+        }
+      };
+    },
+  };
 }
 
 /** `"1"` or `"1.4"` → 1; anything else → undefined. */
@@ -295,6 +368,13 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
   const maxFile = options.maxOutboxFileBytes ?? DEFAULT_MAX_OUTBOX_FILE_BYTES;
   const bodyTimeout = options.bodyTimeoutMs ?? 10_000;
   const outboxSettleMs = options.outboxSettleMs ?? 1_000;
+  const maxHashBytes = Math.max(maxFile, options.maxOutboxHashBytes ?? 4 * maxFile);
+  const outboxConcurrency = options.maxOutboxConcurrency ?? 2;
+  if (!Number.isInteger(outboxConcurrency) || outboxConcurrency < 1 || outboxConcurrency > 16)
+    throw new ComputerUseError("invalid_request", "maxOutboxConcurrency must be 1–16");
+  const outboxSlots = slots(outboxConcurrency, 2 * outboxConcurrency);
+  /** Aborted by close(): outbox work in flight stops with the host. */
+  const stopping = new AbortController();
   if (!Number.isInteger(heartbeatMs) || heartbeatMs < 100 || heartbeatMs > 60_000)
     throw new ComputerUseError("invalid_request", "heartbeatMs must be 100–60000");
   const identity: HostIdentity = Object.freeze({
@@ -348,6 +428,52 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
       clearTimeout(timer);
       res.off("close", onClose);
       s.abort.signal.removeEventListener("abort", abort);
+    }
+  }
+
+  /**
+   * The outbox's counterpart of {@link operate}: one outbox request's work,
+   * under the same operation bound, aborted by the client going away or the
+   * host closing. Outbox requests belong to no session (the outbox outlives
+   * them), so instead of a session's queue they share {@link outboxSlots},
+   * and a slot is held until the work has really stopped, not just until its
+   * response was decided: an abandoned listing cannot overlap its retry.
+   */
+  async function outboxOperate<T>(res: ServerResponse, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const onClose = () => {
+      if (!res.writableFinished) abort();
+    };
+    res.on("close", onClose);
+    stopping.signal.addEventListener("abort", abort, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort();
+    }, opTimeout);
+    const code = () => (timedOut ? "timeout" : stopping.signal.aborted ? "stopped" : "cancelled");
+    const run = (async () => {
+      const release = await outboxSlots.acquire(controller.signal);
+      try {
+        controller.signal.throwIfAborted();
+        return await work(controller.signal);
+      } finally {
+        release();
+      }
+    })();
+    run.catch(() => {});
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new ComputerUseError(code()));
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        if (controller.signal.aborted) onAbort();
+        run.then(resolve, (error) => reject(controller.signal.aborted ? new ComputerUseError(code()) : error));
+      });
+    } finally {
+      clearTimeout(timer);
+      res.off("close", onClose);
+      stopping.signal.removeEventListener("abort", abort);
     }
   }
 
@@ -414,18 +540,28 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     s.heartbeat.unref();
   }
 
-  async function listOutbox(): Promise<OutboxEntry[]> {
+  /**
+   * List the outbox. Hashing is the costly part, so one listing hashes at
+   * most `maxHashBytes` of files it has no digest for yet, and stops hashing
+   * once half the operation bound is spent; any file past either is listed
+   * with `sha256: null` (as one still being written is) and gets its digest
+   * from a later listing. The listing itself is always complete.
+   */
+  async function listOutbox(signal: AbortSignal): Promise<OutboxEntry[]> {
     if (!options.outboxDir) throw new HttpError("unsupported");
     const dir = await openOutboxDir(options.outboxDir);
     if (!dir) return [];
     try {
       const entries: OutboxEntry[] = [];
+      let hashBudget = maxHashBytes;
+      const hashUntil = Date.now() + opTimeout / 2;
       const names = (await readdir(dir.via, { withFileTypes: true }))
         // Dirent reports a symlink as a symlink, never as a file; openOutboxFile checks again.
         .filter((e) => e.isFile() && OUTBOX_NAME.test(e.name))
         .map((e) => e.name)
         .sort();
       for (const name of names) {
+        signal.throwIfAborted();
         if (entries.length >= MAX_OUTBOX_ENTRIES) break;
         let file;
         try {
@@ -440,8 +576,10 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
             // ctime is in the key because mtime can be set back by the writer; ctime cannot.
             const key = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
             sha256 = digests.get(key) ?? null;
-            if (!sha256) {
-              sha256 = (await hashFile(file.handle, stat, outboxSettleMs)) ?? null;
+            // A file still settling is not read at all, so it costs nothing (hashFile checks again).
+            if (!sha256 && stat.size <= hashBudget && Date.now() < hashUntil && Date.now() - stat.ctimeMs >= outboxSettleMs) {
+              hashBudget -= stat.size;
+              sha256 = (await hashFile(file.handle, stat, outboxSettleMs, signal)) ?? null;
               if (sha256) {
                 if (digests.size >= 4 * MAX_OUTBOX_ENTRIES) digests.clear();
                 digests.set(key, sha256);
@@ -459,7 +597,16 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     }
   }
 
-  async function serveOutboxFile(res: ServerResponse, rawName: string): Promise<void> {
+  /**
+   * Serve one outbox file, streamed from the descriptor it was checked on,
+   * in two passes, neither reading more than `maxFile + 1` bytes nor holding
+   * more than one chunk: the first hashes it (the digest goes in a header,
+   * before the body), the second sends it and hashes again. A file that
+   * changes between or during the passes is refused before the response
+   * starts, or its response is cut off unfinished, so a client never
+   * receives a complete body whose digest does not match.
+   */
+  async function serveOutboxFile(res: ServerResponse, rawName: string, signal: AbortSignal): Promise<void> {
     if (!options.outboxDir) throw new HttpError("unsupported");
     let name: string;
     try {
@@ -470,28 +617,62 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     if (!OUTBOX_NAME.test(name)) throw new HttpError("invalid_request");
     const dir = await openOutboxDir(options.outboxDir);
     if (!dir) throw new HttpError("not_found");
-    let data: Buffer;
     try {
       const file = await openOutboxFile(dir, name);
       try {
-        if (file.stat.size > maxFile) throw new HttpError("invalid_request");
-        // Read once and hash what is sent, so the digest always describes these bytes.
-        data = await file.handle.readFile();
+        const before = file.stat;
+        if (before.size > maxFile) throw new HttpError("invalid_request");
+        const first = createHash("sha256");
+        const size = await readUpTo(file.handle, maxFile + 1, signal, (chunk) => first.update(chunk));
+        if (size > maxFile) throw new HttpError("invalid_request");
+        // Changed while it was hashed: the client lists again and retries.
+        if (size !== before.size || !(await unchanged(file.handle, before))) throw new HttpError("driver_error");
+        const digest = first.digest("hex");
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": size,
+          "X-Content-SHA256": digest,
+          "Cache-Control": "no-store",
+        });
+        // Each chunk is sent one read late: the last is held back until the whole file has been
+        // hashed again and found unchanged, so a torn body never reaches its full Content-Length.
+        const second = createHash("sha256");
+        let held: Buffer | undefined;
+        const write = (chunk: Buffer): Promise<void> | undefined => {
+          if (res.write(chunk)) return;
+          return new Promise<void>((resolve, reject) => {
+            const done = () => {
+              res.off("drain", done);
+              res.off("close", done);
+              signal.removeEventListener("abort", done);
+              if (signal.aborted || res.destroyed) reject(new HttpError("cancelled"));
+              else resolve();
+            };
+            res.once("drain", done);
+            res.once("close", done);
+            signal.addEventListener("abort", done, { once: true });
+          });
+        };
+        const sent = await readUpTo(file.handle, size, signal, (chunk) => {
+          second.update(chunk);
+          // A copy: the read buffer is reused, and the socket may still hold what it was given.
+          const previous = held;
+          held = Buffer.from(chunk);
+          return previous && write(previous);
+        });
+        if (sent !== size || second.digest("hex") !== digest || !(await unchanged(file.handle, before))) {
+          // Torn: cut off unfinished, short of its Content-Length.
+          res.destroy();
+          return;
+        }
+        if (held) await write(held);
+        res.end();
       } finally {
         await file.handle.close();
       }
     } finally {
       await dir.handle.close();
     }
-    if (data.length > maxFile) throw new HttpError("invalid_request");
-    res
-      .writeHead(200, {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": data.length,
-        "X-Content-SHA256": createHash("sha256").update(data).digest("hex"),
-        "Cache-Control": "no-store",
-      })
-      .end(data);
   }
 
   function session(id: string | undefined): HostSession {
@@ -548,8 +729,8 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
       }
     }
     if (resource === "outbox" && method === "GET") {
-      if (parts.length === 2) return send(res, 200, { entries: await listOutbox() });
-      if (parts.length === 3) return serveOutboxFile(res, id!);
+      if (parts.length === 2) return send(res, 200, { entries: await outboxOperate(res, listOutbox) });
+      if (parts.length === 3) return outboxOperate(res, (signal) => serveOutboxFile(res, id!, signal));
     }
     if (resource === "sessions") {
       if (method === "POST" && parts.length === 2) {
@@ -629,6 +810,7 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     },
     async close() {
       closed = true;
+      stopping.abort();
       await Promise.all([...sessions.values()].map((s) => endSession(s).catch(() => {})));
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

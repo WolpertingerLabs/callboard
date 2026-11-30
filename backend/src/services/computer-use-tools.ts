@@ -228,10 +228,12 @@ async function chatDeliveries(chatId: string): Promise<Record<string, unknown> |
   ]);
   const files = sessions.flatMap((session) => session.files.map((file) => ({ ...agentFile(file), sessionId: session.sessionId }))).slice(0, 50);
   const refused = sessions.flatMap((session) => session.refused.map((refusal) => ({ ...agentRefusal(refusal), sessionId: session.sessionId })));
+  const omitted = sessions.reduce((sum, session) => sum + (session.refusedOmitted ?? 0), 0);
   if (!files.length && !refused.length && !kept.length) return undefined;
   return {
     deliveredFiles: files,
     ...(refused.length ? { notDelivered: refused } : {}),
+    ...(omitted ? { notDeliveredOmitted: omitted } : {}),
     ...(kept.length
       ? {
           keptForRecovery: kept.map((k) => ({ sessionId: k.sessionId, reason: k.reason, until: new Date(k.expiresAt).toISOString() })),
@@ -249,6 +251,7 @@ function stopDeliveries(report: DeliveryReport, kept: boolean): Record<string, u
     state: report.state === "live" ? "still-copying" : report.state,
     deliveredFiles: report.files.map(agentFile),
     ...(report.refused.length ? { notDelivered: report.refused.map(agentRefusal) } : {}),
+    ...(report.refusedOmitted ? { notDeliveredOmitted: report.refusedOmitted } : {}),
     ...(report.state === "incomplete"
       ? {
           problem: report.problem ?? "not every file could be copied",

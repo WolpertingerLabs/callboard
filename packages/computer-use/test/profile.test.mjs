@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  PROFILE_BUILD_LIMITS,
+  profileBuildResourceArgs,
   ComputerUseService,
   PROFILE_DOCKERFILE,
   PROFILE_EPILOGUE_MARKER,
@@ -382,6 +384,7 @@ test("build arguments: the builder target, the package build, and the offline, l
   assert.deepEqual(profilePackagesBuildArgs({ context: "/ctx/p", builderImage: id("a"), tag: "callboard/computer-use-profile:x-packages" }), [
     "build",
     "--force-rm",
+    ...profileBuildResourceArgs(),
     "--build-arg",
     `CALLBOARD_BUILDER=${id("a")}`,
     "-t",
@@ -401,6 +404,14 @@ test("build arguments: the builder target, the package build, and the offline, l
   });
   assert.ok(args.includes("--network=none"));
   const after = (flag) => args.filter((_, i) => args[i - 1] === flag);
+  // Both builds are bounded: memory with no extra swap, CPU, processes, file size.
+  assert.deepEqual(after("--memory"), [`${PROFILE_BUILD_LIMITS.memoryMb}m`]);
+  assert.deepEqual(after("--memory-swap"), [`${PROFILE_BUILD_LIMITS.memoryMb}m`]);
+  assert.deepEqual(after("--cpu-quota"), [String(PROFILE_BUILD_LIMITS.cpus * 100_000)]);
+  assert.deepEqual(after("--ulimit"), [
+    `nproc=${PROFILE_BUILD_LIMITS.processes}:${PROFILE_BUILD_LIMITS.processes}`,
+    `fsize=${PROFILE_BUILD_LIMITS.fileBytes}:${PROFILE_BUILD_LIMITS.fileBytes}`,
+  ]);
   assert.deepEqual(after("--build-arg"), [
     `CALLBOARD_BUILDER=${id("a")}`,
     `CALLBOARD_PACKAGES=${id("b")}`,
@@ -698,3 +709,77 @@ test("unpack.sh verify: the approved bytes pass; tampered, missing, extra or mal
     await rm(bad.dir, { recursive: true, force: true });
   }
 });
+
+test("profileBuildResourceArgs: overrides within bounds; nonsense refused", () => {
+  const args = profileBuildResourceArgs({ memoryMb: 1024, cpus: 0.5, processes: 256, fileBytes: 2 ** 30 });
+  assert.deepEqual(args, [
+    "--memory",
+    "1024m",
+    "--memory-swap",
+    "1024m",
+    "--cpu-period",
+    "100000",
+    "--cpu-quota",
+    "50000",
+    "--ulimit",
+    "nproc=256:256",
+    "--ulimit",
+    `fsize=${2 ** 30}:${2 ** 30}`,
+  ]);
+  for (const bad of [{ memoryMb: 0 }, { memoryMb: 1.5 }, { cpus: 0 }, { cpus: Number.NaN }, { processes: 1 }, { fileBytes: -1 }, { memoryMb: "4g" }])
+    assert.throws(() => profileBuildResourceArgs(bad), { code: "invalid_request" }, JSON.stringify(bad));
+});
+
+/**
+ * unpack.sh's extraction checks, run here with dash: its `declared` (what an
+ * archive's listing says) and `guarded` (a deadline and a disk watch) are
+ * lifted from the generated script itself. The whole script, as the desktop
+ * user inside a real build, is in the Docker test (backend).
+ */
+test(
+  "unpack.sh: archives are measured before extraction, and extraction is bounded by disk and time",
+  { skip: !existsSync("/bin/dash") && "needs dash" },
+  async () => {
+    const script = compileProfile(withDownloads("one")).profileContext["callboard/unpack.sh"];
+    const lib = script.slice(script.indexOf("max_bytes="), script.indexOf("\nentries=0\n"));
+    assert.ok(lib.includes("guarded()") && lib.includes("declared()"));
+    const dir = await mkdtemp(join(tmpdir(), "cu-unpack-budget-"));
+    try {
+      const sh = async (body) => {
+        await writeFile(join(dir, "t.sh"), `${lib}\n${body}\n`);
+        return new Promise((resolve) =>
+          execFile("/bin/dash", ["t.sh"], { cwd: dir, timeout: 60_000 }, (error, stdout, stderr) =>
+            resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr }),
+          ),
+        );
+      };
+      await mkdir(join(dir, "src", "a", "b"), { recursive: true });
+      await writeFile(join(dir, "src", "a", "b", "f.txt"), "hello\n");
+      const tar = (args) => new Promise((resolve, reject) => execFile("tar", args, { cwd: dir }, (error) => (error ? reject(error) : resolve())));
+      await tar(["-czf", "ok.tar.gz", "src"]);
+      // 300 MB of zeros: a few hundred KiB compressed, far past the ratio.
+      await writeFile(join(dir, "zeros"), Buffer.alloc(300_000_000));
+      await tar(["-czf", "bomb.tar.gz", "zeros"]);
+      await rm(join(dir, "zeros"));
+      const declared = async (kind, file) => (await sh(`declared ${kind} ${file}`)).stdout.trim();
+      assert.equal(await declared("tar.gz", "ok.tar.gz"), "4 6 4");
+      const [entries, bytes] = (await declared("tar.gz", "bomb.tar.gz")).split(" ").map(Number);
+      assert.equal(entries, 1);
+      assert.equal(bytes, 300_000_000);
+      assert.ok(bytes > PROFILE_BUILD_LIMITS.ratioFloorBytes);
+      // Not an archive: nothing declared, which the script refuses.
+      assert.equal(await declared("tar.gz", "t.sh"), "");
+      await mkdir(join(dir, "out"));
+      const disk = await sh(`guarded 1024 30 unpack out -- sh -c 'head -c 8000000 /dev/zero > out/x; sleep 20'; echo "status $?"`);
+      assert.match(disk.stderr, /unpack: wrote more than 1 MiB; stopped/);
+      assert.match(disk.stdout, /status 1/);
+      const slow = await sh(`guarded 1000000 1 setup out -- sleep 20; echo "status $?"`);
+      assert.match(slow.stderr, /setup: took longer than 1 seconds; stopped/);
+      assert.match(slow.stdout, /status 1/);
+      assert.match((await sh(`guarded 1000000 10 unpack out -- true; echo "status $?"`)).stdout, /status 0/);
+      assert.match((await sh(`guarded 1000000 10 unpack out -- sh -c 'exit 3'; echo "status $?"`)).stdout, /status 3/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

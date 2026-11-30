@@ -1,0 +1,315 @@
+/**
+ * M-23 against a real Docker daemon: a profile build has a resource envelope.
+ *
+ *   CALLBOARD_DOCKER_TESTS=1 npx vitest run backend/src/services/sandbox-profiles.budgets.docker.test.ts
+ *
+ * 1. Positive control: an honest build succeeds, and its RUN steps ran under
+ *    the build's memory, CPU, process and file-size bounds.
+ * 2. Archives refused before anything is written: one that unpacks past the
+ *    expansion ratio, one with too many entries, one with a path too deep.
+ *    Nothing is tagged, and the layers the failed build created are removed.
+ * 3. Setup's deadline, disk watch, memory and process limits each stop a
+ *    build (the in-build numbers made small, so the test is quick).
+ * 4. The whole build's deadline stops it, and leaves no build container.
+ *
+ * Every image it tags is per-run (`m23test-<random>`) and removed afterwards,
+ * by tag; then every layer its own builds printed as created (base and
+ * builder included) is removed by ID, if nothing else uses it. Nothing else
+ * is touched.
+ */
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PROFILE_BUILD_LIMITS, compileProfile, parseProfileRecipe, profileImageBuildArgs, type ProfileRecipe } from "@wolpertingerlabs/computer-use";
+import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
+import { contextEntries, tarStream } from "./sandbox-build-context.js";
+import { buildProfileImage, builtImageTracker, makeEntry } from "./sandbox-profiles.js";
+
+const enabled = process.env.CALLBOARD_DOCKER_TESTS === "1";
+const suffix = randomUUID().slice(0, 8);
+const baseImage = `callboard/computer-use-desktop:m23test-${suffix}`;
+const builderImage = sandboxBuilderImage(baseImage);
+const repository = `callboard/computer-use-profile-m23test-${suffix}`;
+const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+const tags: string[] = [];
+/** What this test's builds created (from their output), removed by ID at the end, newest first, after the tags. */
+const layers = builtImageTracker(execDocker());
+
+function sh(cmd: string, args: string[], cwd: string, timeout = 300_000): Promise<string> {
+  return new Promise((resolve, reject) =>
+    execFile(cmd, args, { cwd, encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) =>
+      error ? reject(Object.assign(error, { stderr })) : resolve(stdout),
+    ),
+  );
+}
+const docker = (args: string[], timeout = 120_000) => sh("docker", args, tmpdir(), timeout);
+
+let dataDir = "";
+let work = "";
+const downloads: Record<string, { sha256: string; url: string }> = {};
+/** Put `file` (in `work`) in the download cache, as if fetched and verified. */
+function seed(name: string, file: string) {
+  const data = readFileSync(join(work, file));
+  const digest = sha(data);
+  writeFileSync(join(dataDir, "sandbox-desktop", "profile-downloads", digest), data);
+  downloads[name] = { sha256: digest, url: `https://example.com/${file}` };
+}
+const recipe = (name: string, extra: Partial<ProfileRecipe> & Record<string, unknown> = {}): ProfileRecipe =>
+  parseProfileRecipe(JSON.stringify({ schema: 1, name, description: `M-23 budget test (${name})`, setup: "true\n", ...extra }));
+
+beforeAll(async () => {
+  if (!enabled) return;
+  dataDir = await mkdtemp(join(tmpdir(), "cb-m23-docker-"));
+  work = await mkdtemp(join(tmpdir(), "cb-m23-work-"));
+  mkdirSync(join(dataDir, "sandbox-desktop", "profile-downloads"), { recursive: true });
+  // An honest archive.
+  mkdirSync(join(work, "app", "bin"), { recursive: true });
+  writeFileSync(join(work, "app", "bin", "hello"), `hello ${suffix}\n`);
+  await sh("tar", ["-czf", "honest.tar.gz", "app"], work);
+  // 300 MB of zeros: about 300 KiB compressed, a ratio near 1000.
+  writeFileSync(join(work, "zeros"), Buffer.alloc(300_000_000));
+  await sh("tar", ["-czf", "ratio.tar.gz", "zeros"], work);
+  await rm(join(work, "zeros"));
+  // One small file listed 200,001 times (the rest as hard links): past the entry budget.
+  writeFileSync(join(work, "f"), "x");
+  writeFileSync(join(work, "list"), "f\n".repeat(PROFILE_BUILD_LIMITS.entries + 1));
+  await sh("tar", ["-czf", "many.tar.gz", "-T", "list"], work);
+  // One file whose name is deeper than the depth budget.
+  const deep = `${"d/".repeat(PROFILE_BUILD_LIMITS.depth + 5)}f`;
+  await sh("tar", ["-czf", "deep.tar.gz", "--transform", `s|^f$|${deep}|`, "f"], work);
+  for (const name of ["honest", "ratio", "many", "deep"]) seed(name, `${name}.tar.gz`);
+  tags.push(builderImage, baseImage);
+  // Everything this test's builds create is tracked from here, the base included, and removed at the end.
+  await layers.begin();
+  await buildSandboxImage({ image: baseImage, builderImage, onOutput: layers.onOutput });
+}, 1_800_000);
+
+afterAll(async () => {
+  if (!enabled) return;
+  for (const tag of tags) await docker(["rmi", tag]).catch(() => {});
+  await layers.removeCreated();
+  if (dataDir) await rm(dataDir, { recursive: true, force: true });
+  if (work) await rm(work, { recursive: true, force: true });
+}, 600_000);
+
+/** IDs a legacy build printed as created (not from the cache, not a FROM's starting image). */
+function createdIn(output: string): string[] {
+  const ids: string[] = [];
+  let cached = false;
+  for (const line of output.split("\n")) {
+    if (/^ ---> Using cache\s*$/.test(line) || /^Step \d+\/\d+ : FROM /i.test(line)) cached = true;
+    else {
+      const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
+      if (match) {
+        if (!cached) ids.push(match[1]!);
+        cached = false;
+      }
+    }
+  }
+  return ids;
+}
+const exists = (id: string) =>
+  docker(["image", "inspect", "--format", "{{.Id}}", id]).then(
+    () => true,
+    () => false,
+  );
+
+async function build(name: string, extra: Record<string, unknown>, options: { deadlineMs?: number } = {}) {
+  const entry = makeEntry(recipe(name, extra), "global", "agent", repository);
+  tags.push(entry.image);
+  let output = "";
+  const result = buildProfileImage({
+    entry,
+    docker: execDocker(),
+    dataDir,
+    baseImage,
+    onOutput: (chunk) => {
+      output += chunk;
+      layers.onOutput(chunk);
+    },
+    ...options,
+  }).then(
+    () => undefined,
+    (error: Error) => error,
+  );
+  const error = await result;
+  return { entry, error, output };
+}
+
+it.skipIf(!enabled)(
+  "positive control: an honest build succeeds, every RUN step under the build's bounds",
+  async () => {
+    const { entry, error, output } = await build("m23-honest", {
+      downloads: [{ ...downloads.honest, dest: "app", unpack: "tar.gz", stripComponents: 1 }],
+      setup:
+        'echo "limits: mem=$(cat /sys/fs/cgroup/memory.max) cpu=$(cat /sys/fs/cgroup/cpu.max) nproc=$(ulimit -u) fsize=$(ulimit -f)"\n/opt/app/bin/hello >/dev/null 2>&1 || cat /opt/app/bin/hello\n',
+    });
+    expect(error, output.slice(-3000)).toBeUndefined();
+    expect(output).toMatch(/unpack: \/opt\/app \(tar\.gz\)/);
+    const limits = /limits: mem=(\d+) cpu=(\d+) 100000 nproc=(\d+) fsize=(\d+)/.exec(output);
+    expect(limits, output.slice(-3000)).toBeTruthy();
+    expect(Number(limits![1])).toBe(PROFILE_BUILD_LIMITS.memoryMb * 1024 * 1024);
+    expect(Number(limits![2])).toBe(PROFILE_BUILD_LIMITS.cpus * 100_000);
+    expect(Number(limits![3])).toBe(PROFILE_BUILD_LIMITS.processes);
+    // bash reports the file-size limit in 1024-byte blocks.
+    expect(Number(limits![4])).toBe(PROFILE_BUILD_LIMITS.fileBytes / 1024);
+    expect(output).toContain(`hello ${suffix}`);
+    expect(await imageId(execDocker(), entry.image)).toBeTruthy();
+  },
+  1_800_000,
+);
+
+for (const [name, unpack, refusal] of [
+  ["ratio", "tar.gz", /unpacks to more than 100 times its size/],
+  ["many", "tar.gz", /hold more than 200000 entries/],
+  ["deep", "tar.gz", /has a path \d+ levels deep/],
+] as const)
+  it.skipIf(!enabled)(
+    `an archive past the ${name} budget is refused before extraction; nothing is tagged and the failed build's layers are removed`,
+    async () => {
+      const { entry, error, output } = await build(`m23-${name}`, { downloads: [{ ...downloads[name], dest: "x", unpack }] });
+      expect(error?.message).toMatch(/docker build exited/);
+      expect(output).toMatch(refusal);
+      expect(output).not.toMatch(/unpack: \/opt\/x/);
+      expect(await imageId(execDocker(), entry.image)).toBeUndefined();
+      const created = createdIn(output);
+      expect(created.length).toBeGreaterThan(0);
+      for (const id of created) expect(await exists(id), `layer ${id} left behind`).toBe(false);
+      expect(output).toMatch(/Removed \d+ layers? the failed build left behind/);
+    },
+    900_000,
+  );
+
+/**
+ * A profile build assembled by hand, with run-setup.sh's numbers made small
+ * (the builder stands in for the package image), so setup's own bounds are
+ * quick to reach.
+ */
+async function setupBuild(
+  name: string,
+  setup: string,
+  guard: { kib: number; seconds: number },
+  resources?: Parameters<typeof profileImageBuildArgs>[0]["resources"],
+) {
+  const real = execDocker();
+  const [baseId, builderId] = [await imageId(real, baseImage), await imageId(real, builderImage)];
+  const compiled = compileProfile(recipe(name, { setup }));
+  const context = { ...compiled.profileContext };
+  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
+  expect(context["callboard/run-setup.sh"]).toContain(original);
+  context["callboard/run-setup.sh"] = context["callboard/run-setup.sh"]!.replace(original, `guarded ${guard.kib} ${guard.seconds} setup`);
+  const tag = `${repository}:${name}`;
+  tags.push(tag);
+  let output = "";
+  const error = await runDockerBuild(
+    profileImageBuildArgs({
+      context: "-",
+      builderImage: builderId!,
+      packagesImage: builderId!,
+      baseImage: baseId!,
+      baseContent: sandboxContentDigest(),
+      name: compiled.name,
+      digest: compiled.digest,
+      gl: compiled.gl,
+      tag,
+      resources,
+    }),
+    {
+      onOutput: (chunk) => {
+        output += chunk;
+        layers.onOutput(chunk);
+      },
+      input: tarStream(contextEntries(context)),
+    },
+  ).then(
+    () => undefined,
+    (e: Error) => e,
+  );
+  return { error, output, tag };
+}
+
+it.skipIf(!enabled)(
+  "setup past its deadline is stopped",
+  async () => {
+    const started = Date.now();
+    const { error, output, tag } = await setupBuild("m23-slow", "sleep 600\n", { kib: 1024 * 1024, seconds: 5 });
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: took longer than 5 seconds; stopped/);
+    expect(Date.now() - started).toBeLessThan(300_000);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "setup writing past its disk budget is stopped while it writes",
+  async () => {
+    const { error, output, tag } = await setupBuild("m23-disk", "head -c 2000000000 /dev/zero > /home/desktop/big\nsleep 600\n", {
+      kib: 10 * 1024,
+      seconds: 600,
+    });
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: wrote more than 10 MiB; stopped/);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "setup past the build's memory limit is killed",
+  async () => {
+    const { error, output, tag } = await setupBuild(
+      "m23-memory",
+      "node -e 'const a = []; for (let i = 0; i < 64; i++) a.push(Buffer.alloc(16 * 1024 * 1024, 1)); console.log(\"allocated\", a.length)'\n",
+      { kib: 1024 * 1024, seconds: 600 },
+      { memoryMb: 256 },
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: killed \(its deadline, or the build's memory limit\)/);
+    expect(output).not.toMatch(/allocated 64/);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "setup past the build's process limit cannot fork",
+  async () => {
+    const { error, output, tag } = await setupBuild(
+      "m23-pids",
+      'n=0\nwhile [ "$n" -lt 400 ]; do sleep 120 & n=$((n + 1)); done\necho "forked $n"\n',
+      { kib: 1024 * 1024, seconds: 120 },
+      { processes: 128 },
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/fork|Resource temporarily unavailable/);
+    expect(output).not.toMatch(/forked 400/);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the whole build's deadline stops it, and no build container is left",
+  async () => {
+    const started = Date.now();
+    const { entry, error } = await build("m23-deadline", { setup: "sleep 600\n" }, { deadlineMs: 60_000 });
+    expect(error?.message).toMatch(/took longer than 1 min and was stopped/);
+    expect(Date.now() - started).toBeLessThan(240_000);
+    expect(await imageId(execDocker(), entry.image)).toBeUndefined();
+    // Every container of a build of ours descends from our per-run builder; the daemon removes them once it stops the build.
+    const deadline = Date.now() + 60_000;
+    let left = "";
+    do {
+      left = (await docker(["ps", "-aq", "--filter", `ancestor=${builderImage}`])).trim();
+      if (!left) break;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    } while (Date.now() < deadline);
+    expect(left).toBe("");
+  },
+  900_000,
+);

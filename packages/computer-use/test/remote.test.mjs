@@ -999,3 +999,136 @@ test("downloadOutboxFile with expectedSha256 refuses a file that changed since i
   for (const bad of ["ABC", "0".repeat(63), listed.sha256.toUpperCase()])
     await assert.rejects(remote.downloadOutboxFile("r.txt", undefined, { expectedSha256: bad }), { code: "invalid_request" });
 });
+
+/** GET an outbox path with node:http and never read the body: the host's writes back up until it waits on the client. */
+async function stalledGet(url, path) {
+  const { request } = await import("node:http");
+  const { credential } = await handshake(url);
+  return new Promise((resolve, reject) => {
+    const req = request(`${url}${path}`, { headers: { Authorization: `Bearer ${credential}`, "X-Computer-Use-Protocol": "2.0" } }, (res) => {
+      res.pause();
+      resolve({ req, res });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+/** Read the rest of a paused response: bytes received, and whether it ended whole. */
+function drain(res) {
+  return new Promise((resolve) => {
+    let bytes = 0;
+    res.on("data", (chunk) => (bytes += chunk.length));
+    res.on("end", () => resolve({ bytes, complete: res.complete }));
+    res.on("error", () => resolve({ bytes, complete: false }));
+    res.on("close", () => resolve({ bytes, complete: res.complete }));
+    res.resume();
+  });
+}
+
+test("one listing hashes at most its byte budget; later listings finish the job", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-budget-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sha = (data) => createHash("sha256").update(data).digest("hex");
+  for (let i = 0; i < 5; i++) await fs.writeFile(join(root, `f${i}.bin`), Buffer.alloc(1000, i));
+  const { host, url } = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, maxOutboxFileBytes: 1024, maxOutboxHashBytes: 2048 } });
+  t.after(() => host.close());
+  const remote = createRemoteDriver({ url, token: TOKEN, maxOutboxFileBytes: 1024 });
+  const hashed = async () => (await remote.listOutbox()).filter((e) => e.sha256 !== null).length;
+  // Every name is listed every time; only the hashing is spread out.
+  assert.equal((await remote.listOutbox()).length, 5);
+  assert.equal(await hashed(), 4);
+  const entries = await remote.listOutbox();
+  assert.deepEqual(
+    entries.map((e) => e.sha256),
+    [0, 1, 2, 3, 4].map((i) => sha(Buffer.alloc(1000, i))),
+  );
+  // The budget is never below one file the host serves, so every listing makes progress.
+  const small = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, maxOutboxFileBytes: 1024, maxOutboxHashBytes: 1 } });
+  t.after(() => small.host.close());
+  const first = await createRemoteDriver({ url: small.url, token: TOKEN, maxOutboxFileBytes: 1024 }).listOutbox();
+  assert.equal(first.filter((e) => e.sha256 !== null).length, 1);
+});
+
+test("a stalled outbox download hits the operation deadline and frees its slot", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-deadline-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const size = 32 * 1024 * 1024;
+  await fs.writeFile(join(root, "big.bin"), Buffer.alloc(size, 7));
+  const { host, url } = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, operationTimeoutMs: 500, maxOutboxConcurrency: 1 } });
+  t.after(() => host.close());
+  const { res } = await stalledGet(url, "/v2/outbox/big.bin");
+  assert.equal(res.statusCode, 200);
+  assert.equal(Number(res.headers["content-length"]), size);
+  // Nobody reads it: the host is stuck on backpressure until its deadline (500 ms) cuts the response off.
+  // A client that never reads cannot see that happen, so look at what it leaves: a short body, and a free slot.
+  await delay(900);
+  const { bytes, complete } = await drain(res);
+  assert.equal(complete, false);
+  assert.ok(bytes < size, `${bytes} of ${size} bytes`);
+  // The slot is free again: a listing goes straight through.
+  const remote = createRemoteDriver({ url, token: TOKEN });
+  assert.deepEqual(
+    (await remote.listOutbox()).map((e) => e.name),
+    ["big.bin"],
+  );
+});
+
+test("outbox work is bounded per host: extra requests wait, beyond that they are refused, and a disconnect frees a slot", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-slots-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(join(root, "big.bin"), Buffer.alloc(32 * 1024 * 1024, 7));
+  await fs.writeFile(join(root, "small.txt"), "small");
+  const { host, url } = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, operationTimeoutMs: 10_000, maxOutboxConcurrency: 1 } });
+  t.after(() => host.close());
+  const holder = await stalledGet(url, "/v2/outbox/big.bin");
+  // One slot, two waiting places: two requests wait, the next is refused at once.
+  const waiting = [raw(url, "/v2/outbox"), raw(url, "/v2/outbox/small.txt")];
+  await delay(100);
+  const refused = await raw(url, "/v2/outbox");
+  assert.equal(refused.status, 429);
+  assert.deepEqual(await refused.json(), { error: "queue_full" });
+  // The holder goes away: its work stops, and the waiting requests are served.
+  holder.req.destroy();
+  const [listing, small] = await Promise.all(waiting);
+  assert.equal(listing.status, 200);
+  assert.deepEqual(
+    (await listing.json()).entries.map((e) => e.name),
+    ["big.bin", "small.txt"],
+  );
+  assert.equal(small.status, 200);
+  assert.equal(await small.text(), "small");
+});
+
+test("a file that grows during a download is never served past its size, and its response is cut off", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-grow-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const size = 32 * 1024 * 1024;
+  const file = join(root, "grow.bin");
+  await fs.writeFile(file, Buffer.alloc(size, 1));
+  const { host, url } = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, operationTimeoutMs: 10_000 } });
+  t.after(() => host.close());
+  const { res } = await stalledGet(url, "/v2/outbox/grow.bin");
+  assert.equal(Number(res.headers["content-length"]), size);
+  await delay(100);
+  await fs.appendFile(file, Buffer.alloc(8 * 1024 * 1024, 2));
+  const { bytes, complete } = await drain(res);
+  assert.equal(complete, false, "a body that no longer matches its digest must not end cleanly");
+  assert.ok(bytes <= size, `${bytes} bytes sent for a ${size}-byte file`);
+  // Once it stops changing, it is served whole.
+  const whole = await createRemoteDriver({ url, token: TOKEN }).downloadOutboxFile("grow.bin");
+  assert.equal(whole.size, size + 8 * 1024 * 1024);
+});
+
+test("closing the host stops outbox work in flight", linuxOnly, async (t) => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), "cu-outbox-close-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(join(root, "big.bin"), Buffer.alloc(32 * 1024 * 1024, 7));
+  const { host, url } = await startHost({ host: { outboxDir: root, outboxSettleMs: 0, operationTimeoutMs: 60_000 } });
+  const { res } = await stalledGet(url, "/v2/outbox/big.bin");
+  const started = Date.now();
+  await host.close();
+  // close() waits for nothing a stalled download holds, and the download ends unfinished.
+  assert.ok(Date.now() - started < 5000);
+  const { complete } = await drain(res);
+  assert.equal(complete, false);
+});

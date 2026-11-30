@@ -37,7 +37,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_OUTBOX_ENTRIES, OUTBOX_NAME } from "@wolpertingerlabs/computer-use";
-import { constants, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { constants, existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -65,6 +65,19 @@ const MAX_VERSIONS = 1000;
  * grow the manifest without bound.
  */
 const MAX_REFUSALS = MAX_OUTBOX_ENTRIES;
+/**
+ * The most a manifest written here may take on disk. Refusals beyond what
+ * fits are dropped (oldest first) and only counted ({@link Manifest.refusedOmitted}):
+ * delivered files are never dropped, since reading them back depends on
+ * their records, and the session limits already bound how many there are.
+ */
+const MAX_MANIFEST_BYTES = 256 * 1024;
+/**
+ * The most this reads of a manifest. Larger than {@link MAX_MANIFEST_BYTES}
+ * on purpose: a manifest an older Callboard wrote (pretty-printed, refusals
+ * unbounded) is still read, its file records kept and its refusals trimmed.
+ */
+const MAX_MANIFEST_READ_BYTES = 32 * 1024 * 1024;
 /** Endpoint mode, no complete baseline: why nothing was copied (the session's `problem`). */
 const NO_BASELINE = "the shared outbox could not be listed in full when the session opened, so nothing in it was copied";
 /** Endpoint mode, a baseline taken only after the session opened: what it may have held back. */
@@ -148,7 +161,9 @@ export function deliverablePathForChat(
   if (until !== undefined) {
     const root = inside(rootReal) !== undefined ? rootReal : resolve(deliverablesRoot(dataDir));
     try {
-      const manifest = JSON.parse(readFileSync(join(root, key, chat, session, "manifest.json"), "utf8")) as {
+      const path = join(root, key, chat, session, "manifest.json");
+      if (statSync(path).size > MAX_MANIFEST_READ_BYTES) return "refused";
+      const manifest = JSON.parse(readFileSync(path, "utf8")) as {
         files?: { storedName?: unknown; deliveredAt?: unknown }[];
       };
       const file = (Array.isArray(manifest.files) ? manifest.files : []).find((f) => f?.storedName === name);
@@ -216,7 +231,8 @@ interface StoredFile {
   mtimeMs: number;
   deliveredAt: number;
 }
-interface Manifest {
+/** A session's manifest.json. Exported for its serialization tests. */
+export interface Manifest {
   version: 1;
   sessionId: string;
   chatId: string;
@@ -226,6 +242,8 @@ interface Manifest {
   endedAt?: number;
   files: StoredFile[];
   refused: SandboxDeliveryRefusal[];
+  /** Refusals dropped to keep the manifest bounded: a count, so the record stays fixed-size however many there were. */
+  refusedOmitted?: number;
   problem?: string;
   lost?: "discarded" | "expired" | "gone" | "not-kept";
 }
@@ -249,6 +267,8 @@ export interface DeliveryReport {
   state: "live" | "complete" | "incomplete";
   files: SandboxDeliveredFile[];
   refused: SandboxDeliveryRefusal[];
+  /** More files were refused than `refused` lists. */
+  refusedOmitted?: number;
   problem?: string;
 }
 
@@ -476,7 +496,7 @@ export class SandboxDeliveries {
       manifest.refused.push({ name: entry.name, size: entry.size, reason });
       // Bounded: the oldest go first (DS-04 / M-22). This listing's refusals all sit at the newest end, and
       // one listing has at most MAX_OUTBOX_ENTRIES names, so they always fit.
-      if (manifest.refused.length > MAX_REFUSALS) manifest.refused.splice(0, manifest.refused.length - MAX_REFUSALS);
+      if (manifest.refused.length > MAX_REFUSALS) omitRefusals(manifest, manifest.refused.length - MAX_REFUSALS);
       changed = true;
       log.info(`Session ${manifest.sessionId}: not delivering ${JSON.stringify(entry.name)} (${entry.size} bytes): ${reason}`);
     };
@@ -897,6 +917,7 @@ export class SandboxDeliveries {
           ...(manifest.endedAt ? { endedAt: manifest.endedAt } : {}),
           files: report.files,
           refused: report.refused,
+          ...(report.refusedOmitted ? { refusedOmitted: report.refusedOmitted } : {}),
           ...(manifest.problem ? { problem: manifest.problem } : {}),
           ...(manifest.lost ? { lost: manifest.lost } : {}),
         });
@@ -921,8 +942,10 @@ export class SandboxDeliveries {
         const files = session.files.filter((file) => source.until === undefined || file.deliveredAt <= source.until);
         if (!files.length) continue;
         seen.add(session.sessionId);
+        // Another chat's refusals (listed or only counted) stay with it.
+        const { refusedOmitted: _omitted, ...rest } = session;
         sessions.push({
-          ...session,
+          ...rest,
           state: session.state === "live" ? "incomplete" : session.state,
           files,
           refused: [],
@@ -952,6 +975,7 @@ export class SandboxDeliveries {
         };
       }),
       refused: manifest.refused.map((r) => ({ ...r })),
+      ...(manifest.refusedOmitted ? { refusedOmitted: manifest.refusedOmitted } : {}),
       ...(manifest.problem ? { problem: manifest.problem } : {}),
     };
   }
@@ -1041,7 +1065,7 @@ export class SandboxDeliveries {
     const temp = join(dir, `.manifest-${randomUUID()}`);
     const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(manifest, null, 2)}\n`);
+      await handle.writeFile(serializeManifest(manifest));
       await handle.sync();
     } finally {
       await handle.close();
@@ -1060,6 +1084,10 @@ export class SandboxDeliveries {
       const path = join(dir, "manifest.json");
       const stat = await lstat(path);
       if (!stat.isFile()) return undefined;
+      if (stat.size > MAX_MANIFEST_READ_BYTES) {
+        log.warn(`${path} is ${stat.size} bytes, more than a manifest can be; not read`);
+        return undefined;
+      }
       raw = await readFile(path, "utf8");
     } catch {
       return undefined;
@@ -1097,8 +1125,9 @@ function parseManifest(raw: string, expected: { sessionId: string; chatId: strin
         Number.isSafeInteger(r.size) &&
         ["too-large", "session-total", "file-count", "storage-full"].includes(r.reason),
     )
-    // A manifest written before refusals were bounded keeps only its newest.
-    .slice(-MAX_REFUSALS);
+    // Only the fields a refusal has, whatever else an older or edited manifest put there.
+    .map((r) => ({ name: r.name, size: r.size, reason: r.reason }));
+  const omitted = Number.isSafeInteger(value.refusedOmitted) && Number(value.refusedOmitted) > 0 ? Number(value.refusedOmitted) : 0;
   return {
     version: 1,
     sessionId: expected.sessionId,
@@ -1108,11 +1137,41 @@ function parseManifest(raw: string, expected: { sessionId: string; chatId: strin
     startedAt: Number.isFinite(value.startedAt) ? Number(value.startedAt) : 0,
     ...(Number.isFinite(value.endedAt) ? { endedAt: Number(value.endedAt) } : {}),
     files: files.map((f) => ({ ...f, mtimeMs: Number.isFinite(f.mtimeMs) ? f.mtimeMs : 0, deliveredAt: Number.isFinite(f.deliveredAt) ? f.deliveredAt : 0 })),
-    refused,
+    // A manifest written before refusals were bounded keeps only its newest; the rest are counted.
+    refused: refused.slice(-MAX_REFUSALS),
+    ...(omitted + Math.max(0, refused.length - MAX_REFUSALS) ? { refusedOmitted: omitted + Math.max(0, refused.length - MAX_REFUSALS) } : {}),
     ...(typeof value.problem === "string" ? { problem: value.problem.slice(0, 500) } : {}),
     ...(value.lost === "discarded" || value.lost === "expired" || value.lost === "gone" || value.lost === "not-kept" ? { lost: value.lost } : {}),
   };
 }
+
+/** Drop the `count` oldest refusals, counting them instead. */
+function omitRefusals(manifest: Manifest, count: number): void {
+  if (count <= 0) return;
+  const dropped = manifest.refused.splice(0, count).length;
+  manifest.refusedOmitted = Math.min(Number.MAX_SAFE_INTEGER, (manifest.refusedOmitted ?? 0) + dropped);
+}
+
+/**
+ * A manifest as written: compact JSON, at most {@link MAX_MANIFEST_BYTES}.
+ * Past that, the oldest refusals go (counted) until it fits; file records are
+ * never dropped. Trims `manifest` itself, so what is kept in memory is what
+ * is on disk.
+ */
+export function serializeManifest(manifest: Manifest): string {
+  let text = `${JSON.stringify(manifest)}\n`;
+  while (Buffer.byteLength(text) > MAX_MANIFEST_BYTES && manifest.refused.length) {
+    // Drop about as many as the excess takes, at their average size, at least one.
+    const over = Buffer.byteLength(text) - MAX_MANIFEST_BYTES;
+    const each = Buffer.byteLength(JSON.stringify(manifest.refused)) / manifest.refused.length;
+    omitRefusals(manifest, Math.min(manifest.refused.length, Math.max(1, Math.ceil(over / each))));
+    text = `${JSON.stringify(manifest)}\n`;
+  }
+  if (Buffer.byteLength(text) > MAX_MANIFEST_BYTES)
+    log.warn(`Session ${manifest.sessionId}: its manifest's ${manifest.files.length} file records alone take ${Buffer.byteLength(text)} bytes`);
+  return text;
+}
+export const MANIFEST_LIMITS = Object.freeze({ bytes: MAX_MANIFEST_BYTES, readBytes: MAX_MANIFEST_READ_BYTES, refusals: MAX_REFUSALS });
 
 /** `report.pdf` → `report (2).pdf`; `archive.tar.gz` → `archive (2).tar.gz`; `README` → `README (2)`. */
 export function versionName(name: string, n: number): string {
