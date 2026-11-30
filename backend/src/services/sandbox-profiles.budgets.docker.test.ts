@@ -17,7 +17,7 @@
  *    budget passes it.
  * 4. The whole build's deadline stops it, and leaves no build container.
  *
- * Cleanup removes only images this test can prove it made (see sweep()):
+ * Cleanup removes only images this test can prove it made (see cleanUp()):
  * its tags, which are per-run (`m23test-<random>`); images descending from
  * its own per-run base or builder, which nothing else builds on; and the
  * base build's own layers below those two, which are new since the test
@@ -39,7 +39,7 @@ import {
   profilePackagesTag,
   type ProfileRecipe,
 } from "@wolpertingerlabs/computer-use";
-import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
+import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest, type DockerRunner } from "./sandbox-image.js";
 import { contextEntries, tarStream } from "./sandbox-build-context.js";
 import { buildProfileImage, makeEntry } from "./sandbox-profiles.js";
 
@@ -51,63 +51,113 @@ const repository = `callboard/computer-use-profile-m23test-${suffix}`;
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const tags: string[] = [];
 /**
- * The test's own bookkeeping, for sweep(): every image there when it started, the IDs of the per-run
+ * The test's own bookkeeping, for cleanUp(): every image there when it started, the IDs of the per-run
  * base and builder it built (recorded by their tags), and every ID its builds printed after ` ---> Using
  * cache` (another build's image, possibly: never removed).
  */
-const own = { before: new Set<string>(), recorded: new Set<string>(), cacheHits: new Set<string>() };
+const own = { before: new Set<string>(), recorded: new Set<string>(), cacheHits: new Set<string>(), baseSteps: new Set<string>() };
+/**
+ * The base build's own step results (not a FROM, not a cache hit). Its Dockerfile is Callboard's, with
+ * no recipe in it, so its output is the test's own: this is how the layers of its internal `build`
+ * stage, which neither tag descends from, are known.
+ */
+let inBaseBuild = false;
 let pending = "";
-let afterCache = false;
+let skip: "cache" | "from" | undefined;
 function onBuildOutput(chunk: string) {
   const lines = (pending + chunk).split("\n");
   pending = lines.pop() ?? "";
   for (const line of lines) {
     if (/^ ---> Using cache\s*$/.test(line)) {
-      afterCache = true;
+      skip = "cache";
+      continue;
+    }
+    if (/^Step \d+\/\d+ : FROM /i.test(line)) {
+      skip = "from";
       continue;
     }
     const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
     if (!match) continue;
-    if (afterCache) own.cacheHits.add(match[1]!);
-    afterCache = false;
+    // Its parent link, read now, while the image certainly exists (see links).
+    linking.push(inspectLink(match[1]!));
+    if (skip === "cache") own.cacheHits.add(match[1]!);
+    else if (!skip && inBaseBuild) own.baseSteps.add(match[1]!);
+    skip = undefined;
   }
 }
 const hex = (id: string) => id.trim().replace(/^sha256:/, "");
 const allImages = async () => (await docker(["images", "-aq", "--no-trunc"])).split("\n").map(hex).filter(Boolean);
+/** What is known of the images new since the test started: tags, parent. */
 /**
- * Remove, by ID, children first, with --no-prune and never -f, only what this test provably made. Of the
- * images new since it started:
- * - those descending from its recorded per-run base or builder (nothing else knows their IDs to build on);
- * - with `ancestors`, those below them (the base build's own steps), unless the build took them from the
- *   cache (another build may have made those).
- * Tagged images are left to the tag removals.
+ * Parent links seen so far, kept after an image is gone. With the containerd image store, removing a tag
+ * deletes that image even when it has children (Callboard untags a profile's package image after its
+ * build), and the children's chain then points at nothing; this remembers where it led.
  */
-async function sweep(ancestors: boolean): Promise<void> {
-  const fresh = (await allImages()).filter((id) => !own.before.has(id));
+const links = new Map<string, string>();
+const linking: Promise<unknown>[] = [];
+async function inspectLink(id: string): Promise<{ tags: number; parent: string } | undefined> {
+  const out = await docker(["image", "inspect", "--format", '{{.Id}}\t{{len .RepoTags}}\t{{index . "Parent"}}', id]).catch(() => "");
+  const [full, tags, parent] = out.trim().split("\t");
+  if (!out || !full) return undefined;
+  const link = { tags: Number(tags), parent: /^sha256:[0-9a-f]{64}$/.test(parent ?? "") ? hex(parent!) : "" };
+  if (link.parent) links.set(hex(full), link.parent);
+  return link;
+}
+async function freshInfo(): Promise<Map<string, { tags: number; parent: string }>> {
   const info = new Map<string, { tags: number; parent: string }>();
-  for (const id of fresh) {
-    const out = await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', `sha256:${id}`]).catch(() => "");
-    const [tags, parent] = out.trim().split("\t");
-    if (out) info.set(id, { tags: Number(tags), parent: /^sha256:[0-9a-f]{64}$/.test(parent ?? "") ? hex(parent!) : "" });
+  for (const id of (await allImages()).filter((id) => !own.before.has(id))) {
+    const link = await inspectLink(`sha256:${id}`);
+    if (link) info.set(id, link);
   }
-  const descends = (id: string) => {
-    for (let at = info.get(id)?.parent, n = 0; at && n < 1000; at = info.get(at)?.parent, n++) if (own.recorded.has(at)) return true;
-    return false;
-  };
-  const below = new Set<string>();
-  if (ancestors)
-    for (const root of own.recorded)
-      for (let at = info.get(root)?.parent; at && info.has(at) && ![...own.cacheHits].some((short) => at!.startsWith(short)); at = info.get(at)?.parent)
-        below.add(at);
+  return info;
+}
+/** The real docker, but an image about to be removed has its parent link remembered first. */
+const watchedDocker: DockerRunner = async (args, options) => {
+  if (args[0] === "rmi") for (const ref of args.slice(1).filter((a) => !a.startsWith("-"))) await inspectLink(ref);
+  return execDocker()(args, options);
+};
+const printedIn = (set: Set<string>, id: string) => [...set].some((short) => id.startsWith(short));
+/**
+ * Taken from the cache, and not made by the base build first. (Its second target takes the first
+ * target's layers from the cache: those are still the test's.) Never removed.
+ */
+const isCacheHit = (id: string) => printedIn(own.cacheHits, id) && !printedIn(own.baseSteps, id);
+/** Remove `ids` that are still untagged, children first (by `info`), with --no-prune and never -f. */
+async function removeUntagged(ids: Iterable<string>, info: Map<string, { tags: number; parent: string }>): Promise<void> {
   const depth = (id: string) => {
     let n = 0;
-    for (let at = info.get(id)?.parent; at && info.has(at); at = info.get(at)?.parent) n++;
+    for (let at = info.get(id)?.parent; at && info.has(at) && n < 1000; at = info.get(at)?.parent) n++;
     return n;
   };
-  const mine = [...info.keys()].filter((id) => info.get(id)!.tags === 0 && (descends(id) || below.has(id) || own.recorded.has(id)));
-  for (const id of mine.sort((a, b) => depth(b) - depth(a))) await docker(["rmi", "--no-prune", `sha256:${id}`]).catch(() => {});
+  for (const id of [...ids].sort((a, b) => depth(b) - depth(a))) {
+    const tags = await docker(["image", "inspect", "--format", "{{len .RepoTags}}", `sha256:${id}`]).catch(() => "");
+    if (tags.trim() === "0") await docker(["rmi", "--no-prune", `sha256:${id}`]).catch(() => {});
+  }
 }
-
+/**
+ * Everything this test provably made, decided from one snapshot taken before anything is removed (so no
+ * removal can hide the rest), then removed by ID, children first, with --no-prune and never -f:
+ * - its profile tags, and its base and builder tags;
+ * - images new since it started that descend from its recorded per-run base or builder (nothing else knows
+ *   their IDs to build on);
+ * - below those two, the new images in their parent chains, and the base build's own step results: never
+ *   one a build took from the cache that the base build did not make first (another build may have made it).
+ */
+async function cleanUp(): Promise<void> {
+  await Promise.all(linking);
+  const info = await freshInfo();
+  const parentOf = (id: string) => info.get(id)?.parent || links.get(id);
+  const descends = (id: string) => {
+    for (let at = parentOf(id), n = 0; at && n < 1000; at = parentOf(at), n++) if (own.recorded.has(at)) return true;
+    return false;
+  };
+  const mine = new Set<string>([...own.recorded].filter((id) => info.has(id)));
+  for (const id of info.keys()) if (descends(id) || printedIn(own.baseSteps, id)) mine.add(id);
+  for (const root of own.recorded) for (let at = info.get(root)?.parent; at && info.has(at) && !isCacheHit(at); at = info.get(at)?.parent) mine.add(at);
+  for (const tag of [...tags].reverse()) await docker(["rmi", "--no-prune", tag]).catch(() => {});
+  // A few passes: one an image's child was still blocking is retried once the child is gone.
+  for (let pass = 0; pass < 3; pass++) await removeUntagged(mine, info);
+}
 function sh(cmd: string, args: string[], cwd: string, timeout = 300_000): Promise<string> {
   return new Promise((resolve, reject) =>
     execFile(cmd, args, { cwd, encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) =>
@@ -153,7 +203,9 @@ beforeAll(async () => {
   for (const name of ["honest", "ratio", "many", "deep"]) seed(name, `${name}.tar.gz`);
   tags.push(builderImage, baseImage);
   own.before = new Set(await allImages());
+  inBaseBuild = true;
   await buildSandboxImage({ image: baseImage, builderImage, onOutput: onBuildOutput });
+  inBaseBuild = false;
   // Recorded by the tags this test just created.
   for (const tag of [baseImage, builderImage]) {
     const id = await imageId(execDocker(), tag);
@@ -164,12 +216,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!enabled) return;
   const before = (await allImages()).length;
-  // The profile tags (newest first), then what was built on the per-run base and builder, then those two
-  // tags, then the base build's own layers below them.
-  for (const tag of [...tags].reverse().filter((tag) => tag !== baseImage && tag !== builderImage)) await docker(["rmi", "--no-prune", tag]).catch(() => {});
-  await sweep(false);
-  for (const tag of [builderImage, baseImage]) await docker(["rmi", "--no-prune", tag]).catch(() => {});
-  await sweep(true);
+  await cleanUp();
   console.log(`m23 docker test: ${before} images before cleanup, ${(await allImages()).length} after; ${own.before.size} when it started`);
   // What this test made, file by file: never a recursive delete.
   const cache = join(dataDir, "sandbox-desktop", "profile-downloads");
@@ -209,7 +256,7 @@ async function build(name: string, extra: Record<string, unknown>, options: { de
   let output = "";
   const result = buildProfileImage({
     entry,
-    docker: execDocker(),
+    docker: watchedDocker,
     dataDir,
     baseImage,
     onOutput: (chunk) => {
