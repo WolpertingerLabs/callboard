@@ -724,6 +724,45 @@ export function protectedFolderRefusal(dirs: readonly (string | undefined | null
   return null;
 }
 
+/**
+ * The protected entry a directory that Callboard would move or remove
+ * (archive a worktree, discard one) contains or lies inside, or null. The
+ * "contains" direction matters here, unlike {@link protectedFolderRefusal}:
+ * moving a directory moves every entry inside it, so a worktree holding an
+ * app plugin or a known marketplace would take it out from under Callboard
+ * (and a rescan would then drop the plugin). Every entry counts, readable
+ * ones (plugins, marketplaces) included, lexically and through real paths.
+ */
+export function protectedContainedHit(dir: string, opts: ProtectedEntryOptions = {}): ProtectedHit | null {
+  if (CONTROL_PATHS_UNPROTECTED) return null;
+  if (typeof dir !== "string" || !dir || dir.includes("\0")) return { path: String(dir), entry: "", class: "invalid", relation: "invalid" };
+  const lexical = resolve(expandHome(dir, opts.home ?? homedir()));
+  const forms = [...new Set([lexical, realOfPrefix(lexical)])];
+  for (const { entry, forms: entryForms } of formsFor(opts)) {
+    for (const d of forms)
+      for (const f of entryForms) {
+        if (isWithin(d, f)) return { path: dir, entry: entry.path, class: entry.class, relation: "ancestor" };
+        if (isWithin(f, d)) return { path: dir, entry: entry.path, class: entry.class, relation: "inside" };
+      }
+  }
+  return null;
+}
+
+/** For a directory Callboard is asked to move, remove or take over: the refusal, or null. See {@link protectedContainedHit}. */
+export function protectedContainedRefusal(dirs: readonly (string | undefined | null)[]): string | null {
+  for (const d of dirs) {
+    if (typeof d !== "string") continue;
+    const hit = protectedContainedHit(d);
+    if (!hit) continue;
+    if (hit.relation === "invalid") return `Refused: ${d} is not a valid path.`;
+    const label = PROTECTED_CLASS_LABELS[hit.class as ProtectedClass];
+    return hit.relation === "ancestor"
+      ? `Refused: ${d} contains ${hit.entry} (${label}), so Callboard won't move or remove it. Move that out first, or ask the user.`
+      : `Refused: ${d} is inside ${hit.entry} (${label}), so Callboard won't move or remove it.`;
+  }
+  return null;
+}
+
 /** Throw (with {@link protectedPathMessage}) when `p` is protected. For Callboard's own path arguments. */
 export function assertNotProtected(p: string, opts: CheckOptions = {}): void {
   const hit = checkProtectedPath(p, opts);

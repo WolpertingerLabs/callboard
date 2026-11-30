@@ -30,9 +30,10 @@ const log = createLogger("job-space-scope");
  * `resolveNewChatSpace` (space-service.ts) for a chat with no tree to join:
  * the requested space when it is live, else the folder rules. Repeated here
  * rather than imported: space-service reaches claude.ts, which imports the
- * job runner that imports this module.
+ * job runner that imports this module. Pinned to it by
+ * job-space-scope.parity.test.ts.
  */
-function landingFor(requested: string | undefined, folder: string): string {
+export function landingFor(requested: string | undefined, folder: string): string {
   if (requested) {
     const space = getSpace(requested);
     if (space && !space.archived) return space.id;
