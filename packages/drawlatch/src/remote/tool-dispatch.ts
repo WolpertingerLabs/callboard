@@ -76,6 +76,7 @@ import {
   oversizedParams,
   resolveListenerLimits,
 } from './ingestors/listener-limits.js';
+import { shadowedParams } from './ingestors/listener-fields.js';
 import { egressPolicyFor } from '../shared/egress-policy.js';
 import { endpointPolicy, readTextCapped, safeFetch } from './safe-fetch.js';
 import { assertNoControlChars, isEndpointAllowed, normalizeOutboundUrl } from './url-policy.js';
@@ -1887,6 +1888,8 @@ export const toolHandlers: Record<string, ToolHandler> = {
     }
 
     let mergedParams: Record<string, unknown>;
+    /** The overrides entry the params are saved into. */
+    let savedInto: IngestorOverrides;
 
     if (instance_id) {
       // Multi-instance: write to listenerInstances
@@ -1966,8 +1969,9 @@ export const toolHandlers: Record<string, ToolHandler> = {
       if (existing) {
         existing.params = { ...(existing.params ?? {}), ...incoming };
         mergedParams = existing.params;
+        savedInto = existing;
       } else {
-        connInstances[instance_id] = { params: incoming };
+        savedInto = connInstances[instance_id] = { params: incoming };
         mergedParams = incoming;
       }
     } else {
@@ -1978,7 +1982,25 @@ export const toolHandlers: Record<string, ToolHandler> = {
         (callerConfig.ingestorOverrides[connection] = {});
       overrides.params = { ...(overrides.params ?? {}), ...incoming };
       mergedParams = overrides.params;
+      savedInto = overrides;
     }
+
+    // A param whose typed override the operator also set at the top level is
+    // saved but has no effect (the operator's value wins): say so.
+    const shadowed = route.ingestorConfig
+      ? shadowedParams(
+          savedInto,
+          route.listenerConfig.fields,
+          route.ingestorConfig.type,
+          Object.keys(incoming),
+        )
+      : [];
+    const shadowWarning =
+      shadowed.length > 0
+        ? `Saved, but ${shadowed.join(', ')} ha${shadowed.length === 1 ? 's' : 've'} no effect: ` +
+          'the operator set the same override directly in ingestorOverrides/listenerInstances, ' +
+          'which takes precedence.'
+        : undefined;
 
     // The merge is in memory only: refusing here leaves the file untouched.
     const sizeError = oversizedParams(mergedParams, limits);
@@ -2008,7 +2030,9 @@ export const toolHandlers: Record<string, ToolHandler> = {
             connection,
             ...(instance_id && { instance_id }),
             params: projectListenerParams(mergedParams, route.listenerConfig.fields),
-            warning: `Params saved but the listener was not restarted: ${reasons}`,
+            warning:
+              `Params saved but the listener was not restarted: ${reasons}` +
+              (shadowWarning ? ` ${shadowWarning}` : ''),
           };
         }
       } catch (err) {
@@ -2033,6 +2057,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
       connection,
       ...(instance_id && { instance_id }),
       params: projectListenerParams(mergedParams, route.listenerConfig.fields),
+      ...(shadowWarning && { warning: shadowWarning }),
     };
   },
 

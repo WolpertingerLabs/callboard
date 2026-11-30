@@ -28,6 +28,7 @@ export {
   verifyTrelloSignature,
   extractTrelloActionType,
   extractTrelloActionId,
+  extractTrelloActionDate,
   type TrelloWebhookPayload,
   type TrelloWebhookAction,
   type TrelloWebhookInfo,

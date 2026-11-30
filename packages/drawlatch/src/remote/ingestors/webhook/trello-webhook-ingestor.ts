@@ -21,11 +21,15 @@ import {
   verifyTrelloSignature,
   extractTrelloActionType,
   extractTrelloActionId,
+  extractTrelloActionDate,
   TRELLO_SIGNATURE_HEADER,
 } from './trello-types.js';
 import { createLogger } from '../../../shared/logger.js';
 
 const log = createLogger('webhook');
+
+/** How far in the future a signed action date may be (clock skew): 5 minutes. */
+const TRELLO_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 // ── Trello Webhook Ingestor ─────────────────────────────────────────────
 
@@ -155,6 +159,41 @@ export class TrelloWebhookIngestor extends WebhookIngestor {
       actionType,
       payload: body,
     };
+  }
+
+  /**
+   * The delivery's replay identity: the action ID inside the signed body
+   * (Trello retries with the same body).
+   */
+  /** The delivery ID is inside the signed body: a conflict is acknowledged. */
+  protected override readonly deliveryIdIsSigned = true;
+
+  protected override deliveryIdentity(
+    _headers: Record<string, string | string[] | undefined>,
+    body: unknown,
+  ): { id: string } | undefined {
+    const actionId = extractTrelloActionId(body);
+    return actionId ? { id: `trello:${actionId}` } : undefined;
+  }
+
+  /**
+   * Trello signs no timestamp header, but the signed body carries the
+   * action's `date`. A delivery whose action is older than the replay
+   * store keeps bindings, or dated in the future beyond clock skew, is
+   * refused: past the store's window a replay could not be recognised.
+   */
+  protected override staleReason(
+    _headers: Record<string, string | string[] | undefined>,
+    body: unknown,
+  ): string | undefined {
+    const date = extractTrelloActionDate(body);
+    if (date === undefined) return undefined;
+    const at = Date.parse(date);
+    if (Number.isNaN(at)) return 'Malformed action date';
+    const now = Date.now();
+    if (at < now - this.replayRetentionMs) return 'Action date outside the replay window';
+    if (at > now + TRELLO_MAX_CLOCK_SKEW_MS) return 'Action date in the future';
+    return undefined;
   }
 
   /**
