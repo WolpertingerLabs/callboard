@@ -271,14 +271,14 @@ describe('PUT /callers/:alias/google', () => {
     expect(fs.statSync(getRemoteConfigPath()).mode & 0o777).toBe(0o600);
   });
 
-  it('replaces the file atomically (new inode) and keeps another mode', async () => {
+  it('replaces the file atomically (new inode) and tightens a looser mode to 0600', async () => {
     fs.chmodSync(getRemoteConfigPath(), 0o640);
     const inode = fs.statSync(getRemoteConfigPath()).ino;
     const res = await req('PUT', '/callers/alice/google', valid);
     expect(res.status).toBe(200);
     const st = fs.statSync(getRemoteConfigPath());
     expect(st.ino).not.toBe(inode);
-    expect(st.mode & 0o777).toBe(0o640);
+    expect(st.mode & 0o777).toBe(0o600);
     expect(fs.readdirSync(configDir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 

@@ -26,6 +26,9 @@ migrateDrawlatchDirs();
 migrateDrawlatchKeyLayouts();
 // Once, before any router, watcher or session reads an agent's caller.
 migrateCallerBindings();
+// Before the .env is read: tighten any credential file or directory left
+// group- or world-readable (logged by path). See services/secret-inventory.ts.
+repairDataDirSecretModes(createLogger("secret-modes"));
 // Each file is checked before it is applied (`loadCheckedEnvFile`): an
 // INSTANCE_NAME that fails validation is ignored, and auth keys assigned more
 // than once with disagreeing values are dropped from that file — the shape an
@@ -101,6 +104,7 @@ import { initEventWatchers, shutdownEventWatchers } from "./services/event-watch
 import { shutdownAuditLog } from "./services/audit-log.js";
 import { shutdownDebounce } from "./services/trigger-debounce.js";
 import { initCliWatcher, shutdownCliWatcher } from "./services/cli-watcher.js";
+import { repairDataDirSecretModes } from "./services/secret-inventory.js";
 import { getAgentSettings, migrateCallerBindings, migrateDrawlatchDirs, migrateDrawlatchKeyLayouts } from "./services/agent-settings.js";
 import { ensureCallerEnrolled } from "./services/proxy-singleton.js";
 import { startLocalDaemon, stopLocalDaemon } from "./services/local-daemon.js";
