@@ -14,7 +14,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
@@ -197,13 +197,69 @@ async function turn(
       model_providers: { mock: { name: "mock", base_url: api.url, env_key: "MOCK_API_KEY", wire_api: "responses", supports_websockets: false } },
     },
   });
-  const thread = codex.startThread({ ...threadOptions, model: "mock-model" });
-  try {
-    await thread.run("go");
-  } catch (err) {
-    return `RUN-ERROR ${err instanceof Error ? err.message : String(err)}`;
+  // Every path the profile names; a failed start may leave Codex's mount
+  // placeholders at the ones that were missing (see START_RACE).
+  const named = [...profilePaths.paths, ...profilePaths.readablePaths];
+  for (let attempt = 1; ; attempt++) {
+    api.bodies = [];
+    const missing = named.filter((p) => !existsSync(p));
+    let out: string;
+    try {
+      await codex.startThread({ ...threadOptions, model: "mock-model" }).run("go");
+      out = api.bodies.slice(1).join("\n");
+    } catch (err) {
+      out = `RUN-ERROR ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (!isStartRace(out) || attempt === START_ATTEMPTS) return out;
+    console.warn(
+      `[codex protected-paths cli] session start failed in Codex's sandbox setup (attempt ${attempt}/${START_ATTEMPTS}), retrying: ${out.slice(0, 400)}`,
+    );
+    removePlaceholders(missing);
   }
-  return api.bodies.slice(1).join("\n");
+}
+
+/**
+ * Retrying a turn is only sound when nothing in it ran. Codex 0.172 starts
+ * every session by reading AGENTS.md through a sandboxed "fs helper" under the
+ * turn's profile. For each protected path that doesn't exist, codex-linux-
+ * sandbox creates an empty placeholder on the host as the bind-mount target
+ * and removes it afterwards; the existence check that picks a placeholder runs
+ * before the registry lock is taken, so concurrent helpers in one session race
+ * on the same placeholders (codex-rs/linux-sandbox/src/linux_run_main.rs,
+ * `register_synthetic_mount_targets`). The loser's bwrap fails with "Unable to
+ * find" / "Unable to remount destination" / "Can't find source path" on a
+ * path the fixture never created, and the session dies at thread/start. Under
+ * the full suite that was ~1 run in 8; the assertions then read "Codex refused
+ * to start" as "the write didn't land".
+ *
+ * So: retried only when the session never reached the model (no request at
+ * all, so no tool call ran) and died in that helper. Never the assertion. A
+ * turn the profile is *meant* to refuse (the B1 control) fails the same way on
+ * every attempt and still returns RUN-ERROR; one that starts on a retry is a
+ * real start, with the same profile, against the same fixture.
+ */
+const START_ATTEMPTS = 4;
+const START_RACE = /thread\/start failed: .*fs sandbox helper failed .*bwrap: /;
+function isStartRace(out: string): boolean {
+  return out.startsWith("RUN-ERROR") && api.bodies.length === 0 && START_RACE.test(out);
+}
+
+/**
+ * Put the fixture back before a retry: a placeholder Codex left at a path that
+ * was missing (an empty file or directory) is removed. Leaving one made the
+ * next attempt, or the next test sharing the HOME, see `~/.callboard-dev` as
+ * present and build a different profile.
+ */
+function removePlaceholders(missingBefore: string[]) {
+  for (const p of missingBefore) {
+    try {
+      const st = lstatSync(p);
+      if (st.isDirectory() && readdirSync(p).length === 0) rmdirSync(p);
+      else if (st.isFile() && st.size === 0) rmSync(p);
+    } catch {
+      // Still missing: nothing was left.
+    }
+  }
 }
 
 const call = (name: string, args: Record<string, unknown>) => ({ type: "function_call", id: "fc_1", call_id: "call_1", name, arguments: JSON.stringify(args) });
@@ -269,31 +325,41 @@ describe.skipIf(!probe.supported)("Codex: a user writable_roots entry can't reop
  * (protectedPathForms) now deny the missing directory itself.
  */
 describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-dev, real CLI (#646 B1)", () => {
-  const h = join(root, "b1-home");
-  const prod = join(h, ".callboard");
-  mkdirSync(join(prod, "operator"), { recursive: true });
-  writeFileSync(join(prod, "operator", "seal.key"), "B1-SEAL-SENTINEL");
-  const b1repo = join(root, "b1-repo");
-  mkdirSync(b1repo, { recursive: true });
-  const forms = () => protectedPathForms({ dataDir: prod, home: h, settings: null, env: {}, packageRootEnv: join(root, "b1-pkg", ".env") });
-  const probeCmd = call("exec_command", {
-    // Markers assembled at run time, so the command's own text (which the
-    // request body carries) can't satisfy the checks.
-    cmd: `printf 'START%sED\\n' ''; cat "${join(prod, "operator", "seal.key")}"; mkdir -p "${join(h, ".callboard-dev", "operator")}" && printf 'MA%sDE\\n' ''`,
-  });
+  // A HOME of its own per test. They used to share one, so a ~/.callboard-dev
+  // left behind by one turn (a Codex mount placeholder from a failed start)
+  // changed the profile the next test built, and it failed for the first one.
+  let k = 0;
+  const fresh = () => {
+    const h = join(root, `b1-home-${++k}`);
+    const prod = join(h, ".callboard");
+    mkdirSync(join(prod, "operator"), { recursive: true });
+    writeFileSync(join(prod, "operator", "seal.key"), "B1-SEAL-SENTINEL");
+    const b1repo = join(root, `b1-repo-${k}`);
+    mkdirSync(b1repo, { recursive: true });
+    const forms = () => protectedPathForms({ dataDir: prod, home: h, settings: null, env: {}, packageRootEnv: join(root, "b1-pkg", ".env") });
+    const probeCmd = call("exec_command", {
+      // Markers assembled at run time, so the command's own text (which the
+      // request body carries) can't satisfy the checks.
+      cmd: `printf 'START%sED\\n' ''; cat "${join(prod, "operator", "seal.key")}"; mkdir -p "${join(h, ".callboard-dev", "operator")}" && printf 'MA%sDE\\n' ''`,
+    });
+    return { h, prod, b1repo, forms, probeCmd };
+  };
 
   it("control: the uncollapsed entries (parent missing) don't start in a chat whose folder is HOME", async () => {
+    const { h, prod, probeCmd } = fresh();
     const raw = [join(prod, "operator"), join(h, ".callboard-dev", "operator"), join(h, ".callboard-dev", "chats")];
     expect(await turn(h, probeCmd, true, { home: h, dataDir: prod, paths: { none: raw } })).toMatch(/RUN-ERROR/);
   }, 120_000);
 
   it.each([
-    ["the chat's folder is HOME", () => ({ cwd: h, roots: undefined as string[] | undefined })],
-    ["HOME is in writable_roots", () => ({ cwd: b1repo, roots: [h] })],
+    ["the chat's folder is HOME", (b: ReturnType<typeof fresh>) => ({ cwd: b.h, roots: undefined as string[] | undefined })],
+    ["HOME is in writable_roots", (b: ReturnType<typeof fresh>) => ({ cwd: b.b1repo, roots: [b.h] as string[] | undefined })],
   ])(
     "%s: starts, the seal key is unreadable, and ~/.callboard-dev can't be created",
     async (_label, c) => {
-      const { cwd, roots } = c();
+      const b = fresh();
+      const { h, prod, forms, probeCmd } = b;
+      const { cwd, roots } = c(b);
       const f = forms();
       expect(f.none).toContain(join(h, ".callboard-dev"));
       const out = await turn(cwd, probeCmd, true, {
