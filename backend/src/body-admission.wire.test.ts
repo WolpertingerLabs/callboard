@@ -532,6 +532,15 @@ describe("login throttle", () => {
     expect(statuses).toEqual([401, 401, 401, 429]);
     expect((await request("POST", "/api/auth/login", from("2001:db8:77:2::1"), JSON.stringify({ password: PASSWORD }))).status).toBe(200);
   });
+
+  it("keeps tailnet (ULA) peers apart: one node's lockout does not reach another in the same /64", async () => {
+    const from = (ip: string) => ({ ...json, "x-forwarded-for": ip });
+    const wrong = JSON.stringify({ password: "nope" });
+    const statuses = [];
+    for (let i = 0; i < 4; i++) statuses.push((await request("POST", "/api/auth/login", from("fd7a:115c:a1e0::10"), wrong)).status);
+    expect(statuses).toEqual([401, 401, 401, 429]);
+    expect((await request("POST", "/api/auth/login", from("fd7a:115c:a1e0::11"), JSON.stringify({ password: PASSWORD }))).status).toBe(200);
+  });
 });
 
 describe("logout and auth-check need no parser", () => {

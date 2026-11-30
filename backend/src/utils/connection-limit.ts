@@ -6,8 +6,10 @@ import { createLogger } from "./logger.js";
 const log = createLogger("connection-limit");
 
 /**
- * Concurrent connections one remote client bucket (an IPv4 address or an
- * IPv6 /64; see `addressBucket`) may hold open.
+ * Concurrent connections one remote client bucket may hold open. The bucket is
+ * `addressBucket`'s, shared with the login throttle: a global IPv6 /64, and
+ * otherwise one address (IPv4, and ULA/link-local IPv6, so tailnet and LAN
+ * peers each get their own).
  *
  * Measured against what the UI opens: a browser holds at most 6 HTTP/1.1
  * connections to one host however many tabs it has (Chrome and Firefox

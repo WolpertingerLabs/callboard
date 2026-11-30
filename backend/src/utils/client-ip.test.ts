@@ -218,22 +218,48 @@ describe("addressBucket", () => {
   it.each([
     ["203.0.113.9", "203.0.113.9"],
     ["::ffff:203.0.113.9", "203.0.113.9"],
+    ["::ffff:cb00:7109", "203.0.113.9"],
+    ["64:ff9b::192.0.2.1", "192.0.2.1"],
+    ["64:ff9b::c000:201", "192.0.2.1"],
     ["2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"],
-    ["2001:db8:1:2::1", "2001:db8:1:2::/64"],
     ["2001:DB8:0001:0002:0:0:0:ffff", "2001:db8:1:2::/64"],
-    ["2001:db8::1", "2001:db8:0:0::/64"],
-    ["::1", "0:0:0:0::/64"],
-    ["fe80::1%eth0", "fe80:0:0:0::/64"],
-    ["64:ff9b::192.0.2.1", "64:ff9b:0:0::/64"],
+    ["2a00:1450::1", "2a00:1450:0:0::/64"],
+    ["3fff:ffff:1:2::9", "3fff:ffff:1:2::/64"],
+    ["fd7a:115c:a1e0::1", "fd7a:115c:a1e0:0:0:0:0:1"],
+    ["fe80::1%eth0", "fe80:0:0:0:0:0:0:1"],
+    ["::1", "0:0:0:0:0:0:0:1"],
+    ["4000::1", "4000:0:0:0:0:0:0:1"],
     ["unknown", "unknown"],
   ])("%s → %s", (addr, bucket) => {
     expect(addressBucket(addr)).toBe(bucket);
   });
 
-  it("puts every address of one /64 in one bucket, and the next /64 in another", () => {
+  it("groups two global unicast addresses in one /64 together, and the next /64 apart", () => {
     const a = addressBucket("2001:db8:aa:1::1");
     expect(addressBucket("2001:db8:aa:1:ffff:ffff:ffff:ffff")).toBe(a);
     expect(addressBucket("2001:db8:aa:2::1")).not.toBe(a);
+  });
+
+  it("keeps two ULA addresses in one /64 apart (every tailnet node shares one ULA /64)", () => {
+    expect(addressBucket("fd7a:115c:a1e0::1")).not.toBe(addressBucket("fd7a:115c:a1e0::2"));
+    expect(addressBucket("fd7a:115c:a1e0:ab12:4843:cd96:6258:b240")).not.toBe(addressBucket("fd7a:115c:a1e0:ab12:4843:cd96:6258:b241"));
+  });
+
+  it("keeps two link-local addresses apart (every LAN device shares fe80::/64)", () => {
+    expect(addressBucket("fe80::1")).not.toBe(addressBucket("fe80::2"));
+  });
+
+  it("spells one address one way: the same ULA written two ways is one bucket", () => {
+    expect(addressBucket("FD7A:115C:A1E0:0:0:0:0:0001")).toBe(addressBucket("fd7a:115c:a1e0::1"));
+  });
+
+  it("keeps NAT64 addresses with different embedded IPv4 apart, and maps them like the IPv4 itself", () => {
+    expect(addressBucket("64:ff9b::192.0.2.1")).not.toBe(addressBucket("64:ff9b::192.0.2.2"));
+    expect(addressBucket("64:ff9b::198.51.100.7")).toBe(addressBucket("198.51.100.7"));
+  });
+
+  it("maps an IPv4-mapped address to its IPv4", () => {
+    expect(addressBucket("::ffff:198.51.100.7")).toBe("198.51.100.7");
   });
 
   it("keeps IPv4 per address", () => {

@@ -65,9 +65,11 @@ function getClientIp(req: Request): string {
 }
 
 /**
- * Login's throttle is per client bucket: an IPv4 address, or an IPv6 /64, so
- * one IPv6 host cannot buy fresh attempts by rotating its interface id. See
- * `addressBucket` in utils/client-ip.ts.
+ * Login's throttle is per client bucket (`addressBucket` in utils/client-ip.ts,
+ * shared with the connection cap): a global IPv6 client by its /64, so it
+ * cannot buy fresh attempts by rotating its interface id; IPv4, ULA (tailnet),
+ * link-local and other local IPv6 per address, so one peer cannot lock out
+ * the others on its network.
  */
 function checkRateLimit(req: Request): boolean {
   return attempts.hit(getClientBucket(req));

@@ -522,7 +522,7 @@ setChatArchivedCheck(isChatArchived);
 // reads EADDRINUSE from the log.
 const server = app.listen(PORT);
 applyServerTimeouts(server);
-// Per remote client (IPv4 address or IPv6 /64); loopback is never counted.
+// Per remote client (see addressBucket: a global IPv6 /64, otherwise one address); loopback is never counted.
 limitConnectionsPerClient(server);
 server.on("error", (err) => {
   throw err;
