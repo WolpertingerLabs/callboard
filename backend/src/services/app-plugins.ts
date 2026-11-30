@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, realpathSync, statSync } from "fs";
 import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { DATA_DIR, ensureDataDir } from "../utils/paths.js";
@@ -329,15 +329,38 @@ function findMarketplaceFiles(rootDir: string): DiscoveredMarketplace[] {
   return marketplaces;
 }
 
+/** A plugin folder's identity: its real path, so `./x`, `./x/`, `./y/../x` and a symlink to it are one folder. */
+export function pluginFolderKey(path: string): string {
+  const abs = resolve(path);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** One marketplace entry for a local plugin folder. */
+interface Candidate {
+  marketplacePath: string;
+  marketplaceDir: string;
+  entry: { name: string; source: string; description: string };
+  pluginPath: string;
+  key: string;
+}
+
 /**
  * Scan a directory recursively and return all discovered plugins.
  * MCP servers are embedded inside the plugins they belong to.
  *
- * `known` is the marketplace each already-known plugin folder came from. Such
- * a marketplace is always read, even where the walk didn't reach it (a root
- * crowded past its bounds), and when several marketplaces list one folder it
- * wins over the others, so a marketplace planted elsewhere in the root can't
- * take a known plugin over. Otherwise the first marketplace found wins.
+ * `known` is the marketplace each already-known plugin folder came from
+ * (plugin path → marketplace path). A known folder stays with that
+ * marketplace for as long as it still lists the folder (compared by real
+ * path, so any spelling counts), whatever order the walk reads marketplaces
+ * in: another marketplace's entry for it is ignored and logged. Only once
+ * its own marketplace no longer lists it can another claim it (rescanRoot
+ * then treats it as a new plugin, disabled). A known marketplace is read even
+ * where the walk didn't reach it (a root crowded past its bounds). Otherwise
+ * the first marketplace found wins.
  */
 function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new Map()): { plugins: AppPlugin[] } {
   const resolvedRoot = resolve(rootDir);
@@ -353,66 +376,83 @@ function scanDirectory(rootDir: string, known: ReadonlyMap<string, string> = new
 
   const marketplaces = findMarketplaceFiles(resolvedRoot);
   const found = new Set(marketplaces.map((m) => m.marketplacePath));
-  // Known marketplaces first, so they win a folder they still list.
   const knownFiles = [...new Set(known.values())].filter((m) => !found.has(m) && existsSync(m));
-  const ordered = [
-    ...marketplaces.filter((m) => [...known.values()].includes(m.marketplacePath)),
-    ...knownFiles.map((m) => ({ marketplacePath: m, marketplaceDir: resolve(m, "..", "..") })),
-    ...marketplaces.filter((m) => ![...known.values()].includes(m.marketplacePath)),
-  ];
-  const plugins: AppPlugin[] = [];
-  const seenPluginPaths = new Set<string>();
+  const all = [...marketplaces, ...knownFiles.map((m) => ({ marketplacePath: m, marketplaceDir: resolve(m, "..", "..") }))];
 
-  for (const { marketplacePath, marketplaceDir } of ordered) {
+  // Every entry of every marketplace, before any is chosen.
+  const candidates: Candidate[] = [];
+  for (const { marketplacePath, marketplaceDir } of all) {
     try {
-      const data = readFileSync(marketplacePath, "utf-8");
-      const marketplace = JSON.parse(data);
-
+      const marketplace = JSON.parse(readFileSync(marketplacePath, "utf-8"));
       if (!Array.isArray(marketplace.plugins)) continue;
-
       for (const p of marketplace.plugins) {
         // Skip entries missing required fields or with non-local sources (e.g. GitHub refs)
         if (!p.name || !p.source || !p.description || typeof p.source !== "string") continue;
-
-        const absolutePluginPath = resolve(marketplaceDir, p.source);
-
-        // Deduplicate by resolved plugin path
-        if (seenPluginPaths.has(absolutePluginPath)) continue;
-        seenPluginPaths.add(absolutePluginPath);
-
-        const pluginId = generateId(absolutePluginPath);
-        const commands = discoverPluginCommands(p.source, marketplaceDir);
-        const mcpServers = discoverMcpServers(p.source, marketplaceDir, pluginId);
-        const hooksConfig = discoverHooks(p.source, marketplaceDir);
-
-        const manifest: PluginManifest = {
-          name: p.name,
-          description: p.description,
-          source: p.source,
-        };
-
-        const plugin: AppPlugin = {
-          id: pluginId,
-          pluginPath: absolutePluginPath,
-          marketplacePath,
-          scanRoot: resolvedRoot,
-          manifest,
-          commands,
-          // New plugins start disabled: Callboard runs their hooks and MCP
-          // servers, and anything with file write in a scan root could have
-          // put one there. Only the operator enables one (routes/app-plugins.ts).
-          // A rescan restores the state of a plugin it already knew, by path, so
-          // a marketplace `source` that now names another folder is a new plugin.
-          enabled: false,
-          ...(mcpServers.length > 0 && { mcpServers }),
-          ...(hooksConfig && { hooksConfig }),
-        };
-
-        plugins.push(plugin);
+        const pluginPath = resolve(marketplaceDir, p.source);
+        candidates.push({ marketplacePath, marketplaceDir, entry: p, pluginPath, key: pluginFolderKey(pluginPath) });
       }
     } catch (error) {
       log.warn(`Failed to parse marketplace.json at ${marketplacePath}: ${error}`);
     }
+  }
+
+  // Each known folder's owner, by real path: kept when it still lists the folder.
+  const owners = new Map<string, { pluginPath: string; marketplacePath: string }>();
+  for (const [pluginPath, marketplacePath] of known) {
+    const key = pluginFolderKey(pluginPath);
+    if (candidates.some((c) => c.key === key && c.marketplacePath === marketplacePath)) owners.set(key, { pluginPath, marketplacePath });
+  }
+
+  const plugins: AppPlugin[] = [];
+  const seen = new Set<string>();
+  // The owners' entries first, then the rest in the order found.
+  const ordered = [...candidates.filter((c) => owners.get(c.key)?.marketplacePath === c.marketplacePath), ...candidates];
+  for (const c of ordered) {
+    const owner = owners.get(c.key);
+    if (owner && owner.marketplacePath !== c.marketplacePath) {
+      if (!seen.has(`${c.key}|${c.marketplacePath}`))
+        log.warn(
+          `Ignoring ${c.marketplacePath}'s entry "${c.entry.name}" for ${c.pluginPath}: that folder belongs to ${owner.marketplacePath}, which still lists it`,
+        );
+      seen.add(`${c.key}|${c.marketplacePath}`);
+      continue;
+    }
+    // Deduplicate by folder
+    if (seen.has(c.key)) continue;
+    seen.add(c.key);
+    const { marketplacePath, marketplaceDir, entry: p } = c;
+    // The owner's folder keeps the path it was recorded under, whatever spelling lists it now.
+    const absolutePluginPath = owner?.pluginPath ?? c.pluginPath;
+
+    const pluginId = generateId(absolutePluginPath);
+    const commands = discoverPluginCommands(p.source, marketplaceDir);
+    const mcpServers = discoverMcpServers(p.source, marketplaceDir, pluginId);
+    const hooksConfig = discoverHooks(p.source, marketplaceDir);
+
+    const manifest: PluginManifest = {
+      name: p.name,
+      description: p.description,
+      source: p.source,
+    };
+
+    const plugin: AppPlugin = {
+      id: pluginId,
+      pluginPath: absolutePluginPath,
+      marketplacePath,
+      scanRoot: resolvedRoot,
+      manifest,
+      commands,
+      // New plugins start disabled: Callboard runs their hooks and MCP
+      // servers, and anything with file write in a scan root could have
+      // put one there. Only the operator enables one (routes/app-plugins.ts).
+      // A rescan restores the state of a plugin it already knew, by folder, so
+      // a marketplace `source` that now names another folder is a new plugin.
+      enabled: false,
+      ...(mcpServers.length > 0 && { mcpServers }),
+      ...(hooksConfig && { hooksConfig }),
+    };
+
+    plugins.push(plugin);
   }
 
   return { plugins };
@@ -496,6 +536,7 @@ export function rescanRoot(directory: string): ScanResult {
   // Save current enabled states and user-set env values, and where each plugin came from
   const pluginEnabledStates = new Map<string, boolean>();
   const previous = new Map<string, AppPlugin>();
+  const previousByFolder = new Map<string, AppPlugin>();
   const mcpEnabledStates = new Map<string, boolean>();
   const mcpEnvStates = new Map<string, Record<string, string>>();
 
@@ -503,6 +544,7 @@ export function rescanRoot(directory: string): ScanResult {
     if (p.scanRoot === resolvedDir) {
       pluginEnabledStates.set(p.pluginPath, p.enabled);
       previous.set(p.pluginPath, p);
+      previousByFolder.set(pluginFolderKey(p.pluginPath), p);
       if (p.mcpServers) {
         for (const s of p.mcpServers) {
           const key = `${p.pluginPath}:${s.name}`;
@@ -525,7 +567,8 @@ export function rescanRoot(directory: string): ScanResult {
     // name, is a new plugin: disabled, nothing carried over. The marketplace it
     // came from stays protected (plugin-protection.ts) until the operator
     // enables it again.
-    const prev = previous.get(plugin.pluginPath);
+    // By folder too: another marketplace may spell a known folder differently.
+    const prev = previous.get(plugin.pluginPath) ?? previousByFolder.get(pluginFolderKey(plugin.pluginPath));
     if (prev && (prev.marketplacePath !== plugin.marketplacePath || prev.manifest?.name !== plugin.manifest.name)) {
       const former = [...new Set([prev.marketplacePath, ...(prev.formerMarketplacePaths ?? [])])].filter((m) => m && m !== plugin.marketplacePath);
       if (former.length > 0) plugin.formerMarketplacePaths = former;

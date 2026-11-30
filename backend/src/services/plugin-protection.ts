@@ -262,7 +262,8 @@ function serverFiles(server: StoredServer, pluginPath: string, realRoot: string)
   for (const raw of values) {
     const v = raw.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginPath);
     if (!v.includes("/") || v.startsWith("-") || v.startsWith("@") || v.includes("://")) continue;
-    const abs = isAbsolute(v) ? v : resolve(base, v);
+    // Normalised before the inside check: `${CLAUDE_PLUGIN_ROOT}/../x.js` is outside.
+    const abs = resolve(base, v);
     try {
       if (!statSync(abs).isFile()) continue;
       const real = realpathSync.native(abs);
@@ -328,10 +329,12 @@ function hookFiles(plugin: StoredPlugin & { pluginPath: string }, realRoot: stri
       if (v === "~" || v.startsWith("~/")) v = join(home, v.slice(1));
       v = v.replace(/\$\{HOME\}|\$HOME\b/g, home);
       if (!isAbsolute(v) || v.includes("$") || v.includes("*")) continue;
+      // Normalised before the inside check: `${CLAUDE_PLUGIN_ROOT}/../x.js` is outside.
+      v = resolve(v);
       try {
         if (!statSync(v).isFile()) continue;
         const real = realpathSync.native(v);
-        if (!within(realRoot, real) && !within(plugin.pluginPath, v)) out.push(resolve(v));
+        if (!within(realRoot, real) && !within(plugin.pluginPath, v)) out.push(v);
       } catch {
         /* missing: nothing runs from it */
       }

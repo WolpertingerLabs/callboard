@@ -30,11 +30,29 @@ import {
 import { issueApprovalToken, verifyApprovalToken } from "../services/job-approval-token.js";
 import { controlOriginError } from "../auth.js";
 import { createLogger } from "../utils/logger.js";
+import { DEFAULT_SPACE_ID } from "shared";
+import { getSpace } from "../services/space-store.js";
+import { narrowsPluginScope } from "../services/space-agent-scope.js";
 
 const log = createLogger("jobs-route");
 
 /** Did a logged-in operator, rather than a bearer API key, send this request? */
 const isOperatorSession = (res: Response) => res.locals.authMethod === "session";
+
+/**
+ * A job's `defaults.spaceId` files its runs (with no root card) into that
+ * space: one that leaves out an app plugin, and so its hooks, is the
+ * operator's to set, as on the spaces routes (routes/spaces.ts). An API key
+ * may keep the space a job already has. True when the request must be refused.
+ */
+function narrowsJobSpace(res: Response, body: unknown, existing?: string): boolean {
+  if (isOperatorSession(res)) return false;
+  const b = body as { defaults?: { spaceId?: unknown }; job?: { defaults?: { spaceId?: unknown } } } | null;
+  const spaceId = b?.defaults?.spaceId ?? b?.job?.defaults?.spaceId;
+  if (typeof spaceId !== "string" || !spaceId || spaceId === existing) return false;
+  return narrowsPluginScope(getSpace(DEFAULT_SPACE_ID)?.agentScope, getSpace(spaceId)?.agentScope);
+}
+const NARROW_SPACE_ERROR = "Filing a job's runs into a space that leaves out an app plugin needs a logged-in session, not an API key.";
 
 /**
  * A run as this caller may see it: a logged-in browser session waiting on a
@@ -228,6 +246,10 @@ jobsRouter.post("/", async (req: Request, res: Response): Promise<void> => {
   // #swagger.summary = 'Create a job definition'
   try {
     await assertJobReasoningEfforts(req.body);
+    if (narrowsJobSpace(res, req.body)) {
+      res.status(403).json({ error: NARROW_SPACE_ERROR });
+      return;
+    }
     const job = createJob({ ...req.body, createdBy: { kind: "ui" } }, { gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
@@ -243,6 +265,10 @@ jobsRouter.post("/import", async (req: Request, res: Response): Promise<void> =>
   try {
     const { mode, ...rest } = req.body ?? {};
     await assertJobReasoningEfforts(rest.job ?? rest);
+    if (narrowsJobSpace(res, rest)) {
+      res.status(403).json({ error: NARROW_SPACE_ERROR });
+      return;
+    }
     const job = importJobDefinition(rest, { mode, createdBy: { kind: "api" }, gateRoutesByOperator: isOperatorSession(res) });
     res.status(201).json({ job });
   } catch (err: any) {
@@ -262,6 +288,10 @@ jobsRouter.put("/:id", async (req, res): Promise<void> => {
   // #swagger.summary = 'Update a job definition (full replacement, bumps version)'
   try {
     await assertJobReasoningEfforts(req.body);
+    if (narrowsJobSpace(res, req.body, getJob(req.params.id)?.defaults?.spaceId)) {
+      res.status(403).json({ error: NARROW_SPACE_ERROR });
+      return;
+    }
     // The operator rewrote it: the job runs under the operator's authority again.
     // Only a logged-in operator's save lets its approval steps time out onward.
     res.json({ job: updateJob(req.params.id, req.body, { principal: null, gateRoutesByOperator: isOperatorSession(res) }) });

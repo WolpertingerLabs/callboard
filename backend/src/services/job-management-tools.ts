@@ -77,6 +77,26 @@ async function resolveSpawnRootChatId(ctx: JobToolsContext): Promise<{ rootChatI
   return { rootChatId: walkToRootId(chatId) };
 }
 
+/**
+ * Why an agent may not file runs into `spaceId`, or null when it may: when
+ * that space leaves out an app plugin (and so its hooks, guards included)
+ * that the calling chat's own space has. The same rule the spaces and cards
+ * routes apply to an API key (routes/spaces.ts); the operator sets such a
+ * space in Settings → Jobs. Imported lazily, like {@link resolveSpawnRootChatId}.
+ */
+async function narrowingSpaceRefusal(ctx: JobToolsContext, spaceId: unknown): Promise<string | null> {
+  if (typeof spaceId !== "string" || !spaceId) return null;
+  const [{ spaceOfChat }, { getSpace }, { narrowsPluginScope }] = await Promise.all([
+    import("./space-service.js"),
+    import("./space-store.js"),
+    import("./space-agent-scope.js"),
+  ]);
+  const chatId = ctx.getChatId?.();
+  const callerSpace = chatId ? spaceOfChat(chatId) : "default";
+  if (!narrowsPluginScope(getSpace(callerSpace)?.agentScope, getSpace(spaceId)?.agentScope)) return null;
+  return `Refused: space "${spaceId}" leaves out app plugins this chat's space has (and their hooks). Only the user can file a job's runs there, in Settings → Jobs.`;
+}
+
 // ─── Jobs: schema documentation embedded in tool descriptions ────────
 // Kept compact but complete so a model can author a valid definition in one
 // shot; the server validates and returns precise errors for self-correction.
@@ -249,6 +269,8 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
+          const refusal = await narrowingSpaceRefusal(ctx, input?.defaults?.spaceId);
+          if (refusal) return error(refusal);
           const job = createJob(
             {
               ...input,
@@ -288,6 +310,12 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const input = JSON.parse(args.definition_json);
           await assertJobReasoningEfforts(input);
+          // A space the job already had is the operator's (or was checked when written); a new one is checked.
+          const spaceId = input?.defaults?.spaceId;
+          if (spaceId !== getJob(args.jobId)?.defaults?.spaceId) {
+            const refusal = await narrowingSpaceRefusal(ctx, spaceId);
+            if (refusal) return error(refusal);
+          }
           // The writer's principal replaces the job's: an agent rewriting an
           // operator job does not inherit the operator's authority.
           // Nor its gate routes: only the user's own save lets a gate time out onward.
@@ -328,7 +356,13 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
-          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...(await resolveSpawnRootChatId(ctx)), spawner: ctx.getPrincipal?.() });
+          const root = await resolveSpawnRootChatId(ctx);
+          // With no root card the run is filed into the job's space: from this chat, only if that drops no plugin.
+          if (!root.rootChatId) {
+            const refusal = await narrowingSpaceRefusal(ctx, getJob(args.jobId)?.defaults?.spaceId);
+            if (refusal) return error(refusal);
+          }
+          const run = spawnJobRun(args.jobId, args.inputs ?? {}, undefined, { ...root, spawner: ctx.getPrincipal?.() });
           return {
             content: [
               {

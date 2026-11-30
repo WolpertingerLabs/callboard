@@ -12,7 +12,7 @@
  * A real `app-plugins.json` and scan root in temp dirs.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -193,5 +193,46 @@ describe("newly found app plugins start disabled", () => {
     writeFileSync(file, JSON.stringify(data));
     rescanRoot(dir);
     expect(byName("eta")).toMatchObject({ enabled: true });
+  });
+
+  it("a planted marketplace that became known can't later claim a guard's folder while the guard's own marketplace still lists it, however it spells the folder; once that marketplace drops it, it is a new plugin, disabled", () => {
+    const dir = join(root, `root-${++n}`);
+    writePlugin(join(dir, "guard"), "sentry");
+    writePlugin(join(dir, "planted"), "seed");
+    const put = (sub: string, entries: [string, string][]) => {
+      mkdirSync(join(dir, sub, ".claude-plugin"), { recursive: true });
+      writeFileSync(
+        join(dir, sub, ".claude-plugin", "marketplace.json"),
+        JSON.stringify({ plugins: entries.map(([name, source]) => ({ name, source, description: name })) }),
+      );
+    };
+    const own = join(dir, "mmm", ".claude-plugin", "marketplace.json");
+    const planted = join(dir, "zzz", ".claude-plugin", "marketplace.json");
+    put("mmm", [["sentry", "../guard"]]);
+    addScanRoot(dir);
+    setPluginEnabled(byName("sentry")!.id, true);
+    // ("zzz": the walk reads it before "mmm".)
+    // Rescan 1: a planted marketplace with a plugin of its own becomes known (its plugin disabled).
+    put("zzz", [["seed", "../planted"]]);
+    rescanRoot(dir);
+    expect(byName("seed")).toMatchObject({ enabled: false, marketplacePath: planted });
+    // Rescan 2: it now also lists the guard's folder, spelled every which way.
+    symlinkSync(join(dir, "guard"), join(dir, "guard-link"));
+    for (const spelling of ["../guard", "../guard/", "../planted/../guard", "../guard-link", join(dir, "guard")]) {
+      put("zzz", [
+        ["seed", "../planted"],
+        ["claimer", spelling],
+      ]);
+      rescanRoot(dir);
+      expect(byName("sentry"), spelling).toMatchObject({ enabled: true, marketplacePath: own, pluginPath: join(dir, "guard") });
+      expect(byName("claimer"), spelling).toBeUndefined();
+      expect(inSession("sentry"), spelling).toEqual({ plugin: true, mcp: true });
+    }
+    // Positive control: the guard's own marketplace really drops it; now the other one's claim stands, as a new plugin.
+    put("mmm", []);
+    rescanRoot(dir);
+    expect(byName("sentry")).toBeUndefined();
+    expect(byName("claimer")).toMatchObject({ enabled: false, marketplacePath: planted, formerMarketplacePaths: [own] });
+    expect(inSession("claimer")).toEqual({ plugin: false, mcp: false });
   });
 });

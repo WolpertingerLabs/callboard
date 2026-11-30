@@ -238,6 +238,30 @@ describe("files hook commands name outside the plugin", () => {
     expect(write(join(outsideDir, "other.txt"), f.repo)).toBeNull();
   });
 
+  it("${CLAUDE_PLUGIN_ROOT}/.. in a hook command or an MCP argument is normalised first, so a file it names outside the plugin is protected", () => {
+    const outsideDir = join(root, `case-${n + 1}`, "outside");
+    const hookScript = join(outsideDir, "h.js");
+    const serverScript = join(outsideDir, "srv.js");
+    const f = fixture({
+      extra: () => {
+        writeFileSync(hookScript, "");
+        writeFileSync(serverScript, "");
+      },
+      servers: [
+        { id: "s", name: "s", sourcePluginId: "p", enabled: true, type: "stdio", command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/../../outside/srv.js"] },
+      ],
+    });
+    const data = JSON.parse(readFileSync(join(dataDir, "app-plugins.json"), "utf8"));
+    data.plugins[0].hooksConfig = { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/../../outside/h.js"' }] }] } };
+    writeFileSync(join(dataDir, "app-plugins.json"), JSON.stringify(data));
+    resetPluginProtectionCache();
+    resetProtectedPathCache();
+    expect(write(hookScript, f.repo)).toMatchObject({ class: "plugin" });
+    expect(write(serverScript, f.repo)).toMatchObject({ class: "plugin" });
+    // Control: a sibling neither names isn't.
+    expect(write(join(outsideDir, "other.js"), f.repo)).toBeNull();
+  });
+
   it("commandWords splits on blanks and shell punctuation, keeps the part after =, and drops quotes", () => {
     expect(commandWords(`a "/x y" --c=/z;/w|v && 'q'`)).toEqual(["a", "/x", "y", "--c=/z", "/z", "/w", "v", "q"]);
   });
