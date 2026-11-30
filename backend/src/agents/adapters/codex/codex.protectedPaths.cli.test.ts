@@ -202,7 +202,7 @@ async function turn(
   const named = [...profilePaths.paths, ...profilePaths.readablePaths];
   for (let attempt = 1; ; attempt++) {
     api.bodies = [];
-    const missing = named.filter((p) => !existsSync(p));
+    const missing = missingPathsAndAncestors(named);
     let out: string;
     try {
       await codex.startThread({ ...threadOptions, model: "mock-model" }).run("go");
@@ -211,10 +211,14 @@ async function turn(
       out = `RUN-ERROR ${err instanceof Error ? err.message : String(err)}`;
     }
     if (!isStartRace(out) || attempt === START_ATTEMPTS) return out;
+    // Only retry against the same fixture. If anything that was missing is
+    // still there after removing placeholders, the next attempt would be a
+    // different case (a B1 control with ~/.callboard-dev present starts, as it
+    // should), so the failure stands.
+    if (!removePlaceholders(missing)) return out;
     console.warn(
       `[codex protected-paths cli] session start failed in Codex's sandbox setup (attempt ${attempt}/${START_ATTEMPTS}), retrying: ${out.slice(0, 400)}`,
     );
-    removePlaceholders(missing);
   }
 }
 
@@ -236,7 +240,8 @@ async function turn(
  * all, so no tool call ran) and died in that helper. Never the assertion. A
  * turn the profile is *meant* to refuse (the B1 control) fails the same way on
  * every attempt and still returns RUN-ERROR; one that starts on a retry is a
- * real start, with the same profile, against the same fixture.
+ * real start, with the same profile, against the same fixture — the fixture is
+ * verified restored first (removePlaceholders), or there is no retry.
  */
 const START_ATTEMPTS = 4;
 const START_RACE = /thread\/start failed: .*fs sandbox helper failed .*bwrap: /;
@@ -245,12 +250,31 @@ function isStartRace(out: string): boolean {
 }
 
 /**
- * Put the fixture back before a retry: a placeholder Codex left at a path that
- * was missing (an empty file or directory) is removed. Leaving one made the
- * next attempt, or the next test sharing the HOME, see `~/.callboard-dev` as
- * present and build a different profile.
+ * Each named path that is missing, and each missing ancestor of one, deepest
+ * first. Codex creates the parents of a placeholder too: a failed start on
+ * `~/.callboard-dev/operator` left `~/.callboard-dev` behind, and a retry of
+ * the B1 control then ran with the parent present, a case that should start.
  */
-function removePlaceholders(missingBefore: string[]) {
+function missingPathsAndAncestors(named: string[]): string[] {
+  const out = new Set<string>();
+  for (let p of named) {
+    while (!existsSync(p) && !out.has(p)) {
+      out.add(p);
+      const up = dirname(p);
+      if (up === p) break;
+      p = up;
+    }
+  }
+  return [...out].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Put the fixture back before a retry: placeholders Codex left at paths that
+ * were missing (empty files, empty directories) are removed, deepest first.
+ * True only when every one of those paths is missing again; anything else (a
+ * non-empty directory, a non-empty file) is not a placeholder and is left.
+ */
+function removePlaceholders(missingBefore: string[]): boolean {
   for (const p of missingBefore) {
     try {
       const st = lstatSync(p);
@@ -260,6 +284,7 @@ function removePlaceholders(missingBefore: string[]) {
       // Still missing: nothing was left.
     }
   }
+  return missingBefore.every((p) => !existsSync(p));
 }
 
 const call = (name: string, args: Record<string, unknown>) => ({ type: "function_call", id: "fc_1", call_id: "call_1", name, arguments: JSON.stringify(args) });
