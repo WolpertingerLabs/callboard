@@ -7,7 +7,9 @@ import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAg
  * removed, and if not, why not?
  *
  * **Removal is quarantine, not deletion.** The directory is moved into
- * `~/.callboard/trash/` and unregistered with `git worktree prune`; nothing is
+ * `~/.callboard/trash/` and that one worktree unregistered (never a
+ * repository-wide `git worktree prune`, which would take unrelated missing
+ * worktrees with it — see detachMissingWorktree in utils/git.ts); nothing is
  * deleted until the retention sweep in utils/worktree-trash.ts, and the whole
  * move is one `rename(2)`. That is what makes the ignored-file problem go away
  * rather than needing an (unsatisfiable) policy — see that file for the
@@ -19,7 +21,7 @@ import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAg
  *   worktree.owned === true         we only remove what we created
  *   identity token verifies         ...and can still prove it (utils/worktree-token.ts)
  *   still a worktree of repoPath    the record still describes what is on disk
- *   no submodules                   prune would destroy their object databases
+ *   no submodules                   unregistering would destroy their object databases
  *   no other active workspace       the ref-count: the last reference removes it
  *   no live session in the cwd      nothing may be moved out from under a subprocess
  *   clean                           no uncommitted changes, no untracked files,
@@ -39,8 +41,8 @@ import { nativeWorkspaceReleaseBlockers, nativeWorkspaceEvidence, assertNativeAg
  *
  * @see plans/workspace-object.md — Phase 2
  */
-import { existsSync, realpathSync } from "fs";
-import { resolve } from "path";
+import { existsSync, lstatSync, realpathSync } from "fs";
+import { join, resolve } from "path";
 import type {
   ArchiveWorkspaceResult,
   Chat,
@@ -58,14 +60,14 @@ import {
   checkWorktreeClean,
   isRegisteredWorktree,
   listIgnoredEntries,
-  pruneWorktrees,
+  detachMissingWorktree,
   resolveCommit,
   resolveRepoCommonRoot,
   resolveWorktreeToMainRepo,
   worktreeContainsSubmodules,
 } from "../utils/git.js";
 import { readWorktreeToken, verifyWorktreeToken } from "../utils/worktree-token.js";
-import { quarantineDirectory, sweepTrash } from "../utils/worktree-trash.js";
+import { quarantineDirectory, SAVED_GIT_ADMIN_DIR, sweepTrash } from "../utils/worktree-trash.js";
 import { chatFileService } from "./chat-file-service.js";
 import { sessionRegistry } from "./session-registry.js";
 import { archiveWorkspace as markWorkspaceArchived, getWorkspace, listWorkspaces } from "./workspace-store.js";
@@ -291,7 +293,13 @@ export function evaluateWorktreeRemoval(workspace: Workspace, ctx: RemovalContex
     // wrong admin dir — the exact case the token exists to catch.
     const resolution = resolveWorktreeToMainRepo(cwd);
     if (!resolution.isWorktree) {
-      add("not-a-worktree-on-disk", `${cwd} is no longer a git worktree`);
+      add(
+        "not-a-worktree-on-disk",
+        isGitFile(cwd)
+          ? `${cwd} has a .git file, but it does not point into a "<repo>/.git/worktrees/" admin directory (a repository with a ` +
+              `separate git dir, say). Callboard only removes a worktree whose admin directory it can locate exactly, so it is kept.`
+          : `${cwd} is no longer a git worktree`,
+      );
     } else if (workspace.repoPath && !repoPathNamesSameRepo(workspace.repoPath, resolution.mainRepoPath)) {
       add("not-a-worktree-on-disk", `${cwd} is a worktree of ${resolution.mainRepoPath}, not of the recorded ${workspace.repoPath}`);
     } else {
@@ -314,14 +322,14 @@ export function evaluateWorktreeRemoval(workspace: Workspace, ctx: RemovalContex
       }
     }
 
-    // Submodules. `mv` is indifferent to them, but the `git worktree prune`
-    // that follows deletes the admin dir, and a submodule initialised in a
+    // Submodules. `mv` is indifferent to them, but the unregistration that
+    // follows deletes the admin dir, and a submodule initialised in a
     // worktree keeps its object database there — quarantine would preserve the
     // submodule's files and destroy its history.
     if (worktreeContainsSubmodules(cwd, resolution.adminDir)) {
       add(
         "has-submodules",
-        `${cwd} involves git submodules. Quarantining it would move the files but the follow-up "git worktree prune" deletes the ` +
+        `${cwd} involves git submodules. Quarantining it would move the files but unregistering it afterwards deletes the ` +
           `worktree's admin directory, where a submodule initialised here keeps its object database — its history would not survive. ` +
           `(git worktree remove refuses on submodules outright for related reasons.) Remove this one by hand.`,
       );
@@ -377,8 +385,8 @@ export function evaluateWorktreeRemoval(workspace: Workspace, ctx: RemovalContex
  * > can offer the archive, which is the same offer-don't-act rule adoption
  * > follows. `git worktree prune`, in particular, is repo-global and would
  * > happily unregister worktrees whose volumes are merely absent; it is never
- * > run from here (only from the archive path, after a directory has already
- * > been moved into the trash).
+ * > run at all. The archive path unregisters only the one worktree it has just
+ * > moved into the trash.
  *
  * Filesystem reads — `existsSync` plus, at most, parsing one `.git` file — so a
  * listing pays effectively nothing for it. The one exception is a record whose
@@ -603,7 +611,7 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
   // The repository git registers this worktree under, which for a legacy record
   // is not necessarily the one the record names (see
   // {@link repoPathNamesSameRepo}). Everything below acts through it — the
-  // prune, the re-inspection, and the trash manifest's restore recipe — and all
+  // unregistration, the re-inspection, and the trash manifest's restore recipe — and all
   // three have to name a directory that will still be there afterwards. A
   // sibling worktree would not: it is removable in its own right, and a restore
   // recipe pointing at one breaks the moment it is. Falls back to the record
@@ -621,6 +629,11 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
   if (!headSha) {
     log.warn(`Could not resolve HEAD for ${cwd} before quarantine — its trash entry will have to be restored by branch name`);
   }
+
+  // The admin entry git registered this worktree under, read from its `.git`
+  // file while it is still here. The unregistration below acts on that entry
+  // and no other.
+  const adminDir = resolveWorktreeToMainRepo(cwd).adminDir;
 
   const quarantine = quarantineDirectory(cwd, {
     entryPrefix: workspace.id,
@@ -645,17 +658,27 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
     return result;
   }
 
-  // Unregister the worktree and drop its admin dir (taking the identity token
-  // with it). The directory is already safe in the trash, so a prune failure
-  // does not undo the quarantine — but it does leave git's bookkeeping stale,
-  // which is a partial state and gets reported as one.
-  const pruned = pruneWorktrees(repoPath);
+  // Unregister this worktree — only this one — by moving its admin dir into
+  // the trash entry beside the files, so its reflogs, refs/worktree and
+  // identity token go wherever they go. No git command removes or prunes: a
+  // repository-wide `git worktree prune` would also unregister every other
+  // worktree whose directory is absent right now, and `git worktree remove`
+  // re-matches the entry by path under rules (case folding, suffixes) that can
+  // pick a different one. The directory is already safe in the trash, so a
+  // failure here does not undo the quarantine — but it does leave git's
+  // bookkeeping stale, which is a partial state and gets reported as one.
+  const unregistered: ReturnType<typeof detachMissingWorktree> = adminDir
+    ? detachMissingWorktree(repoPath, cwd, join(quarantine.trashPath, SAVED_GIT_ADMIN_DIR), { expectedAdminDir: adminDir })
+    : { ok: false, error: `could not read the admin directory of ${cwd} before moving it` };
+  if (unregistered.ok && !unregistered.detached) {
+    log.warn(`No admin entry claimed ${cwd} after it moved; nothing to unregister`);
+  }
   result.worktree.removed = true;
   result.worktree.trashPath = quarantine.trashPath;
   result.worktree.ignored = ignored;
 
   const state = inspectWorktree(cwd, repoPath);
-  if (!pruned.ok || state.cwdExists || state.registeredWorktree) {
+  if (!unregistered.ok || state.cwdExists || state.registeredWorktree) {
     result.worktree.disposition = "partial";
     result.worktree.state = state;
     result.worktree.blockers = [
@@ -663,8 +686,10 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
         code: "quarantine-failed",
         detail:
           `${cwd} was quarantined to ${quarantine.trashPath}, but the directory is not fully detached from git afterwards` +
-          (pruned.ok ? "" : `: git worktree prune failed: ${pruned.error}`) +
-          `. The moved directory is intact; git's registration may need "git -C ${repoPath} worktree prune" by hand.`,
+          (unregistered.ok ? "" : `: unregistering it failed: ${unregistered.error}`) +
+          `. The moved directory is intact. git's registration of ${cwd} may need removing by hand: move aside only the entry under ` +
+          `the repository's worktrees admin directory whose gitdir names this path. Not "git worktree prune", which unregisters ` +
+          `every missing worktree.`,
       },
     ];
     log.error(`Partial quarantine of ${cwd}: ${JSON.stringify(state)}`);
@@ -696,4 +721,13 @@ export async function archiveWorkspace(id: string): Promise<ArchiveWorkspaceResu
   }
 
   return result;
+}
+
+/** Is `<dir>/.git` a regular file (a linked worktree's pointer), not a directory or a symlink? */
+function isGitFile(dir: string): boolean {
+  try {
+    return lstatSync(join(dir, ".git")).isFile();
+  } catch {
+    return false;
+  }
 }
