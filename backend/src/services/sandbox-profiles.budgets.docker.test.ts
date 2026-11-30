@@ -28,7 +28,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdtemp, rmdir, unlink } from "node:fs/promises";
+import { mkdtemp, rmdir, statfs, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -329,18 +329,19 @@ for (const [name, unpack, refusal] of [
 async function setupBuild(
   name: string,
   setup: string,
-  guard: { kib: number; seconds: number; files?: number },
+  guard: { kib: number; seconds: number; files?: number; floorKib?: number },
   resources?: Parameters<typeof profileImageBuildArgs>[0]["resources"],
 ) {
   const real = execDocker();
   const [baseId, builderId] = [await imageId(real, baseImage), await imageId(real, builderImage)];
   const compiled = compileProfile(recipe(name, { setup }));
   const context = { ...compiled.profileContext };
-  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupInodes} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
+  const floor = Math.floor(PROFILE_BUILD_LIMITS.floorBytes / 1024);
+  const original = `guarded ${Math.floor(PROFILE_BUILD_LIMITS.setupDiskBytes / 1024)} ${PROFILE_BUILD_LIMITS.setupInodes} ${floor} ${PROFILE_BUILD_LIMITS.setupSeconds} setup`;
   expect(context["callboard/run-setup.sh"]).toContain(original);
   context["callboard/run-setup.sh"] = context["callboard/run-setup.sh"]!.replace(
     original,
-    `guarded ${guard.kib} ${guard.files ?? PROFILE_BUILD_LIMITS.setupInodes} ${guard.seconds} setup`,
+    `guarded ${guard.kib} ${guard.files ?? PROFILE_BUILD_LIMITS.setupInodes} ${guard.floorKib ?? floor} ${guard.seconds} setup`,
   );
   const tag = `${repository}:${name}`;
   tags.push(tag);
@@ -393,7 +394,7 @@ it.skipIf(!enabled)(
       seconds: 600,
     });
     expect(error?.message).toMatch(/docker build exited/);
-    expect(output).toMatch(/setup: (wrote|took) more than 10 MiB( of disk)?; stopped/);
+    expect(output).toMatch(/setup: wrote more than 10 MiB; stopped/);
     expect(await imageId(execDocker(), tag)).toBeUndefined();
   },
   900_000,
@@ -455,9 +456,15 @@ it.skipIf(!enabled)(
 );
 
 /** Setup that runs `body` under a 20 MiB disk budget, then (if not stopped) says so and waits, so only the guard can end it early. */
-const disk = (name: string, body: string) =>
+const disk = (name: string, body: string, floorKib?: number) =>
   // The marker comes 5 s after the write: a guard polling every second has stopped it by then.
-  setupBuild(name, `${body}\nsleep 5\necho "${name}: survived"\nsleep 600\n`, { kib: 20 * 1024, seconds: 120 });
+  setupBuild(name, `${body}\nsleep 5\necho "${name}: survived"\nsleep 600\n`, { kib: 20 * 1024, seconds: 120, floorKib });
+/** Free KiB on the Docker daemon's data root (this machine's daemon): what the build's own `df` sees. */
+async function dockerFreeKib(): Promise<number> {
+  const root = (await docker(["info", "--format", "{{.DockerRootDir}}"])).trim();
+  const fs = await statfs(root);
+  return Math.floor((fs.bavail * fs.bsize) / 1024);
+}
 
 it.skipIf(!enabled)(
   "the disk watch: a write within budget passes it",
@@ -488,9 +495,14 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   "the disk watch sees a file deleted while still open (free space)",
   async () => {
-    const { error, output } = await disk("m23-ghost", "exec 3>/home/desktop/ghost\nrm /home/desktop/ghost\nhead -c 500000000 /dev/zero >&3");
+    // No path shows it, so the apparent size cannot: the free-space floor (here 300 MiB below what is free now) does.
+    const { error, output } = await disk(
+      "m23-ghost",
+      "exec 3>/home/desktop/ghost\nrm /home/desktop/ghost\nhead -c 1500000000 /dev/zero >&3",
+      (await dockerFreeKib()) - 300 * 1024,
+    );
     expect(error?.message).toMatch(/docker build exited/);
-    expect(output).toMatch(/setup: took more than 20 MiB of disk; stopped/);
+    expect(output).toMatch(/setup: took the disk below \d+ MiB free; stopped/);
     expect(output).not.toMatch(/m23-ghost: survived/);
   },
   900_000,
@@ -506,7 +518,7 @@ it.skipIf(!enabled)(
     expect(error?.message).toMatch(/docker build exited/);
     if (/runlock: not writable/.test(output)) return;
     // Either measure may see it first: the apparent size, or the free space it took.
-    expect(output).toMatch(/setup: (wrote|took) more than 20 MiB( of disk)?; stopped/);
+    expect(output).toMatch(/setup: wrote more than 20 MiB; stopped/);
     expect(output).not.toMatch(/m23-runlock: survived/);
   },
   900_000,
@@ -541,14 +553,16 @@ it.skipIf(!enabled)(
   "the free-space watch keeps up with a fast writer however slow the size walk is (600k files)",
   async () => {
     // 600,000 empty files make each apparent-size walk take seconds; then real data as fast as it goes,
-    // saying how much after every 50 MiB. The free-space loop (every 250 ms) must stop it close to 200 MiB.
+    // saying how much after every 50 MiB. The free-space floor (every 250 ms), set 200 MiB below what is free
+    // now, must stop it close to that.
+    const floorKib = (await dockerFreeKib()) - 200 * 1024;
     const { error, output } = await setupBuild(
       "m23-slowwalk",
       'mkdir /home/desktop/many\ncd /home/desktop/many\nseq 1 600000 | xargs touch\ncd /home/desktop\nn=0\nwhile :; do head -c 52428800 /dev/zero >> big; n=$((n + 50)); echo "slowwalk: $n MiB"; done\n',
-      { kib: 200 * 1024, seconds: 600, files: 2_000_000 },
+      { kib: 8 * 1024 * 1024, seconds: 600, files: 2_000_000, floorKib },
     );
     expect(error?.message).toMatch(/docker build exited/);
-    expect(output).toMatch(/setup: took more than 200 MiB of disk; stopped/);
+    expect(output).toMatch(/setup: took the disk below \d+ MiB free; stopped/);
     const written = [...output.matchAll(/slowwalk: (\d+) MiB/g)].map((m) => Number(m[1]));
     // Stopped within a few hundred MiB of the budget, not gigabytes past it.
     expect(Math.max(0, ...written)).toBeLessThan(800);
@@ -571,6 +585,74 @@ it.skipIf(!enabled)(
     expect(error?.message).toMatch(/docker build exited/);
     expect(output).toMatch(/setup: (made|left) more than 10000 files; stopped/);
     expect(output).not.toMatch(/inodes: survived/);
+  },
+  900_000,
+);
+
+/** The reviewer's late writer: waits for setup's shell to exit, then for the watcher's final walk, then grows files. */
+const LATE_SH = `mkdir -p /opt/profile/late && cd /opt/profile/late && : > a && : > b && : > c && : > d
+main=$1
+while kill -0 "$main" 2>/dev/null; do sleep 0.05; done
+du_pids() { for c in /proc/[0-9]*/comm; do read -r n < "$c" 2>/dev/null && [ "$n" = du ] && { p=\${c#/proc/}; echo "\${p%/comm}"; }; done; }
+d1=$(du_pids | head -1)
+while :; do d2=$(du_pids | grep -vx "\${d1:-x}" | head -1); [ -n "$d2" ] && break; done
+while [ -d /proc/$d2 ]; do :; done
+truncate -s 4G a b c d
+echo "late: grew 4 sparse files after du $d2" >&2
+`;
+for (const [variant, launch] of [
+  ["background", "bash /opt/profile/late.sh $$ &"],
+  ["setsid", "setsid bash /opt/profile/late.sh $$ &"],
+  ["double fork", "( bash /opt/profile/late.sh $$ & ) &"],
+] as const)
+  it.skipIf(!enabled)(
+    `a process setup leaves running (${variant}) is killed before the last measurement, so it grows nothing`,
+    async () => {
+      const name = `m23-late-${variant.replace(" ", "")}`;
+      const setup = `cat > /opt/profile/late.sh <<'LATE'\n${LATE_SH}LATE\n${launch}\nsleep 1\nexit 0\n`;
+      const { error, output, tag } = await setupBuild(name, setup, { kib: 50 * 1024, seconds: 300 });
+      expect(output).toMatch(/setup: stopping the processes it left running/);
+      expect(output).not.toMatch(/late: grew/);
+      if (error) {
+        // Refused is also fine; nothing was tagged then.
+        expect(await imageId(execDocker(), tag)).toBeUndefined();
+        return;
+      }
+      // Built: every file it made is still empty in the image.
+      const sizes = await docker([
+        "run",
+        "--rm",
+        "--network=none",
+        "--entrypoint",
+        "stat",
+        tag,
+        "-c",
+        "%s",
+        ...["a", "b", "c", "d"].map((f) => `/opt/profile/late/${f}`),
+      ]);
+      expect(sizes.trim().split("\n")).toEqual(["0", "0", "0", "0"]);
+    },
+    900_000,
+  );
+
+it.skipIf(!enabled)(
+  "over budget, every process of the desktop user's is killed at once: a SIGTERM-ignoring writer, in a new session too",
+  async () => {
+    const started = Date.now();
+    // Two writers that ignore SIGTERM, one in its own session; each says how much it has written.
+    const writer = (file: string) =>
+      `trap "" TERM; n=0; while :; do head -c 52428800 /dev/zero >> /home/desktop/${file}; n=$((n + 50)); echo "${file}: $n MiB"; done`;
+    const { error, output } = await setupBuild("m23-hardkill", `trap '' TERM\nsetsid sh -c '${writer("s")}' &\nsh -c '${writer("t")}' &\nwait\n`, {
+      kib: 200 * 1024,
+      seconds: 600,
+      floorKib: 0,
+    });
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: wrote more than 200 MiB; stopped/);
+    const total = (file: string) => Math.max(0, ...[...output.matchAll(new RegExp(`${file}: (\\d+) MiB`, "g"))].map((m) => Number(m[1])));
+    // Stopped within a walk or two of the budget, not after a grace period, gigabytes later.
+    expect(total("s") + total("t")).toBeLessThan(4096);
+    expect(Date.now() - started).toBeLessThan(180_000);
   },
   900_000,
 );

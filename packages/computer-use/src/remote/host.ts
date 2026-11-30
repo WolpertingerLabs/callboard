@@ -467,6 +467,11 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     const run = (async () => {
       if (stranded >= MAX_STRANDED_OUTBOX) throw new HttpError("queue_full");
       const release = await outboxSlots.acquire(controller.signal);
+      // Again once a slot is ours: a request that queued may have waited while more work was stranded.
+      if (stranded >= MAX_STRANDED_OUTBOX) {
+        release();
+        throw new HttpError("queue_full");
+      }
       // Aborted work gives its slot back when it stops, or one more operation bound later if it
       // never does (a read stuck on a hung filesystem), counted as stranded until it does end.
       let stuck: NodeJS.Timeout | undefined;

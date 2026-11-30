@@ -219,6 +219,8 @@ export const PROFILE_BUILD_LIMITS = Object.freeze({
   setupDiskBytes: 8 * 1024 ** 3,
   /** Files (inodes) setup may add to the build's filesystem. */
   setupInodes: 1_000_000,
+  /** Free space below which extraction or setup is stopped (the build's filesystem is shared: a floor, not a budget). */
+  floorBytes: 2 * 1024 ** 3,
   /** Each RUN step's memory (no swap beyond it) and CPUs. */
   memoryMb: 4096,
   cpus: 2,
@@ -808,49 +810,81 @@ fi
 rm -rf /var/lib/apt/lists/* /callboard-recipe /callboard-build
 `;
 
+/** Run the rest of the command line as the desktop user: no groups, no capabilities, no new privileges. */
+const AS_DESKTOP = "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all --no-new-privs --";
+
 /**
- * \`guarded <KiB> <inodes> <seconds> <label> -- <command...>\`, as root: run a
- * command (which drops to the desktop user itself) under \`timeout\` (its
- * own process group, killed with it), in the background, and watch what it
- * adds to the build's root filesystem:
+ * \`guarded <KiB> <inodes> <floor KiB> <seconds> <label> -- <command...>\`, as
+ * root: run a command (which drops to the desktop user itself) under
+ * \`timeout\`, in the background, and watch what it adds to the build's root
+ * filesystem:
  *
- * - every 250 ms, the filesystem's **free space** and **free inodes**
- *   (\`df\`, O(1)), against <KiB> and <inodes>. This sees real data at once
- *   (a file deleted while still open included), however many files there are;
+ * - every 250 ms, **free inodes** against <inodes> added, and **free space**
+ *   against a floor (<floor KiB> left on the filesystem), both \`df\`, O(1).
+ *   The floor is not a per-step budget: other writers share the filesystem,
+ *   so a delta would charge their writes to the step. It stops what the
+ *   apparent size cannot see (a file deleted while still open) before the
+ *   disk fills;
  * - continuously, one walk after another, the **apparent size** of the whole
  *   filesystem (\`du -x --apparent-size\`, as root, so no directory the user
- *   made unreadable is skipped), against <KiB>. This counts a sparse file at
- *   the size the layer commit will make it, wherever it is.
+ *   made unreadable is skipped), against <KiB>. A sparse file counts at the
+ *   size the layer commit will make it, wherever it is.
  *
- * Past any, the command is killed. Once it has exited, the apparent size and
- * the inodes are measured once more, and a measurement that fails (any \`du\`
- * error) fails the step: it ends over budget or unmeasured only by failing.
- * \`guard_root\` (default /) is the filesystem watched.
+ * Past any, every process of the desktop user's is killed at once
+ * (\`g_reap\`). When the command exits, the same happens to whatever it left
+ * running (\`setsid\`, double forks and all), and only then are the apparent
+ * size and the inodes measured once more. If that measurement fails (any
+ * \`du\` error), or a process survives, the step fails.
+ *
+ * \`g_reap\` signals every process the desktop user can (\`kill -9 -1\`, the
+ * shell builtin, run as that user). It acts only as PID 1, i.e. as the build step's own process
+ * in its own PID namespace, where those are exactly the step's. Anywhere
+ * else (a test on a host) it does nothing, and the command's process group
+ * is signalled instead. \`guard_root\` (default /) is the filesystem watched.
  */
 const GUARD_SH = `# sh has no local variables: everything here is g_-prefixed.
 # Apparent size in KiB, as root; fails if du reports any error.
 g_size() { g_out="$(du -sxk --apparent-size "$g_root")" || return 1; printf '%s\\n' "$g_out" | cut -f1; }
 g_free() { df -Pk "$g_root" | awk 'NR == 2 { print $4 }'; }
 g_ifree() { df -Pi "$g_root" | awk 'NR == 2 { print $4 }'; }
+# A live (not zombie) process of the desktop user's.
+g_alive() {
+  for g_st in /proc/[0-9]*/status; do
+    if awk '$1 == "State:" { s = $2 } $1 == "Uid:" { u = $2 } END { exit !(u == 10001 && s != "Z") }' "$g_st" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+# SIGKILL every process of the desktop user's until none is left; fails if any survives. PID 1 only.
+g_reap() {
+  [ "$$" = 1 ] || return 0
+  g_tries=0
+  while g_alive; do
+    [ "$g_tries" -lt 50 ] || return 1
+    # The shell's own kill (the builder has no kill binary). kill(-1) spares only its caller.
+    if ${AS_DESKTOP} /bin/sh -c 'kill -9 -1' 2>/dev/null; then :; fi
+    g_tries=$((g_tries + 1))
+    sleep 0.1
+  done
+}
+# Stop it now: everything of the desktop user's as PID 1, else the command's process group.
+g_stop() {
+  if [ "$$" = 1 ]; then
+    if g_reap; then :; fi
+  elif kill -TERM "$g_pid" 2>/dev/null; then :; fi
+}
 guarded() {
-  [ "$5" = -- ] || { echo "guarded: usage: guarded <KiB> <inodes> <seconds> <label> -- <command...>" >&2; return 2; }
-  g_allow="$1"; g_inodes="$2"; g_seconds="$3"; g_label="$4"; shift 5
+  [ "$6" = -- ] || { echo "guarded: usage: guarded <KiB> <inodes> <floor KiB> <seconds> <label> -- <command...>" >&2; return 2; }
+  g_allow="$1"; g_inodes="$2"; g_floor="$3"; g_seconds="$4"; g_label="$5"; shift 6
   g_root="\${guard_root:-/}"
   g_size0="$(g_size)" || { echo "$g_label: could not measure the filesystem before it ran" >&2; return 1; }
-  g_free0="$(g_free)"; g_ifree0="$(g_ifree)"
+  g_ifree0="$(g_ifree)"
   timeout -k 10 "$g_seconds" "$@" &
   g_pid=$!
-  # The fast watch, in its own loop: exits 3 (disk) or 4 (inodes) after killing the command, 0 once it is gone.
+  # The fast watch, in its own loop: exits 3 (disk floor) or 4 (inodes) after stopping it, 0 once it is gone.
   (
     while kill -0 "$g_pid" 2>/dev/null; do
-      if [ $((g_free0 - $(g_free))) -gt "$g_allow" ]; then
-        if kill -TERM "$g_pid" 2>/dev/null; then :; fi
-        exit 3
-      fi
-      if [ $((g_ifree0 - $(g_ifree))) -gt "$g_inodes" ]; then
-        if kill -TERM "$g_pid" 2>/dev/null; then :; fi
-        exit 4
-      fi
+      if [ "$(g_free)" -lt "$g_floor" ]; then g_stop; exit 3; fi
+      if [ $((g_ifree0 - $(g_ifree))) -gt "$g_inodes" ]; then g_stop; exit 4; fi
       sleep 0.25
     done
   ) &
@@ -860,7 +894,7 @@ guarded() {
     # While it runs, a walk can race a file being removed; that round is skipped, not trusted.
     if g_now="$(g_size 2>/dev/null)" && [ $((g_now - g_size0)) -gt "$g_allow" ]; then
       g_over="wrote more than $((g_allow / 1024)) MiB"
-      if kill -TERM "$g_pid" 2>/dev/null; then :; fi
+      g_stop
       break
     fi
     sleep 1
@@ -869,8 +903,13 @@ guarded() {
   wait "$g_pid" || g_status=$?
   g_fast_status=0
   wait "$g_fast" || g_fast_status=$?
-  if [ -z "$g_over" ] && [ "$g_fast_status" = 3 ]; then g_over="took more than $((g_allow / 1024)) MiB of disk"; fi
+  if [ -z "$g_over" ] && [ "$g_fast_status" = 3 ]; then g_over="took the disk below $((g_floor / 1024)) MiB free"; fi
   if [ -z "$g_over" ] && [ "$g_fast_status" = 4 ]; then g_over="made more than $g_inodes files"; fi
+  # Nothing of the desktop user's may run on past this point: what it left behind is measured next.
+  if [ "$$" = 1 ] && g_alive; then
+    echo "$g_label: stopping the processes it left running"
+    if ! g_reap; then g_over="\${g_over:-left processes running that could not be stopped}"; fi
+  fi
   # Whatever it left behind is what the layer will hold: measured once more, after it is gone. An error fails.
   if [ -z "$g_over" ]; then
     if ! g_end="$(g_size)"; then g_over="left a filesystem that could not be measured"
@@ -884,8 +923,8 @@ guarded() {
   return "$g_status"
 }`;
 
-/** Run the rest of the command line as the desktop user: no groups, no capabilities, no new privileges. */
-const AS_DESKTOP = "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all --no-new-privs --";
+/** As the desktop user, in a clean environment: for the commands that read the downloads. */
+const AS_DESKTOP_CLEAN = `${AS_DESKTOP} /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8`;
 
 const UNPACK_SH = `#!/bin/sh
 # Callboard: unpack a profile's downloads. \`verify <sums> <dir>\` checks
@@ -945,8 +984,9 @@ if [ "$1" = prepare ]; then
   exit 0
 fi
 [ "$(id -u)" = 0 ] || { echo "unpack: must run as root (it drops to the desktop user for every archive command)" >&2; exit 1; }
+[ "$$" = 1 ] || { echo "unpack: must be the build step's own process (PID 1 of its container)" >&2; exit 1; }
 umask 022
-as_desktop="${AS_DESKTOP}"
+as_desktop="${AS_DESKTOP_CLEAN}"
 # The build's extraction budget, for all downloads together (PROFILE_BUILD_LIMITS).
 max_bytes=${L.expandedBytes}
 max_entries=${L.entries}
@@ -1006,11 +1046,11 @@ while IFS="$tab" read -r index dest unpack strip filename executable; do
   allow=$((max_bytes / 1024 - $(du -sxk --apparent-size /callboard-opt | cut -f1)))
   files=$((max_entries + 1024))
   case "$unpack" in
-    tar.gz) guarded "$allow" "$files" "$seconds" unpack -- $as_desktop tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    tar.xz) guarded "$allow" "$files" "$seconds" unpack -- $as_desktop tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    zip) guarded "$allow" "$files" "$seconds" unpack -- $as_desktop unzip -q "$src" -d "$out" ;;
+    tar.gz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    tar.xz) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    zip) guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop unzip -q "$src" -d "$out" ;;
     file)
-      guarded "$allow" "$files" "$seconds" unpack -- $as_desktop cp "$src" "$out/$filename"
+      guarded "$allow" "$files" ${Math.floor(L.floorBytes / 1024)} "$seconds" unpack -- $as_desktop cp "$src" "$out/$filename"
       if [ "$executable" = 1 ]; then $as_desktop chmod 0755 "$out/$filename"; else $as_desktop chmod 0644 "$out/$filename"; fi
       ;;
   esac
@@ -1035,11 +1075,12 @@ if [ "$1" = prepare ]; then
   exit 0
 fi
 [ "$(id -u)" = 0 ] || { echo "run-setup: must run as root (it drops to the desktop user for the script)" >&2; exit 1; }
+[ "$$" = 1 ] || { echo "run-setup: must be the build step's own process (PID 1 of its container)" >&2; exit 1; }
 [ -s /callboard-recipe/setup.sh ] || { echo "run-setup: no setup script"; exit 0; }
 cd /home/desktop
 ${GUARD_SH}
 # Under a deadline, watching what it adds to the whole filesystem (see GUARD_SH).
-guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupInodes} ${L.setupSeconds} setup -- \\
+guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupInodes} ${Math.floor(L.floorBytes / 1024)} ${L.setupSeconds} setup -- \\
   ${AS_DESKTOP} /usr/bin/env -i HOME=/home/desktop USER=desktop LOGNAME=desktop SHELL=/bin/bash LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \\
   /bin/sh /usr/local/lib/computer-use/profile-env /callboard-recipe/profile.env \\
   /bin/bash -euo pipefail /callboard-recipe/setup.sh

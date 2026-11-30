@@ -280,7 +280,12 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
   assert.match(scripts["callboard/run-setup.sh"], new RegExp(`setup -- \\\\\n  ${drop.replace(/[-]/g, "\\-")} /usr/bin/env -i`));
   for (const command of ["tar -xzf", "tar -xJf", "unzip -q", 'cp "$src"', "tar -t -v", "zipinfo -t", "zipinfo -1"])
     assert.ok(scripts["callboard/unpack.sh"].includes(`$as_desktop ${command}`), command);
-  assert.ok(scripts["callboard/unpack.sh"].includes(`as_desktop="${drop}"`));
+  // …in a clean environment, too.
+  assert.ok(scripts["callboard/unpack.sh"].includes(`as_desktop="${drop} /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8"`));
+  // Both refuse to run anywhere but as the build step's own process, where reaping the desktop user's processes is safe.
+  for (const script of ["callboard/unpack.sh", "callboard/run-setup.sh"])
+    assert.match(scripts[script], /\[ "\$\$" = 1 \] \|\| \{ echo "[a-z-]+: must be the build step's own process/);
+  assert.match(scripts["callboard/run-setup.sh"], /g_reap\(\) \{\n  \[ "\$\$" = 1 \] \|\| return 0\n/);
 });
 
 test("the data files hold only validated, one-item-per-line content", () => {
@@ -779,37 +784,42 @@ test(
       // Generous: other processes on this machine create and remove files too.
       const files = 200_000;
       // Positive control: a plain write within the budget passes.
-      const within = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
+      const within = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
       assert.match(within.stdout, /status 0/, within.stderr);
       // A plain write past it is stopped while it runs.
-      const plain = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
-      assert.match(plain.stderr, new RegExp(`setup: (wrote|took) more than ${mib} MiB( of disk)?; stopped`));
+      const plain = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
+      assert.match(plain.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
       assert.match(plain.stdout, /status 1/);
       // A sparse file takes almost no blocks, but counts at its apparent size (what a layer commit makes of it).
-      const sparse = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
+      const sparse = await guarded(`guarded ${allow} ${files} 0 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
       assert.match(sparse.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
       assert.match(sparse.stdout, /status 1/);
       // A file deleted while still open is on no path, but takes disk: the free-space watch sees it.
-      const ghost = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 200000000 /dev/zero >&3; sleep 20'`);
-      assert.match(ghost.stderr, new RegExp(`setup: took more than ${mib} MiB of disk; stopped`));
+      // A file deleted while still open is on no path: the free-space floor stops it (here 200 MiB below what is free now).
+      const ghost = await guarded(
+        `floor=$(($(df -Pk out | awk 'NR == 2 { print $4 }') - 204800)); guarded ${allow} ${files} "$floor" 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 600000000 /dev/zero >&3; sleep 20'`,
+      );
+      assert.match(ghost.stderr, /setup: took the disk below \d+ MiB free; stopped/);
       assert.match(ghost.stdout, /status 1/);
       // Done before the first look: the check after it exits still refuses what it left.
-      const quick = await guarded(`guarded ${allow} ${files} 30 setup -- truncate -s 4G out/quick`);
+      const quick = await guarded(`guarded ${allow} ${files} 0 30 setup -- truncate -s 4G out/quick`);
       assert.match(quick.stderr, new RegExp(`setup: (left|wrote) more than ${mib} MiB; stopped`));
       assert.match(quick.stdout, /status 1/);
-      const slow = await guarded(`guarded ${allow} ${files} 1 setup -- sleep 20`);
+      const slow = await guarded(`guarded ${allow} ${files} 0 1 setup -- sleep 20`);
       assert.match(slow.stderr, /setup: took longer than 1 seconds; stopped/);
       assert.match(slow.stdout, /status 1/);
-      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack -- true`)).stdout, /status 0/);
-      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
-      assert.match((await guarded(`guarded ${allow} ${files} 10 unpack true`)).stderr, /usage/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack -- true`)).stdout, /status 0/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
+      assert.match((await guarded(`guarded ${allow} ${files} 0 10 unpack true`)).stderr, /usage/);
       // Files: the inode watch runs in its own fast loop, whatever the size walk is doing.
-      const many = await guarded(`guarded ${allow} 5000 30 setup -- sh -c 'mkdir out/many && cd out/many && seq 1 50000 | xargs touch; sleep 20'`);
+      const many = await guarded(`guarded ${allow} 5000 0 30 setup -- sh -c 'mkdir out/many && cd out/many && seq 1 50000 | xargs touch; sleep 20'`);
       assert.match(many.stderr, /setup: made more than 5000 files; stopped/);
       assert.match(many.stdout, /status 1/);
       // A directory the measurer cannot read (here the test is not root; in a build the watcher is,
       // and sees into it): the step fails closed, never counts it as nothing.
-      const hidden = await guarded(`guarded ${allow} ${files} 30 setup -- sh -c 'mkdir out/hid && truncate -s 4G out/hid/s1 out/hid/s2 && chmod 000 out/hid'`);
+      const hidden = await guarded(
+        `guarded ${allow} ${files} 0 30 setup -- sh -c 'mkdir out/hid && truncate -s 4G out/hid/s1 out/hid/s2 && chmod 000 out/hid'`,
+      );
       assert.match(hidden.stderr, /setup: (left a filesystem that could not be measured|wrote more than|left more than)/);
       assert.match(hidden.stdout, /status 1/);
     } finally {
