@@ -9,6 +9,7 @@ import { ComputerUseHost, getComputerUseHost, peekComputerUseHost, type RaiseHum
 import type { HumanApprovalRequest } from "./pending-requests.js";
 import { readComputerUsePolicy } from "./computer-use-policy.js";
 import { beginComputerUseTurn, buildComputerUseToolsSpec, closeComputerUseConnections } from "./computer-use-tools.js";
+import { TEST_PNG_100 } from "../__tests__/png-frame.js";
 
 let host: ComputerUseHost | undefined;
 afterEach(async () => {
@@ -63,7 +64,7 @@ it("an ask chat's real host MCP hop returns at once, executes only what the huma
         act,
         close: async () => {},
         releaseInput: async () => {},
-        observe: async () => ({ data: "AA==", mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
+        observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
       };
     },
   };
@@ -92,7 +93,7 @@ it("an ask chat's real host MCP hop returns at once, executes only what the huma
   const ref = { sessionId: opened.id, generation: opened.generation };
   const observe = async () => JSON.parse(((await tool("cu_observe").handler(ref)).content[0] as { text: string }).text).frameId as string;
   const pixels = await tool("cu_observe").handler(ref);
-  expect(pixels.content).toContainEqual({ type: "image", data: "AA==", mimeType: "image/png" });
+  expect(pixels.content).toContainEqual({ type: "image", data: TEST_PNG_100, mimeType: "image/png" });
   const frameId = JSON.parse((pixels.content[0] as { text: string }).text).frameId;
 
   // ── The call returns at once; nothing reaches the driver until the human answers ──
@@ -175,7 +176,7 @@ it("cu_stop withdraws a pending action only when the stop happened, and names it
       act: async () => {},
       close: async () => {},
       releaseInput: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
     }),
   };
   const service = new ComputerUseService({
@@ -219,7 +220,7 @@ it("an allow chat's MCP hop reaches the driver with nobody asked", async () => {
       act,
       close: async () => {},
       releaseInput: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png", width: 100, height: 100, capturedAt: Date.now() }),
     }),
   };
   const service = new ComputerUseService({
@@ -270,7 +271,7 @@ it("cu_request_control returns consent_pending through the provider-neutral spec
       close: async () => {},
       releaseInput: async () => {},
       act: async () => {},
-      observe: async () => ({ data: "AA==", mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
+      observe: async () => ({ data: TEST_PNG_100, mimeType: "image/png" as const, width: 100, height: 100, capturedAt: Date.now() }),
     })),
   };
   const notices: string[] = [];

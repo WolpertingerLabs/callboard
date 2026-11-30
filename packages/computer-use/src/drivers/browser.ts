@@ -2,7 +2,8 @@ import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { BrowserContext, Page } from "playwright";
+import { createHash, randomUUID } from "node:crypto";
+import type { BrowserContext, CDPSession, Page } from "playwright";
 import { ComputerUseError, type Driver, type DriverSession, type Action } from "../contracts.js";
 import { actionSchema } from "../validation.js";
 
@@ -15,6 +16,48 @@ export interface BrowserDriverOptions {
   network?: "offline" | "unrestricted" | "externally-confined";
   /** Optional additional request filter, not a DNS/egress security boundary. Errors deny. */
   allowRequest?: (url: string) => boolean | Promise<boolean>;
+}
+/**
+ * Runs in an isolated world, so the page's own script cannot patch what it
+ * reads (each world has its own DOM prototypes). Which element has focus —
+ * followed through shadow roots and same-origin frames, as a structural path
+ * plus id/name/type — and where the document and visual viewport are scrolled.
+ */
+const STATE_SCRIPT = `(() => {
+  const path = (el) => {
+    const parts = [];
+    let n = el;
+    for (let d = 0; n && n.nodeType === 1 && d < 64; d++) {
+      let i = 0, s = n;
+      while ((s = s.previousElementSibling)) i++;
+      parts.push(n.localName + ":" + i);
+      const p = n.parentNode;
+      if (p && p.nodeType === 11) { parts.push("#shadow"); n = p.host; } else n = n.parentElement;
+    }
+    return parts.reverse().join("/");
+  };
+  const focus = [];
+  let el = document.activeElement;
+  for (let depth = 0; el && depth < 8; depth++) {
+    focus.push([path(el), el.id || "", el.getAttribute("name") || "", el.getAttribute("type") || ""]);
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if (el.localName === "iframe" || el.localName === "frame") {
+      let inner = null;
+      try { inner = el.contentDocument; } catch {}
+      if (inner) { el = inner.activeElement; continue; }
+    }
+    break;
+  }
+  const se = document.scrollingElement;
+  const vv = window.visualViewport;
+  return JSON.stringify({
+    focus,
+    scroll: [window.scrollX, window.scrollY, se ? se.scrollLeft : 0, se ? se.scrollTop : 0],
+    visual: vv ? [vv.offsetLeft, vv.offsetTop, vv.scale] : null,
+  });
+})()`;
+interface CdpFrameTree {
+  frame: { id: string; loaderId: string; url: string };
 }
 export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver {
   const config = { ...options, viewport: { ...(options.viewport ?? { width: 1280, height: 800 }) } };
@@ -168,6 +211,30 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
           configure(page);
           active = page;
         });
+        // A page's identity for the fingerprint: a page swapped for another is a different screen even at the same URL.
+        const pageIds = new WeakMap<Page, string>();
+        const pageId = (p: Page) => {
+          let id = pageIds.get(p);
+          if (!id) pageIds.set(p, (id = randomUUID()));
+          return id;
+        };
+        /**
+         * The document identity a frame is paired with (see Frame.fingerprint):
+         * the page, the main frame's document (its loader id changes on every
+         * new document, which page script cannot forge, unlike a marker it
+         * could read and copy), its URL (a same-document route change counts),
+         * focus and scroll. Child frames are left out on purpose: ad and embed
+         * iframes reload on their own, and their pixels are compared anyway.
+         */
+        const state = async (p: Page, cdp: CDPSession): Promise<string> => {
+          const { frameTree } = (await cdp.send("Page.getFrameTree")) as { frameTree: CdpFrameTree };
+          const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "computer-use-fingerprint" });
+          const evaluated = await cdp.send("Runtime.evaluate", { expression: STATE_SCRIPT, contextId: executionContextId, returnByValue: true });
+          if (evaluated.exceptionDetails || typeof evaluated.result.value !== "string") throw new Error("state unavailable");
+          return createHash("sha256")
+            .update(JSON.stringify([pageId(p), frameTree.frame.id, frameTree.frame.loaderId, frameTree.frame.url, evaluated.result.value]))
+            .digest("hex");
+        };
         const page = () => {
           if (closed) throw new ComputerUseError("stopped");
           if (active.isClosed()) {
@@ -208,8 +275,32 @@ export function createBrowserDriver(options: BrowserDriverOptions = {}): Driver 
           observe: (sig) =>
             run(sig, async () => {
               const p = page();
+              // Read before and after the capture: if they differ, the pixels
+              // are paired with neither, so the fingerprint is one nothing will
+              // ever match. A failure to read it fails closed the same way; the
+              // observation itself still succeeds.
+              let fingerprint = `unavailable:${randomUUID()}`;
+              let cdp: CDPSession | undefined;
+              let before: string | undefined;
+              try {
+                cdp = await context!.newCDPSession(p);
+                before = await state(p, cdp);
+              } catch {
+                /* Fails closed below. */
+              }
               const png = await p.screenshot({ type: "png", timeout: 10000 });
+              try {
+                if (cdp && before) {
+                  const after = await state(p, cdp);
+                  if (after === before) fingerprint = before;
+                }
+              } catch {
+                /* Stays unavailable. */
+              } finally {
+                await cdp?.detach().catch(() => {});
+              }
               return {
+                fingerprint,
                 data: png.toString("base64"),
                 mimeType: "image/png",
                 width: config.viewport.width,

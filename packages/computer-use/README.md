@@ -50,6 +50,7 @@ interface ActionRequest extends LeaseRef {
   frameId: string;
   actionId: string;
   action: Action;
+  verifyScreen?: boolean; // re-check the screen just before dispatch; see Observation authority
 }
 
 const service = new ComputerUseService({ targets, authorize });
@@ -476,8 +477,14 @@ A generation is a **control-lease epoch**, not a screenshot token.
 - **Every action consumes its frame** before dispatch, even if the action partly fails, so observe again before the next action.
 - **Other invalidation.** Navigation, page creation or closure, frame navigation, takeover, resume and stop also invalidate old frames. Drivers should call `onTargetChanged` whenever they detect a change.
 - **Approvals.** A human approval binds one exact action and frame. A changed target or a newer controlling capture makes the approval stale rather than replayable. Missing or legacy IDs fail closed. `stale_frame` means capture again and ask again, not retry.
+- **Screen check before an approved action (`verifyScreen`).** The tokens above fence only the changes a driver reports, and a page or window can change in place without one (DOM replacement, focus, script scrolling, native window activity). A host that runs an action some time after the frame was captured — after a human approved it — sets `verifyScreen: true`. Inside the session's queue, immediately before dispatch, the service captures again and dispatches only if the new capture still matches the approved frame:
+  - **Driver fingerprint:** an opaque digest the driver attaches to each frame, compared exactly; present on one side only is a mismatch. The browser driver's covers the page, the main frame's document (Chromium's loader id, which page script cannot forge) and URL, the focused element (through shadow roots and same-origin frames) and the scroll position, read in an isolated world before and after the capture. The X11 driver's covers the focused window and its geometry, not its title. The fingerprint is service-internal: never in an observation, a result, an event or a log.
+  - **Pixels:** a 64×64 box around every input point (both ends of a drag) must match almost exactly (at most 2% of its pixels off by more than 24 per channel), and the whole screen, as a 32×32 grid of mean luminance, may differ in at most 3% of cells. A blinking caret or a spinner elsewhere passes; a control swapped under the point, a dialog, a scroll or a layout shift does not. `type`, `key` and `scroll` have no point and compare the whole screen plus the fingerprint; `wait` and `navigate` put no input on a control and are not compared.
+  - **Age:** the frame must be younger than `verifiedFrameMaxAgeMs` (an operator service option, 1 second to 1 hour, default 5 minutes); older is `stale_frame` with the message `FRAME_EXPIRED`. `assertFrame(principal, ref, { verifyScreen: true })` applies the same bound without a capture.
+  - **Fails closed.** A capture that cannot be decoded or compared is a mismatch. The PNG decoder treats driver bytes as untrusted: non-interlaced PNG only, every chunk CRC checked, unknown critical chunks refused, dimensions at most 8192, and the inflate sized from the declared dimensions (at most 128 MiB) before it starts, with a hard output cap.
+  - A mismatch is `stale_frame`, consumes the frame, dispatches nothing and leaves the session usable. Without `verifyScreen` nothing changes, so unattended actions cost no extra capture.
 
-Pixels can't reveal every asynchronous change (animation, DOM updates, physical input, native app activity). These tokens fence **known** revisions; re-observe after any suspected change.
+**Limits.** A change in the few milliseconds between the final capture and the input is not seen; only semantic targeting (selectors) or a trusted native attention mechanism could close that window. Remote drivers (the driver host and so the Sandbox desktop) don't carry a fingerprint over the wire today, so they are compared by pixels alone. The browser fingerprint leaves child frames out (ad and embed iframes reload on their own; their pixels are still compared), and it does not follow focus into a cross-origin frame. Something that changes and then changes back between the two captures is not seen. Pixels can't reveal every asynchronous change; re-observe after any suspected change.
 
 ## Tests and qualification
 
@@ -492,6 +499,7 @@ The live smoke test uses a disposable browser and a local fixture server. It cov
 The offline suites cover:
 
 - **Mocked launch:** mandatory sandbox options, sanitized failure, profile cleanup, and no fallback.
+- **Screen check:** the PNG decoder across colour types, depths and filters, and its refusals (malformed, truncated or oversized IHDR, bad CRC, interlaced, unknown critical chunks, a decompression bomb); the comparison's tolerance (caret, far animation, noise) and its refusals (a swapped or moved control, scrolling, a dialog); and `verifyScreen` in the service — an in-place change with no driver callback is refused and nothing dispatched, a fingerprint change or absence is refused, an undecodable capture fails closed, the age bound, and the fingerprint absent from observations, events, status and MCP results. With `COMPUTER_USE_TEST_CHROMIUM`, `browser-screen-check.test.mjs` runs the same against real Chromium: a swapped control, a focus move with no visible change, a script scroll and a same-document route change are refused; a caret and a spinner are not. (`COMPUTER_USE_TEST_UNSANDBOXED=1` additionally launches it without Chromium's sandbox, for a host whose kernel refuses it; that run qualifies the screen check, never the sandbox.)
 - **Fake drivers:** policy, identity, lease and generation races, takeover privacy at capture, queue and delivery, queued cancellation, revocation before image delivery, TTL, and native incompatibility.
 - **MCP:** real in-memory initialize/list/call, stdio subprocess discovery, and a stdio run whose enabled target has no authorizer and must deny `probe` and `open` without opening the driver.
 - **Native lock directory:** PID record, dead-holder reclaim, quarantine and concurrent reclaim, all without a display.

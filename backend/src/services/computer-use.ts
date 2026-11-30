@@ -6,7 +6,7 @@ import { hostname } from "node:os";
 // word about it. The package's index pulls in zod and node builtins only —
 // playwright is a type-only import inside the browser driver — so this costs
 // nothing that the dynamic import in `getComputerUseHost` was avoiding.
-import { actionSchema } from "@wolpertingerlabs/computer-use";
+import { actionSchema, FRAME_EXPIRED } from "@wolpertingerlabs/computer-use";
 import type { Action, AuthorizationRequest, ComputerUseService, Driver, Lease, Principal, SessionStatus } from "@wolpertingerlabs/computer-use";
 import {
   CU_ACTION_TOOL_NAME,
@@ -15,6 +15,7 @@ import {
   GUI_ACTION_TYPES,
   RIDE_ALONG_TARGETS,
   RIDE_ALONG_WITHDRAW_TEXT,
+  type RideAlongWithdrawReason,
   actionWithdrawnNotice,
   callboardNoticeHeader,
   controlWithdrawnNotice,
@@ -95,6 +96,8 @@ const ROUTINE_CONTROL_CODES = new Set([
   "queue_full",
   "lease_conflict",
   "stale_frame",
+  // Host-side name for a `stale_frame` refused for age (FRAME_EXPIRED); see approvedCode.
+  "frame_expired",
   "stale_generation",
   "stopped",
   "revoked",
@@ -121,6 +124,11 @@ const controlIds = (ids: { chatId?: unknown; sessionId?: unknown }): string => {
 const controlCode = (error: unknown): string => {
   const raw = (error as { code?: unknown } | null | undefined)?.code;
   return typeof raw === "string" ? raw.slice(0, 64).replace(/[^a-zA-Z0-9_]/g, "") : "";
+};
+/** {@link controlCode}, telling a frame refused for age (`frame_expired`) from one that went stale. */
+const approvedCode = (error: unknown): string => {
+  const code = controlCode(error);
+  return code === "stale_frame" && (error as { message?: unknown }).message === FRAME_EXPIRED ? "frame_expired" : code;
 };
 
 /**
@@ -682,13 +690,22 @@ const ACTION_DENIED = "The human refused this GUI action, so it was NOT performe
 const APPROVED_ACTION_TIMEOUT_MS = 35_000;
 
 /**
+ * How old the frame an approved action is aimed at may be when it runs
+ * (the service's `verifiedFrameMaxAgeMs`, set from here). Past it the card is
+ * withdrawn and the agent must observe again. Defence in depth: what actually
+ * guards an approval is the screen check the service makes just before
+ * dispatch (`verifyScreen`).
+ */
+export const APPROVED_FRAME_MAX_AGE_MS = 5 * 60_000;
+
+/**
  * Codes that mean "the world moved while the human was deciding": the agent
  * observed again, an action ran, the human took over, the session was stopped
  * or expired, or the chat's permissions changed. With no limit on think-time
  * these are an expected outcome of an approval, not a fault, so they log at
  * their ordinary level. Anything else after a human's yes escalates.
  */
-const WORLD_MOVED = new Set(["stale_frame", "stale_generation", "lease_conflict", "revoked", "stopped", "not_found", "denied", "cancelled"]);
+const WORLD_MOVED = new Set(["stale_frame", "frame_expired", "stale_generation", "lease_conflict", "revoked", "stopped", "not_found", "denied", "cancelled"]);
 
 /**
  * An error code as a notice may print it: one of the codes this host and the
@@ -702,7 +719,9 @@ const knownCode = (code: string) => (KNOWN_CODES.has(code) ? code : "unavailable
 function approvedActionFailure(code: string): string {
   switch (code) {
     case "stale_frame":
-      return "the frame it was aimed at is no longer current (another capture or action replaced it, or the screen was recaptured)";
+      return "the frame it was aimed at is no longer current (the screen no longer matched it when checked just before running, or another capture or action replaced it)";
+    case "frame_expired":
+      return "the frame it was aimed at was more than 5 minutes old by then";
     case "stale_generation":
     case "lease_conflict":
       return "control of the session changed while the human was deciding (they took over, or resumed, or it restarted)";
@@ -722,6 +741,8 @@ function humanActionFailure(code: string): string {
   switch (code) {
     case "stale_frame":
       return "the screen changed after the agent asked, so it was skipped";
+    case "frame_expired":
+      return "the screenshot it was aimed at was more than 5 minutes old, so it was skipped";
     case "stale_generation":
     case "lease_conflict":
       return "control of the session changed (a takeover or resume), so it was skipped";
@@ -799,8 +820,19 @@ export const WITHDRAWN = {
   takeover: "takeover",
   superseded: "superseded",
   agentStop: "agentStop",
+  expired: "expired",
 } as const;
 export type WithdrawReason = (typeof WITHDRAWN)[keyof typeof WITHDRAWN];
+/**
+ * The agent-notice template a reason uses. `expired` has a human text of its
+ * own but borrows `stale`'s agent template: those templates are a wire
+ * surface — a browser tab running an older bundle strips a ride-along block
+ * only when every line is a template it knows — and `stale`'s advice (observe
+ * again, request again if it still makes sense) is exactly right for it.
+ */
+function rideAlongReason(reason: WithdrawReason): RideAlongWithdrawReason {
+  return reason === WITHDRAWN.expired ? WITHDRAWN.stale : reason;
+}
 /**
  * The agent's words for each reason live in shared/ (`RIDE_ALONG_WITHDRAW_TEXT`),
  * with the advice that follows them: withdrawal notices ride along in a block
@@ -817,11 +849,12 @@ const WITHDRAW_HUMAN_TEXT: Readonly<Record<WithdrawReason, string>> = {
   takeover: "you took over control of the session",
   superseded: "the chat was rewound, forked or compressed",
   agentStop: "the agent stopped the session",
+  expired: "it was not answered within 5 minutes of the screenshot it was aimed at, so it could no longer run",
 };
 export const WITHDRAW_TEXT: Readonly<Record<WithdrawReason, { agent: string; human: string }>> = Object.fromEntries(
   (Object.keys(WITHDRAW_HUMAN_TEXT) as WithdrawReason[]).map((reason) => [
     reason,
-    { agent: RIDE_ALONG_WITHDRAW_TEXT[reason].agent, human: WITHDRAW_HUMAN_TEXT[reason] },
+    { agent: RIDE_ALONG_WITHDRAW_TEXT[rideAlongReason(reason)].agent, human: WITHDRAW_HUMAN_TEXT[reason] },
   ]),
 ) as Record<WithdrawReason, { agent: string; human: string }>;
 
@@ -1028,11 +1061,15 @@ export class ComputerUseHost {
       // act are refused), so a frame that went stale moved under it — a
       // takeover, a resume, the target changing. It can never run now; take
       // the card down rather than leave the human a guaranteed refusal.
-      else if (!this.actionCanStillRun(record)) {
-        const grant = this.grants.get(record.sessionId);
-        // A takeover is the human's own move and has its own advice: the
-        // agent cannot act until they choose Resume agent.
-        this.cancelActionRequest(record, !grant ? WITHDRAWN.sessionEnded : grant.lease.controller !== "agent" ? WITHDRAWN.takeover : WITHDRAWN.stale);
+      else {
+        const runnable = this.actionCanStillRun(record);
+        if (runnable === "expired") this.cancelActionRequest(record, WITHDRAWN.expired);
+        else if (runnable === "no") {
+          const grant = this.grants.get(record.sessionId);
+          // A takeover is the human's own move and has its own advice: the
+          // agent cannot act until they choose Resume agent.
+          this.cancelActionRequest(record, !grant ? WITHDRAWN.sessionEnded : grant.lease.controller !== "agent" ? WITHDRAWN.takeover : WITHDRAWN.stale);
+        }
       }
     }
   }
@@ -1413,7 +1450,7 @@ export class ComputerUseHost {
     }
   }
   private notifyControlWithdrawn(id: string, record: ControlRequest, reason: WithdrawReason, noticeTo: string) {
-    this.notify(noticeTo, controlWithdrawnNotice(record.kind, id, reason), { wake: false });
+    this.notify(noticeTo, controlWithdrawnNotice(record.kind, id, rideAlongReason(reason)), { wake: false });
   }
   private refuseControl(id: string, record: ControlRequest): void {
     if (this.controlRequests.get(id) !== record) return;
@@ -1833,19 +1870,25 @@ export class ComputerUseHost {
         : `Nothing new was requested: your GUI action request ${record.id} on session ${record.sessionId} is still waiting for the human. Only one GUI action can wait per chat, so actions on any session wait until it is resolved; observing other sessions is fine. You will be told the outcome in this chat.`,
     };
   }
-  /** Could this request still run if approved now? The same checks approval makes, without side effects on the request. */
-  private actionCanStillRun(record: ActionRequest): boolean {
+  /**
+   * Could this request still run if approved now? The same checks approval
+   * makes before it reaches the service, without side effects on the request;
+   * `expired` when only the frame's age stands in the way. Whether the screen
+   * still matches is not checked here: that takes a capture, and it is made
+   * once, just before dispatch.
+   */
+  private actionCanStillRun(record: ActionRequest): "yes" | "no" | "expired" {
     try {
-      if (!this.signatureHolds(record.chatId, record.signature)) return false;
+      if (!this.signatureHolds(record.chatId, record.signature)) return "no";
       this.agentLease(record.chatId, record.sessionId, record.generation);
-      this.service.assertFrame(controlPrincipal(record.chatId, "agent"), {
-        sessionId: record.sessionId,
-        generation: record.generation,
-        frameId: record.frameId,
-      });
-      return true;
-    } catch {
-      return false;
+      this.service.assertFrame(
+        controlPrincipal(record.chatId, "agent"),
+        { sessionId: record.sessionId, generation: record.generation, frameId: record.frameId },
+        { verifyScreen: true },
+      );
+      return "yes";
+    } catch (error) {
+      return approvedCode(error) === "frame_expired" ? "expired" : "no";
     }
   }
   /**
@@ -1864,7 +1907,7 @@ export class ComputerUseHost {
       record.kind,
     );
     if (reason === WITHDRAWN.agentStop) return;
-    this.notify(noticeTo, actionWithdrawnNotice(String(record.action.type), record.id, reason), { wake: false });
+    this.notify(noticeTo, actionWithdrawnNotice(String(record.action.type), record.id, rideAlongReason(reason)), { wake: false });
   }
   private cancelSessionActionRequest(chatId: string, sessionId: string, reason: WithdrawReason) {
     const record = this.actionRequests.get(chatId);
@@ -1917,8 +1960,12 @@ export class ComputerUseHost {
    * level, the grant (expiry, ownership), the lease generation and who holds
    * control (a takeover or resume bumps the generation), and the frame —
    * `assertFrame` fails if the agent observed again, another action consumed
-   * the frame, or the session restarted. The service repeats the frame and
-   * lease checks at dequeue. If any of it moved, nothing runs.
+   * the frame, the session restarted, or the frame is older than
+   * {@link APPROVED_FRAME_MAX_AGE_MS}. The service repeats the frame and lease
+   * checks at dequeue, then — `verifyScreen` — captures the screen again and
+   * dispatches only if it still matches the frame the human approved against
+   * (the page or window can change in place without any of the above
+   * noticing). If any of it moved, nothing runs.
    *
    * It runs as the agent principal, through the service rather than the MCP
    * hop: there is no tool call to answer any more, and the turn that asked may
@@ -1933,10 +1980,10 @@ export class ComputerUseHost {
       if (record.signature !== current.signature || levelFor(record.kind, current.policy) === "deny")
         throw controlError("denied", "The chat's control scope changed while this action was awaiting confirmation.");
       const lease = this.agentLease(chatId, sessionId, generation);
-      this.service.assertFrame(controlPrincipal(chatId, "agent"), { sessionId, generation, frameId });
+      this.service.assertFrame(controlPrincipal(chatId, "agent"), { sessionId, generation, frameId }, { verifyScreen: true });
       await this.service.act(
         controlPrincipal(chatId, "agent"),
-        { ...lease, frameId, actionId: randomUUID(), action: record.action as Action },
+        { ...lease, frameId, actionId: randomUUID(), action: record.action as Action, verifyScreen: true },
         AbortSignal.timeout(APPROVED_ACTION_TIMEOUT_MS),
       );
       log.info(
@@ -1944,7 +1991,7 @@ export class ComputerUseHost {
       );
       return undefined;
     } catch (error) {
-      const code = controlCode(error) || "unavailable";
+      const code = approvedCode(error) || "unavailable";
       // The human's click already returned 200; only the agent and this log
       // learn what happened next. A fault after their yes is never routine.
       logComputerUseFailure("cu_action", ids, error, { escalate: !WORLD_MOVED.has(code) });
@@ -2285,6 +2332,7 @@ export function getComputerUseHost(): Promise<ComputerUseHost> {
       targets: COMPUTER_TARGET_KINDS.map((kind) => ({ id: TARGET_IDS[kind], enabled: true, driver: drivers[kind] })),
       // A sandbox profile's session length comes from its recipe, clamped to the Settings cap (at most 8 hours); every other session keeps 15 minutes.
       maxSessionTtlMs: SANDBOX_DESKTOP_BOUNDS.profileMaxSessionMinutes.max * 60_000,
+      verifiedFrameMaxAgeMs: APPROVED_FRAME_MAX_AGE_MS,
       authorize: (request) => host?.authorize(request) ?? "deny",
     });
     const host: ComputerUseHost = new ComputerUseHost(service, drivers);

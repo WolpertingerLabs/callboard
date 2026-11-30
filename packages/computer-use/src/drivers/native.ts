@@ -3,7 +3,7 @@ import { access, mkdir, lstat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { tmpdir, platform, userInfo } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ComputerUseError, type Driver, type Action, type Probe } from "../contracts.js";
 import { actionSchema } from "../validation.js";
@@ -183,10 +183,32 @@ export function createNativeDesktopDriver(options: NativeDesktopDriverOptions = 
         async observe(sig) {
           sig.throwIfAborted();
           if (closed) throw new ComputerUseError("stopped");
+          // The focused window and its geometry, read before and after the
+          // capture (see Frame.fingerprint). Not its title: clocks and unread
+          // counts change titles constantly. Unreadable both times (no focus
+          // support on this display) leaves pixels alone to compare; readable
+          // once, or changed across the capture, is a fingerprint nothing matches.
+          const focus = () =>
+            run("/usr/bin/xdotool", ["getwindowfocus", "getwindowgeometry"], sig).then(
+              (out) => createHash("sha256").update(out).digest("hex"),
+              () => undefined,
+            );
+          const before = await focus();
+          sig.throwIfAborted();
           const png = await run("/usr/bin/import", ["-silent", "-window", "root", "-strip", "png:-"], sig);
           sig.throwIfAborted();
           if (png.length < 24 || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") throw new ComputerUseError("driver_error", "Invalid PNG capture");
-          return { data: png.toString("base64"), mimeType: "image/png", width: png.readUInt32BE(16), height: png.readUInt32BE(20), capturedAt: Date.now() };
+          const after = await focus();
+          sig.throwIfAborted();
+          const fingerprint = before === after ? before : `unstable:${randomUUID()}`;
+          return {
+            data: png.toString("base64"),
+            mimeType: "image/png",
+            width: png.readUInt32BE(16),
+            height: png.readUInt32BE(20),
+            capturedAt: Date.now(),
+            ...(fingerprint ? { fingerprint } : {}),
+          };
         },
         async act(raw: Action, sig) {
           const a = actionSchema.parse(raw);

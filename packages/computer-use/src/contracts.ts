@@ -33,6 +33,8 @@ export type ErrorCode =
   | "queue_full"
   | "driver_error"
   | "disposed";
+/** The message of the `stale_frame` refused because the frame is older than `verifiedFrameMaxAgeMs`. */
+export const FRAME_EXPIRED = "frame_expired";
 export class ComputerUseError extends Error {
   constructor(
     public readonly code: ErrorCode,
@@ -65,6 +67,14 @@ export interface Frame {
   /** Driver coordinates equal screenshot pixels; no implicit scaling. */
   capturedAt: number;
   url?: string;
+  /**
+   * The driver's opaque identity of what is on screen — for the browser, the
+   * document tree, focused element and scroll position; for X11, the focused
+   * window — as a digest. Service-internal: the service compares it before an
+   * approved action ({@link ActionRequest.verifyScreen}) and never forwards it
+   * in an observation, a result, an event or a log. At most 256 characters.
+   */
+  fingerprint?: string;
 }
 export type Action =
   | { type: "click"; x: number; y: number; button?: "left" | "middle" | "right" }
@@ -145,6 +155,13 @@ export interface ServiceOptions {
   maxSessions?: number;
   /** How long a stopped/failed/revoked session stays listed in status after cleanup. Default 60s. */
   terminalRetentionMs?: number;
+  /**
+   * Operator setting: the oldest frame an action with
+   * {@link ActionRequest.verifyScreen} may be aimed at, from 1 second to 1
+   * hour. Default 5 minutes. Older is `stale_frame` with the message
+   * {@link FRAME_EXPIRED}.
+   */
+  verifiedFrameMaxAgeMs?: number;
 }
 /** Per-session options of `ComputerUseService.open`, set by the host, never by a model. */
 export interface OpenOptions {
@@ -172,6 +189,22 @@ export interface ActionRequest extends LeaseRef {
   frameId: string;
   actionId: string;
   action: Action;
+  /**
+   * Re-check the screen immediately before dispatch, for an action a human
+   * approved some time after the frame was captured. Inside the session's
+   * serialized queue the service captures again and refuses (`stale_frame`,
+   * frame consumed, nothing dispatched) unless the new capture still matches
+   * the approved frame: the same driver fingerprint, the region around every
+   * input point nearly pixel-identical, and the screen as a whole within a
+   * small tolerance. Anything it cannot compare fails closed. The frame must
+   * also be younger than `verifiedFrameMaxAgeMs`. `wait` and `navigate` put no
+   * input on a control and are not compared.
+   *
+   * Limits: a change in the few milliseconds between that capture and the
+   * input is not seen, and a driver without a fingerprint (remote and sandbox
+   * drivers today) is compared by pixels alone.
+   */
+  verifyScreen?: boolean;
 }
 export type SessionState = "starting" | "ready" | "stopped" | "revoked" | "failed";
 export interface SessionStatus extends SessionRef {
