@@ -231,9 +231,10 @@ const L = PROFILE_BUILD_LIMITS;
 /**
  * `docker build` flags bounding every RUN step: memory (and no extra swap),
  * CPU quota, processes and file size. The legacy builder (Docker without
- * buildx) applies all of them. BuildKit applies the `--ulimit`s and accepts
- * but ignores the cgroup flags (its workers' limits are buildkitd's config);
- * the in-build deadlines and disk watches apply either way.
+ * buildx) applies all of them. Under BuildKit the `--ulimit`s always apply;
+ * `--memory` and `--cpu-*` depend on the versions: recent buildx and
+ * BuildKit apply them per step, older ones accept and ignore them. The
+ * in-build deadlines and disk watches apply either way.
  */
 /** Overrides of the build's cgroup and rlimit bounds; each defaults to {@link PROFILE_BUILD_LIMITS}. */
 export interface ProfileBuildResources {
@@ -805,25 +806,39 @@ rm -rf /var/lib/apt/lists/* /callboard-recipe /callboard-build
 `;
 
 /**
- * \`guarded <KiB> <seconds> <label> <dir>... -- <command...>\`: run a command
- * under \`timeout\` (its own process group, killed with it), in the
- * background, and check the disk the given directories use every second;
- * past <KiB>, it is killed. Fails, saying which bound, if either is hit.
+ * \`guarded <KiB> <seconds> <label> -- <command...>\`: run a command under
+ * \`timeout\` (its own process group, killed with it), in the background, and
+ * every second measure how much it has added to the build's root filesystem
+ * two ways, each against <KiB>:
+ *
+ * - the **apparent size** of the whole filesystem (\`du -x --apparent-size\`,
+ *   not just the places the user is expected to write), so a sparse file
+ *   counts at the size the layer commit will make it, and so does a write to
+ *   any writable corner (/run/lock, /var/lock, …);
+ * - the **free space** of the filesystem behind it (\`df\`), which also sees
+ *   what no path shows: a file deleted while still open.
+ *
+ * Past either, the command is killed. Once it has exited, the apparent size
+ * is measured once more, so the step never ends (and its layer is never
+ * committed) over budget. Fails, saying which bound, if any is hit.
+ * \`guard_root\` (default /) is the filesystem watched.
  */
 const GUARD_SH = `# sh has no local variables: everything here is g_-prefixed.
+g_size() { du -sxk --apparent-size "$g_root" 2>/dev/null | cut -f1; }
+g_free() { df -Pk "$g_root" | awk 'NR == 2 { print $4 }'; }
 guarded() {
-  g_allow="$1"; g_seconds="$2"; g_label="$3"; shift 3
-  g_dirs=""
-  while [ "$1" != -- ]; do g_dirs="$g_dirs $1"; shift; done
-  shift
+  [ "$4" = -- ] || { echo "guarded: usage: guarded <KiB> <seconds> <label> -- <command...>" >&2; return 2; }
+  g_allow="$1"; g_seconds="$2"; g_label="$3"; shift 4
+  g_root="\${guard_root:-/}"
+  g_size0="$(g_size)"; g_free0="$(g_free)"
   timeout -k 10 "$g_seconds" "$@" &
   g_pid=$!
-  g_over=0
+  g_over=""
   while kill -0 "$g_pid" 2>/dev/null; do
-    # shellcheck disable=SC2086
-    g_used="$(du -skxc $g_dirs 2>/dev/null | tail -n 1 | cut -f1)"
-    if [ "\${g_used:-0}" -gt "$g_allow" ]; then
-      g_over=1
+    if [ $(($(g_size) - g_size0)) -gt "$g_allow" ]; then g_over="wrote more than $((g_allow / 1024)) MiB"
+    elif [ $((g_free0 - $(g_free))) -gt "$g_allow" ]; then g_over="took more than $((g_allow / 1024)) MiB of disk"
+    fi
+    if [ -n "$g_over" ]; then
       # It may have exited meanwhile; either way it is over.
       if kill -TERM "$g_pid" 2>/dev/null; then :; fi
       break
@@ -832,7 +847,9 @@ guarded() {
   done
   g_status=0
   wait "$g_pid" || g_status=$?
-  if [ "$g_over" = 1 ]; then echo "$g_label: wrote more than $((g_allow / 1024)) MiB; stopped" >&2; return 1; fi
+  # Whatever it left behind is what the layer will hold: measured once more, after it is gone.
+  if [ -z "$g_over" ] && [ $(($(g_size) - g_size0)) -gt "$g_allow" ]; then g_over="left more than $((g_allow / 1024)) MiB"; fi
+  if [ -n "$g_over" ]; then echo "$g_label: $g_over; stopped" >&2; return 1; fi
   if [ "$g_status" = 124 ]; then echo "$g_label: took longer than $g_seconds seconds; stopped" >&2; return 1; fi
   if [ "$g_status" = 137 ]; then echo "$g_label: killed (its deadline, or the build's memory limit)" >&2; return 1; fi
   return "$g_status"
@@ -950,14 +967,15 @@ while IFS="$tab" read -r index dest unpack strip filename executable; do
     echo "unpack: download $index unpacks to more than $max_ratio times its size" >&2
     exit 1
   fi
-  # Now written, watching the disk it really takes (a listing can lie), under the same deadline.
-  allow=$((max_bytes / 1024))
+  # Now written, watching what it really adds (a listing can lie), under the same deadline:
+  # whatever of the budget the downloads before it left.
+  allow=$((max_bytes / 1024 - $(du -sxk --apparent-size /callboard-opt | cut -f1)))
   case "$unpack" in
-    tar.gz) guarded "$allow" "$seconds" unpack /callboard-opt -- tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    tar.xz) guarded "$allow" "$seconds" unpack /callboard-opt -- tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
-    zip) guarded "$allow" "$seconds" unpack /callboard-opt -- unzip -q "$src" -d "$out" ;;
+    tar.gz) guarded "$allow" "$seconds" unpack -- tar -xzf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    tar.xz) guarded "$allow" "$seconds" unpack -- tar -xJf "$src" -C "$out" --no-same-owner --no-same-permissions --strip-components="$strip" ;;
+    zip) guarded "$allow" "$seconds" unpack -- unzip -q "$src" -d "$out" ;;
     file)
-      guarded "$allow" "$seconds" unpack /callboard-opt -- cp "$src" "$out/$filename"
+      guarded "$allow" "$seconds" unpack -- cp "$src" "$out/$filename"
       if [ "$executable" = 1 ]; then chmod 0755 "$out/$filename"; else chmod 0644 "$out/$filename"; fi
       ;;
   esac
@@ -984,8 +1002,8 @@ fi
 [ -s /callboard-recipe/setup.sh ] || { echo "run-setup: no setup script"; exit 0; }
 cd /home/desktop
 ${GUARD_SH}
-# Under a deadline, watching the disk of every place the desktop user can write here.
-guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupSeconds} setup /opt/profile /home/desktop /tmp /var/tmp -- \\
+# Under a deadline, watching what it adds to the whole filesystem (see GUARD_SH).
+guarded ${Math.floor(L.setupDiskBytes / 1024)} ${L.setupSeconds} setup -- \\
   /usr/bin/env -i HOME=/home/desktop USER=desktop LOGNAME=desktop SHELL=/bin/bash LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \\
   /bin/sh /usr/local/lib/computer-use/profile-env /callboard-recipe/profile.env \\
   /bin/bash -euo pipefail /callboard-recipe/setup.sh

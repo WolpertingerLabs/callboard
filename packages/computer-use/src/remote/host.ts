@@ -439,7 +439,9 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
    * and a slot is held until the work has really stopped, not just until its
    * response was decided: an abandoned listing cannot overlap its retry.
    */
-  async function outboxOperate<T>(res: ServerResponse, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async function outboxOperate<T>(res: ServerResponse, work: (signal: AbortSignal, deadlineAt: number) => Promise<T>): Promise<T> {
+    // From the request's arrival, not from when a slot came free: time spent waiting counts.
+    const deadlineAt = Date.now() + opTimeout;
     const controller = new AbortController();
     const abort = () => controller.abort();
     const onClose = () => {
@@ -455,10 +457,20 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
     const code = () => (timedOut ? "timeout" : stopping.signal.aborted ? "stopped" : "cancelled");
     const run = (async () => {
       const release = await outboxSlots.acquire(controller.signal);
+      // Aborted work gives its slot back when it stops, or one more operation bound later if it
+      // never does (a read stuck on a hung filesystem): the bound is never lost for good.
+      let stuck: NodeJS.Timeout | undefined;
+      const hold = () => {
+        stuck = setTimeout(release, opTimeout);
+        stuck.unref();
+      };
+      controller.signal.addEventListener("abort", hold, { once: true });
       try {
         controller.signal.throwIfAborted();
-        return await work(controller.signal);
+        return await work(controller.signal, deadlineAt);
       } finally {
+        clearTimeout(stuck);
+        controller.signal.removeEventListener("abort", hold);
         release();
       }
     })();
@@ -543,18 +555,20 @@ export function createDriverHost(options: DriverHostOptions): DriverHost {
   /**
    * List the outbox. Hashing is the costly part, so one listing hashes at
    * most `maxHashBytes` of files it has no digest for yet, and stops hashing
-   * once half the operation bound is spent; any file past either is listed
+   * once half the operation bound is spent (and never past three quarters of
+   * it, counted from the request's arrival); any file past either is listed
    * with `sha256: null` (as one still being written is) and gets its digest
    * from a later listing. The listing itself is always complete.
    */
-  async function listOutbox(signal: AbortSignal): Promise<OutboxEntry[]> {
+  async function listOutbox(signal: AbortSignal, deadlineAt: number): Promise<OutboxEntry[]> {
     if (!options.outboxDir) throw new HttpError("unsupported");
     const dir = await openOutboxDir(options.outboxDir);
     if (!dir) return [];
     try {
       const entries: OutboxEntry[] = [];
       let hashBudget = maxHashBytes;
-      const hashUntil = Date.now() + opTimeout / 2;
+      // Half the bound, but never so late that the rest of the listing would miss the request's deadline.
+      const hashUntil = Math.min(Date.now() + opTimeout / 2, deadlineAt - opTimeout / 4);
       const names = (await readdir(dir.via, { withFileTypes: true }))
         // Dirent reports a symlink as a symlink, never as a file; openOutboxFile checks again.
         .filter((e) => e.isFile() && OUTBOX_NAME.test(e.name))

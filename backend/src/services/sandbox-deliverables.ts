@@ -37,7 +37,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_OUTBOX_ENTRIES, OUTBOX_NAME } from "@wolpertingerlabs/computer-use";
-import { constants, existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -161,9 +161,17 @@ export function deliverablePathForChat(
   if (until !== undefined) {
     const root = inside(rootReal) !== undefined ? rootReal : resolve(deliverablesRoot(dataDir));
     try {
-      const path = join(root, key, chat, session, "manifest.json");
-      if (statSync(path).size > MAX_MANIFEST_READ_BYTES) return "refused";
-      const manifest = JSON.parse(readFileSync(path, "utf8")) as {
+      // One descriptor for the size check and the read.
+      const fd = openSync(join(root, key, chat, session, "manifest.json"), constants.O_RDONLY | constants.O_NOFOLLOW);
+      let raw: string;
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size > MAX_MANIFEST_READ_BYTES) return "refused";
+        raw = readFileSync(fd, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      const manifest = JSON.parse(raw) as {
         files?: { storedName?: unknown; deliveredAt?: unknown }[];
       };
       const file = (Array.isArray(manifest.files) ? manifest.files : []).find((f) => f?.storedName === name);

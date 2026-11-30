@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -770,16 +770,41 @@ test(
       // Not an archive: nothing declared, which the script refuses.
       assert.equal(await declared("tar.gz", "t.sh"), "");
       await mkdir(join(dir, "out"));
-      const disk = await sh(`guarded 1024 30 unpack out -- sh -c 'head -c 8000000 /dev/zero > out/x; sleep 20'; echo "status $?"`);
-      assert.match(disk.stderr, /unpack: wrote more than 1 MiB; stopped/);
-      assert.match(disk.stdout, /status 1/);
-      const slow = await sh(`guarded 1000000 1 setup out -- sleep 20; echo "status $?"`);
+      // The watched filesystem is out/ here (in a build, /): what a command adds to it is measured.
+      const guarded = (body) => sh(`guard_root=out\n${body}; echo "status $?"`);
+      const mib = 20;
+      const allow = mib * 1024;
+      // Positive control: a plain write within the budget passes.
+      const within = await guarded(`guarded ${allow} 30 setup -- sh -c 'head -c 5000000 /dev/zero > out/ok'`);
+      assert.match(within.stdout, /status 0/, within.stderr);
+      // A plain write past it is stopped while it runs.
+      const plain = await guarded(`guarded ${allow} 30 setup -- sh -c 'head -c 60000000 /dev/zero > out/plain; sleep 20'`);
+      assert.match(plain.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
+      assert.match(plain.stdout, /status 1/);
+      // A sparse file takes almost no blocks, but counts at its apparent size (what a layer commit makes of it).
+      const sparse = await guarded(`guarded ${allow} 30 setup -- sh -c 'truncate -s 4G out/sparse; sleep 20'`);
+      assert.match(sparse.stderr, new RegExp(`setup: wrote more than ${mib} MiB; stopped`));
+      assert.match(sparse.stdout, /status 1/);
+      // A file deleted while still open is on no path, but takes disk: the free-space watch sees it.
+      const ghost = await guarded(`guarded ${allow} 30 setup -- sh -c 'exec 3>out/ghost; rm out/ghost; head -c 200000000 /dev/zero >&3; sleep 20'`);
+      assert.match(ghost.stderr, new RegExp(`setup: took more than ${mib} MiB of disk; stopped`));
+      assert.match(ghost.stdout, /status 1/);
+      // Done before the first look: the check after it exits still refuses what it left.
+      const quick = await guarded(`guarded ${allow} 30 setup -- truncate -s 4G out/quick`);
+      assert.match(quick.stderr, new RegExp(`setup: (left|wrote) more than ${mib} MiB; stopped`));
+      assert.match(quick.stdout, /status 1/);
+      const slow = await guarded(`guarded ${allow} 1 setup -- sleep 20`);
       assert.match(slow.stderr, /setup: took longer than 1 seconds; stopped/);
       assert.match(slow.stdout, /status 1/);
-      assert.match((await sh(`guarded 1000000 10 unpack out -- true; echo "status $?"`)).stdout, /status 0/);
-      assert.match((await sh(`guarded 1000000 10 unpack out -- sh -c 'exit 3'; echo "status $?"`)).stdout, /status 3/);
+      assert.match((await guarded(`guarded ${allow} 10 unpack -- true`)).stdout, /status 0/);
+      assert.match((await guarded(`guarded ${allow} 10 unpack -- sh -c 'exit 3'`)).stdout, /status 3/);
+      assert.match((await guarded(`guarded ${allow} 10 unpack true`)).stderr, /usage/);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      // Only what this test made, file by file: no recursive delete.
+      for (const file of ["t.sh", "ok.tar.gz", "bomb.tar.gz", "zeros", "src/a/b/f.txt", ...["ok", "plain", "sparse", "ghost", "quick"].map((f) => `out/${f}`)])
+        await unlink(join(dir, file)).catch(() => {});
+      for (const sub of ["src/a/b", "src/a", "src", "out"]) await rmdir(join(dir, sub)).catch(() => {});
+      await rmdir(dir).catch(() => {});
     }
   },
 );

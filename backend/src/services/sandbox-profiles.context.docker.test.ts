@@ -82,7 +82,7 @@ it.skipIf(!enabled)(
   "an honest build succeeds and its image holds exactly the approved bytes",
   async () => {
     const entry = makeEntry(recipe, "global", "agent", repository);
-    tags.push(entry.image);
+    tags.push(entry.image, `${entry.image}-packages`);
     let output = "";
     await buildProfileImage({ entry, docker: execDocker(), dataDir, baseImage, onOutput: (chunk) => (output += chunk) });
     expect(output).toMatch(/unpack: verified 1 download/);
@@ -95,7 +95,7 @@ it.skipIf(!enabled)(
   "a download overwritten in the cache during the package build refuses the profile build",
   async () => {
     const entry = makeEntry({ ...recipe, name: "m19-swap" }, "global", "agent", repository);
-    tags.push(entry.image);
+    tags.push(entry.image, `${entry.image}-packages`);
     const real = execDocker();
     let swapped = false;
     const swapping: DockerRunner = async (args, options) => {

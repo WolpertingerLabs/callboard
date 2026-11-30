@@ -317,7 +317,7 @@ Users and permissions:
 
   A unit test races a real swapper process against downloads and listings, and the Docker test replays the reviewer's swap. The driver host is Linux-only, as `/proc` is.
 - **Digests:** a listing streams each file's hash and caches it by device, inode, size, mtime and ctime (ctime because a writer can set mtime back), so unchanged files aren't re-read. Files over 64 MiB are listed without a digest and not served, and a listing stops at 200 entries. The client checks a download's digest against the bytes it received.
-- **Bounded work.** Outbox requests run under the same operation deadline as observe and act (30s), and stop when the client disconnects or the host closes. At most 2 run at once (`maxOutboxConcurrency`); a few more wait their turn within their deadline, and the rest get `queue_full`. A slot stays taken until the work has really stopped, so an abandoned listing can't overlap its retry. One listing hashes at most `maxOutboxHashBytes` (default 4 × the file limit) of files it has no digest for, within half the deadline. Files past that are listed with `sha256: null` and hashed by a later listing. A download is streamed from the checked descriptor in two passes, hash and then send, each reading at most the file limit + 1 bytes and holding one chunk at a time. A file that changes during either pass is refused, or its response is cut off short of its `Content-Length`.
+- **Bounded work.** Outbox requests run under the same operation deadline as observe and act (30s), and stop when the client disconnects or the host closes. At most 2 run at once (`maxOutboxConcurrency`); a few more wait their turn within their deadline, and the rest get `queue_full`. A slot stays taken until the work has really stopped, so an abandoned listing can't overlap its retry, or for one more deadline if it never stops (a read stuck on a hung filesystem). One listing hashes at most `maxOutboxHashBytes` (default 4 × the file limit) of files it has no digest for, within half the deadline and never past three quarters of it counted from the request's arrival, so a listing that waited for a slot still answers in time. Files past that are listed with `sha256: null` and hashed by a later listing. A download is streamed from the checked descriptor in two passes, hash and then send, each reading at most the file limit + 1 bytes and holding one chunk at a time. A file that changes during either pass is refused, or its response is cut off short of its `Content-Length`.
 - **Write `.name.part`, then rename to `name`.** Dot-names are never listed, and a rename is atomic, so a listing never sees a half-written file. A file that changed in the last second (`outboxSettleMs`), or changes while it's being hashed (re-checked with `fstat` afterwards, so a same-size rewrite in place is caught too), is listed with `sha256: null` and not cached. Pass a listed digest to `downloadOutboxFile(name, signal, { expectedSha256 })` to refuse a file that changed since (`stale_frame`).
 - **Syncing and draining:** copying the outbox anywhere, and draining it before the container is destroyed, are the host's job (Callboard's, above). For agents and humans the rule is the same: write `~/outbox/.NAME.part`, then rename it to `~/outbox/NAME`, a plain name with no spaces or subfolders.
 
@@ -382,6 +382,29 @@ Two digests, two meanings. `profileRecipeDigest` hashes the canonical recipe alo
    - writes the profile's environment file, and then **verifies** all of it (users and uids, no second uid 0, no preload, no package tooling, no setuid or capability, nothing outside the home owned by a user, the token directory `root:driver 0750`, the trusted files present and root's, swrast present for `gl: "software"`) and fails the build otherwise;
    - sets `COMPUTER_USE_GL` from the `CALLBOARD_GL` build argument, which Callboard passes from the validated recipe, and ends as root with the trusted entrypoint.
 6. **Labels**, set by `docker build --label`, never by the recipe: `dev.callboard.computer-use.profile` (the name), `.profile.scope`, `.profile.recipe` (the recipe digest), `.profile.compiler` (the compiler digest), `.profile.base-content` (the base content it was built on) and, for information, `.profile.base-image`, `.profile.gl`, and `.profile.security-floor` (`PROFILE_SECURITY_FLOOR`). The base's protocol and security-floor labels are inherited from the builder.
+
+**Build limits** (`PROFILE_BUILD_LIMITS`, part of the compiler digest). A profile build has its own resource envelope, outside the run-time one:
+
+- **Downloads, before extraction.** `unpack.sh` reads each archive's listing and refuses one past the budget for total unpacked bytes, entries, path depth or expansion ratio. Nothing is written first.
+- **Extraction and setup, while they run.** Each runs under a deadline and a disk watch that measures what the step adds to the whole build filesystem, in two ways:
+  - **apparent size** (`du -x --apparent-size` over `/`), which counts a sparse file at the size the layer commit will make it, and a write anywhere the user can write (`/run/lock` included);
+  - **free space** (`df`), which also sees a file deleted while still open.
+
+  Past either measure, the step is killed. It is measured once more after it exits, so it never ends, or commits a layer, over budget. `apt-get update` and `apt-get install` each have a deadline.
+- **Every `RUN` step** gets `--memory` with an equal `--memory-swap`, a CPU quota (`--cpu-period`/`--cpu-quota`), `--ulimit nproc` and `--ulimit fsize` (`profileBuildResourceArgs`). `nproc` is counted per uid across the Docker host, so a running sandbox desktop's processes count against it too.
+- **The whole build** has a deadline (2 hours by default). When the daemon is local, Callboard checks free space on its data root before building, and watches it while the build runs.
+- **A failed build's leftovers.** Its untagged layers are removed: only images that are new since it started, that descend from the images it started `FROM`, and that it printed. A failed second build keeps the package image's tag, so a retry doesn't run apt again.
+
+Which of these hold depends on the builder:
+
+| | Legacy builder (Docker without buildx) | BuildKit (buildx) |
+|---|---|---|
+| Archive and setup checks, deadlines, disk watches, whole-build deadline | applied | applied |
+| `--ulimit nproc`, `--ulimit fsize` | applied | applied |
+| `--memory`, `--cpu-*` | applied | version-dependent: recent buildx and BuildKit apply them per step; older ones accept and ignore them |
+| Leftover-layer cleanup | applied | not needed, and a no-op: BuildKit keeps failed steps in its own build cache (`docker builder prune`) |
+
+Callboard says so in the build log when it sees buildx.
 
 **At run time** a profile is started with `sandboxRunArgs`, like the base: only `cpus`, `memory` and `homeSize` change. The entrypoint decides GL from its own environment (`COMPUTER_USE_GL`, `none` or `software`; anything else refuses to start), never from a file the recipe wrote: `software` adds `+extension GLX` to Xvfb and gives desktop processes `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe` and `LP_NUM_THREADS` from the container's CPU quota. The profile's `PATH` and variables are read from `/etc/computer-use/profile.env` by `profile-env`, **as the desktop user** (after `setpriv` dropped root), line by line and never sourced, so nothing in a value is expanded or run. The entrypoint calls the desktop's helpers (Xvfb, xdotool, xhost, icewm, xterm) by absolute path.
 

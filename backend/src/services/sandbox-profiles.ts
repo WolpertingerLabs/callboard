@@ -770,6 +770,8 @@ export async function verifiedDownloadEntry(
 export const PROFILE_BUILD_DEADLINE_MS = 2 * 60 * 60 * 1000;
 /** Free space a profile build needs on the Docker daemon's disk before it starts, when that disk is this machine's. */
 export const PROFILE_BUILD_MIN_FREE_BYTES = 10 * 1024 ** 3;
+/** Free space below which a running profile build is stopped, when Docker's disk is this machine's. */
+export const PROFILE_BUILD_MIN_FREE_DURING_BYTES = 2 * 1024 ** 3;
 
 /**
  * Why the Docker daemon's disk is too full for a profile build, or undefined.
@@ -778,84 +780,130 @@ export const PROFILE_BUILD_MIN_FREE_BYTES = 10 * 1024 ** 3;
  * Desktop's VM) this cannot see its disk, and says nothing.
  */
 export async function dockerDiskProblem(docker: DockerRunner, minFreeBytes = PROFILE_BUILD_MIN_FREE_BYTES, signal?: AbortSignal): Promise<string | undefined> {
-  let root: string | undefined;
-  let name: string | undefined;
+  const root = await localDockerRoot(docker, signal);
+  const free = root ? await freeBytes(root) : undefined;
+  if (!root || free === undefined || free >= minFreeBytes) return undefined;
+  return `Docker's disk (${root}) has ${gib(free)} free; a profile build needs at least ${gib(minFreeBytes)}. Nothing was built.`;
+}
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+/** The Docker daemon's data root, when the daemon is this machine's (its name is this host's); else undefined. */
+async function localDockerRoot(docker: DockerRunner, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    [root, name] = (await docker(["info", "--format", "{{.DockerRootDir}}\t{{.Name}}"], { signal, timeoutMs: 15_000 })).trim().split("\t");
+    const [root, name] = (await docker(["info", "--format", "{{.DockerRootDir}}\t{{.Name}}"], { signal, timeoutMs: 15_000 })).trim().split("\t");
+    return root && isAbsolute(root) && name === hostname() ? root : undefined;
   } catch {
     return undefined;
   }
-  if (!root || !isAbsolute(root) || name !== hostname()) return undefined;
-  const fs = await statfs(root).catch(() => undefined);
-  if (!fs) return undefined;
-  const free = fs.bavail * fs.bsize;
-  if (free >= minFreeBytes) return undefined;
-  const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
-  return `Docker's disk (${root}) has ${gib(free)} free; a profile build needs at least ${gib(minFreeBytes)}. Nothing was built.`;
+}
+async function freeBytes(path: string): Promise<number | undefined> {
+  const fs = await statfs(path).catch(() => undefined);
+  return fs ? fs.bavail * fs.bsize : undefined;
 }
 
 /**
- * The images one or more legacy-builder (`docker build` without BuildKit)
- * runs created, read from their output: each step's result is printed as
- * ` ---> <id>`. A step answered from the cache prints ` ---> Using cache`
- * first, and a `FROM` step prints the ID of the image it starts from; both
- * are skipped, as is any ID that was already there when tracking started
- * ({@link begin}).
- * BuildKit prints none of this, and commits nothing outside its own cache.
+ * What a failed legacy-builder build (`docker build` without BuildKit) left
+ * behind, and its removal. The candidates come from Docker, not from the
+ * build's output (which the recipe's own steps write to):
+ *
+ * 1. {@link begin} lists every image ID, dangling ones included;
+ * 2. {@link removeCreated} lists them again: only IDs new since then count;
+ * 3. of those, only one that is untagged and whose parent chain ends at one
+ *    of the images the build started `FROM` (passing, after a cache hit,
+ *    through layers that were already there; those are never candidates).
+ *
+ * The output's ` ---> <id>` lines only narrow that further (an ID must also
+ * have been printed); a forged line can never add an image. Removal is
+ * newest-first with `--no-prune` and never `-f`, so a parent, a tagged image
+ * or anything in use (a container, a child) is left alone.
+ *
+ * Under BuildKit this is a no-op: it commits nothing outside its own build
+ * cache (which `docker builder prune` manages) and prints no IDs. A narrow
+ * race remains between two legacy builds on one daemon: a layer this removes
+ * may have just been taken as a cache hit by another build that has not yet
+ * started a container on it, which then fails (nothing is corrupted).
  */
-export function builtImageTracker(docker: DockerRunner) {
-  const created: string[] = [];
-  let existing: Set<string> | undefined;
+export function buildLeftovers(docker: DockerRunner) {
+  const printed = new Set<string>();
+  let before: Set<string> | undefined;
   let pending = "";
-  let cached = false;
-  const isExisting = (id: string) => {
-    for (const full of existing ?? []) if (full.startsWith(id)) return true;
-    return false;
-  };
+  const list = async (signal?: AbortSignal) =>
+    new Set(
+      (await docker(["images", "-aq", "--no-trunc"], { signal, timeoutMs: 60_000 }))
+        .split("\n")
+        .map((line) => line.trim().replace(/^sha256:/, ""))
+        .filter((id) => /^[0-9a-f]{64}$/.test(id)),
+    );
   return {
-    created,
-    /** Note what is there already. Without it, nothing is ever removed. */
+    /** Note every image there now. Without it, nothing is ever removed. */
     async begin(signal?: AbortSignal): Promise<void> {
-      const out = await docker(["images", "-aq", "--no-trunc"], { signal, timeoutMs: 60_000 });
-      existing = new Set(
-        out
-          .split("\n")
-          .map((line) => line.trim().replace(/^sha256:/, ""))
-          .filter((id) => /^[0-9a-f]{64}$/.test(id)),
-      );
+      before = await list(signal);
     },
     onOutput(text: string): void {
       const lines = (pending + text).split("\n");
       pending = lines.pop() ?? "";
       for (const line of lines) {
-        // A cache hit, or a FROM (which prints the ID of the image it starts from): not this build's.
-        if (/^ ---> Using cache\s*$/.test(line) || /^Step \d+\/\d+ : FROM /i.test(line)) {
-          cached = true;
-          continue;
-        }
         const match = /^ ---> (?:sha256:)?([0-9a-f]{12,64})\s*$/.exec(line);
-        if (!match) continue;
-        if (!cached && existing && !isExisting(match[1]!) && !created.includes(match[1]!)) created.push(match[1]!);
-        cached = false;
+        if (match) printed.add(match[1]!);
       }
     },
     /**
-     * Remove what the failed build created, newest first: only an image this
-     * tracker saw created, that still has no tag, and (`--no-prune`, and no
-     * `-f`) without touching its parents or anything that now depends on it.
-     * Never throws; returns how many were removed.
+     * Remove the leftovers of a build that started `FROM` the images `roots`
+     * (IDs). Never throws; returns how many were removed.
      */
-    async removeCreated(): Promise<number> {
-      if (!existing) return 0;
+    async removeCreated(roots: readonly string[]): Promise<number> {
+      if (!before) return 0;
+      const rootIds = new Set(roots.map((id) => id.replace(/^sha256:/, "")));
+      let fresh: string[];
+      try {
+        fresh = [...(await list())].filter((id) => !before!.has(id));
+      } catch {
+        return 0;
+      }
+      const info = new Map<string, { tags: number; parent: string } | undefined>();
+      const inspect = async (id: string) => {
+        if (!info.has(id)) {
+          try {
+            const [tags, parent] = (
+              await docker(["image", "inspect", "--format", '{{len .RepoTags}}\t{{index . "Parent"}}', `sha256:${id}`], { timeoutMs: 15_000 })
+            )
+              .trim()
+              .split("\t");
+            info.set(id, { tags: Number(tags), parent: /^sha256:[0-9a-f]{64}$/.test(parent ?? "") ? parent!.slice(7) : "" });
+          } catch {
+            info.set(id, undefined); // Gone already.
+          }
+        }
+        return info.get(id);
+      };
+      /**
+       * How many images lie between `id` and one of the roots, or undefined if its chain does not
+       * end at one. The chain may pass through images that were there before (a step taken from the
+       * cache); only the candidates themselves must be new.
+       */
+      const depth = async (id: string): Promise<number | undefined> => {
+        for (let at = id, n = 0; n < 1000; n++) {
+          const parent = (await inspect(at))?.parent;
+          if (!parent) return undefined;
+          if (rootIds.has(parent)) return n;
+          at = parent;
+        }
+        return undefined;
+      };
+      const wasPrinted = (id: string) => [...printed].some((short) => id.startsWith(short));
+      const doomed: { id: string; depth: number }[] = [];
+      for (const id of fresh) {
+        if (!wasPrinted(id) || (await inspect(id))?.tags !== 0) continue;
+        const n = await depth(id);
+        if (n !== undefined) doomed.push({ id, depth: n });
+      }
+      doomed.sort((a, b) => b.depth - a.depth);
       let removed = 0;
-      for (const id of [...created].reverse()) {
+      for (const { id } of doomed) {
         try {
-          const [full, tags] = (await docker(["image", "inspect", "--format", "{{.Id}}\t{{len .RepoTags}}", id], { timeoutMs: 15_000 })).trim().split("\t");
-          if (!full || !full.replace(/^sha256:/, "").startsWith(id) || tags !== "0") continue;
-          await docker(["rmi", "--no-prune", full], { timeoutMs: 60_000 });
+          await docker(["rmi", "--no-prune", `sha256:${id}`], { timeoutMs: 60_000 });
           removed++;
         } catch {
-          // Gone already, tagged since, or in use: left alone.
+          // Tagged since, or in use: left alone.
         }
       }
       return removed;
@@ -879,6 +927,10 @@ export interface ProfileBuildOptions {
   deadlineMs?: number;
   /** Free space required on Docker's disk first (default {@link PROFILE_BUILD_MIN_FREE_BYTES}). */
   minFreeBytes?: number;
+  /** Free space below which the running build is stopped (default {@link PROFILE_BUILD_MIN_FREE_DURING_BYTES}). */
+  minFreeDuringBuildBytes?: number;
+  /** How often that is checked (default 5s). */
+  diskPollMs?: number;
   /** Each build step's cgroup and rlimit bounds (default PROFILE_BUILD_LIMITS). */
   resources?: ProfileBuildResources;
 }
@@ -912,21 +964,42 @@ export async function buildProfileImage(options: ProfileBuildOptions): Promise<{
   const deadlineMs = options.deadlineMs ?? PROFILE_BUILD_DEADLINE_MS;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), deadlineMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
+  // Docker's own disk, watched from here while the build runs (when the daemon is local): whatever a
+  // step does to it, written, sparse or unlinked-but-open, shows up as free space going.
+  const disk = new AbortController();
+  const floor = options.minFreeDuringBuildBytes ?? PROFILE_BUILD_MIN_FREE_DURING_BYTES;
+  let low: number | undefined;
+  let watch: NodeJS.Timeout | undefined;
+  const signal = AbortSignal.any([deadline.signal, disk.signal, ...(options.signal ? [options.signal] : [])]);
   try {
+    const root = await localDockerRoot(options.docker, signal);
+    if (root)
+      watch = setInterval(() => {
+        void freeBytes(root).then((free) => {
+          if (free !== undefined && free < floor && !disk.signal.aborted) {
+            low = free;
+            disk.abort();
+          }
+        });
+      }, options.diskPollMs ?? 5_000);
     return await buildProfileImageWithin({ ...options, signal });
   } catch (error) {
-    if (deadline.signal.aborted && !options.signal?.aborted)
+    if (options.signal?.aborted) throw error;
+    if (disk.signal.aborted)
+      throw new Error(`Docker's disk fell to ${gib(low ?? 0)} free during the profile build (the floor is ${gib(floor)}); it was stopped. Nothing was tagged.`);
+    if (deadline.signal.aborted)
       throw new Error(
         `The profile build took longer than ${deadlineMs >= 60_000 ? `${Math.round(deadlineMs / 60_000)} min` : `${deadlineMs / 1000} s`} and was stopped. Nothing was tagged.`,
       );
     throw error;
   } finally {
     clearTimeout(timer);
+    clearInterval(watch);
   }
 }
 
 async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ image: string; id?: string }> {
+  options.signal?.throwIfAborted();
   const { entry, docker } = options;
   const say = (line: string) => (options.stdio === "inherit" ? process.stdout.write(line) : options.onOutput?.(line));
   const arch = architectureProblem(entry, await hostArchitecture(docker, options.signal));
@@ -976,18 +1049,31 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
   }
   const disk = await dockerDiskProblem(docker, options.minFreeBytes, options.signal);
   if (disk) throw new Error(disk);
+  if (
+    process.env.DOCKER_BUILDKIT !== "0" &&
+    (await docker(["buildx", "version"], { signal: options.signal, timeoutMs: 15_000 }).then(
+      () => true,
+      () => false,
+    ))
+  )
+    say(
+      "Docker builds with BuildKit here: the build's memory and CPU limits apply only if its buildx and BuildKit are recent enough to forward them. Its process and file-size limits, deadlines and disk watches apply regardless.\n",
+    );
   // What the two builds create, so that a failure can take back its own leftover layers, and nothing else.
-  const built = builtImageTracker(docker);
-  await built.begin(options.signal).catch(() => {});
+  // One per build, each started just before it: a failed second build leaves the first one's layers alone.
+  let leftovers = buildLeftovers(docker);
+  let roots: string[] = [builderId];
   const onOutput = (chunk: string) => {
-    built.onOutput(chunk);
+    leftovers.onOutput(chunk);
     if (options.stdio === "inherit") process.stdout.write(chunk);
     else options.onOutput?.(chunk);
   };
   const run = { binary: options.binary, onOutput, signal: options.signal };
   const opened: Awaited<ReturnType<typeof verifiedDownloadEntry>>[] = [];
   let succeeded = false;
+  let packagesBuilt = false;
   try {
+    await leftovers.begin(options.signal).catch(() => {});
     say(`Building the packages of profile ${entry.id} (${compiled.packagesContext["packages.txt"]!.split("\n").filter(Boolean).length} Debian packages) …\n`);
     await runDockerBuild(profilePackagesBuildArgs({ context: "-", builderImage: builderId, tag: intermediate, resources: options.resources }), {
       ...run,
@@ -995,6 +1081,7 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
     });
     const packagesId = await imageId(docker, intermediate, options.signal);
     if (!packagesId) throw new Error("The package build produced no image");
+    packagesBuilt = true;
     // Opened now, after the long package build: whatever the cache holds now
     // is sent only if it still hashes to the recipe's SHA-256, as it is sent.
     let total = 0;
@@ -1005,6 +1092,9 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
       if (total > DOWNLOAD_TOTAL_LIMIT) throw new Error(`The profile's downloads together exceed ${DOWNLOAD_TOTAL_LIMIT / 1024 ** 3} GiB`);
     }
     say(`Building profile ${entry.id} (no network) …\n`);
+    leftovers = buildLeftovers(docker);
+    roots = [builderId, packagesId, baseId];
+    await leftovers.begin(options.signal).catch(() => {});
     const context: TarEntry[] = [...contextEntries(compiled.profileContext), ...opened];
     await runDockerBuild(
       profileImageBuildArgs({
@@ -1025,10 +1115,12 @@ async function buildProfileImageWithin(options: ProfileBuildOptions): Promise<{ 
     succeeded = true;
   } finally {
     await Promise.all(opened.map((opening) => opening.close()));
-    // Untags only: its layers stay as the profile image's parents (and the build cache).
-    await docker(["rmi", intermediate], { timeoutMs: 60_000 }).catch(() => {});
+    // After a success, untags only: its layers stay as the profile image's parents (and the build cache).
+    // After a failure past it, it keeps its tag, so a retry starts from its cache instead of running apt
+    // again; the next successful build of this profile (or removing the profile) untags it.
+    if (succeeded || !packagesBuilt) await docker(["rmi", intermediate], { timeoutMs: 60_000 }).catch(() => {});
     if (!succeeded) {
-      const removed = await built.removeCreated();
+      const removed = await leftovers.removeCreated(roots);
       if (removed) say(`Removed ${removed} layer${removed === 1 ? "" : "s"} the failed build left behind.\n`);
     }
   }
@@ -1139,6 +1231,9 @@ export async function relabelProfileImage(options: {
  * kept sandbox) uses it, and that refusal is passed on. False if there was none.
  */
 export async function removeProfileImage(docker: DockerRunner, entry: ProfileEntry): Promise<boolean> {
+  // A failed build's package image, kept for its retry: no longer wanted (and harmless if absent).
+  const repository = entry.image.slice(0, entry.image.lastIndexOf(":"));
+  await docker(["rmi", profilePackagesTag(entry.recipe.name, entry.scope, repository)], { timeoutMs: 60_000 }).catch(() => {});
   try {
     await docker(["rmi", entry.image], { timeoutMs: 60_000 });
     return true;

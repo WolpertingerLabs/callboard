@@ -9,25 +9,36 @@
  *    expansion ratio, one with too many entries, one with a path too deep.
  *    Nothing is tagged, and the layers the failed build created are removed.
  * 3. Setup's deadline, disk watch, memory and process limits each stop a
- *    build (the in-build numbers made small, so the test is quick).
+ *    build (the in-build numbers made small, so the test is quick). The disk
+ *    watch sees a plain write, a sparse file, a file deleted while open, and a
+ *    write to /run/lock; a write within budget passes it.
  * 4. The whole build's deadline stops it, and leaves no build container.
  *
  * Every image it tags is per-run (`m23test-<random>`) and removed afterwards,
- * by tag; then every layer its own builds printed as created (base and
- * builder included) is removed by ID, if nothing else uses it. Nothing else
- * is touched.
+ * by tag, newest first (each removal pruning its untagged parents), after
+ * every untagged image that is new since it started, that its own builds
+ * printed, and that descends from its base or builder is removed by ID
+ * (buildLeftovers), if nothing else uses it. Nothing else is touched, and
+ * nothing is deleted recursively.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROFILE_BUILD_LIMITS, compileProfile, parseProfileRecipe, profileImageBuildArgs, type ProfileRecipe } from "@wolpertingerlabs/computer-use";
-import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
+import {
+  PROFILE_BUILD_LIMITS,
+  compileProfile,
+  parseProfileRecipe,
+  profileImageBuildArgs,
+  profilePackagesTag,
+  type ProfileRecipe,
+} from "@wolpertingerlabs/computer-use";
+import { buildSandboxImage, execDocker, imageId, runDockerBuild, sandboxBuildContext, sandboxBuilderImage, sandboxContentDigest } from "./sandbox-image.js";
 import { contextEntries, tarStream } from "./sandbox-build-context.js";
-import { buildProfileImage, builtImageTracker, makeEntry } from "./sandbox-profiles.js";
+import { buildLeftovers, buildProfileImage, makeEntry } from "./sandbox-profiles.js";
 
 const enabled = process.env.CALLBOARD_DOCKER_TESTS === "1";
 const suffix = randomUUID().slice(0, 8);
@@ -36,8 +47,10 @@ const builderImage = sandboxBuilderImage(baseImage);
 const repository = `callboard/computer-use-profile-m23test-${suffix}`;
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const tags: string[] = [];
-/** What this test's builds created (from their output), removed by ID at the end, newest first, after the tags. */
-const layers = builtImageTracker(execDocker());
+/** What this test's builds left untagged, removed by ID at the end, after the tags (see the header). */
+const layers = buildLeftovers(execDocker());
+/** The base's FROM image, which every image this test builds descends from. */
+let nodeImageId = "";
 
 function sh(cmd: string, args: string[], cwd: string, timeout = 300_000): Promise<string> {
   return new Promise((resolve, reject) =>
@@ -73,7 +86,7 @@ beforeAll(async () => {
   // 300 MB of zeros: about 300 KiB compressed, a ratio near 1000.
   writeFileSync(join(work, "zeros"), Buffer.alloc(300_000_000));
   await sh("tar", ["-czf", "ratio.tar.gz", "zeros"], work);
-  await rm(join(work, "zeros"));
+  await unlink(join(work, "zeros"));
   // One small file listed 200,001 times (the rest as hard links): past the entry budget.
   writeFileSync(join(work, "f"), "x");
   writeFileSync(join(work, "list"), "f\n".repeat(PROFILE_BUILD_LIMITS.entries + 1));
@@ -84,16 +97,27 @@ beforeAll(async () => {
   for (const name of ["honest", "ratio", "many", "deep"]) seed(name, `${name}.tar.gz`);
   tags.push(builderImage, baseImage);
   // Everything this test's builds create is tracked from here, the base included, and removed at the end.
+  const node = /^ARG NODE_IMAGE=(\S+)$/m.exec(readFileSync(join(sandboxBuildContext(), "docker", "Dockerfile"), "utf8"))?.[1];
   await layers.begin();
   await buildSandboxImage({ image: baseImage, builderImage, onOutput: layers.onOutput });
+  nodeImageId = node ? ((await imageId(execDocker(), node)) ?? "") : "";
 }, 1_800_000);
 
 afterAll(async () => {
   if (!enabled) return;
-  for (const tag of tags) await docker(["rmi", tag]).catch(() => {});
-  await layers.removeCreated();
-  if (dataDir) await rm(dataDir, { recursive: true, force: true });
-  if (work) await rm(work, { recursive: true, force: true });
+  // Leftovers first, while the base and builder they descend from are still tagged (with the containerd
+  // image store, removing a parent first leaves its children's chains pointing at nothing).
+  const roots = [await imageId(execDocker(), builderImage), await imageId(execDocker(), baseImage), nodeImageId].filter((id): id is string => !!id);
+  await layers.removeCreated(roots);
+  // Then the tags, newest first (profiles before the base and builder), each pruning its untagged parents.
+  for (const tag of [...tags].reverse()) await docker(["rmi", tag]).catch(() => {});
+  // What this test made, file by file: never a recursive delete.
+  const cache = join(dataDir, "sandbox-desktop", "profile-downloads");
+  for (const { sha256 } of Object.values(downloads)) await unlink(join(cache, sha256)).catch(() => {});
+  for (const dir of [cache, join(dataDir, "sandbox-desktop"), dataDir]) await rmdir(dir).catch(() => {});
+  for (const file of ["app/bin/hello", "honest.tar.gz", "zeros", "ratio.tar.gz", "f", "list", "many.tar.gz", "deep.tar.gz"])
+    await unlink(join(work, file)).catch(() => {});
+  for (const dir of ["app/bin", "app", "."]) await rmdir(join(work, dir)).catch(() => {});
 }, 600_000);
 
 /** IDs a legacy build printed as created (not from the cache, not a FROM's starting image). */
@@ -120,7 +144,8 @@ const exists = (id: string) =>
 
 async function build(name: string, extra: Record<string, unknown>, options: { deadlineMs?: number } = {}) {
   const entry = makeEntry(recipe(name, extra), "global", "agent", repository);
-  tags.push(entry.image);
+  // A build that fails after its package build keeps that image's tag, for a retry.
+  tags.push(entry.image, profilePackagesTag(name, "global", repository));
   let output = "";
   const result = buildProfileImage({
     entry,
@@ -176,10 +201,12 @@ for (const [name, unpack, refusal] of [
       expect(output).toMatch(refusal);
       expect(output).not.toMatch(/unpack: \/opt\/x/);
       expect(await imageId(execDocker(), entry.image)).toBeUndefined();
-      const created = createdIn(output);
+      // The profile build's own layers are gone; the package build's (kept, tagged, for a retry) are not its to remove.
+      const created = createdIn(output.slice(output.indexOf("(no network)")));
       expect(created.length).toBeGreaterThan(0);
       for (const id of created) expect(await exists(id), `layer ${id} left behind`).toBe(false);
       expect(output).toMatch(/Removed \d+ layers? the failed build left behind/);
+      expect(await imageId(execDocker(), profilePackagesTag(`m23-${name}`, "global", repository))).toBeTruthy();
     },
     900_000,
   );
@@ -253,7 +280,7 @@ it.skipIf(!enabled)(
       seconds: 600,
     });
     expect(error?.message).toMatch(/docker build exited/);
-    expect(output).toMatch(/setup: wrote more than 10 MiB; stopped/);
+    expect(output).toMatch(/setup: (wrote|took) more than 10 MiB( of disk)?; stopped/);
     expect(await imageId(execDocker(), tag)).toBeUndefined();
   },
   900_000,
@@ -312,4 +339,100 @@ it.skipIf(!enabled)(
     expect(left).toBe("");
   },
   900_000,
+);
+
+/** Setup that runs `body` under a 20 MiB disk budget, then (if not stopped) says so and waits, so only the guard can end it early. */
+const disk = (name: string, body: string) =>
+  // The marker comes 5 s after the write: a guard polling every second has stopped it by then.
+  setupBuild(name, `${body}\nsleep 5\necho "${name}: survived"\nsleep 600\n`, { kib: 20 * 1024, seconds: 120 });
+
+it.skipIf(!enabled)(
+  "the disk watch: a write within budget passes it",
+  async () => {
+    // Fails on purpose afterwards (exit 7), so the build stops quickly once the write has passed.
+    const { output } = await setupBuild("m23-within", 'head -c 5000000 /dev/zero > /home/desktop/ok\necho "within: passed"\nexit 7\n', {
+      kib: 20 * 1024,
+      seconds: 120,
+    });
+    expect(output).toMatch(/within: passed/);
+    expect(output).not.toMatch(/setup: (wrote|took|left) more than/);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the disk watch counts a sparse file at its apparent size",
+  async () => {
+    const { error, output, tag } = await disk("m23-sparse", "truncate -s 4G /home/desktop/sparse");
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: wrote more than 20 MiB; stopped/);
+    expect(output).not.toMatch(/m23-sparse: survived/);
+    expect(await imageId(execDocker(), tag)).toBeUndefined();
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the disk watch sees a file deleted while still open (free space)",
+  async () => {
+    const { error, output } = await disk("m23-ghost", "exec 3>/home/desktop/ghost\nrm /home/desktop/ghost\nhead -c 500000000 /dev/zero >&3");
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: took more than 20 MiB of disk; stopped/);
+    expect(output).not.toMatch(/m23-ghost: survived/);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "the disk watch covers the whole filesystem: a write to /run/lock counts",
+  async () => {
+    const { error, output } = await disk(
+      "m23-runlock",
+      "test -w /run/lock || { echo 'runlock: not writable'; exit 9; }\nhead -c 100000000 /dev/zero > /run/lock/big",
+    );
+    expect(error?.message).toMatch(/docker build exited/);
+    if (/runlock: not writable/.test(output)) return;
+    // Either measure may see it first: the apparent size, or the free space it took.
+    expect(output).toMatch(/setup: (wrote|took) more than 20 MiB( of disk)?; stopped/);
+    expect(output).not.toMatch(/m23-runlock: survived/);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "what setup leaves is measured once more after it exits",
+  async () => {
+    const { error, output } = await setupBuild("m23-left", "truncate -s 4G /home/desktop/quick\n", { kib: 20 * 1024, seconds: 120 });
+    expect(error?.message).toMatch(/docker build exited/);
+    expect(output).toMatch(/setup: (left|wrote) more than 20 MiB; stopped/);
+  },
+  900_000,
+);
+
+it.skipIf(!enabled)(
+  "in the builder, the desktop user can write no directory it cannot read (which the apparent-size watch could not see into)",
+  async () => {
+    const hidden = await docker(
+      [
+        "run",
+        "--rm",
+        "--network=none",
+        "--user",
+        "10001:10001",
+        "--entrypoint",
+        "find",
+        builderImage,
+        "/",
+        "-xdev",
+        "-type",
+        "d",
+        "-writable",
+        "!",
+        "-readable",
+      ],
+      120_000,
+    ).catch((error: { stdout?: string }) => error.stdout ?? "");
+    expect(hidden.trim()).toBe("");
+  },
+  300_000,
 );

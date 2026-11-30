@@ -168,10 +168,12 @@ export default function SandboxDeliveries({ chatId, sandboxLive }: { chatId: str
   if (!data) return null;
   const files = data.sessions.flatMap((session) => session.files.map((file) => ({ file, copied: !!session.fromChatId })));
   const refused = data.sessions.flatMap((session) => session.refused.map((refusal) => ({ ...refusal, sessionId: session.sessionId })));
+  // Past a fixed number, older refusals are only counted (this chat's own sessions only).
+  const refusedOmitted = data.sessions.reduce((sum, session) => sum + (session.fromChatId ? 0 : (session.refusedOmitted ?? 0)), 0);
   const keptIds = new Set(data.kept.map((k) => k.sessionId));
   // Another chat's problems are its own: only this chat's sessions report them here.
   const incomplete = data.sessions.filter((session) => session.state === "incomplete" && !session.fromChatId && !keptIds.has(session.sessionId));
-  if (!files.length && !refused.length && !data.kept.length && !incomplete.length && !outcomeText) return null;
+  if (!files.length && !refused.length && !refusedOmitted && !data.kept.length && !incomplete.length && !outcomeText) return null;
 
   return (
     <section aria-label="Delivered from Sandbox desktop" style={{ margin: "8px 0 12px", maxWidth: "92%" }}>
@@ -211,13 +213,18 @@ export default function SandboxDeliveries({ chatId, sandboxLive }: { chatId: str
           {files.map(({ file, copied }) => (
             <DeliveredCard key={file.path} file={file} copied={copied} />
           ))}
-          {refused.length > 0 && (
+          {(refused.length > 0 || refusedOmitted > 0) && (
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: "var(--text-muted)" }} aria-label="Not delivered">
               {refused.map((r) => (
                 <li key={`${r.sessionId}:${r.name}`}>
                   Not delivered: {r.name} ({formatBytes(r.size, BYTES_UP_TO_GB)}), {REFUSAL_TEXT[r.reason] ?? "over a limit"}
                 </li>
               ))}
+              {refusedOmitted > 0 && (
+                <li>
+                  …and {refusedOmitted} more file{refusedOmitted === 1 ? "" : "s"} not delivered (only the latest are listed)
+                </li>
+              )}
             </ul>
           )}
         </div>
