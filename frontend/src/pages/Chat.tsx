@@ -319,13 +319,22 @@ const STREAM_HEALTHY_AFTER_MS = 10_000;
 // given up on.
 const STREAM_REFUSALS_BEFORE_GIVING_UP = 4;
 
-/** Delay before reconnect attempt `attempt + 1`, after `attempt` fast failures. */
 /** Why an attachment upload was refused, for the send error: the server's message (a quota, a size) when it gave one. */
 function uploadErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   return message ? `Attachments not sent: ${message}` : "Attachments could not be uploaded; the message was not sent.";
 }
 
+/**
+ * A finished upload that did not store every file is a refusal too: sending
+ * with only some of the attachments would ask something else.
+ */
+function assertAllUploaded(result: { success?: boolean; errors?: string[] }): void {
+  if (result.success && !result.errors?.length) return;
+  throw new Error(result.errors?.length ? result.errors.join("; ") : "the upload failed");
+}
+
+/** Delay before reconnect attempt `attempt + 1`, after `attempt` fast failures. */
 function reconnectDelayMs(attempt: number): number {
   const ceiling = Math.min(RECONNECT_BACKOFF_CAP_MS, RECONNECT_BACKOFF_BASE_MS * 2 ** (attempt - 1));
   return Math.round(ceiling * (1 - RECONNECT_BACKOFF_JITTER * Math.random()));
@@ -2930,11 +2939,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           if (images && images.length > 0) {
             try {
               const uploadResult = await uploadImagesOnly(images);
-              if (uploadResult.success) {
-                imageIds = (uploadResult.images ?? []).map((img) => img.id);
-              } else {
-                console.error("Image upload failed:", uploadResult.errors);
-              }
+              assertAllUploaded(uploadResult);
+              imageIds = (uploadResult.images ?? []).map((img) => img.id);
             } catch (error) {
               // A refused upload (a quota, too many at once) is not sent
               // without its attachments: the prompt goes back with the reason.
@@ -3041,11 +3047,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           if (images && images.length > 0) {
             try {
               const uploadResult = await uploadImages(id, images);
-              if (uploadResult.success) {
-                imageIds = (uploadResult.images ?? []).map((img) => img.id);
-              } else {
-                console.error("Image upload failed:", uploadResult.errors);
-              }
+              assertAllUploaded(uploadResult);
+              imageIds = (uploadResult.images ?? []).map((img) => img.id);
             } catch (error) {
               // Refused (a quota, too many at once): nothing is sent without
               // its attachments, and both go back into an empty composer.

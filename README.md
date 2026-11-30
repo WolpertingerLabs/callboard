@@ -131,7 +131,7 @@ To turn the button off, set `allowEngineInstalls: false` in `~/.callboard/agent-
 - **Forks:** branch off an earlier message into a new chat. The fork tree is browsable.
 - **Read aloud:** the speaker in a message's hover row reads that one message aloud (code blocks are skipped). The player under it has play/pause, ±10 s, seeking and a 0.75–2× speed, which is remembered. It needs the OpenRouter key (see Engines above).
 - **Model and effort:** switch the model mid-chat, and set the reasoning effort on engines that support it.
-- **Rendered output:** agents can show images, audio, video and PDFs inline, plus versioned HTML/SVG canvases that they update in place. A canvas keeps its last 50 versions (an older render then shows as missing), and canvases and uploaded attachments each have a disk quota (see Configuration). Attachments that were uploaded but never sent, drafted or held are removed after a week.
+- **Rendered output:** agents can show images, audio, video and PDFs inline, plus versioned HTML/SVG canvases that they update in place. A canvas keeps its last 50 versions (an older render then shows as missing), and canvases and uploaded attachments each have a disk quota (see Configuration). Attachments that were uploaded but never sent, drafted or held are removed after a week. The canvas quota is shared by every canvas in every chat: when it is full, new canvases and canvas updates are refused until space is freed. Delete canvases you no longer need with `DELETE /api/canvas/<id>` (`GET /api/canvas` shows usage), or raise `CALLBOARD_CANVAS_TOTAL_MB`.
 
 ### Around the work
 

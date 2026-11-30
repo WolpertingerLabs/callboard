@@ -65,23 +65,53 @@ let used: number | null = null;
 /** Bytes reserved by uploads in progress, not yet in `images/`. */
 let reserved = 0;
 
+/** Disk bytes of the regular files in `images/`, from a listing; throws when it cannot be listed (other than not existing yet). */
+function countStore(): number {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = readdirSync(IMAGES_DIR, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    try {
+      total += diskBytes(lstatSync(join(IMAGES_DIR, entry.name)).size);
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  return total;
+}
+
 function ensureUsed(): number {
   if (used !== null) return used;
-  let total = 0;
   try {
-    for (const entry of readdirSync(IMAGES_DIR, { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      try {
-        total += diskBytes(lstatSync(join(IMAGES_DIR, entry.name)).size);
-      } catch {
-        /* gone meanwhile */
-      }
-    }
-  } catch {
-    /* no store yet */
+    used = countStore();
+  } catch (err) {
+    // Not cached: the next use lists again. Meanwhile nothing is admitted
+    // that the store might not have room for.
+    log.warn(`Could not list the upload store: ${err instanceof Error ? err.message : String(err)}`);
+    return Number.MAX_SAFE_INTEGER;
   }
-  used = total;
   return used;
+}
+
+/**
+ * Count `images/` again, so writes the accounting never saw (an agent's, a
+ * file removed by hand) are picked up. A listing that fails keeps the old
+ * count. Run by every orphan sweep.
+ */
+export function recountUploadStore(): boolean {
+  try {
+    used = countStore();
+    return true;
+  } catch (err) {
+    log.warn(`Could not recount the upload store: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
 }
 
 /** The upload store's disk use, reservations in progress and quota. */

@@ -74,7 +74,7 @@ vi.mock("../components/PromptInput", async (importOriginal) => {
 vi.mock("../components/GitDiffView", () => ({ default: () => <div /> }));
 vi.mock("../components/ChatDebugPanel", () => ({ default: () => <div /> }));
 
-let uploadReply: "full" | "ok" = "full";
+let uploadReply: "full" | "ok" | "partial" = "full";
 const FULL = "Attachment storage is full (10 GB of 10 GB used). Delete attachments you no longer need, or raise CALLBOARD_UPLOADS_TOTAL_MB.";
 
 const messagePosts = () => vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url) === "/api/chats/original/message" && init?.method === "POST");
@@ -99,6 +99,12 @@ beforeEach(() => {
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url === "/api/chats/original/images" && init?.method === "POST") {
         if (uploadReply === "full") return { ok: false, status: 507, json: async () => ({ error: FULL, code: "upload_store_full" }) };
+        if (uploadReply === "partial")
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, images: [{ id: "22222222-2222-4222-8222-222222222222" }], errors: ["Failed to store b.txt: disk"] }),
+          };
         return { ok: true, status: 200, json: async () => ({ success: true, images: [{ id: "11111111-1111-4111-8111-111111111111" }] }) };
       }
       if (url === "/api/chats/original/message" && init?.method === "POST") {
@@ -146,4 +152,16 @@ it("a normal upload still sends with its ids", async () => {
   await waitFor(() => expect(messagePosts()).toHaveLength(1));
   expect(JSON.parse(String(messagePosts()[0][1]!.body)).imageIds).toEqual(["11111111-1111-4111-8111-111111111111"]);
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("a partly failed upload is refused the same way: nothing sent, the reason shown, the composer restored", async () => {
+  uploadReply = "partial";
+  render(tree());
+  await screen.findByText("hello");
+  fireEvent.change(composer(), { target: { value: "two files" } });
+  fireEvent.click(screen.getByRole("button", { name: "send" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Attachments not sent: Failed to store b.txt: disk");
+  await waitFor(() => expect(composer().value).toBe("two files"));
+  expect(addedBack).toHaveLength(1);
+  expect(messagePosts()).toHaveLength(0);
 });

@@ -548,20 +548,36 @@ export function deleteCanvas(id: string): { error?: string; result?: DeletedCanv
   let removed = 0;
   for (const entry of present) {
     if (!entry.isFile() || !(names.has(entry.name) || STRAY_SNAPSHOT.test(entry.name))) continue;
-    const outcome = unlinkKnownFile(DATA_DIR, ["canvas", id, "snapshots"], entry.name);
+    const outcome = guarded(() => unlinkKnownFile(DATA_DIR, ["canvas", id, "snapshots"], entry.name));
     if (outcome === "removed") removed++;
-    else if (outcome === "refused") leftovers.push(`snapshots/${entry.name}`);
+    else if (outcome !== "absent") leftovers.push(`snapshots/${entry.name}`);
   }
 
-  const snapshotsGone = removeEmptyDir(DATA_DIR, ["canvas", id], "snapshots");
+  // Each step only once the one before it left nothing behind: the canvas is
+  // gone only when every file in it was one this service wrote.
+  const snapshotsGone = guarded(() => removeEmptyDir(DATA_DIR, ["canvas", id], "snapshots"));
   if (snapshotsGone === "removed" || snapshotsGone === "absent") {
-    unlinkKnownFile(DATA_DIR, ["canvas", id], "meta.json");
+    const metaGone = guarded(() => unlinkKnownFile(DATA_DIR, ["canvas", id], "meta.json"));
+    if (metaGone !== "removed" && metaGone !== "absent") leftovers.push("meta.json");
     for (const entry of safeList(canvasDir(id))) leftovers.push(entry);
-    if (removeEmptyDir(DATA_DIR, ["canvas"], id) === "refused") leftovers.push(".");
+    const dirGone = guarded(() => removeEmptyDir(DATA_DIR, ["canvas"], id));
+    if (dirGone !== "removed" && dirGone !== "absent") leftovers.push(".");
+  } else {
+    leftovers.push("snapshots");
   }
   setCanvasUsage(id, existsSync(canvasDir(id)) ? computeCanvasUsage(id) : 0);
   if (leftovers.length > 0) log.warn(`Canvas ${id} deleted with ${leftovers.length} unexpected entr${leftovers.length === 1 ? "y" : "ies"} left in place`);
   return { result: { canvas_id: id, removedVersions: removed, leftovers: [...new Set(leftovers)] } };
+}
+
+/** A removal step whose throw (EACCES, EBUSY, …) is reported as `"failed"` rather than raised. */
+function guarded<T extends string>(step: () => T): T | "failed" {
+  try {
+    return step();
+  } catch (err) {
+    log.warn(`Canvas removal step failed: ${err instanceof Error ? err.message : String(err)}`);
+    return "failed";
+  }
 }
 
 function safeList(dir: string): string[] {
