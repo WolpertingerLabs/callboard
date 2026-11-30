@@ -45,6 +45,22 @@ const MAX_SEEN_KEYS = 2000;
 let nextEpoch = Math.floor(Date.now() / 1000);
 const ID_MULTIPLIER = 1_000_000;
 
+/**
+ * Per-instance event budgets, set by IngestorManager from `listenerLimits`
+ * (listener-limits.ts). 0 disables a budget. A new ingestor has none.
+ */
+export interface EventBudget {
+  /** Events buffered per rolling minute window; the rest are dropped. */
+  maxEventsPerMinute: number;
+  /** Largest payload (serialized bytes) buffered as is; a bigger one is
+   *  replaced by a stub that says so. */
+  maxEventBytes: number;
+  /** Payload bytes the buffer may hold; the oldest events are evicted to stay under. */
+  maxBufferBytes: number;
+}
+
+const RATE_WINDOW_MS = 60_000;
+
 export abstract class BaseIngestor extends EventEmitter {
   protected state: IngestorState = 'stopped';
   protected buffer: RingBuffer<IngestedEvent>;
@@ -69,6 +85,16 @@ export abstract class BaseIngestor extends EventEmitter {
 
   /** Recently seen idempotency keys for deduplication. */
   private readonly seenKeys = new Set<string>();
+
+  private budget: EventBudget = { maxEventsPerMinute: 0, maxEventBytes: 0, maxBufferBytes: 0 };
+  /** Start of the current rate window, and events buffered in it. */
+  private windowStart = 0;
+  private windowCount = 0;
+  /** Events dropped by the rate budget since the window began (for the log). */
+  private windowDropped = 0;
+  /** Serialized payload size of each buffered event, and their total. */
+  private readonly eventBytes = new WeakMap<IngestedEvent, number>();
+  private bufferedBytes = 0;
 
   constructor(
     /** The connection alias (e.g., 'discord-bot'). */
@@ -110,6 +136,51 @@ export abstract class BaseIngestor extends EventEmitter {
   setWithheldSecrets(values: Record<string, string>): void {
     this.withheldValues = values;
     this.scrubWithheld = Object.keys(values).length > 0 ? compileSecretScrubber(values) : undefined;
+  }
+
+  /** Set this instance's event budgets (see EventBudget). */
+  setBudget(budget: EventBudget): void {
+    this.budget = { ...budget };
+  }
+
+  /** Whether the rate budget lets one more event through now; logs drops once per window. */
+  private withinRate(now: number): boolean {
+    const max = this.budget.maxEventsPerMinute;
+    if (max <= 0) return true;
+    if (now - this.windowStart >= RATE_WINDOW_MS) {
+      if (this.windowDropped > 0) {
+        log.warn(
+          `${this.connectionAlias}${this.instanceId ? `:${this.instanceId}` : ''} dropped ` +
+            `${this.windowDropped} event(s) over its budget of ${max} per minute`,
+        );
+      }
+      this.windowStart = now;
+      this.windowCount = 0;
+      this.windowDropped = 0;
+    }
+    if (this.windowCount >= max) {
+      this.windowDropped++;
+      return false;
+    }
+    this.windowCount++;
+    return true;
+  }
+
+  /** Make room in the buffer for an event of `bytes`, evicting the oldest. */
+  private evictFor(bytes: number): void {
+    // The ring buffer evicts its oldest on a full push: account for it.
+    if (this.buffer.full) this.forget(this.buffer.shift());
+    const max = this.budget.maxBufferBytes;
+    if (max <= 0) return;
+    while (this.buffer.size > 0 && this.bufferedBytes + bytes > max) {
+      this.forget(this.buffer.shift());
+    }
+  }
+
+  private forget(event: IngestedEvent | undefined): void {
+    if (!event) return;
+    this.bufferedBytes -= this.eventBytes.get(event) ?? 0;
+    this.eventBytes.delete(event);
   }
 
   /**
@@ -157,6 +228,25 @@ export abstract class BaseIngestor extends EventEmitter {
     }
 
     const now = new Date();
+    if (!this.withinRate(now.getTime())) return;
+
+    let payload = this.scrubEventData(data);
+    let bytes = serializedBytes(payload);
+    if (this.budget.maxEventBytes > 0 && bytes > this.budget.maxEventBytes) {
+      log.warn(
+        `${this.connectionAlias} event ${eventType} of ${bytes} bytes replaced by a stub: ` +
+          `over the per-event limit of ${this.budget.maxEventBytes}`,
+      );
+      payload = {
+        _drawlatch: {
+          dropped: 'payload over the per-event size limit',
+          bytes,
+          limit: this.budget.maxEventBytes,
+        },
+      };
+      bytes = serializedBytes(payload);
+    }
+
     const id = this.bootEpoch * ID_MULTIPLIER + this.counter++;
     const key = idempotencyKey ?? `${this.connectionAlias}:${crypto.randomUUID()}`;
 
@@ -169,9 +259,12 @@ export abstract class BaseIngestor extends EventEmitter {
       source: this.connectionAlias,
       ...(this.instanceId !== undefined && { instanceId: this.instanceId }),
       eventType,
-      data: this.scrubEventData(data),
+      data: payload,
     };
+    this.evictFor(bytes);
     this.buffer.push(event);
+    this.eventBytes.set(event, bytes);
+    this.bufferedBytes += bytes;
     this.lastEventAt = event.receivedAt;
 
     // Track the key for future dedup checks
@@ -181,10 +274,7 @@ export abstract class BaseIngestor extends EventEmitter {
     }
 
     log.info(`${this.connectionAlias} event #${event.id}: ${eventType}`);
-    log.debug(
-      `${this.connectionAlias} event #${event.id} payload size:`,
-      JSON.stringify(data).length,
-    );
+    log.debug(`${this.connectionAlias} event #${event.id} payload size:`, bytes);
     this.emit('event', event);
   }
 
@@ -225,5 +315,16 @@ export abstract class BaseIngestor extends EventEmitter {
       // the agent through ingestor_status, so scrub every secret from it.
       ...(this.errorMessage && { error: scrubSecrets(this.errorMessage, this.secrets) }),
     };
+  }
+}
+
+/** UTF-8 size of a payload's JSON, or 0 if it doesn't serialize. */
+function serializedBytes(value: unknown): number {
+  try {
+    // undefined for undefined, a function or a symbol, despite the declared type.
+    const json = JSON.stringify(value) as string | undefined;
+    return json === undefined ? 0 : Buffer.byteLength(json, 'utf8');
+  } catch {
+    return 0;
   }
 }

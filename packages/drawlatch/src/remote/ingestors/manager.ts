@@ -39,9 +39,10 @@ import type {
   IngestorStatus,
   WebSocketIngestorConfig,
 } from './types.js';
-import type { BaseIngestor } from './base-ingestor.js';
+import type { BaseIngestor, EventBudget } from './base-ingestor.js';
 import { createIngestor } from './registry.js';
 import { listenerDisabled } from './listener-disabled.js';
+import { resolveListenerLimits, type ListenerLimits } from './listener-limits.js';
 import { secretParamValues } from '../listener-redaction.js';
 import { WebhookIngestor } from './webhook/base-webhook-ingestor.js';
 
@@ -149,6 +150,8 @@ export class IngestorManager {
    * For connections without, spawns a single default instance (backward compatible).
    */
   async startAll(): Promise<void> {
+    const limits = resolveListenerLimits(this.config);
+    let overCap = 0;
     for (const [callerAlias, callerConfig] of Object.entries(this.config.callers)) {
       // Resolve routes for this caller (raw + resolved). One caller whose
       // config can't be resolved (an unknown connection name) must not stop
@@ -206,6 +209,12 @@ export class IngestorManager {
 
             const key = makeKey(callerAlias, connectionAlias, instanceId);
             if (this.ingestors.has(key)) continue;
+            // A config holding more instances than the global cap (written
+            // by hand, or before the cap existed) starts only up to it.
+            if (this.globalCapRefusal(key, instanceId, limits)) {
+              overCap++;
+              continue;
+            }
 
             await this.startIngestor(
               key,
@@ -237,6 +246,12 @@ export class IngestorManager {
     const count = this.ingestors.size;
     if (count > 0) {
       log.info(`${count} ingestor(s) started`);
+    }
+    if (overCap > 0) {
+      log.warn(
+        `${overCap} listener instance(s) not started: the config defines more than ` +
+          `listenerLimits.maxInstancesGlobal (${limits.maxInstancesGlobal}).`,
+      );
     }
 
     // Wire up trigger rule engines for callers that have triggerRules
@@ -299,6 +314,7 @@ export class IngestorManager {
         // an upstream echoing one must not hand it to the agent in an event.
         ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
       });
+      ingestor.setBudget(IngestorManager.eventBudget(resolveListenerLimits(this.config)));
       this.ingestors.set(key, ingestor);
 
       // Forward events to global listeners (SSE streams, etc.)
@@ -748,6 +764,40 @@ export class IngestorManager {
     return undefined;
   }
 
+  /** The per-instance event budgets out of the limits. */
+  private static eventBudget(limits: ListenerLimits): EventBudget {
+    return {
+      maxEventsPerMinute: limits.maxEventsPerMinute,
+      maxEventBytes: limits.maxEventBytes,
+      maxBufferBytes: limits.maxBufferBytes,
+    };
+  }
+
+  /**
+   * Why one more named instance may not run, or undefined if it may: at most
+   * `maxInstancesGlobal` named instances run at once, across every caller,
+   * counting those still starting. `key` itself doesn't count (a restart
+   * replaces it). Default (single-instance) listeners are one per connection,
+   * bounded by the connections themselves, and don't count.
+   */
+  private globalCapRefusal(
+    key: string,
+    instanceId: string | undefined,
+    limits: ListenerLimits,
+  ): string | undefined {
+    if (instanceId === undefined) return undefined;
+    const keys = new Set([...this.ingestors.keys(), ...this.starting.keys()]);
+    keys.delete(key);
+    let named = 0;
+    for (const k of keys) if (parseKey(k).instance !== DEFAULT_INSTANCE_ID) named++;
+    if (named < limits.maxInstancesGlobal) return undefined;
+    return (
+      `Listener instance "${instanceId}" not started: ${named} listener instance(s) are ` +
+      `already running, the global limit is ${limits.maxInstancesGlobal} ` +
+      '(listenerLimits.maxInstancesGlobal in remote.config.json).'
+    );
+  }
+
   /** Whether the operator disabled this connection's listener as a whole
    *  (`ingestorOverrides[connection].disabled`), which covers every instance.
    *  Fails closed on a non-boolean value (listenerDisabled). */
@@ -779,6 +829,17 @@ export class IngestorManager {
     // A cancelled attempt (stopped mid-start) is not joined: its result
     // would report a listener that is no longer running.
     if (inFlight && !inFlight.cancelled) return inFlight.result;
+    // Checked and claimed (this.starting) with no await between, so
+    // concurrent starts can't overshoot the cap. The operator is held to it too.
+    const capped = this.globalCapRefusal(key, instanceId, resolveListenerLimits(config));
+    if (capped) {
+      return Promise.resolve({
+        success: false,
+        connection: connectionAlias,
+        ...(instanceId && { instanceId }),
+        error: capped,
+      });
+    }
     const attempt: StartAttempt = { result: Promise.resolve(undefined as never), cancelled: false };
     attempt.result = this.startOneInstanceNow(
       attempt,
@@ -891,6 +952,7 @@ export class IngestorManager {
       ...withheldSecretValues(resolvedRoute),
       ...secretParamValues(overrides?.params, rawRoute.listenerConfig?.fields),
     });
+    ingestor.setBudget(IngestorManager.eventBudget(resolveListenerLimits(config)));
     this.ingestors.set(key, ingestor);
 
     // Forward events to global listeners (SSE streams, etc.)
