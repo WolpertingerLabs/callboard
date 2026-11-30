@@ -516,6 +516,25 @@ export interface GoogleCallerConfig {
   subject?: string;
 }
 
+// ── Upload / request body limits ───────────────────────────────────────
+
+/** Raw bytes of one file attachment the MCP client will send (`http_request` `files`). */
+export const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
+/** Raw bytes of all file attachments in one request together. */
+export const MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_FILE_BYTES;
+
+/**
+ * Largest encrypted `/request` body the daemon reads. The largest legitimate
+ * request carries {@link MAX_UPLOAD_TOTAL_BYTES} of files: base64 makes that
+ * 4/3 as large (33.3 MiB for 25 MiB), and the JSON envelope, the request's own
+ * body and the channel framing (36 bytes) fit in the remaining headroom.
+ */
+export const REQUEST_BODY_MAX_BYTES = 36 * 1024 * 1024;
+
+/** Set (to `1`) on the daemon's 503 when it was too busy to start reading a
+ *  request's body. Nothing was read, so the client may resend it as is. */
+export const BUSY_HEADER = 'X-Drawlatch-Busy';
+
 /** Longest (ms) one token-endpoint request may take. A request's own
  *  remaining budget can make it shorter. */
 export const OAUTH2_TOKEN_TIMEOUT_MS = 10_000;

@@ -71,6 +71,10 @@ export class TrelloWebhookIngestor extends WebhookIngestor {
     return payload.model?.id === this.boardId;
   }
 
+  protected override signatureHeaderName(): string {
+    return TRELLO_SIGNATURE_HEADER.toLowerCase();
+  }
+
   /**
    * Verify the Trello webhook signature (HMAC-SHA1, base64-encoded).
    *

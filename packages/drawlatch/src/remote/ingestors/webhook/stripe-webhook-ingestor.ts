@@ -21,6 +21,10 @@ const log = createLogger('webhook');
 // ── Stripe Webhook Ingestor ──────────────────────────────────────────────
 
 export class StripeWebhookIngestor extends WebhookIngestor {
+  protected override signatureHeaderName(): string {
+    return STRIPE_SIGNATURE_HEADER.toLowerCase();
+  }
+
   /**
    * Verify the Stripe webhook signature.
    *
