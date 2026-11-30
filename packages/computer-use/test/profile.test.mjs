@@ -285,7 +285,7 @@ test("the Dockerfiles have no continuations, heredocs or parser directives, and 
   // Both refuse to run anywhere but as the build step's own process, where reaping the desktop user's processes is safe.
   for (const script of ["callboard/unpack.sh", "callboard/run-setup.sh"])
     assert.match(scripts[script], /\[ "\$\$" = 1 \] \|\| \{ echo "[a-z-]+: must be the build step's own process/);
-  assert.match(scripts["callboard/run-setup.sh"], /g_reap\(\) \{\n  \[ "\$\$" = 1 \] \|\| return 0\n/);
+  assert.match(scripts["callboard/run-setup.sh"], /g_reap\(\) \{\n {2}\[ "\$\$" = 1 \] \|\| return 0\n/);
 });
 
 test("the data files hold only validated, one-item-per-line content", () => {
