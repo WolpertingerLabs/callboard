@@ -4,7 +4,7 @@
 #   scripts/push-release-tag.sh <tag> <commit> <message>
 #
 # Idempotent against the remote, so a re-run (of the whole run or just the
-# publish job) can finish a release whose tag push already happened:
+# tag job) can finish a release whose tag push already happened:
 # - The tag is already on origin at <commit>: nothing to do.
 # - The tag is on origin at another commit: fail; something else moved it.
 # - Otherwise: tag <commit> as github-actions[bot] and push.
