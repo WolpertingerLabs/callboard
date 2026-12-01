@@ -43,6 +43,7 @@ import crypto from 'node:crypto';
 
 import {
   DEFAULT_OAUTH2_REFRESH_SKEW_MS,
+  MIN_SCRUBBED_SECRET_LENGTH,
   OAUTH2_MIN_REMINT_INTERVAL_MS,
   OAUTH2_ROTATED_TOKEN_IDLE_MS,
   OAUTH2_TERMINAL_BACKOFF_MS,
@@ -133,7 +134,9 @@ export interface OAuth2Token {
   /** Absolute epoch-ms at which the token hard-expires. */
   expiresAt: number;
   /** Scopes the token endpoint reported granting, sorted. Absent when it
-   *  reported none (and verification was off). */
+   *  reported none (and verification was off). With no scopes requested,
+   *  anything may be granted, so only scopes safe to name are listed (see
+   *  reportableScope()). */
   grantedScopes?: string[];
   /** Requested scopes the provider did not grant (fewer is allowed). */
   missingScopes?: string[];
@@ -226,15 +229,47 @@ export class OAuth2InvalidGrantError extends OAuth2TerminalError {
 
 /** The token endpoint granted scopes outside the requested set, or none at all. */
 export class OAuth2ScopeError extends OAuth2TerminalError {
-  /** Granted scopes outside the requested set, when that is the reason.
-   *  Scope names only. */
+  /** Granted scopes outside the requested set that are safe to name, when
+   *  that is the reason (see reportableScope()). Scope names only. */
   readonly extraScopes?: string[];
+  /** How many more granted scopes outside the requested set were left
+   *  unnamed because they could not be shown to be plain scope names. */
+  readonly hiddenExtraScopes?: number;
 
-  constructor(message: string, extraScopes?: string[]) {
+  constructor(message: string, extraScopes?: string[], hiddenExtraScopes?: number) {
     super(message);
     this.name = 'OAuth2ScopeError';
     if (extraScopes !== undefined) this.extraScopes = extraScopes;
+    if (hiddenExtraScopes) this.hiddenExtraScopes = hiddenExtraScopes;
   }
+}
+
+/** What a granted scope may look like to be named in an error. Wide enough
+ *  for every real scope format (`repo`, `read:user`, `channels:history`,
+ *  `https://www.googleapis.com/auth/drive.readonly`), and short. */
+const REPORTABLE_SCOPE = /^[A-Za-z0-9._:/-]{1,128}$/;
+
+/** Whether `a` and `b` share any run of MIN_SCRUBBED_SECRET_LENGTH characters. */
+function sharesRun(a: string, b: string): boolean {
+  const k = MIN_SCRUBBED_SECRET_LENGTH;
+  if (a.length < k || b.length < k) return false;
+  for (let i = 0; i + k <= a.length; i++) {
+    if (b.includes(a.slice(i, i + k))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a granted scope the endpoint wasn't asked for may be named in an
+ * error. The `scope` field is provider-controlled text, and errors reach the
+ * agent and the logs, so a token endpoint (malicious, or one that echoes its
+ * input) could otherwise hand back the client secret or refresh token it was
+ * sent. A scope is named only when it matches REPORTABLE_SCOPE and shares no
+ * run of characters with any credential sent in the request; the others are
+ * only counted.
+ */
+function reportableScope(scope: string, sent: readonly string[]): boolean {
+  return REPORTABLE_SCOPE.test(scope) && !sent.some((secret) => sharesRun(scope, secret));
 }
 
 /**
@@ -630,6 +665,16 @@ export class TokenManager {
       body.set('client_secret', p.clientSecret!);
     }
 
+    // Every credential value this request carries, so a scope echoing one
+    // is never named in an error (see reportableScope()).
+    const sent = [
+      ...[...body.entries()]
+        .filter(([name]) => name !== 'grant_type' && name !== 'scope')
+        .map(([, value]) => value),
+      ...(Object.hasOwn(headers, 'Authorization') ? [headers.Authorization] : []),
+      ...(p.clientSecret !== undefined ? [p.clientSecret] : []),
+    ];
+
     log.debug(`Requesting access token for ${key.connection} (caller ${key.caller})`);
 
     let resp: Response;
@@ -685,7 +730,7 @@ export class TokenManager {
 
     let token: OAuth2Token;
     try {
-      token = this.buildToken(parsed, p, key.connection, resp.status);
+      token = this.buildToken(parsed, p, key.connection, resp.status, sent);
     } catch (err) {
       if (err instanceof OAuth2TerminalError) {
         this.terminal.set(p.cacheKey, {
@@ -764,6 +809,7 @@ export class TokenManager {
     p: PreparedRequest,
     connection: string,
     status: number,
+    sent: readonly string[],
   ): OAuth2Token {
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new OAuth2RefreshError(connection, status, 'response is not a JSON object');
@@ -816,11 +862,15 @@ export class TokenManager {
       const requested = new Set(p.requestedScopes);
       const extra = granted.filter((s) => !requested.has(s));
       if (extra.length > 0) {
+        const shown = extra.filter((s) => reportableScope(s, sent));
+        const hidden = extra.length - shown.length;
+        const listed = [...shown, ...(hidden > 0 ? [`${hidden} not shown`] : [])].join(', ');
         throw new OAuth2ScopeError(
           `OAuth2 token for connection "${connection}" refused: the token endpoint granted ` +
-            `scopes broader than this connection allows (${extra.join(', ')}). Mint a ` +
+            `scopes broader than this connection allows (${listed}). Mint a ` +
             "dedicated refresh token with exactly the connection's scopes.",
-          extra,
+          shown,
+          hidden,
         );
       }
       const grantedSet = new Set(granted);
@@ -833,7 +883,11 @@ export class TokenManager {
       accessToken,
       mintedAt,
       expiresAt: mintedAt + expiresIn * 1000,
-      ...(granted && { grantedScopes: granted }),
+      ...(granted && {
+        grantedScopes: granted.filter(
+          (s) => p.requestedScopes.includes(s) || reportableScope(s, sent),
+        ),
+      }),
       ...(missingScopes && { missingScopes }),
     };
   }

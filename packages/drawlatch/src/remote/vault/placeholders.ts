@@ -19,7 +19,7 @@ import { resolvePlaceholders } from '../../shared/config.js';
 import { isReservedKey } from '../../shared/safe-keys.js';
 import { CALLER_ALIAS_REGEX } from '../caller-bootstrap.js';
 import { appendVaultEvent } from './audit.js';
-import { FIELD_REGEX, NAME_REGEX, sharedItem } from './service.js';
+import { effectiveMode, FIELD_REGEX, MIN_INJECT_CHARS, NAME_REGEX, sharedItem } from './service.js';
 import { readVault, type VaultItem } from './store.js';
 
 /** What starts a vault token. Its presence anywhere in a URL's origin is refused. */
@@ -198,9 +198,12 @@ export function resolveVaultTokens(opts: {
     const owner: string = ref.owner ?? caller;
     const label = owner === caller ? ref.name : `${owner}/${ref.name}`;
     let item: VaultItem | undefined;
+    /** Whether this caller may only inject the item, never read it. */
+    let injectOnly: boolean;
     if (owner === caller) {
       item = own && Object.hasOwn(own, ref.name) ? own[ref.name] : undefined;
       if (!item) refuse(where, spec, `no such item "${ref.name}" in your vault`);
+      injectOnly = item.exposure === 'inject';
     } else {
       // One answer for "no such item" and "not shared with you": no oracle
       // for which items other callers have.
@@ -214,6 +217,7 @@ export function resolveVaultTokens(opts: {
         );
       }
       item = shared.item;
+      injectOnly = effectiveMode(shared.grant, item) === 'inject';
       const use: CrossCallerUse = uses.get(shared.grant.id) ?? {
         owner,
         item: item.name,
@@ -246,6 +250,20 @@ export function resolveVaultTokens(opts: {
       );
     }
     const value = item.values[ref.field];
+    // Scrubbing skips values this short, so an upstream echo would hand one
+    // back to a caller that may not read it. Only a reveal item can hold one
+    // (an inject item can't be stored with it), but a reveal item shared with
+    // an inject grant, or an item stored before that rule, is inject-only
+    // here. Refused, naming the field and never the value.
+    if (injectOnly && value.length < MIN_INJECT_CHARS) {
+      refuse(
+        where,
+        spec,
+        `field "${ref.field}" of item "${label}" is shorter than ${MIN_INJECT_CHARS} ` +
+          "characters, too short to scrub from a response, so it can't be injected by a " +
+          'caller that may not reveal it',
+      );
+    }
     checkPosition(where, spec, url, value);
     resolution.values.set(spec, value);
     resolution.scrub[`vault:${owner}/${ref.name}.${ref.field}`] = value;

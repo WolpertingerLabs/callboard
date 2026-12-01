@@ -615,6 +615,31 @@ describe('TokenManager', () => {
       );
     });
 
+    it('never names an extra scope that carries a credential it was sent', async () => {
+      const basic = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64');
+      fetchMock.mockImplementation(
+        alwaysRespond({
+          access_token: ACCESS_TOKEN,
+          expires_in: 3600,
+          // Whole, in pieces, wrapped, and as the Basic header value.
+          scope: `read write ${CLIENT_SECRET} ${REFRESH_TOKEN.slice(4, 12)} a:${REFRESH_TOKEN} ${basic} xéy`,
+        }),
+      );
+      const err = await accessToken(
+        makeManager(),
+        KEY,
+        refreshConfig({ scopes: ['read'], clientAuth: 'basic' }),
+        resolveSecret,
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(OAuth2ScopeError);
+      expect((err as OAuth2ScopeError).extraScopes).toEqual(['write']);
+      expect((err as OAuth2ScopeError).hiddenExtraScopes).toBe(5);
+      expect((err as Error).message).toContain('allows (write, 5 not shown)');
+      for (const v of [...ALL_SECRET_VALUES, basic, REFRESH_TOKEN.slice(4, 12)]) {
+        expect((err as Error).message).not.toContain(v);
+      }
+    });
+
     it('sets no extraScopes when the refusal is a missing scope field', async () => {
       fetchMock.mockImplementation(alwaysRespond({ access_token: ACCESS_TOKEN, expires_in: 3600 }));
       const err = await accessToken(

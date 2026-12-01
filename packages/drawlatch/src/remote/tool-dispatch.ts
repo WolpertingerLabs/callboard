@@ -259,6 +259,23 @@ function leaksSecret(err: Error, secrets: Record<string, string>): boolean {
   return false;
 }
 
+/**
+ * `err`, or a fresh Error with its message scrubbed when any message in its
+ * cause chain carries one of `secrets`. A new Error rather than a mutation:
+ * `message` is not writable on every error subclass Node throws. The chain
+ * matters, not just the top level: undici reports `TypeError: fetch failed`
+ * with the real reason on `cause`, so a clean top-level message can sit above
+ * a leaking one. In-process hosts importing this module log the error object
+ * directly, which prints `[cause]`. Rethrowing as a fresh Error drops the
+ * chain, which is the point.
+ */
+function scrubbedError(err: unknown, secrets: Record<string, string>): unknown {
+  if (err instanceof Error && leaksSecret(err, secrets)) {
+    return new Error(scrubSecrets(err.message, secrets));
+  }
+  return err;
+}
+
 /** Secret names a route withholds from caller-supplied strings, split by why. */
 interface WithheldNames {
   /** Consumed by drawlatch's own auth machinery (AWS SigV4 signing keys,
@@ -749,14 +766,20 @@ export async function executeProxyRequest(
     outboundHeaders = { ...outboundHeaders, Authorization: auth.authorization };
     return auth.accessToken !== previous;
   };
-  await mint(false);
+  /** Everything scrubbed from headers, URLs, and errors: every route secret,
+   *  the minted token(s), and every vault value this request substituted. */
+  const allSecrets = () => ({ ...matched.secrets, ...tokenScrub, ...vault.scrub });
+  // A token error can carry token-endpoint text (a granted scope), so it is
+  // scrubbed like any other error before it reaches the agent or the logs.
+  try {
+    await mint(false);
+  } catch (err) {
+    throw scrubbedError(err, allSecrets());
+  }
   // A cross-caller vault use is recorded in the owner's audit log before
   // anything is sent (fail-closed). `send` checks the vault again, with no
   // await before the fetch, so a revoke that lands meanwhile is honoured.
   if (caller !== undefined) await recordCrossCallerUse(vault, caller, connection);
-  /** Everything scrubbed from headers, URLs, and errors: every route secret,
-   *  the minted token(s), and every vault value this request substituted. */
-  const allSecrets = () => ({ ...matched.secrets, ...tokenScrub, ...vault.scrub });
 
   try {
     // The signal is one wall-clock budget spanning connect, headers, *and*
@@ -889,18 +912,8 @@ export async function executeProxyRequest(
 
     // Anything else: fetch() echoes hostile input verbatim, and the input it
     // sees is the secret-resolved form. Scrub before it reaches the console,
-    // the client, and the model. A new Error rather than a mutation — `message`
-    // is not writable on every error subclass Node throws here.
-    // The chain matters, not just the top level: undici reports `TypeError:
-    // fetch failed` with the real reason on `cause`, so a clean top-level
-    // message can sit above a leaking one. In-process hosts importing this
-    // module log the error object directly, which prints `[cause]`. Rethrowing
-    // as a fresh Error drops the chain, which is the point.
-    const scrubMap = allSecrets();
-    if (err instanceof Error && leaksSecret(err, scrubMap)) {
-      throw new Error(scrubSecrets(err.message, scrubMap));
-    }
-    throw err;
+    // the client, and the model.
+    throw scrubbedError(err, allSecrets());
   }
 }
 
@@ -1070,19 +1083,24 @@ function assertAgentMaySetSecrets(
  */
 function consentReport(
   route: ResolvedRoute,
-  mismatch: { extraScopes?: string[]; missingScopes?: string[] },
+  mismatch: { extraScopes?: string[]; hiddenExtraScopes?: number; missingScopes?: string[] },
 ): { consentScopes?: string; hint?: string } {
   if (!route.oauth2) return {};
   const consentScopes = route.oauth2.effectiveScopes.join(' ');
   const serviceAccount = route.oauth2.grant === 'jwt_bearer';
   const labels = (scopes: string[]) => scopes.map(googleScopeLabel).join(', ');
   let hint: string | undefined;
-  if (mismatch.extraScopes?.length) {
+  const hidden = mismatch.hiddenExtraScopes ?? 0;
+  if (mismatch.extraScopes?.length || hidden > 0) {
     // Lead with the remedy that keeps the agent's access as configured;
     // selecting more services widens it, so it comes second, with that said.
+    // Unnamed extras (see OAuth2ScopeError.hiddenExtraScopes) are only counted.
+    const named = [
+      ...(mismatch.extraScopes ?? []).map(googleScopeLabel),
+      ...(hidden > 0 ? [`${hidden} not shown`] : []),
+    ].join(', ');
     hint =
-      `The token was granted scopes this selection does not include: ` +
-      `${labels(mismatch.extraScopes)}. ` +
+      `The token was granted scopes this selection does not include: ${named}. ` +
       (serviceAccount
         ? 'drawlatch asked only for the scopes in consentScopes; check the service ' +
           "account's domain-wide delegation (Admin console)."
@@ -1373,6 +1391,16 @@ export const toolHandlers: Record<string, ToolHandler> = {
           ...(auth.missingScopes && { missingScopes: auth.missingScopes }),
         };
       } catch (err) {
+        // Token-endpoint text can reach this error (a granted scope), and the
+        // route's secrets include the signer-only credentials sent to it.
+        const scrub = compileSecretScrubber(route.secrets);
+        const report = route.testConnections
+          ? consentReport(route, {
+              extraScopes: err instanceof OAuth2ScopeError ? err.extraScopes : undefined,
+              hiddenExtraScopes:
+                err instanceof OAuth2ScopeError ? err.hiddenExtraScopes : undefined,
+            })
+          : undefined;
         return {
           success: false,
           connection,
@@ -1389,11 +1417,11 @@ export const toolHandlers: Record<string, ToolHandler> = {
               ]),
             ),
           }),
-          error: err instanceof Error ? err.message : String(err),
-          ...(route.testConnections &&
-            consentReport(route, {
-              extraScopes: err instanceof OAuth2ScopeError ? err.extraScopes : undefined,
-            })),
+          error: scrub(err instanceof Error ? err.message : String(err)),
+          ...(report && {
+            ...report,
+            ...(report.hint !== undefined && { hint: scrub(report.hint) }),
+          }),
         };
       }
       if (route.testConnections) {
