@@ -8,14 +8,7 @@
 
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import {
-  existsSync,
-  readFileSync,
-  writeFileSync,
-  unlinkSync,
-  mkdirSync,
-  openSync,
-} from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +43,18 @@ const { readLocalStreamToken, getLocalStreamTokenPath } = await import(
 // Secret files: 0600 via temp file + rename, whatever the umask or old mode
 const { writeSecretFile } = await import(join(PKG_ROOT, "dist/shared/secret-file.js"));
 
+// Daemon PID file (identity-checked) and log (owner-only, size-rotated)
+const {
+  writePidFile,
+  readPidFile,
+  removePidFile,
+  signalDaemon,
+  isSameDaemon,
+  unverifiedAdvice,
+  openDaemonLog,
+  readLogTail,
+} = await import(join(PKG_ROOT, "dist/shared/daemon-files.js"));
+
 // Import env utils
 const { isSecretSetForCaller, loadEnvFile: loadEnvFileVars } = await import(
   join(PKG_ROOT, "dist/shared/env-utils.js")
@@ -60,6 +65,13 @@ const ENV_FILE = getEnvFilePath();
 const PID_FILE = join(CONFIG_DIR, "drawlatch.pid");
 const LOG_DIR = join(CONFIG_DIR, "logs");
 const LOG_FILE = join(LOG_DIR, "drawlatch.log");
+// What the daemon's argv must contain: its entry and this config dir.
+const DAEMON_IDENTITY = {
+  entry: SERVER_ENTRY,
+  marker: `--drawlatch-daemon=${resolve(CONFIG_DIR)}`,
+  // The config dir an old (marker-less) daemon resolved, from its environment.
+  dataDirOf: (env) => resolve(env.MCP_CONFIG_DIR ?? join(env.HOME ?? "", ".drawlatch")),
+};
 const VERSION_CACHE_FILE = join(CONFIG_DIR, "latest-version.json");
 const VERSION_CHECK_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
@@ -244,8 +256,7 @@ switch (subcommand) {
 // ── Commands ──────────────────────────────────────────────────────
 
 async function cmdDefault() {
-  const pid = readPid();
-  if (pid) {
+  if (readDaemonPid({ readOnly: true }).state !== "absent") {
     await cmdStatus();
   } else {
     console.log("Drawlatch remote server is not running.\n");
@@ -352,26 +363,32 @@ async function cmdStart() {
 
   ensureConfigDir();
 
-  const existingPid = readPid();
-  if (existingPid) {
-    console.log(`Remote server is already running (PID ${existingPid}).`);
+  const existing = readDaemonPid();
+  if (existing.state === "running") {
+    console.log(`Remote server is already running (PID ${existing.pid}).`);
     console.log(`  Use: drawlatch status`);
     process.exit(0);
+  }
+  if (existing.state === "unverified") {
+    printUnverified(existing);
+    console.log("Not starting another one.");
+    process.exit(1);
   }
 
   const config = loadRemoteConfig();
   const port = values.port ? parseInt(values.port, 10) : config.port;
   const host = values.host || config.host;
 
-  mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
-  const logFd = openSync(LOG_FILE, "a", 0o600);
+  const logFd = openDaemonLog(LOG_FILE);
 
-  const child = spawn(process.execPath, [SERVER_ENTRY], {
+  const child = spawn(process.execPath, [SERVER_ENTRY, DAEMON_IDENTITY.marker], {
     detached: true,
     stdio: ["ignore", logFd, logFd],
     env: {
       ...process.env,
       NODE_ENV: "production",
+      // The daemon bounds its own log while it runs (startLogSizeWatch).
+      DRAWLATCH_LOG_FILE: LOG_FILE,
       ...(values.port ? { DRAWLATCH_PORT: String(port) } : {}),
       ...(values.host ? { DRAWLATCH_HOST: host } : {}),
       ...(values.tunnel ? { DRAWLATCH_TUNNEL: "1" } : {}),
@@ -379,7 +396,7 @@ async function cmdStart() {
     cwd: PKG_ROOT,
   });
 
-  writeFileSync(PID_FILE, String(child.pid) + "\n");
+  writePidFile(PID_FILE, child.pid, DAEMON_IDENTITY);
   child.unref();
 
   console.log(`Starting drawlatch remote server on ${host}:${port}...`);
@@ -402,7 +419,7 @@ async function cmdStart() {
     }
     console.log(`  Logs:      drawlatch logs`);
   } else {
-    const stillAlive = isProcessAlive(child.pid);
+    const stillAlive = readDaemonPid({ readOnly: true }).state === "running";
     if (stillAlive) {
       console.log(
         `\nServer started (PID ${child.pid}) but health check did not pass within 5s.`,
@@ -410,7 +427,7 @@ async function cmdStart() {
       console.log(`  The server process is still running — it may need more time.`);
     } else {
       console.log(`\nServer process (PID ${child.pid}) exited before becoming healthy.`);
-      cleanPidFile();
+      removePidFile(PID_FILE);
     }
     await diagnoseStartFailure();
   }
@@ -429,41 +446,41 @@ async function cmdStartForeground() {
 }
 
 async function cmdStop() {
-  const pid = readPid();
-  if (!pid) {
+  const daemon = readDaemonPid();
+  if (daemon.state === "unverified") {
+    printUnverified(daemon);
+    console.log("Nothing was signalled.");
+    process.exit(1);
+  }
+  if (daemon.state !== "running") {
     console.log("Remote server is not running.");
     process.exit(0);
   }
+  const pid = daemon.pid;
 
   console.log(`Stopping remote server (PID ${pid})...`);
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    // Process already gone
-    cleanPidFile();
+  if (!signalDaemon(daemon, DAEMON_IDENTITY, "SIGTERM")) {
+    // Gone (or no longer the daemon) before the signal
+    removePidFile(PID_FILE);
     console.log("Server stopped.");
     return;
   }
 
   // Long enough for the daemon's own forced exit and final audit flush;
   // SIGKILL is only for a daemon that has wedged.
-  const stopped = await waitForExit(pid, STOP_KILL_AFTER_MS);
+  const stopped = await waitForExit(daemon, STOP_KILL_AFTER_MS);
   if (!stopped) {
     console.log("Server did not stop gracefully, sending SIGKILL...");
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Already gone
-    }
+    signalDaemon(daemon, DAEMON_IDENTITY, "SIGKILL");
   }
 
-  cleanPidFile();
+  removePidFile(PID_FILE);
   console.log("Server stopped.");
 }
 
 async function cmdRestart() {
-  const pid = readPid();
-  if (pid) {
+  const daemon = readDaemonPid();
+  if (daemon.state !== "absent") {
     // If the previous server had an active tunnel, carry the flag forward
     // so the restarted server also starts a tunnel (unless --tunnel is
     // already set or the user explicitly omitted it).
@@ -481,11 +498,16 @@ async function cmdRestart() {
 }
 
 async function cmdStatus() {
-  const pid = readPid();
-  if (!pid) {
+  const daemon = readDaemonPid({ readOnly: true });
+  if (daemon.state === "unverified") {
+    printUnverified(daemon);
+    process.exit(1);
+  }
+  if (daemon.state !== "running") {
     console.log("Drawlatch remote server is not running.");
     process.exit(0);
   }
+  const pid = daemon.pid;
 
   const config = loadRemoteConfig();
   const port = config.port;
@@ -531,8 +553,9 @@ async function cmdLogs() {
   const follow = values.follow;
   const showRequests = values.requests;
 
+  // -F follows the log across a rotation at the next start.
   const tailArgs = follow
-    ? ["-n", String(lines), "-f", LOG_FILE]
+    ? ["-n", String(lines), "-F", LOG_FILE]
     : ["-n", String(lines), LOG_FILE];
 
   if (showRequests) {
@@ -568,8 +591,8 @@ async function cmdLogs() {
 
 function logsFallback(lines, follow, filterPrefix) {
   try {
-    const content = readFileSync(LOG_FILE, "utf-8");
-    let allLines = content.split("\n");
+    // Only the end of the file is read, however large it is.
+    let allLines = readLogTail(LOG_FILE, filterPrefix ? Math.max(lines * 4, 1000) : lines);
     if (filterPrefix) {
       allLines = allLines.filter((l) => !l.startsWith(filterPrefix));
     }
@@ -1124,7 +1147,7 @@ async function cmdIssueCaller() {
  *  it reloads its peer set — tell the user to restart it. (The dashboard issue
  *  flow live-reloads peers; the offline CLI path cannot.) */
 function notifyDaemonReloadNeeded() {
-  if (readPid()) {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.error(`\nNote: restart the daemon so it authorizes the new caller — drawlatch restart`);
   }
 }
@@ -1189,8 +1212,7 @@ async function cmdSetPassword() {
   console.log("\nPassword set successfully.");
   console.log(`  Stored in: ${ENV_FILE}`);
 
-  const pid = readPid();
-  if (pid) {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.log("  Restart the server to apply: drawlatch restart");
   }
 }
@@ -1256,36 +1278,23 @@ function isPasswordConfigured() {
 
 // ── PID utilities ─────────────────────────────────────────────────
 
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM"; // EPERM = alive but owned by another user
-  }
+/**
+ * The PID file, verified: "running" only while the process holding the PID is
+ * the daemon `start` launched for this config dir (see shared/daemon-files.ts).
+ * A dead or reused PID removes the file; "unverified" means it couldn't tell.
+ */
+function readDaemonPid({ readOnly = false } = {}) {
+  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY, { readOnly });
+  if (daemon.stale && daemon.kept) console.log(`Ignoring the PID file (${PID_FILE}): ${daemon.stale}.`);
+  else if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
+  return daemon;
 }
 
-function readPid() {
-  if (!existsSync(PID_FILE)) return null;
-  const raw = readFileSync(PID_FILE, "utf-8").trim();
-  const pid = parseInt(raw, 10);
-  if (isNaN(pid)) {
-    cleanPidFile();
-    return null;
-  }
-  if (!isProcessAlive(pid)) {
-    cleanPidFile();
-    return null;
-  }
-  return pid;
-}
-
-function cleanPidFile() {
-  try {
-    unlinkSync(PID_FILE);
-  } catch {
-    // Already gone
-  }
+function printUnverified(daemon) {
+  console.log(`The PID file names PID ${daemon.pid}, which is running, but ${daemon.reason}.`);
+  if (daemon.command) console.log(`  Its command line: ${daemon.command.slice(0, 500)}`);
+  console.log("It may not be the drawlatch daemon, so it was not signalled.");
+  for (const line of unverifiedAdvice(daemon.pid, PID_FILE, "drawlatch start")) console.log(`  ${line}`);
 }
 
 // ── Health check utilities ────────────────────────────────────────
@@ -1343,10 +1352,10 @@ async function waitForHealth(host, port, timeoutMs) {
   return false;
 }
 
-async function waitForExit(pid, timeoutMs) {
+async function waitForExit(daemon, timeoutMs) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (!isProcessAlive(pid)) return true;
+    if (!isSameDaemon(daemon, DAEMON_IDENTITY)) return true;
     await sleep(250);
   }
   return false;
@@ -1366,8 +1375,7 @@ async function diagnoseStartFailure() {
     return;
   }
   try {
-    const content = readFileSync(LOG_FILE, "utf-8");
-    const lines = content.split("\n").filter(Boolean).slice(-15);
+    const lines = readLogTail(LOG_FILE, 15, 64 * 1024).filter(Boolean);
     if (lines.length > 0) {
       console.log("\n  Recent logs:");
       for (const line of lines) {

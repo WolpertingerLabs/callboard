@@ -70,6 +70,7 @@ import { releaseAllWaits, resumeWaits } from './wait-for-events.js';
 import { setTunnelUrl, getTunnelUrl } from './tunnel-state.js';
 import { migrateConfigDir } from '../shared/migrations.js';
 import { repairConfigDirSecretModes } from './secret-inventory.js';
+import { startLogSizeWatch } from '../shared/daemon-files.js';
 import { callerChildPath } from '../shared/caller-paths.js';
 import { securityHeaders } from './security-headers.js';
 import { maybeIssueLocalCaller } from './caller-bootstrap.js';
@@ -1385,6 +1386,11 @@ export function main(): void {
   migrateConfigDir();
   // Tighten any credential file or directory left group/world-readable.
   repairConfigDirSecretModes();
+  // Started by `drawlatch start` or Callboard with stdout on a log file: keep
+  // it bounded while we run. A no-op unless stdout really is that file.
+  const logFile = process.env.DRAWLATCH_LOG_FILE;
+  delete process.env.DRAWLATCH_LOG_FILE;
+  if (logFile) startLogSizeWatch(logFile);
 
   // Pre-flight validation: check for common setup issues before starting
   const remoteConfigPath = getRemoteConfigPath();

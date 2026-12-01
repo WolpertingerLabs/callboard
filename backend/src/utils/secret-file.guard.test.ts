@@ -132,9 +132,13 @@ describe("no new hand-rolled credential modes", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("the CLI creates its log dir and log file owner-only", () => {
+  it("the CLI and the managed drawlatch daemon open their logs owner-only (openDaemonLog)", () => {
     const cli = stripComments(readFileSync(join(REPO, "bin", "callboard.js"), "utf8"));
-    expect(cli).toMatch(/mkdirSync\(LOG_DIR, \{ recursive: true, mode: 0o700 \}\)/);
-    expect(cli).toMatch(/openSync\(LOG_FILE, "a", 0o600\)/);
+    expect(cli).toMatch(/openDaemonLog\(LOG_FILE\)/);
+    expect(cli).not.toMatch(/openSync\(/);
+    expect(cli).toMatch(/writePidFile\(PID_FILE,/);
+    const daemon = read("services/local-daemon.ts");
+    expect(daemon).toMatch(/openDaemonLog\(logFile\)/);
+    expect(daemon).not.toMatch(/openSync\(/);
   });
 });

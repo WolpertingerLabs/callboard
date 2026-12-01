@@ -8,7 +8,7 @@
 
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, openSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,10 @@ const SERVER_ENTRY = join(PKG_ROOT, "backend/dist/index.js");
 // Import shared path utilities from compiled backend
 const { DATA_DIR, ENV_FILE, ensureDataDir, ensureEnvFile } = await import(join(PKG_ROOT, "backend/dist/utils/paths.js"));
 
+// The daemon's PID file (identity-checked) and log (owner-only, size-rotated), shared with drawlatch.
+const { writePidFile, readPidFile, removePidFile, signalDaemon, isSameDaemon, unverifiedAdvice, openDaemonLog, readLogTail } =
+  await import("@wolpertingerlabs/drawlatch/shared/daemon-files");
+
 // Import dotenv for .env parsing (already a project dependency)
 const require = createRequire(import.meta.url);
 const dotenv = require("dotenv");
@@ -31,6 +35,14 @@ const dotenv = require("dotenv");
 const PID_FILE = join(DATA_DIR, "callboard.pid");
 const LOG_DIR = join(DATA_DIR, "logs");
 const LOG_FILE = join(LOG_DIR, "callboard.log");
+// What the daemon's argv must contain: its entry and this data dir. The marker
+// keeps a dev and a prod daemon from one install apart.
+// dataDirOf: the data dir an old (marker-less) daemon resolved, from its environment.
+const DAEMON_IDENTITY = {
+  entry: SERVER_ENTRY,
+  marker: `--callboard-daemon=${resolve(DATA_DIR)}`,
+  dataDirOf: (env) => resolve(env.CALLBOARD_DATA_DIR || join(env.HOME ?? "", ".callboard")),
+};
 const VERSION_CACHE_FILE = join(DATA_DIR, "version-check.json");
 const VERSION_CHECK_TTL = 4 * 60 * 60 * 1000; // 4 hours
 const DEFAULT_PORT = 8000;
@@ -430,8 +442,7 @@ async function cmdDefault() {
   }
 
   // Show status if running, otherwise show help
-  const pid = readPid();
-  if (pid) {
+  if (readDaemonPid({ readOnly: true }).state !== "absent") {
     await cmdStatus();
   } else {
     printHelp();
@@ -448,29 +459,35 @@ async function cmdStart() {
   const isFirstRun = ensureEnvFile();
   if (isFirstRun) printFirstRunBanner();
 
-  const existingPid = readPid();
-  if (existingPid) {
-    console.log(`Server is already running (PID ${existingPid}).`);
+  const existing = readDaemonPid();
+  if (existing.state === "running") {
+    console.log(`Server is already running (PID ${existing.pid}).`);
     console.log(`  Use: callboard status`);
     process.exit(0);
   }
+  if (existing.state === "unverified") {
+    printUnverified(existing);
+    console.log("Not starting another one.");
+    process.exit(1);
+  }
 
   const port = values.port || getConfiguredPort() || DEFAULT_PORT;
-  mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
-  const logFd = openSync(LOG_FILE, "a", 0o600);
+  const logFd = openDaemonLog(LOG_FILE);
 
-  const child = spawn(process.execPath, [SERVER_ENTRY], {
+  const child = spawn(process.execPath, [SERVER_ENTRY, DAEMON_IDENTITY.marker], {
     detached: true,
     stdio: ["ignore", logFd, logFd],
     env: {
       ...process.env,
       NODE_ENV: "production",
       PORT: String(port),
+      // The server bounds its own log while it runs (startLogSizeWatch).
+      CALLBOARD_LOG_FILE: LOG_FILE,
     },
     cwd: PKG_ROOT,
   });
 
-  writeFileSync(PID_FILE, String(child.pid) + "\n");
+  writePidFile(PID_FILE, child.pid, DAEMON_IDENTITY);
   child.unref();
 
   console.log(`Starting Callboard on port ${port}...`);
@@ -502,18 +519,22 @@ async function cmdStartForeground() {
 }
 
 async function cmdStop() {
-  const pid = readPid();
-  if (!pid) {
+  const daemon = readDaemonPid();
+  if (daemon.state === "unverified") {
+    printUnverified(daemon);
+    console.log("Nothing was signalled.");
+    process.exit(1);
+  }
+  if (daemon.state !== "running") {
     console.log("Server is not running.");
     process.exit(0);
   }
+  const pid = daemon.pid;
 
   console.log(`Stopping server (PID ${pid})...`);
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    // Process already gone
-    cleanPidFile();
+  if (!signalDaemon(daemon, DAEMON_IDENTITY, "SIGTERM")) {
+    // Gone (or no longer the daemon) before the signal
+    removePidFile(PID_FILE);
     console.log("Server stopped.");
     return;
   }
@@ -521,27 +542,23 @@ async function cmdStop() {
   // Long enough for a graceful shutdown to drain managed Sandbox desktops
   // (each drain is bounded at 30 s, all in parallel) and remove them. A
   // daemon with nothing to drain exits in well under a second.
-  let stopped = await waitForExit(pid, 5000);
+  let stopped = await waitForExit(daemon, 5000);
   if (!stopped) {
     console.log("Still stopping (sandbox desktops may be draining)...");
-    stopped = await waitForExit(pid, STOP_GRACE_MS - 5000);
+    stopped = await waitForExit(daemon, STOP_GRACE_MS - 5000);
   }
   if (!stopped) {
     console.log("Server did not stop gracefully, sending SIGKILL...");
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Already gone
-    }
+    // Checked again first: never SIGKILL a process that has taken over the PID.
+    signalDaemon(daemon, DAEMON_IDENTITY, "SIGKILL");
   }
 
-  cleanPidFile();
+  removePidFile(PID_FILE);
   console.log("Server stopped.");
 }
 
 async function cmdRestart() {
-  const pid = readPid();
-  if (pid) {
+  if (readDaemonPid().state !== "absent") {
     await cmdStop();
   }
   await cmdStart();
@@ -552,7 +569,12 @@ async function cmdStatus() {
   const isFirstRun = ensureEnvFile();
   if (isFirstRun) printFirstRunBanner();
 
-  const pid = readPid();
+  const daemon = readDaemonPid({ readOnly: true });
+  if (daemon.state === "unverified") {
+    printUnverified(daemon);
+    process.exit(1);
+  }
+  const pid = daemon.state === "running" ? daemon.pid : null;
   if (!pid) {
     console.log("Callboard is not running.");
     warnIfNoPassword();
@@ -590,17 +612,16 @@ async function cmdLogs() {
   const lines = parseInt(values.lines, 10) || 50;
   const follow = values["no-follow"] ? false : values.follow;
 
-  const tailArgs = follow ? ["-n", String(lines), "-f", LOG_FILE] : ["-n", String(lines), LOG_FILE];
+  // -F follows the log across a rotation at the next start.
+  const tailArgs = follow ? ["-n", String(lines), "-F", LOG_FILE] : ["-n", String(lines), LOG_FILE];
 
   const tail = spawn("tail", tailArgs, { stdio: "inherit" });
 
   tail.on("error", () => {
     // Fallback: read last N lines with Node.js if tail is not available
     try {
-      const content = readFileSync(LOG_FILE, "utf-8");
-      const allLines = content.split("\n");
-      const lastLines = allLines.slice(-lines).join("\n");
-      console.log(lastLines);
+      // Only the end of the file is read, however large it is.
+      console.log(readLogTail(LOG_FILE, lines).join("\n"));
       if (follow) {
         console.log("\n(Live following not available — 'tail' command not found)");
       }
@@ -660,36 +681,23 @@ function cmdConfig() {
 
 // ── PID utilities ────────────────────────────────────────────────────
 
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM"; // EPERM = alive but owned by another user
-  }
+/**
+ * The PID file, verified: "running" only while the process holding the PID is
+ * the daemon `start` launched for this data dir (drawlatch's shared/daemon-files).
+ * A dead or reused PID removes the file; "unverified" means it couldn't tell.
+ */
+function readDaemonPid({ readOnly = false } = {}) {
+  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY, { readOnly });
+  if (daemon.stale && daemon.kept) console.log(`Ignoring the PID file (${PID_FILE}): ${daemon.stale}.`);
+  else if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
+  return daemon;
 }
 
-function readPid() {
-  if (!existsSync(PID_FILE)) return null;
-  const raw = readFileSync(PID_FILE, "utf-8").trim();
-  const pid = parseInt(raw, 10);
-  if (isNaN(pid)) {
-    cleanPidFile();
-    return null;
-  }
-  if (!isProcessAlive(pid)) {
-    cleanPidFile();
-    return null;
-  }
-  return pid;
-}
-
-function cleanPidFile() {
-  try {
-    unlinkSync(PID_FILE);
-  } catch {
-    // Already gone
-  }
+function printUnverified(daemon) {
+  console.log(`The PID file names PID ${daemon.pid}, which is running, but ${daemon.reason}.`);
+  if (daemon.command) console.log(`  Its command line: ${daemon.command.slice(0, 500)}`);
+  console.log("It may not be the Callboard server, so it was not signalled.");
+  for (const line of unverifiedAdvice(daemon.pid, PID_FILE, "callboard start")) console.log(`  ${line}`);
 }
 
 // ── Health check utilities ───────────────────────────────────────────
@@ -717,10 +725,10 @@ async function waitForHealth(port, timeoutMs) {
   return false;
 }
 
-async function waitForExit(pid, timeoutMs) {
+async function waitForExit(daemon, timeoutMs) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (!isProcessAlive(pid)) return true;
+    if (!isSameDaemon(daemon, DAEMON_IDENTITY)) return true;
     await sleep(250);
   }
   return false;
@@ -760,8 +768,7 @@ function warnIfNoPassword() {
 async function diagnoseStartFailure() {
   if (!existsSync(LOG_FILE)) return;
   try {
-    const content = readFileSync(LOG_FILE, "utf-8");
-    const lines = content.split("\n").slice(-20);
+    const lines = readLogTail(LOG_FILE, 20, 64 * 1024);
     const eaddrinuse = lines.find((l) => l.includes("EADDRINUSE"));
     const eacces = lines.find((l) => l.includes("EACCES"));
     if (eaddrinuse) {
@@ -847,8 +854,7 @@ async function cmdSetPassword() {
 
   console.log("\nPassword set successfully.");
 
-  const pid = readPid();
-  if (pid) {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.log("  Restart the server to apply: callboard restart");
   }
 }

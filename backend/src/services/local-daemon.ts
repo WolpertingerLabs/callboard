@@ -21,10 +21,11 @@
  * its own password-gated dashboard now — callboard does none of it.
  */
 import { spawn, type ChildProcess } from "child_process";
-import { existsSync, openSync, mkdirSync } from "fs";
+import { closeSync, existsSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { migrateKeyLayout } from "@wolpertingerlabs/drawlatch/shared/migrations";
+import { openDaemonLog } from "@wolpertingerlabs/drawlatch/shared/daemon-files";
 import { getActiveMcpConfigDir, readAgentSettings } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -190,9 +191,17 @@ export async function startLocalDaemon(): Promise<boolean> {
           `If you had \`tunnelEnabled\` on, it is not on now — repair the file and restart.`,
       );
     }
+    // Owner-only (dir 0700, file 0600), rotated by size here and, while the
+    // daemon runs, by the daemon itself (DRAWLATCH_LOG_FILE below).
     const logDir = join(configDir, "logs");
-    mkdirSync(logDir, { recursive: true });
-    const logFd = openSync(join(logDir, "daemon.log"), "a");
+    const logFile = join(logDir, "daemon.log");
+    let logFd: number;
+    try {
+      logFd = openDaemonLog(logFile);
+    } catch (err: any) {
+      log.error(`Could not open the local daemon's log ${logFile}: ${err.message}`);
+      return false;
+    }
 
     child = spawn(process.execPath, [serverEntry], {
       stdio: ["ignore", logFd, logFd],
@@ -201,6 +210,7 @@ export async function startLocalDaemon(): Promise<boolean> {
         ...process.env,
         NODE_ENV: "production",
         MCP_CONFIG_DIR: configDir,
+        DRAWLATCH_LOG_FILE: logFile,
         DRAWLATCH_HOST: DAEMON_HOST,
         DRAWLATCH_PORT: String(DAEMON_PORT),
         // Co-located auto-share: at boot the daemon mints the default caller and
@@ -220,10 +230,12 @@ export async function startLocalDaemon(): Promise<boolean> {
       log.error(`Local drawlatch daemon process error: ${err.message}`);
     });
 
+    // The child has its own copy of the descriptor now.
+    closeSync(logFd);
     log.info(`Spawned local drawlatch daemon (PID ${child.pid}) on ${url}`);
     const healthy = await waitForHealth(url, 8000);
     if (!healthy) {
-      log.error(`Local drawlatch daemon did not become healthy within 8s (see ${join(logDir, "daemon.log")})`);
+      log.error(`Local drawlatch daemon did not become healthy within 8s (see ${logFile})`);
     }
     return healthy;
   })();
