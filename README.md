@@ -485,11 +485,12 @@ Both packages are published by the **Publish to npm** workflow (`.github/workflo
 - **`dist_tag`** (default `latest`) is passed as `--tag`, which npm requires for prerelease versions. The run refuses an empty value, and any value npm would read as a semver range (`1.x`, `^1`, `v1`). It also refuses to move a dist-tag backwards, so a hotfix for an older version needs another dist-tag.
 - **`next_version`** (optional, empty by default) is the version `main` moves to after the release, e.g. `1.0.72`. After a successful real run, the last job bumps `main` to it and pushes the commit straight to `main` (step 8). The plan checks it before anything is published, dry run or not: it must be a semver version with no leading `v`, written exactly as npm would write it (no `+build` metadata, no leading zeros such as `01` or `rc.01`), and greater than the version being released. Leave it empty to bump by hand with a PR as usual.
 
-The workflow has three jobs, so that dependencies' install scripts and the test suite never run where a credential is reachable:
+The workflow has four jobs, so that dependencies' install scripts and the test suite never run where a credential is reachable, and the OIDC token and a token that can push never share a job:
 
 - **build** has a read-only token, which isn't persisted. It plans, installs, gates and packs both tarballs.
-- **publish** runs in the `npm` environment with the OIDC token and the token that pushes tags. It installs and builds nothing, and publishes the exact tarballs **build** packed.
-- **bump** runs only when `next_version` is set and it isn't a dry run, after **publish** succeeds. It has only a `contents: write` token (no environment, no OIDC token), installs nothing but npm itself and runs no gate or test.
+- **publish** runs in the `npm` environment with the OIDC token and a read-only token, which isn't persisted. It installs and builds nothing, and publishes the exact tarballs **build** packed.
+- **tag** pushes the release tag after **publish** succeeds, in a real run with a tag to push. It has only a `contents: write` token (no environment, no OIDC token) and runs only git and `scripts/push-release-tag.sh`.
+- **bump** runs only when `next_version` is set and it isn't a dry run, after **publish** and **tag** succeed (or **tag** had nothing to push). It has only a `contents: write` token (no environment, no OIDC token), installs nothing but npm itself and runs no gate or test.
 
 What a run does, decided by `scripts/release-plan.mjs` and printed in the run summary:
 
@@ -520,7 +521,7 @@ What a run does, decided by `scripts/release-plan.mjs` and printed in the run su
   - A tag already on the right commit is left alone.
   - The run fails on a tag that disagrees with the commit npm recorded, on a tag at a different commit for a version that isn't on npm, and when the two packages were published from different commits.
   - **If `main` has moved since a partial release** (drawlatch on npm, callboard not), a new dispatch fails, because it would pack callboard from a different commit than drawlatch. Re-run the original run instead, within 30 days of it ("Re-run all jobs", or "Re-run failed jobs" below), or bump the version.
-- **"Re-run failed jobs"**, when only the publish job failed, reuses the build job's plan and tarballs. This is safe too:
+- **"Re-run failed jobs"**, when the publish or tag job failed, reuses the build job's plan and tarballs. This is safe too:
   - Each publish first checks npm. A version already published from this run's commit is skipped with a notice. One published from any other commit fails the step; start a new dispatch so the plan can say what to do.
   - A tag already on origin at the right commit is skipped.
   - The tarballs are kept for 7 days, so this only works within that window.
