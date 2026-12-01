@@ -99,12 +99,18 @@ export interface ReadPidOptions {
 
 /**
  * Slack for the old-format start-time check. The PID file is written right
- * after the spawn, so any slack is enough for the write itself; the rest
- * absorbs a forward wall-clock step (an NTP correction, a resumed VM) between
- * then and now, which makes the daemon look younger than its file. Past it,
- * the check fails safe: "unverified", nothing signalled, nothing removed.
+ * after the spawn, so a little slack covers the write itself; more absorbs a
+ * forward wall-clock step (an NTP correction, a resumed VM) between then and
+ * now, which makes the daemon look younger than its file. Past it, the check
+ * fails safe: "unverified", nothing signalled, nothing removed.
+ *
+ * Wide only where the old daemon's environment is also checked (Linux,
+ * `/proc/<pid>/environ`), which tells two data dirs' daemons apart on its
+ * own; elsewhere the start time carries that alone, so it stays tight.
  */
-const LEGACY_START_SLACK_MS = 15 * 60 * 1000;
+export function legacyStartSlackMs(platform: NodeJS.Platform = process.platform): number {
+  return platform === 'linux' ? 15 * 60 * 1000 : 60 * 1000;
+}
 
 /** Whole-string PID: digits only, above 1, a safe integer. */
 export function parsePid(raw: string): number | null {
@@ -200,12 +206,13 @@ export function signalDaemon(
   }
 }
 
-/** What to tell the user when a PID can't be verified. */
-export function unverifiedAdvice(pid: number, pidFile: string): string[] {
+/** What to tell the user when a PID can't be verified. `startCommand`: e.g. `callboard start`. */
+export function unverifiedAdvice(pid: number, pidFile: string, startCommand?: string): string[] {
+  const then = startCommand ? `, then run: ${startCommand}` : '';
   return [
     `Check what it is: ps -p ${pid} -o pid,lstart,command`,
-    `If it is the daemon, stop it with: kill ${pid}`,
-    `If it is not, remove the stale PID file: rm ${pidFile}`,
+    `If it is the daemon, stop it with: kill ${pid}${then}`,
+    `If it is not, remove the stale PID file: rm ${pidFile}${then}`,
   ];
 }
 
@@ -275,6 +282,7 @@ function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdent
   const markerPrefix = identity.marker.slice(0, identity.marker.indexOf('=') + 1);
   const markers = args.filter((a) => markerPrefix && a.startsWith(markerPrefix));
   const unverified = (reason: string): Verdict => ({ state: 'unverified', reason, command });
+  const slack = legacyStartSlackMs();
 
   if (!has(record.entry ?? identity.entry) && !has(identity.entry)) {
     // The same daemon run from another install (a moved global prefix, a
@@ -283,6 +291,15 @@ function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdent
     if (markers.length > 0 || args.some((a) => a.replace(/\\/g, '/').endsWith(`/${tail}`))) {
       if (markers.length > 0 && !markers.includes(identity.marker)) {
         return { state: 'stale', reason: `PID ${record.pid} is a daemon for another data dir` };
+      }
+      // Unless it started after the file was written: then the PID was
+      // reused (after a reboot, say) and this file names nothing alive.
+      const startedAt = processStartedAtMs(record.pid);
+      if (startedAt !== null && startedAt > mtimeMs + slack) {
+        return {
+          state: 'stale',
+          reason: `PID ${record.pid} started after its PID file was written`,
+        };
       }
       return unverified(`PID ${record.pid} runs this daemon from a different install`);
     }
@@ -296,11 +313,16 @@ function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdent
     }
     return unverified(`PID ${record.pid} runs this daemon without its data-dir marker`);
   }
-  // An old daemon has no marker: where its environment is readable, check the
-  // data dir it resolved (dev and prod, or two HOMEs, share one install).
-  if (markers.length === 0 && identity.dataDirOf) {
+  // An old daemon has no marker: on Linux, check the data dir its environment
+  // resolves to (dev and prod, or two HOMEs, share one install). The wide
+  // Linux slack relies on this check, so an unreadable environment fails safe.
+  if (markers.length === 0 && identity.dataDirOf && process.platform === 'linux') {
     const env = processEnvironment(record.pid);
-    if (env && identity.dataDirOf(env) !== identity.dataDirOf(process.env)) {
+    if (!env) {
+      if (!isAlive(record.pid)) return { state: 'dead' };
+      return unverified(`could not read the environment of PID ${record.pid}`);
+    }
+    if (!sameDir(identity.dataDirOf(env), identity.dataDirOf(process.env))) {
       return unverified(`PID ${record.pid} was started for another data dir`);
     }
   }
@@ -308,15 +330,24 @@ function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdent
   if (startedAt === null) {
     return unverified(`could not read when PID ${record.pid} started`);
   }
-  if (startedAt > mtimeMs + LEGACY_START_SLACK_MS) {
+  if (startedAt > mtimeMs + slack) {
     return unverified(`PID ${record.pid} started after its PID file was written`);
   }
   return { state: 'match' };
 }
 
+/** Same path, or (where both resolve) the same real directory: a symlink spelled differently. */
+function sameDir(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
 /** `/proc/<pid>/environ` as a map, or null where it can't be read. */
 function processEnvironment(pid: number): Record<string, string> | null {
-  if (process.platform !== 'linux') return null;
   try {
     const env: Record<string, string> = {};
     for (const entry of fs.readFileSync(`/proc/${pid}/environ`, 'utf-8').split('\0')) {

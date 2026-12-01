@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   isSameDaemon,
+  legacyStartSlackMs,
+  unverifiedAdvice,
   openDaemonLog,
   parsePid,
   readLogTail,
@@ -219,8 +221,8 @@ describe.skipIf(!supported)('PID file identity', () => {
     const child = startFakeDaemon(identity().entry);
     await waitForArgv(pidOf(child), identity().entry);
     fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
-    // As if the clock jumped 5 minutes forward since the file was written.
-    const before = (Date.now() - 5 * 60_000) / 1000;
+    // As if the clock jumped forward (half the platform's slack) since the file was written.
+    const before = (Date.now() - legacyStartSlackMs() / 2) / 1000;
     fs.utimesSync(pidFile(), before, before);
     expect(readPidFile(pidFile(), identity()).state).toBe('running');
   });
@@ -248,6 +250,89 @@ describe.skipIf(!supported)('PID file identity', () => {
       expect(readPidFile(pidFile(), same).state).toBe('running');
     },
   );
+
+  it('the slack is wide only where the environment is checked too (Linux)', () => {
+    expect(legacyStartSlackMs('linux')).toBe(15 * 60 * 1000);
+    expect(legacyStartSlackMs('darwin')).toBeLessThanOrEqual(60 * 1000);
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'an old daemon whose environment cannot be read is unverified, kept, not signalled',
+    async () => {
+      const id: DaemonIdentity = { ...identity(), dataDirOf: () => 'same' };
+      const child = startFakeDaemon(id.entry);
+      await waitForArgv(pidOf(child), id.entry);
+      fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+      expect(readPidFile(pidFile(), id).state).toBe('running');
+      const real = fs.readFileSync.bind(fs);
+      vi.spyOn(fs, 'readFileSync').mockImplementation(((
+        file: fs.PathOrFileDescriptor,
+        ...rest: unknown[]
+      ) => {
+        if (typeof file === 'string' && file.endsWith('/environ')) {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        }
+        return (real as (...a: unknown[]) => unknown)(file, ...rest);
+      }) as typeof fs.readFileSync);
+      const kill = vi.spyOn(process, 'kill');
+      const state = readPidFile(pidFile(), id);
+      expect(state).toMatchObject({ state: 'unverified', pid: pidOf(child) });
+      if (state.state === 'unverified') expect(state.reason).toMatch(/environment/);
+      expect(fs.existsSync(pidFile())).toBe(true);
+      expect(kill.mock.calls.every(([, sig]) => sig === 0 || sig === undefined)).toBe(true);
+      expect(alive(pidOf(child))).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'data dirs are compared by real path: a symlinked dir spelled differently matches',
+    async () => {
+      const real = path.join(dir, 'real-data');
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, path.join(dir, 'link-data'));
+      const id: DaemonIdentity = {
+        ...identity(),
+        dataDirOf: (env) => (env.TEST_DAEMON_DIR === 'child' ? path.join(dir, 'link-data') : real),
+      };
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', id.entry], {
+        stdio: 'ignore',
+        env: { ...process.env, TEST_DAEMON_DIR: 'child' },
+      });
+      children.push(child);
+      await waitForArgv(pidOf(child), id.entry);
+      fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+      expect(readPidFile(pidFile(), id).state).toBe('running');
+    },
+  );
+
+  it('the same daemon from another install that started after the PID file is stale', async () => {
+    const otherInstall = path.join(dir, 'old-prefix', 'pkg', 'dist', 'server.js');
+    const id: DaemonIdentity = {
+      entry: path.join(dir, 'new-prefix', 'pkg', 'dist', 'server.js'),
+      marker: identity().marker,
+    };
+    const child = startFakeDaemon(otherInstall);
+    await waitForArgv(pidOf(child), otherInstall);
+    fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+    // Written well before the process started: the PID was reused (a reboot, say).
+    const longAgo = (Date.now() - 2 * legacyStartSlackMs() - 60_000) / 1000;
+    fs.utimesSync(pidFile(), longAgo, longAgo);
+    const kill = vi.spyOn(process, 'kill');
+    const state = readPidFile(pidFile(), id);
+    expect(state).toMatchObject({ state: 'absent', pid: pidOf(child) });
+    expect(state.stale).toMatch(/started after/);
+    expect(fs.existsSync(pidFile())).toBe(false);
+    expect(kill.mock.calls.every(([, sig]) => sig === 0 || sig === undefined)).toBe(true);
+    expect(alive(pidOf(child))).toBe(true);
+  });
+
+  it('the advice says how to start again afterwards', () => {
+    const lines = unverifiedAdvice(1234, '/x/d.pid', 'drawlatch start');
+    expect(lines[1]).toBe(
+      'If it is the daemon, stop it with: kill 1234, then run: drawlatch start',
+    );
+    expect(lines[2]).toContain('rm /x/d.pid, then run: drawlatch start');
+  });
 
   it('a recorded daemon is running, signalled, and no longer "same" once it exits', async () => {
     const child = startFakeDaemon(identity().entry, [identity().marker]);
@@ -467,7 +552,7 @@ describe.skipIf(!built || !supported)('drawlatch CLI with a stale PID file', () 
       expect(r.status).toBe(1);
       expect(r.stdout).toContain(`PID ${pidOf(child)}`);
       expect(r.stdout).toContain(otherInstall);
-      expect(r.stdout).toContain(`kill ${pidOf(child)}`);
+      expect(r.stdout).toContain(`kill ${pidOf(child)}, then run: drawlatch start`);
     }
     expect(alive(pidOf(child))).toBe(true);
     expect(fs.existsSync(pidFile)).toBe(true);

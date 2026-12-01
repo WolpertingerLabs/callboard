@@ -1294,7 +1294,7 @@ function printUnverified(daemon) {
   console.log(`The PID file names PID ${daemon.pid}, which is running, but ${daemon.reason}.`);
   if (daemon.command) console.log(`  Its command line: ${daemon.command.slice(0, 500)}`);
   console.log("It may not be the drawlatch daemon, so it was not signalled.");
-  for (const line of unverifiedAdvice(daemon.pid, PID_FILE)) console.log(`  ${line}`);
+  for (const line of unverifiedAdvice(daemon.pid, PID_FILE, "drawlatch start")) console.log(`  ${line}`);
 }
 
 // ── Health check utilities ────────────────────────────────────────
