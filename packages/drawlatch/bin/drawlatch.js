@@ -69,6 +69,8 @@ const LOG_FILE = join(LOG_DIR, "drawlatch.log");
 const DAEMON_IDENTITY = {
   entry: SERVER_ENTRY,
   marker: `--drawlatch-daemon=${resolve(CONFIG_DIR)}`,
+  // The config dir an old (marker-less) daemon resolved, from its environment.
+  dataDirOf: (env) => resolve(env.MCP_CONFIG_DIR ?? join(env.HOME ?? "", ".drawlatch")),
 };
 const VERSION_CACHE_FILE = join(CONFIG_DIR, "latest-version.json");
 const VERSION_CHECK_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
@@ -254,7 +256,7 @@ switch (subcommand) {
 // ── Commands ──────────────────────────────────────────────────────
 
 async function cmdDefault() {
-  if (readDaemonPid().state !== "absent") {
+  if (readDaemonPid({ readOnly: true }).state !== "absent") {
     await cmdStatus();
   } else {
     console.log("Drawlatch remote server is not running.\n");
@@ -417,7 +419,7 @@ async function cmdStart() {
     }
     console.log(`  Logs:      drawlatch logs`);
   } else {
-    const stillAlive = readDaemonPid().state === "running";
+    const stillAlive = readDaemonPid({ readOnly: true }).state === "running";
     if (stillAlive) {
       console.log(
         `\nServer started (PID ${child.pid}) but health check did not pass within 5s.`,
@@ -496,7 +498,7 @@ async function cmdRestart() {
 }
 
 async function cmdStatus() {
-  const daemon = readDaemonPid();
+  const daemon = readDaemonPid({ readOnly: true });
   if (daemon.state === "unverified") {
     printUnverified(daemon);
     process.exit(1);
@@ -1145,7 +1147,7 @@ async function cmdIssueCaller() {
  *  it reloads its peer set — tell the user to restart it. (The dashboard issue
  *  flow live-reloads peers; the offline CLI path cannot.) */
 function notifyDaemonReloadNeeded() {
-  if (readDaemonPid().state === "running") {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.error(`\nNote: restart the daemon so it authorizes the new caller — drawlatch restart`);
   }
 }
@@ -1210,7 +1212,7 @@ async function cmdSetPassword() {
   console.log("\nPassword set successfully.");
   console.log(`  Stored in: ${ENV_FILE}`);
 
-  if (readDaemonPid().state === "running") {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.log("  Restart the server to apply: drawlatch restart");
   }
 }
@@ -1281,14 +1283,16 @@ function isPasswordConfigured() {
  * the daemon `start` launched for this config dir (see shared/daemon-files.ts).
  * A dead or reused PID removes the file; "unverified" means it couldn't tell.
  */
-function readDaemonPid() {
-  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY);
-  if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
+function readDaemonPid({ readOnly = false } = {}) {
+  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY, { readOnly });
+  if (daemon.stale && daemon.kept) console.log(`Ignoring the PID file (${PID_FILE}): ${daemon.stale}.`);
+  else if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
   return daemon;
 }
 
 function printUnverified(daemon) {
   console.log(`The PID file names PID ${daemon.pid}, which is running, but ${daemon.reason}.`);
+  if (daemon.command) console.log(`  Its command line: ${daemon.command.slice(0, 500)}`);
   console.log("It may not be the drawlatch daemon, so it was not signalled.");
   for (const line of unverifiedAdvice(daemon.pid, PID_FILE)) console.log(`  ${line}`);
 }

@@ -53,6 +53,12 @@ export interface DaemonIdentity {
   entry: string;
   /** An argv element naming this daemon's data dir, e.g. `--callboard-daemon=/home/u/.callboard`. */
   marker: string;
+  /**
+   * The data dir a process with environment `env` would use (absolute), for
+   * old PID files, whose daemons carry no marker. Read from
+   * `/proc/<pid>/environ` where that is readable (Linux, same user).
+   */
+  dataDirOf?: (env: Record<string, string | undefined>) => string;
 }
 
 interface PidRecord {
@@ -64,15 +70,41 @@ interface PidRecord {
 }
 
 export type PidFileState =
-  /** No PID file, or one that was unreadable, dead or stale (and has been removed). */
-  | { state: 'absent'; pid?: number; stale?: string }
+  /**
+   * Not running: no PID file, or one naming a dead process, or one naming a
+   * process shown not to be this daemon (`stale`). Removed, unless the read
+   * was read-only and the process is alive (`kept`).
+   */
+  | { state: 'absent'; pid?: number; stale?: string; kept?: boolean }
   /** The daemon this file names is running. */
   | { state: 'running'; pid: number; record: PidRecord; mtimeMs: number }
   /** A live process holds the PID, but it couldn't be established that it is the daemon. */
-  | { state: 'unverified'; pid: number; reason: string; record: PidRecord; mtimeMs: number };
+  | {
+      state: 'unverified';
+      pid: number;
+      reason: string;
+      /** The command line seen, if it could be read. */
+      command?: string;
+      record: PidRecord;
+      mtimeMs: number;
+    };
 
-/** Slack for the old-format check: the PID file is written just after the spawn. */
-const LEGACY_START_SLACK_MS = 3000;
+export interface ReadPidOptions {
+  /**
+   * Never remove the file unless its process is dead (for `status` and other
+   * reads that act on nothing). Default false: a stale file is removed too.
+   */
+  readOnly?: boolean;
+}
+
+/**
+ * Slack for the old-format start-time check. The PID file is written right
+ * after the spawn, so any slack is enough for the write itself; the rest
+ * absorbs a forward wall-clock step (an NTP correction, a resumed VM) between
+ * then and now, which makes the daemon look younger than its file. Past it,
+ * the check fails safe: "unverified", nothing signalled, nothing removed.
+ */
+const LEGACY_START_SLACK_MS = 15 * 60 * 1000;
 
 /** Whole-string PID: digits only, above 1, a safe integer. */
 export function parsePid(raw: string): number | null {
@@ -94,10 +126,16 @@ export function writePidFile(file: string, pid: number, identity: DaemonIdentity
 }
 
 /**
- * Read and verify the PID file. Removes it when it is unreadable, names a dead
- * process, or names a live process that is shown not to be the daemon.
+ * Read and verify the PID file. Removes it when it names a dead process and,
+ * unless `readOnly`, when it is unreadable or names a live process shown not
+ * to be the daemon. A process that may be the daemon is never "stale".
  */
-export function readPidFile(file: string, identity: DaemonIdentity): PidFileState {
+export function readPidFile(
+  file: string,
+  identity: DaemonIdentity,
+  options: ReadPidOptions = {},
+): PidFileState {
+  const { readOnly = false } = options;
   let raw: string;
   let mtimeMs: number;
   try {
@@ -108,8 +146,8 @@ export function readPidFile(file: string, identity: DaemonIdentity): PidFileStat
   }
   const record = parseRecord(raw);
   if (!record) {
-    removePidFile(file);
-    return { state: 'absent' };
+    if (!readOnly) removePidFile(file);
+    return { state: 'absent', stale: 'the PID file is not a PID', kept: readOnly };
   }
   const verdict = verifyProcess(record, mtimeMs, identity);
   if (verdict.state === 'dead') {
@@ -117,11 +155,18 @@ export function readPidFile(file: string, identity: DaemonIdentity): PidFileStat
     return { state: 'absent', pid: record.pid };
   }
   if (verdict.state === 'stale') {
-    removePidFile(file);
-    return { state: 'absent', pid: record.pid, stale: verdict.reason };
+    if (!readOnly) removePidFile(file);
+    return { state: 'absent', pid: record.pid, stale: verdict.reason, kept: readOnly };
   }
   if (verdict.state === 'unverified') {
-    return { state: 'unverified', pid: record.pid, reason: verdict.reason, record, mtimeMs };
+    return {
+      state: 'unverified',
+      pid: record.pid,
+      reason: verdict.reason,
+      ...(verdict.command ? { command: verdict.command } : {}),
+      record,
+      mtimeMs,
+    };
   }
   return { state: 'running', pid: record.pid, record, mtimeMs };
 }
@@ -195,7 +240,12 @@ type Verdict =
   | { state: 'match' }
   | { state: 'dead' }
   | { state: 'stale'; reason: string }
-  | { state: 'unverified'; reason: string };
+  | { state: 'unverified'; reason: string; command?: string };
+
+/** The last three path components of the entry: `backend/dist/index.js`, `dist/remote/server.js`. */
+function entryTail(entry: string): string {
+  return entry.split(/[\\/]/).slice(-3).join('/');
+}
 
 function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdentity): Verdict {
   if (!isAlive(record.pid)) return { state: 'dead' };
@@ -218,32 +268,65 @@ function verifyProcess(record: PidRecord, mtimeMs: number, identity: DaemonIdent
     if (!isAlive(record.pid)) return { state: 'dead' };
     return { state: 'unverified', reason: `could not read the command line of PID ${record.pid}` };
   }
+  const args = Array.isArray(cmd) ? cmd : cmd.split(' ');
+  const command = Array.isArray(cmd) ? cmd.join(' ') : cmd;
   const has = (arg: string): boolean =>
     Array.isArray(cmd) ? cmd.includes(arg) : ` ${cmd} `.includes(` ${arg} `);
   const markerPrefix = identity.marker.slice(0, identity.marker.indexOf('=') + 1);
-  const otherMarker = (): boolean =>
-    Array.isArray(cmd)
-      ? cmd.some((a) => a.startsWith(markerPrefix) && a !== identity.marker)
-      : cmd.split(' ').some((a) => a.startsWith(markerPrefix)) && !has(identity.marker);
+  const markers = args.filter((a) => markerPrefix && a.startsWith(markerPrefix));
+  const unverified = (reason: string): Verdict => ({ state: 'unverified', reason, command });
+
   if (!has(record.entry ?? identity.entry) && !has(identity.entry)) {
+    // The same daemon run from another install (a moved global prefix, a
+    // different Node) may still be the one this file names: never "stale".
+    const tail = entryTail(identity.entry);
+    if (markers.length > 0 || args.some((a) => a.replace(/\\/g, '/').endsWith(`/${tail}`))) {
+      if (markers.length > 0 && !markers.includes(identity.marker)) {
+        return { state: 'stale', reason: `PID ${record.pid} is a daemon for another data dir` };
+      }
+      return unverified(`PID ${record.pid} runs this daemon from a different install`);
+    }
     return { state: 'stale', reason: `PID ${record.pid} is not this daemon` };
   }
   // A new-format record names its marker; an old one ran without any, so one
   // naming another data dir is that other daemon.
-  if (record.marker ? !has(record.marker) : markerPrefix && otherMarker()) {
-    return { state: 'stale', reason: `PID ${record.pid} is a daemon for another data dir` };
+  if (record.marker ? !has(record.marker) : markers.some((m) => m !== identity.marker)) {
+    if (markers.length > 0) {
+      return { state: 'stale', reason: `PID ${record.pid} is a daemon for another data dir` };
+    }
+    return unverified(`PID ${record.pid} runs this daemon without its data-dir marker`);
+  }
+  // An old daemon has no marker: where its environment is readable, check the
+  // data dir it resolved (dev and prod, or two HOMEs, share one install).
+  if (markers.length === 0 && identity.dataDirOf) {
+    const env = processEnvironment(record.pid);
+    if (env && identity.dataDirOf(env) !== identity.dataDirOf(process.env)) {
+      return unverified(`PID ${record.pid} was started for another data dir`);
+    }
   }
   const startedAt = processStartedAtMs(record.pid);
   if (startedAt === null) {
-    return { state: 'unverified', reason: `could not read when PID ${record.pid} started` };
+    return unverified(`could not read when PID ${record.pid} started`);
   }
   if (startedAt > mtimeMs + LEGACY_START_SLACK_MS) {
-    return {
-      state: 'unverified',
-      reason: `PID ${record.pid} started after its PID file was written`,
-    };
+    return unverified(`PID ${record.pid} started after its PID file was written`);
   }
   return { state: 'match' };
+}
+
+/** `/proc/<pid>/environ` as a map, or null where it can't be read. */
+function processEnvironment(pid: number): Record<string, string> | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    const env: Record<string, string> = {};
+    for (const entry of fs.readFileSync(`/proc/${pid}/environ`, 'utf-8').split('\0')) {
+      const eq = entry.indexOf('=');
+      if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+    }
+    return env;
+  } catch {
+    return null;
+  }
 }
 
 function isAlive(pid: number): boolean {
@@ -406,6 +489,11 @@ function shiftRotated(file: string, keep: number): void {
  * the descriptor is shared and a rename would leave the daemon writing to the
  * renamed file. Does nothing unless `fd` really is `file`, and stops if the
  * file at that path is ever replaced. Returns a stop function.
+ *
+ * Line-safe for this process's own (synchronous) writes. Another process
+ * writing to the same file could lose a line written between the copy and the
+ * truncate, so daemons don't hand fd 1/2 to children (guard tests in both
+ * packages).
  */
 export function startLogSizeWatch(
   file: string,

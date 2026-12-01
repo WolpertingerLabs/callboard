@@ -37,7 +37,12 @@ const LOG_DIR = join(DATA_DIR, "logs");
 const LOG_FILE = join(LOG_DIR, "callboard.log");
 // What the daemon's argv must contain: its entry and this data dir. The marker
 // keeps a dev and a prod daemon from one install apart.
-const DAEMON_IDENTITY = { entry: SERVER_ENTRY, marker: `--callboard-daemon=${resolve(DATA_DIR)}` };
+// dataDirOf: the data dir an old (marker-less) daemon resolved, from its environment.
+const DAEMON_IDENTITY = {
+  entry: SERVER_ENTRY,
+  marker: `--callboard-daemon=${resolve(DATA_DIR)}`,
+  dataDirOf: (env) => resolve(env.CALLBOARD_DATA_DIR || join(env.HOME ?? "", ".callboard")),
+};
 const VERSION_CACHE_FILE = join(DATA_DIR, "version-check.json");
 const VERSION_CHECK_TTL = 4 * 60 * 60 * 1000; // 4 hours
 const DEFAULT_PORT = 8000;
@@ -437,7 +442,7 @@ async function cmdDefault() {
   }
 
   // Show status if running, otherwise show help
-  if (readDaemonPid().state !== "absent") {
+  if (readDaemonPid({ readOnly: true }).state !== "absent") {
     await cmdStatus();
   } else {
     printHelp();
@@ -564,7 +569,7 @@ async function cmdStatus() {
   const isFirstRun = ensureEnvFile();
   if (isFirstRun) printFirstRunBanner();
 
-  const daemon = readDaemonPid();
+  const daemon = readDaemonPid({ readOnly: true });
   if (daemon.state === "unverified") {
     printUnverified(daemon);
     process.exit(1);
@@ -681,14 +686,16 @@ function cmdConfig() {
  * the daemon `start` launched for this data dir (drawlatch's shared/daemon-files).
  * A dead or reused PID removes the file; "unverified" means it couldn't tell.
  */
-function readDaemonPid() {
-  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY);
-  if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
+function readDaemonPid({ readOnly = false } = {}) {
+  const daemon = readPidFile(PID_FILE, DAEMON_IDENTITY, { readOnly });
+  if (daemon.stale && daemon.kept) console.log(`Ignoring the PID file (${PID_FILE}): ${daemon.stale}.`);
+  else if (daemon.stale) console.log(`Removed a stale PID file: ${daemon.stale}.`);
   return daemon;
 }
 
 function printUnverified(daemon) {
   console.log(`The PID file names PID ${daemon.pid}, which is running, but ${daemon.reason}.`);
+  if (daemon.command) console.log(`  Its command line: ${daemon.command.slice(0, 500)}`);
   console.log("It may not be the Callboard server, so it was not signalled.");
   for (const line of unverifiedAdvice(daemon.pid, PID_FILE)) console.log(`  ${line}`);
 }
@@ -847,7 +854,7 @@ async function cmdSetPassword() {
 
   console.log("\nPassword set successfully.");
 
-  if (readDaemonPid().state === "running") {
+  if (readDaemonPid({ readOnly: true }).state === "running") {
     console.log("  Restart the server to apply: callboard restart");
   }
 }

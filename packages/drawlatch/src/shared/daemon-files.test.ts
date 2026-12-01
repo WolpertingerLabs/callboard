@@ -77,6 +77,29 @@ async function waitForArgv(pid: number, needle: string): Promise<void> {
   }
 }
 
+describe("the daemon log descriptor stays the daemon's own", () => {
+  // Copy-truncate rotation is line-safe for the daemon's own synchronous
+  // writes; another process writing through an inherited stdout/stderr could
+  // lose a line in the copy-to-truncate window. Keep spawns off fd 1/2.
+  it('no source in src/ spawns a child with inherited stdout/stderr, or forks', () => {
+    const files = (d: string): string[] =>
+      fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) return e.name === 'node_modules' ? [] : files(p);
+        return e.name.endsWith('.ts') && !/\.test\.|\.d\.ts$/.test(e.name) ? [p] : [];
+      });
+    const offenders = files(path.join(repoRoot, 'src')).filter((f) =>
+      /stdio:\s*(['"]inherit['"]|\[[^\]]*(['"]inherit['"]|\b[12]\b|process\.std(out|err)))|\bfork\(/.test(
+        fs
+          .readFileSync(f, 'utf8')
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/(^|[^:])\/\/.*$/gm, '$1'),
+      ),
+    );
+    expect(offenders).toEqual([]);
+  });
+});
+
 describe('parsePid', () => {
   it('takes the whole string or nothing', () => {
     expect(parsePid('1234')).toBe(1234);
@@ -153,6 +176,78 @@ describe.skipIf(!supported)('PID file identity', () => {
     expect(state.stale).toMatch(/another data dir/);
     expect(alive(pidOf(child))).toBe(true);
   });
+
+  it('the same daemon from another install path is unverified, kept and not signalled', async () => {
+    // Same program (same entry tail), different install prefix: an nvm switch, say.
+    const otherInstall = path.join(dir, 'old-prefix', 'pkg', 'dist', 'server.js');
+    const id: DaemonIdentity = {
+      entry: path.join(dir, 'new-prefix', 'pkg', 'dist', 'server.js'),
+      marker: identity().marker,
+    };
+    const child = startFakeDaemon(otherInstall);
+    await waitForArgv(pidOf(child), otherInstall);
+    fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+    const kill = vi.spyOn(process, 'kill');
+    for (const readOnly of [true, false]) {
+      const state = readPidFile(pidFile(), id, { readOnly });
+      expect(state).toMatchObject({ state: 'unverified', pid: pidOf(child) });
+      if (state.state !== 'unverified') return;
+      expect(state.reason).toMatch(/different install/);
+      expect(state.command).toContain(otherInstall);
+      expect(fs.existsSync(pidFile())).toBe(true);
+    }
+    expect(kill.mock.calls.every(([, sig]) => sig === 0 || sig === undefined)).toBe(true);
+    expect(alive(pidOf(child))).toBe(true);
+  });
+
+  it('read-only: a stale file is reported but kept; only a dead PID removes it', () => {
+    const sleep = startSleep();
+    fs.writeFileSync(pidFile(), `${pidOf(sleep)}\n`);
+    const state = readPidFile(pidFile(), identity(), { readOnly: true });
+    expect(state).toMatchObject({ state: 'absent', pid: pidOf(sleep), kept: true });
+    expect(fs.existsSync(pidFile())).toBe(true);
+    fs.writeFileSync(pidFile(), 'garbage\n');
+    expect(readPidFile(pidFile(), identity(), { readOnly: true }).state).toBe('absent');
+    expect(fs.existsSync(pidFile())).toBe(true);
+    fs.writeFileSync(pidFile(), `${spawnSync('true').pid}\n`);
+    expect(readPidFile(pidFile(), identity(), { readOnly: true }).state).toBe('absent');
+    expect(fs.existsSync(pidFile())).toBe(false);
+    expect(alive(pidOf(sleep))).toBe(true);
+  });
+
+  it('an old PID file tolerates a forward clock step of several minutes', async () => {
+    const child = startFakeDaemon(identity().entry);
+    await waitForArgv(pidOf(child), identity().entry);
+    fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+    // As if the clock jumped 5 minutes forward since the file was written.
+    const before = (Date.now() - 5 * 60_000) / 1000;
+    fs.utimesSync(pidFile(), before, before);
+    expect(readPidFile(pidFile(), identity()).state).toBe('running');
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'an old marker-less daemon whose environment names another data dir is unverified',
+    async () => {
+      const id: DaemonIdentity = {
+        ...identity(),
+        dataDirOf: (env) => env.TEST_DAEMON_DIR ?? 'default',
+      };
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', id.entry], {
+        stdio: 'ignore',
+        env: { ...process.env, TEST_DAEMON_DIR: '/somewhere/else' },
+      });
+      children.push(child);
+      await waitForArgv(pidOf(child), id.entry);
+      fs.writeFileSync(pidFile(), `${pidOf(child)}\n`);
+      const state = readPidFile(pidFile(), id);
+      expect(state).toMatchObject({ state: 'unverified' });
+      expect(fs.existsSync(pidFile())).toBe(true);
+      expect(alive(pidOf(child))).toBe(true);
+      // Same data dir: accepted.
+      const same: DaemonIdentity = { ...id, dataDirOf: (env) => (env.TEST_DAEMON_DIR ? 'x' : 'x') };
+      expect(readPidFile(pidFile(), same).state).toBe('running');
+    },
+  );
 
   it('a recorded daemon is running, signalled, and no longer "same" once it exits', async () => {
     const child = startFakeDaemon(identity().entry, [identity().marker]);
@@ -347,6 +442,33 @@ describe.skipIf(!built || !supported)('drawlatch CLI with a stale PID file', () 
     expect(r.status).toBe(1);
     expect(r.stdout).toContain('was not signalled');
     expect(r.stdout).toContain(`kill ${child.pid}`);
+    expect(alive(pidOf(child))).toBe(true);
+    expect(fs.existsSync(pidFile)).toBe(true);
+  });
+
+  it('status never removes the PID file of a live process', () => {
+    const sleep = startSleep();
+    const pidFile = path.join(dir, 'drawlatch.pid');
+    fs.writeFileSync(pidFile, `${pidOf(sleep)}\n`);
+    const r = cli('status');
+    expect(r.stdout).toContain('not running');
+    expect(fs.existsSync(pidFile)).toBe(true);
+    expect(alive(pidOf(sleep))).toBe(true);
+  });
+
+  it('stop refuses a daemon from another install, naming the PID and its command line', async () => {
+    const otherInstall = path.join(dir, 'elsewhere', 'dist', 'remote', 'server.js');
+    const child = startFakeDaemon(otherInstall);
+    await waitForArgv(pidOf(child), otherInstall);
+    const pidFile = path.join(dir, 'drawlatch.pid');
+    fs.writeFileSync(pidFile, `${pidOf(child)}\n`);
+    for (const cmd of ['status', 'stop', 'start']) {
+      const r = cli(cmd);
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain(`PID ${pidOf(child)}`);
+      expect(r.stdout).toContain(otherInstall);
+      expect(r.stdout).toContain(`kill ${pidOf(child)}`);
+    }
     expect(alive(pidOf(child))).toBe(true);
     expect(fs.existsSync(pidFile)).toBe(true);
   });
