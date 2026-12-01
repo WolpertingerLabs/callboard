@@ -502,6 +502,11 @@ export interface SandboxSessionDeliveries {
   endedAt?: number;
   files: SandboxDeliveredFile[];
   refused: SandboxDeliveryRefusal[];
+  /**
+   * How many more files were refused than `refused` lists: past a fixed
+   * number, older refusals are only counted. Absent when none were dropped.
+   */
+  refusedOmitted?: number;
   /** Why the final copy is incomplete, in words. */
   problem?: string;
   /**

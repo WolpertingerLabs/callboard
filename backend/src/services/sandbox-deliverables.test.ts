@@ -14,13 +14,16 @@ import { join, sep } from "node:path";
 import { ComputerUseError, type Driver } from "@wolpertingerlabs/computer-use";
 import {
   DeliveryIncompleteError,
+  MANIFEST_LIMITS,
   SandboxDeliveries,
   chatSegment,
   deliverablePathForChat,
   deliverablesRoot,
   ownerKey,
+  serializeManifest,
   versionName,
   type DeliveryContext,
+  type Manifest,
   type OutboxSource,
 } from "./sandbox-deliverables.js";
 import { withOutboxSync } from "./computer-use.js";
@@ -516,6 +519,91 @@ describe("endpoint mode", () => {
     expect(report.refused).toHaveLength(200);
     // The latest listing's refusals are all kept.
     expect(report.refused.filter((r) => r.name.startsWith("r2-"))).toHaveLength(150);
+  });
+
+  it("a flood of rotating refused names keeps the manifest compact and fixed-size; the overflow is one count", async () => {
+    const { dataDir, deliveries } = await setup({ limits: { fileBytes: 1 } });
+    const outbox = fakeOutbox();
+    const ctx = context(outbox.source);
+    const live = await (deliveries as unknown as { attach(c: DeliveryContext, s: string): Promise<unknown> }).attach(ctx, "live");
+    const pass = () => (deliveries as unknown as { runPass(l: unknown, s: AbortSignal): Promise<unknown> }).runPass(live, AbortSignal.timeout(5_000));
+    const path = join(deliverablesRoot(dataDir), ownerKey(ctx), "chat-a", ctx.sessionId, "manifest.json");
+    const sizes: number[] = [];
+    const rounds = 40;
+    for (let round = 0; round < rounds; round++) {
+      outbox.files.clear();
+      // The longest names a listing may carry, all new every round, as a hostile desktop would rotate them.
+      for (let i = 0; i < 199; i++) outbox.set(`${String(round).padStart(4, "0")}-${String(i).padStart(4, "0")}-${"x".repeat(118)}`, "too big");
+      await pass();
+      sizes.push(statSync(path).size);
+    }
+    // Compact: one line of JSON, no indentation.
+    const text = readFileSync(path, "utf8");
+    expect(text.split("\n")).toHaveLength(2);
+    expect(text).not.toMatch(/\n\s+"/);
+    // Fixed-size: once full, every later write is the same size but for the count's digits, and under the byte cap.
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(MANIFEST_LIMITS.bytes);
+    const full = sizes.slice(2);
+    expect(Math.max(...full) - Math.min(...full)).toBeLessThanOrEqual(4);
+    const stored = JSON.parse(text) as { refused: unknown[]; refusedOmitted: number };
+    expect(stored.refused).toHaveLength(MANIFEST_LIMITS.refusals);
+    expect(stored.refusedOmitted).toBe(rounds * 199 - MANIFEST_LIMITS.refusals);
+    const [session] = await deliveries.forChat("chat-a", ctx);
+    expect(session?.refused).toHaveLength(MANIFEST_LIMITS.refusals);
+    expect(session?.refusedOmitted).toBe(rounds * 199 - MANIFEST_LIMITS.refusals);
+    // The latest listing's refusals are the ones kept.
+    expect(
+      session?.refused.every((r) => r.name.startsWith(String(rounds - 1).padStart(4, "0")) || r.name.startsWith(String(rounds - 2).padStart(4, "0"))),
+    ).toBe(true);
+    const report = await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    expect(report.refusedOmitted).toBe(rounds * 199 - MANIFEST_LIMITS.refusals);
+  });
+
+  it("an older manifest with unbounded, pretty-printed refusals is trimmed when read: files kept, refusals counted", async () => {
+    const { dataDir, deliveries } = await setup();
+    const outbox = fakeOutbox({ "kept.txt": "kept" });
+    const ctx = context(outbox.source);
+    await deliveries.drain(ctx, AbortSignal.timeout(5_000));
+    const path = join(deliverablesRoot(dataDir), ownerKey(ctx), "chat-a", ctx.sessionId, "manifest.json");
+    const manifest = JSON.parse(readFileSync(path, "utf8")) as { files: unknown[]; refused: unknown[] };
+    expect(manifest.files).toHaveLength(1);
+    // As an older Callboard could leave it: 5,000 refusals (and an unknown field on each), pretty-printed.
+    manifest.refused = Array.from({ length: 5000 }, (_, i) => ({ name: `old-${i}.bin`, size: 1, reason: "too-large", extra: "x".repeat(50) }));
+    await writeFile(path, JSON.stringify(manifest, null, 2));
+    expect(statSync(path).size).toBeGreaterThan(MANIFEST_LIMITS.bytes);
+    const [session] = await deliveries.forChat("chat-a", ctx);
+    expect(session?.files.map((f) => f.name)).toEqual(["kept.txt"]);
+    expect(session?.refused).toHaveLength(MANIFEST_LIMITS.refusals);
+    expect(session?.refused[0]).toEqual({ name: `old-${5000 - MANIFEST_LIMITS.refusals}.bin`, size: 1, reason: "too-large" });
+    expect(session?.refusedOmitted).toBe(5000 - MANIFEST_LIMITS.refusals);
+    // The next write is compact and bounded, and still has the file.
+    outbox.set("new.txt", "new");
+    const report = await deliveries.drain({ ...ctx }, AbortSignal.timeout(5_000));
+    expect(report.files.map((f) => f.name).sort()).toEqual(["kept.txt", "new.txt"]);
+    expect(statSync(path).size).toBeLessThanOrEqual(MANIFEST_LIMITS.bytes);
+    expect(JSON.parse(readFileSync(path, "utf8")).refusedOmitted).toBe(5000 - MANIFEST_LIMITS.refusals);
+  });
+
+  it("a manifest past the byte cap sheds its oldest refusals (counted), never a file record", () => {
+    const manifest: Manifest = {
+      version: 1,
+      sessionId: randomUUID(),
+      chatId: "chat-a",
+      mode: "managed",
+      state: "live",
+      startedAt: 1,
+      files: [{ name: "a.txt", storedName: "a.txt", size: 1, sha256: sha("a"), mtimeMs: 1, deliveredAt: 1 }],
+      // More than the count cap allows, in names longer than real ones: the byte cap is what bounds this.
+      refused: Array.from({ length: 2000 }, (_, i) => ({ name: `${i}-${"y".repeat(400)}`, size: 1, reason: "too-large" as const })),
+      refusedOmitted: 7,
+    };
+    const text = serializeManifest(manifest);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MANIFEST_LIMITS.bytes);
+    expect(manifest.files).toHaveLength(1);
+    expect(manifest.refused.length).toBeGreaterThan(0);
+    expect(manifest.refused.length + (manifest.refusedOmitted ?? 0)).toBe(2000 + 7);
+    expect(manifest.refused.at(-1)?.name.startsWith("1999-")).toBe(true);
+    expect(JSON.parse(text)).toEqual(manifest);
   });
 
   it("the latest listing's refusals all fit even when it overlaps names refused earlier", async () => {

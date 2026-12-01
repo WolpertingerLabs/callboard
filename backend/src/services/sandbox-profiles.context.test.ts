@@ -142,7 +142,11 @@ describe("profile builds send Docker exactly the verified bytes", () => {
     expect([...packages.keys()].sort()).toEqual(Object.keys(compiled.packagesContext).sort());
     for (const [path, content] of Object.entries(compiled.packagesContext)) expect(packages.get(path)?.toString("utf8")).toBe(content);
     const profile = extract(join(out, "ctx-1.tar"));
-    expect([...profile.keys()].sort()).toEqual([...Object.keys(compiled.profileContext), "downloads/0"].sort());
+    expect([...profile.keys()].sort()).toEqual([...Object.keys(compiled.profileContext), "callboard/build-marker", "downloads/0"].sort());
+    // The build's marker: fresh, and the same as its build argument.
+    const marker = profile.get("callboard/build-marker")?.toString("utf8") ?? "";
+    expect(marker).toMatch(/^[0-9a-f]{64}$/);
+    expect(args[1]).toContain(`CALLBOARD_BUILD_MARKER=${marker} `);
     for (const [path, content] of Object.entries(compiled.profileContext)) expect(profile.get(path)?.toString("utf8")).toBe(content);
     expect(profile.get("downloads/0")?.toString("utf8")).toBe(PAYLOAD);
     // The digest the build checks inside itself is the recipe's.

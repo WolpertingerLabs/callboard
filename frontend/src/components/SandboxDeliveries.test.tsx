@@ -126,4 +126,17 @@ describe("SandboxDeliveries", () => {
     render(<SandboxDeliveries chatId="chat-1" sandboxLive={false} />);
     expect(await screen.findByText(/discarded before every file was copied out/)).toBeTruthy();
   });
+
+  it("counts the refusals past the listed ones, for this chat's sessions only", async () => {
+    vi.mocked(sandboxDeliveriesClient.list).mockResolvedValue(response({ sessions: [{ ...response().sessions[0], refusedOmitted: 4800 }] }));
+    render(<SandboxDeliveries chatId="chat-1" sandboxLive={false} />);
+    expect(await screen.findByText(/…and 4800 more files not delivered \(only the latest are listed\)/)).toBeTruthy();
+    cleanup();
+    vi.mocked(sandboxDeliveriesClient.list).mockResolvedValue(
+      response({ sessions: [{ ...response().sessions[0], fromChatId: "original", refused: [], refusedOmitted: 3 }] }),
+    );
+    render(<SandboxDeliveries chatId="chat-1" sandboxLive={false} />);
+    expect(await screen.findByText("results.zip")).toBeTruthy();
+    expect(screen.queryByText(/more files? not delivered/)).toBeNull();
+  });
 });
