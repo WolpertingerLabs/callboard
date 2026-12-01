@@ -27,6 +27,8 @@ import type { MotionMask } from "./pixels.js";
 import { ScreenComparer } from "./screen-compare.js";
 
 const domains = new Map<string, string>();
+/** Lock domains still held by a retired session whose driver call has not settled. */
+const settling = new Set<string>();
 const principalSchema = z.object({ ownerId: z.string().min(1).max(256), actorId: z.string().min(1).max(256), role: z.enum(["agent", "human"]) }).strict();
 function identity(p: Principal): Readonly<Principal> {
   return Object.freeze(principalSchema.parse(p));
@@ -514,9 +516,12 @@ export class ComputerUseService {
     }
   }
   /**
-   * Terminal teardown, once per session, bounded: it resolves within about
-   * twice the abort grace whatever the driver does, so a stop, a TTL or
-   * {@link dispose} never waits on a driver call that ignores its abort.
+   * Terminal teardown, once per session. With nothing stuck it releases and
+   * closes the driver in full, however long a healthy close takes — a host's
+   * shutdown relies on {@link dispose} waiting for that. With a call stuck it
+   * is bounded: it resolves within about twice the abort grace whatever the
+   * driver does, so a stop, a TTL or dispose never waits on a driver call
+   * that ignores its abort.
    *
    * The session is fenced (aborted) before this runs. The call in flight gets
    * the grace to settle — a well-behaved driver releases what it holds on
@@ -555,8 +560,15 @@ export class ComputerUseService {
         // Freed as soon as teardown is done, so a stop and an immediate reopen of the same target do not conflict.
         if (domain && domains.get(domain) === s.id) domains.delete(domain);
       };
-      const done = settled || s.target.driver.kind !== "native-desktop" ? teardown() : stranded!.then(teardown);
       // A close that fails keeps the lock: fenced and quarantined, no potentially sensitive driver diagnostics.
+      // Nothing stuck: release and close are awaited in full, however long a healthy close takes
+      // (a host's shutdown relies on dispose waiting for it).
+      if (settled) return await teardown();
+      if (domain) {
+        settling.add(domain);
+        void quiet(stranded).then(() => settling.delete(domain));
+      }
+      const done = s.target.driver.kind !== "native-desktop" ? teardown() : stranded!.then(teardown);
       await this.within(quiet(done));
     })()
       .catch(() => {
@@ -723,7 +735,10 @@ export class ComputerUseService {
     }
     const id = randomUUID(),
       domain = t.driver.lockDomain && (t.driver.lockScope === "session" ? `${t.driver.lockDomain}#${id}` : t.driver.lockDomain);
-    if (domain && domains.has(domain)) fail("lease_conflict");
+    if (domain && domains.has(domain))
+      throw settling.has(domain)
+        ? new ComputerUseError("lease_conflict", "A previous session's driver call is still settling; the target stays locked until it does")
+        : new ComputerUseError("lease_conflict");
     if (domain) domains.set(domain, id);
     const s: Session = {
       id,
@@ -769,8 +784,11 @@ export class ComputerUseService {
           // Late (the open ignored its abort) or fenced meanwhile: this driver is
           // not the session's, and cleanup never sees it, so close it here.
           if (sig.aborted || s.retired || s.generation !== ref.generation) {
-            await driver.releaseInput();
-            await driver.close();
+            try {
+              await driver.releaseInput();
+            } finally {
+              await driver.close();
+            }
             throw new ComputerUseError("cancelled");
           }
           s.raw = driver;

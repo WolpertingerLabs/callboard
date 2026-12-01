@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import express from "express";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listenRaw, type RawResponse, type RawServer } from "./__fixtures__/raw-http.js";
@@ -13,7 +13,7 @@ const DATA = mkdtempSync(join(tmpdir(), "callboard-canvas-http-"));
 process.env.CALLBOARD_DATA_DIR = DATA;
 
 const { canvasRouter, CANVAS_CACHE_CONTROL } = await import("./canvas.js");
-const { createCanvas, updateCanvas } = await import("../services/canvas-service.js");
+const { createCanvas, updateCanvas, resolveSnapshot } = await import("../services/canvas-service.js");
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/58BAAMBAQAY3Y2wAAAAAElFTkSuQmCC", "base64");
 
@@ -64,6 +64,33 @@ describe("canvas responses are never cached", () => {
     const { result } = createCanvas({ name: "v", content_type: "html", content: "<p>1</p>" });
     expect(updateCanvas({ canvas_id: result!.canvas_id, content: "<p>2</p>" }).error).toBeUndefined();
     expectPrivate(await app.request("GET", `/api/canvas/${result!.canvas_id}/2`), 200);
+  });
+
+  it("HEAD of a snapshot", async () => {
+    const { result } = createCanvas({ name: "head", content_type: "svg", content: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+    expectPrivate(await app.request("HEAD", `/api/canvas/${result!.canvas_id}/1`), 200);
+  });
+
+  it("an unmatched sub-path", async () => {
+    expectPrivate(await app.request("GET", "/api/canvas/abc/1/extra"), 404);
+  });
+
+  // Unreadable once stat has passed: only a non-root user is refused by the mode.
+  it.skipIf(process.getuid?.() === 0)("a snapshot that cannot be read is a JSON 500, not the image's type", async () => {
+    const file = join(DATA, "unreadable.png");
+    writeFileSync(file, PNG);
+    const { result } = createCanvas({ name: "u", content_type: "image", file_path: file });
+    const snapshot = resolveSnapshot(result!.canvas_id, 1).filePath!;
+    chmodSync(snapshot, 0o000);
+    try {
+      const res = await app.request("GET", `/api/canvas/${result!.canvas_id}/1`);
+      expectPrivate(res, 500);
+      expect(res.headers["content-type"]).toMatch(/^application\/json/);
+      expect(res.headers["content-disposition"]).toBeUndefined();
+      expect(JSON.parse(res.body.toString())).toEqual({ error: "Failed to read snapshot" });
+    } finally {
+      chmodSync(snapshot, 0o600);
+    }
   });
 
   it("storage usage listing", async () => {

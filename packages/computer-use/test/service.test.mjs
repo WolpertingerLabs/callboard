@@ -821,3 +821,72 @@ test("a stranded desktop call keeps its input lock until it settles; disposal is
   await b.dispose();
   assert.equal(f.calls.close, 2);
 });
+test("with nothing stuck, dispose waits for a healthy close in full, however long it takes", async () => {
+  let closed = false;
+  const { service: s } = setup(bounded, {
+    close: async () => {
+      await delay(3000);
+      closed = true;
+    },
+  });
+  const l = await s.open(agent, "browser");
+  await s.observe(agent, ref(l));
+  const elapsed = await timed(() => s.dispose());
+  assert.equal(closed, true);
+  assert.ok(elapsed >= 2900, `dispose returned after ${elapsed}ms, before close finished`);
+});
+test("a late open closes its driver even when releasing its input throws", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake({
+    releaseInput: async () => {
+      throw new ComputerUseError("driver_error");
+    },
+  });
+  const original = f.driver.open;
+  f.driver.open = async () => {
+    await gate;
+    return original();
+  };
+  const s = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver: f.driver }], authorize: () => "allow", ...bounded });
+  await assert.rejects(s.open(agent, "browser"), error("timeout"));
+  await s.dispose();
+  settle();
+  await delay(20);
+  assert.equal(f.calls.close, 1);
+});
+test("opening a desktop whose previous session's call is still stranded says so", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake({ act: () => gate });
+  f.driver.kind = "native-desktop";
+  f.driver.lockDomain = "fake-native-settling";
+  const s = new ComputerUseService({ targets: [{ id: "native", enabled: true, driver: f.driver }], authorize: () => "allow", ...bounded });
+  const l = await s.open(agent, "native");
+  l.frameId = (await s.observe(agent, ref(l))).frameId;
+  await assert.rejects(s.act(agent, action(l, "k", { type: "key", key: "a" })), error("timeout"));
+  await delay(150);
+  await assert.rejects(s.open(agent, "native"), (e) => e.code === "lease_conflict" && /still settling/.test(e.message));
+  settle();
+  await delay(20);
+  await s.open(agent, "native");
+  await s.dispose();
+});
+test("the pixel worker never restarts once the comparer is disposed", async () => {
+  const { ScreenComparer } = await import("../dist/screen-compare.js");
+  const { screen } = await import("./png-fixtures.mjs");
+  const png = screen().toString("base64");
+  const c = new ScreenComparer();
+  try {
+    const job = await c.prepare(png, png, 200, 120);
+    assert.equal(typeof job, "number");
+    assert.notEqual(c.worker, undefined);
+    await c.dispose();
+    // What a stranded screen check does once it settles after dispose: neither may start a worker again.
+    c.drop(job);
+    assert.equal(await c.prepare(png, png, 200, 120), undefined);
+    assert.equal(c.worker, undefined);
+  } finally {
+    await c.dispose();
+  }
+});

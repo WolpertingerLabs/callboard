@@ -196,10 +196,12 @@ export interface ServiceOptions {
   verifiedFrameMaxAgeMs?: number;
   /**
    * How long teardown waits, after aborting a session, for a driver call in
-   * flight to settle before it proceeds without it (and again for the
-   * driver's own release and close), from 10ms to 1 minute. Default 2s. A
-   * call that ignores its abort cannot hold up a stop, a TTL or `dispose`
-   * longer than about twice this; whatever it does once it settles is refused.
+   * flight to settle before it proceeds without it, from 10ms to 1 minute.
+   * Default 2s. Only when that call was stuck is the driver's own release and
+   * close bounded too (by the same grace), so a call that ignores its abort
+   * cannot hold up a stop, a TTL or `dispose` longer than about twice this;
+   * whatever it does once it settles is refused. A session with nothing stuck
+   * is released and closed in full, however long a healthy close takes.
    */
   abortGraceMs?: number;
   /**

@@ -87,6 +87,10 @@ canvasRouter.get("/:canvasId/:version", (req, res) => {
   stream.pipe(res);
   stream.on("error", () => {
     if (!res.headersSent) {
+      // The snapshot's own headers describe an image that is not coming; the error is JSON.
+      res.removeHeader("Content-Type");
+      res.removeHeader("Content-Length");
+      res.removeHeader("Content-Disposition");
       res.status(500).json({ error: "Failed to read snapshot" });
     }
   });
