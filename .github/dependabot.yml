@@ -1,0 +1,18 @@
+# Keeps the commit-SHA pins in .github/workflows/ current. Dependabot updates
+# the SHA and its trailing "# vX.Y.Z" comment together; review the upstream
+# release before merging. scripts/check-action-pins.mjs (CI) rejects any
+# unpinned `uses:`.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Minor and patch updates arrive as one grouped PR; each major update gets
+    # its own PR, since a new major can change inputs or behaviour.
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: ci
