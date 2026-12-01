@@ -488,6 +488,6 @@ describe('quota markers at shutdown', () => {
   it('drawlatch stop waits out the whole daemon shutdown before SIGKILL', () => {
     expect(STOP_KILL_AFTER_MS).toBeGreaterThan(SHUTDOWN_FORCE_EXIT_MS + SHUTDOWN_FLUSH_MS);
     const cli = fs.readFileSync(path.join(here, '..', '..', 'bin', 'drawlatch.js'), 'utf8');
-    expect(cli).toMatch(/waitForExit\(pid, STOP_KILL_AFTER_MS\)/);
+    expect(cli).toMatch(/waitForExit\(daemon, STOP_KILL_AFTER_MS\)/);
   });
 });

@@ -370,6 +370,10 @@ callboard -v                  Version
 
 Every subcommand accepts `--help`. The first run creates `~/.callboard/.env`.
 
+`stop`, `restart` and `status` act on the PID in `callboard.pid` only while that process is still the daemon `start` launched for this data directory: the file records the process's start time and command line along with its PID. If the PID now belongs to some other process (the daemon crashed and the number was reused), the file is removed and nothing is signalled. A dev and a prod daemon with different data directories never act on each other's process. A PID file written by an older Callboard holds only the PID; it is checked by command line and start time instead, and if those can't confirm it, `stop` refuses and prints how to check and stop the process by hand.
+
+The daemon's log, `logs/callboard.log` in the data directory, is created `0600` in a `0700` directory (an existing one is tightened) and is bounded by size: at start, a log over 10 MiB is renamed to `callboard.log.1`, and while the daemon runs it checks once a minute and, past 10 MiB, copies the log to `callboard.log.1` and truncates it. Older copies move up to `.2` … `.5` and `.5` is deleted, so the log and its copies stay under about 60 MiB. The managed Drawlatch daemon's `logs/daemon.log` in its config directory is handled the same way. `callboard logs` reads only the end of the file.
+
 ## Configuration
 
 Callboard reads `~/.callboard/.env`. If the package root also has a `.env`, its values override the first file. `callboard config` prints the merged result.

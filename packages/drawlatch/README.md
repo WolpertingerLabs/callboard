@@ -129,16 +129,20 @@ proxy.config.json      local MCP server config: daemon URL and timeouts
 .env                   secrets (mode 0600), plus the dashboard password hash
 keys/server/           the daemon's Ed25519 + X25519 keypair
 keys/callers/<alias>/  one keypair per caller (public half only, when issued as a bundle)
-logs/drawlatch.log     daemon log (drawlatch logs)
+logs/drawlatch.log     daemon log (drawlatch logs), mode 0600, rotated at 10 MiB (keeps .1 to .5)
 data/sessions.json     dashboard login sessions
 audit/<caller>/        append-only audit logs shipped by callers (see Audit log)
 vault.enc.json         encrypted vault, created on the first save (see Vault)
 keys/vault.key         the vault's key, mode 0600, created with vault.enc.json (SENSITIVE)
 events-stream.token    token for drawlatch watch, mode 0600, replaced each time the daemon starts listening
-drawlatch.pid          PID of the background daemon
+drawlatch.pid          PID of the background daemon, with its start time and command line
 ```
 
 Each key directory holds `signing.{pub,key}.pem` and `exchange.{pub,key}.pem`. Private keys are written `0600` and key directories `0700`. Every credential file here (`.env`, both configs, private keys, the vault and its key, sessions, the stream token) is written `0600` whatever the umask, replacing a looser mode. At startup the daemon tightens any of them, and `keys/`, `data/`, `audit/` and `logs/`, that a group or other users can read, logging each change by path. It never follows a symlink (it warns instead), reports without changing anything owned by another account, and leaves public keys and anything else in the directory alone. On startup the daemon moves the legacy `keys/local`, `keys/remote`, and `keys/peers/*` layouts into this one.
+
+**Daemon log.** `drawlatch start` creates `logs/` `0700` and `drawlatch.log` `0600` (tightening an existing one) and never opens it through a symlink. The log is bounded by size: at start, a log over 10 MiB is renamed to `drawlatch.log.1`, and while the daemon runs it checks once a minute and, past 10 MiB, copies the log to `drawlatch.log.1` and truncates it. Older copies move up to `.2` … `.5`, and `.5` is deleted; nothing else in `logs/` is touched. So the log and its copies stay under about 60 MiB. `drawlatch logs` reads only the end of the file.
+
+**PID file.** `drawlatch.pid` holds the daemon's PID on its first line, then its start time and command line. `stop`, `restart` and `status` act on that PID only while the process holding it is still the daemon that `start` launched for this config directory. If the PID now belongs to another process (the daemon crashed and the number was reused), the file is removed and nothing is signalled. A PID file from an older drawlatch (PID only) is checked by command line and start time instead; if those can't confirm it, `stop` refuses and prints how to check and stop the process by hand.
 
 ### Daemon config (`remote.config.json`)
 
@@ -753,7 +757,8 @@ start                    Start the daemon in the background
     -f, --foreground       Run in the foreground (for process managers)
     -t, --tunnel           Also start a Cloudflare quick tunnel (requires cloudflared)
     --port <n>, --host <addr>
-stop | restart           Stop (SIGTERM, then SIGKILL after 15s) / restart; restart keeps an active tunnel
+stop | restart           Stop (SIGTERM, then SIGKILL after 15s) / restart; restart keeps an active tunnel.
+                         Only a PID file whose process is verified as this daemon is signalled
 status                   PID, address, dashboard URL, password state, uptime, health, sessions
 logs                     Show the log (~/.drawlatch/logs/drawlatch.log)
     -n, --lines <n>        Lines to show (default 50)
@@ -824,6 +829,7 @@ Drawlatch is mainly a CLI and daemon. Hosts such as Callboard can import these s
 | `…/shared/crypto` | Key generation, loading and fingerprints, `EncryptedChannel` |
 | `…/shared/protocol` | `HandshakeInitiator` / `HandshakeResponder` and wire message types |
 | `…/shared/migrations` | Idempotent config-dir migrations (`migrateKeyLayout`, `migrateConfigDir`) |
+| `…/shared/daemon-files` | A background daemon's PID file (identity-checked) and size-rotated, owner-only log |
 | `…/remote/server` | Daemon entry point. Resolve its path and run it with `node`; it isn't a library API. |
 | `…/remote/caller-bootstrap` | `CALLER_ALIAS_REGEX` and caller creation and issuance helpers |
 | `…/remote/admin-types` | Admin API types, including the caller bundle format (`CallerBundleV1`) |

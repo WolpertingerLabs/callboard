@@ -29,6 +29,14 @@ migrateCallerBindings();
 // Before the .env is read: tighten any credential file or directory left
 // group- or world-readable (logged by path). See services/secret-inventory.ts.
 repairDataDirSecretModes(createLogger("secret-modes"));
+// Started by `callboard start` with stdout on its log file: keep that log
+// bounded while we run (a no-op unless stdout really is that file). Not passed
+// on to anything this process spawns.
+{
+  const logFile = process.env.CALLBOARD_LOG_FILE;
+  delete process.env.CALLBOARD_LOG_FILE;
+  if (logFile) startLogSizeWatch(logFile);
+}
 // Each file is checked before it is applied (`loadCheckedEnvFile`): an
 // INSTANCE_NAME that fails validation is ignored, and auth keys assigned more
 // than once with disagreeing values are dropped from that file — the shape an
@@ -105,6 +113,7 @@ import { shutdownAuditLog } from "./services/audit-log.js";
 import { shutdownDebounce } from "./services/trigger-debounce.js";
 import { initCliWatcher, shutdownCliWatcher } from "./services/cli-watcher.js";
 import { repairDataDirSecretModes } from "./services/secret-inventory.js";
+import { startLogSizeWatch } from "@wolpertingerlabs/drawlatch/shared/daemon-files";
 import { getAgentSettings, migrateCallerBindings, migrateDrawlatchDirs, migrateDrawlatchKeyLayouts } from "./services/agent-settings.js";
 import { ensureCallerEnrolled } from "./services/proxy-singleton.js";
 import { startLocalDaemon, stopLocalDaemon } from "./services/local-daemon.js";

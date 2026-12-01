@@ -59,6 +59,11 @@
       "types": "./dist/shared/migrations.d.ts",
       "import": "./dist/shared/migrations.js",
       "default": "./dist/shared/migrations.js"
+    },
+    "./shared/daemon-files": {
+      "types": "./dist/shared/daemon-files.d.ts",
+      "import": "./dist/shared/daemon-files.js",
+      "default": "./dist/shared/daemon-files.js"
     }
   },
   "scripts": {

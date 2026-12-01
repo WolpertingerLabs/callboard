@@ -45,7 +45,7 @@ const WRITERS: Record<string, RegExp | null> = {
   'src/auth/env-writer.ts': null, // .env (admin password)
   'src/remote/admin-google.ts': null, // remote.config.json
   'src/shared/crypto/keys.ts': /^path\.join\(dir, '(signing|exchange)\.pub\.pem'\)/, // public keys
-  'bin/drawlatch.js': /^(PID_FILE,|$)/, // pid file; the version cache (args on the next line)
+  'bin/drawlatch.js': /^$/, // the version cache (args on the next line)
 };
 
 describe('credential files are written through the secret-file helper', () => {
@@ -63,8 +63,9 @@ describe('credential files are written through the secret-file helper', () => {
     for (const target of ['proxyConfigPath', 'remoteConfigPath', 'ENV_FILE', 'outPath']) {
       expect(cli).toMatch(new RegExp(`writeSecretFile\\(${target},`));
     }
-    expect(cli).toMatch(/mkdirSync\(LOG_DIR, \{ recursive: true, mode: 0o700 \}\)/);
-    expect(cli).toMatch(/openSync\(LOG_FILE, "a", 0o600\)/);
+    expect(cli).toMatch(/openDaemonLog\(LOG_FILE\)/);
+    expect(cli).not.toMatch(/openSync\(/);
+    expect(cli).toMatch(/writePidFile\(PID_FILE,/);
   });
 
   it('the daemon checks the inventory at startup', () => {
@@ -87,7 +88,7 @@ const HAND_ROLLED_MODES: Record<string, string> = {
   'src/remote/vault/crypto.ts': 'O_EXCL key file, fchmod (vault files stay in vault/)',
   'src/remote/vault/store.ts': 'O_EXCL temp file, fchmod (vault files stay in vault/)',
   'src/remote/audit-log.ts': 'append-only logs, dirs and files chmod/fchmod',
-  'bin/drawlatch.js': 'log dir and log file opened for append; version cache',
+  'bin/drawlatch.js': 'mkdir 0700 of the config dir; version cache',
 };
 
 describe('no new hand-rolled credential modes', () => {
