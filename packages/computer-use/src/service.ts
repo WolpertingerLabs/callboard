@@ -531,30 +531,31 @@ export class ComputerUseService {
    */
   private cleanup(s: Session): Promise<void> {
     return (s.cleanup ??= (async () => {
-      const stranded = quiet(s.inflight);
-      const settled = await this.within(stranded);
+      // `inflight` is cleared once it settles, so an idle session goes straight to teardown.
+      const stranded = s.inflight && quiet(s.inflight);
+      const settled = !stranded || (await this.within(stranded));
       s.retired = true;
       const driver = s.raw;
       const domain = s.lock;
       const teardown = async () => {
-        if (!driver) return;
-        // Always reach close(): it is the driver's only chance to settle its
-        // own state after a failed release. The native driver retries the
-        // release there and, if that fails again, keeps its input lock and
-        // marks it quarantined — which is what makes a later reclaim refuse.
-        // Skipping close() on a release failure left a lock holding a live
-        // PID with no marker, i.e. exactly the lock that gets reclaimed.
-        try {
-          await driver.releaseInput();
-        } finally {
-          await driver.close();
+        if (driver) {
+          // Always reach close(): it is the driver's only chance to settle its
+          // own state after a failed release. The native driver retries the
+          // release there and, if that fails again, keeps its input lock and
+          // marks it quarantined — which is what makes a later reclaim refuse.
+          // Skipping close() on a release failure left a lock holding a live
+          // PID with no marker, i.e. exactly the lock that gets reclaimed.
+          try {
+            await driver.releaseInput();
+          } finally {
+            await driver.close();
+          }
         }
+        if (!settled) await stranded;
+        // Freed as soon as teardown is done, so a stop and an immediate reopen of the same target do not conflict.
+        if (domain && domains.get(domain) === s.id) domains.delete(domain);
       };
-      const done = (settled || s.target.driver.kind !== "native-desktop" ? teardown() : stranded.then(teardown))
-        .then(() => stranded)
-        .then(() => {
-          if (domain && domains.get(domain) === s.id) domains.delete(domain);
-        });
+      const done = settled || s.target.driver.kind !== "native-desktop" ? teardown() : stranded!.then(teardown);
       // A close that fails keeps the lock: fenced and quarantined, no potentially sensitive driver diagnostics.
       await this.within(quiet(done));
     })()
@@ -610,6 +611,9 @@ export class ComputerUseService {
       return work(controller.signal);
     });
     s.inflight = pending;
+    void quiet(pending).then(() => {
+      if (s.inflight === pending) s.inflight = undefined;
+    });
     try {
       return await Promise.race([pending, cancelled]);
     } catch (error) {
