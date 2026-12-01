@@ -135,9 +135,11 @@ const service = new ComputerUseService({
 | Active sessions              | 16                                                                                |
 | Action IDs per session       | 10,000                                                                            |
 | `terminalRetentionMs`        | 60 seconds                                                                        |
+| `abortGraceMs`               | 2 seconds                                                                         |
 | Terminal records held        | 1024                                                                              |
 
 - A stopped, failed or revoked session stays visible in `status` for `terminalRetentionMs` after cleanup settles. After that its ID answers `not_found`. Audit history lives in events, not status.
+- Cleanup is bounded. A driver call still in flight when a session ends gets `abortGraceMs` to settle after its abort, then cleanup goes on without it, so a call that ignores its signal can't hold up `stop`, the TTL or `dispose` for more than about twice that. The session is then retired: anything the stranded call does through the driver once it settles is refused, and its result is dropped. A browser is closed regardless. A desktop driver whose call is still stranded keeps its input locks and is closed only once the call settles, so input that may still be going out never passes to another session.
 - Duplicate action IDs are rejected rather than replayed, failed attempts included.
 - Grants and frames are never written to disk.
 - When host policy changes, call `revoke`. Changing a request filter alone doesn't stop background network traffic.

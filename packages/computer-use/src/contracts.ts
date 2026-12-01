@@ -195,6 +195,14 @@ export interface ServiceOptions {
    */
   verifiedFrameMaxAgeMs?: number;
   /**
+   * How long teardown waits, after aborting a session, for a driver call in
+   * flight to settle before it proceeds without it (and again for the
+   * driver's own release and close), from 10ms to 1 minute. Default 2s. A
+   * call that ignores its abort cannot hold up a stop, a TTL or `dispose`
+   * longer than about twice this; whatever it does once it settles is refused.
+   */
+  abortGraceMs?: number;
+  /**
    * Host decision, per observation: will an action aimed at this frame be
    * approved later and run with `verifyScreen`? If so the driver attaches its
    * fingerprint and keeps what its hit test needs (for the browser, a DOM

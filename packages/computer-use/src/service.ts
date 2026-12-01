@@ -53,7 +53,17 @@ interface Session {
   state: SessionStatus["state"];
   expiresAt: number;
   abort: AbortController;
+  /** The driver as the session's own work sees it: every call refused once {@link Session.retired}. */
   driver?: DriverSession;
+  /** The driver itself, which only cleanup calls once the session is retired. */
+  raw?: DriverSession;
+  /**
+   * Set by cleanup before it tears the driver down. A driver call stranded
+   * past the abort grace (it ignored its signal) may still settle later; when
+   * it does, whatever it goes on to do through {@link Session.driver} is
+   * refused, so it cannot use a driver that cleanup is closing or has closed.
+   */
+  retired?: boolean;
   tail: Promise<void>;
   pending: number;
   seen: Set<string>;
@@ -123,6 +133,14 @@ function inputPoints(a: Action): { x: number; y: number }[] | undefined {
   }
 }
 const VARIANT = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
+/** `p` settled either way, never rejecting. */
+const quiet = (p: Promise<unknown> | undefined): Promise<void> =>
+  p
+    ? p.then(
+        () => {},
+        () => {},
+      )
+    : Promise.resolve();
 /** Single authoritative service; transports bind identities, never accept them in input schemas. */
 export class ComputerUseService {
   private targets = new Map<string, Target>();
@@ -136,6 +154,7 @@ export class ComputerUseService {
   private maxSessions: number;
   private retention: number;
   private maxFrameAge: number;
+  private abortGrace: number;
   private comparer = new ScreenComparer();
   private verifiableCaptures: NonNullable<ServiceOptions["verifiableCaptures"]>;
   private disposed = false;
@@ -183,6 +202,12 @@ export class ComputerUseService {
       .min(1000)
       .max(3600000)
       .parse(options.verifiedFrameMaxAgeMs ?? 300000);
+    this.abortGrace = z
+      .number()
+      .int()
+      .min(10)
+      .max(60000)
+      .parse(options.abortGraceMs ?? 2000);
     this.verifiableCaptures = options.verifiableCaptures ?? (() => false);
     for (const t of options.targets ?? []) {
       if (
@@ -474,10 +499,45 @@ export class ComputerUseService {
     );
     return { pinId };
   }
+  /** Whether `p` (which never rejects) settled within the abort grace. */
+  private async within(p: Promise<void>): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        p.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), this.abortGrace);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  /**
+   * Terminal teardown, once per session, bounded: it resolves within about
+   * twice the abort grace whatever the driver does, so a stop, a TTL or
+   * {@link dispose} never waits on a driver call that ignores its abort.
+   *
+   * The session is fenced (aborted) before this runs. The call in flight gets
+   * the grace to settle — a well-behaved driver releases what it holds on
+   * abort — and then the session is retired: anything that call does later
+   * through the session's driver is refused. A browser is closed regardless,
+   * which is also what unwedges a hung page call. A desktop driver whose call
+   * is still stranded is not: releasing its input lock while that call may
+   * still be sending input would hand the desktop to the next session, so it
+   * keeps its locks and is torn down only if the call ever settles. Either
+   * way the in-process lock is freed only once the call has settled and the
+   * driver closed cleanly.
+   */
   private cleanup(s: Session): Promise<void> {
     return (s.cleanup ??= (async () => {
-      await s.inflight?.catch(() => {});
-      if (s.driver) {
+      const stranded = quiet(s.inflight);
+      const settled = await this.within(stranded);
+      s.retired = true;
+      const driver = s.raw;
+      const domain = s.lock;
+      const teardown = async () => {
+        if (!driver) return;
         // Always reach close(): it is the driver's only chance to settle its
         // own state after a failed release. The native driver retries the
         // release there and, if that fails again, keeps its input lock and
@@ -485,16 +545,21 @@ export class ComputerUseService {
         // Skipping close() on a release failure left a lock holding a live
         // PID with no marker, i.e. exactly the lock that gets reclaimed.
         try {
-          await s.driver.releaseInput();
+          await driver.releaseInput();
         } finally {
-          await s.driver.close();
+          await driver.close();
         }
-      }
-      const domain = s.lock;
-      if (domain && domains.get(domain) === s.id) domains.delete(domain);
+      };
+      const done = (settled || s.target.driver.kind !== "native-desktop" ? teardown() : stranded.then(teardown))
+        .then(() => stranded)
+        .then(() => {
+          if (domain && domains.get(domain) === s.id) domains.delete(domain);
+        });
+      // A close that fails keeps the lock: fenced and quarantined, no potentially sensitive driver diagnostics.
+      await this.within(quiet(done));
     })()
       .catch(() => {
-        /* Fenced and quarantined; no potentially sensitive driver diagnostics. */
+        /* Not expected to throw; a terminal row must still be reaped. */
       })
       .then(() => {
         // A terminal row stays listed for a grace period so a host can still see
@@ -506,6 +571,20 @@ export class ComputerUseService {
         }, this.retention);
         s.reaper.unref();
       }));
+  }
+  /** What the session's own work calls: the driver, until cleanup retires the session. */
+  private guard(s: Session, d: DriverSession): DriverSession {
+    const live = () => {
+      if (s.retired) fail("stopped");
+    };
+    const hitTest = d.hitTest;
+    return {
+      observe: async (signal, options) => (live(), d.observe(signal, options)),
+      act: async (action, signal) => (live(), d.act(action, signal)),
+      releaseInput: async () => (live(), d.releaseInput()),
+      close: async () => (live(), d.close()),
+      ...(typeof hitTest === "function" ? { hitTest: async (points, captureId, signal) => (live(), hitTest.call(d, points, captureId, signal)) } : {}),
+    } satisfies DriverSession;
   }
   private async bounded<T>(s: Session, work: (signal: AbortSignal) => Promise<T>, external?: AbortSignal): Promise<T> {
     const generation = s.generation;
@@ -683,12 +762,15 @@ export class ComputerUseService {
               }
             },
           });
-          if (sig.aborted || s.generation !== ref.generation) {
+          // Late (the open ignored its abort) or fenced meanwhile: this driver is
+          // not the session's, and cleanup never sees it, so close it here.
+          if (sig.aborted || s.retired || s.generation !== ref.generation) {
             await driver.releaseInput();
             await driver.close();
             throw new ComputerUseError("cancelled");
           }
-          s.driver = driver;
+          s.raw = driver;
+          s.driver = this.guard(s, driver);
         },
         signal,
       );
