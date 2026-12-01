@@ -32,8 +32,11 @@ export interface OAuth2AuthResult {
   authorization: string;
   /** Add to every scrub map for this request: `{ OAUTH2_ACCESS_TOKEN: token }`. */
   scrub: Record<string, string>;
-  /** Scopes the token endpoint reported, sorted (names only). */
+  /** Requested scopes the token endpoint reported granting, sorted (names
+   *  from config only). */
   grantedScopes?: string[];
+  /** With no scopes requested, how many it reported granting (never names). */
+  grantedScopeCount?: number;
   /** Requested scopes it did not grant. */
   missingScopes?: string[];
 }
@@ -87,6 +90,7 @@ export async function oauth2Authorize(
     authorization: `Bearer ${token.accessToken}`,
     scrub: { [OAUTH2_ACCESS_TOKEN_PLACEHOLDER]: token.accessToken },
     ...(token.grantedScopes && { grantedScopes: token.grantedScopes }),
+    ...(token.grantedScopeCount !== undefined && { grantedScopeCount: token.grantedScopeCount }),
     ...(token.missingScopes && { missingScopes: token.missingScopes }),
   };
 }

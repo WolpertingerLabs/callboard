@@ -216,7 +216,7 @@ describe('test_connection on google', () => {
     expect(result.services?.sheets.notConsented).toBeUndefined();
   });
 
-  it('is refused for a full grant broader than a strict-subset selection, naming the extra levels', async () => {
+  it('is refused for a full grant broader than a strict-subset selection, counting the extras', async () => {
     // The refresh token was consented for more than is now selected, and
     // Google didn't narrow on refresh.
     grant = (r) => [...r, S + 'documents', S + 'gmail.readonly'];
@@ -230,10 +230,9 @@ describe('test_connection on google', () => {
       },
       consentScopes: `${S}drive.readonly ${S}spreadsheets`,
       hint:
-        'The token was granted scopes this selection does not include: documents (docs: edit), ' +
-        'gmail.readonly (gmail: read). Re-consent the refresh token with exactly the scopes in ' +
-        'consentScopes. (Selecting those services instead also works, but widens what the agent ' +
-        'can reach.)',
+        'The token was granted 2 scopes this selection does not include. Re-consent the refresh ' +
+        'token with exactly the scopes in consentScopes. (Selecting those services instead also ' +
+        'works, but widens what the agent can reach.)',
     });
     expect(String(result.error)).toContain('granted scopes broader than this connection allows');
     expect(seen).toEqual([]);
@@ -289,7 +288,7 @@ describe('test_connection on google', () => {
     grant = (r) => [...r, S + 'drive.readonly'];
     const refused = await testConnection(routes);
     expect(refused.success).toBe(false);
-    expect(refused.hint).toContain('drive.readonly (drive: read)');
+    expect(refused.hint).toContain('granted 1 scope this selection does not include');
     expect(refused.hint).toContain('domain-wide delegation');
     expect(refused.hint).not.toMatch(/exactly|Selecting those services/);
 

@@ -238,7 +238,9 @@ describe('jwt_bearer routes', () => {
 
   it('still refuses a reported scope broader than the assertion', async () => {
     tokenMode = 'broad-scope';
-    await expect(get(routes())).rejects.toThrow(/broader than this connection allows \(admin\)/);
+    await expect(get(routes())).rejects.toThrow(
+      /broader than this connection allows \(1 not requested\)/,
+    );
     expect(apiAuth).toHaveLength(0);
   });
 
