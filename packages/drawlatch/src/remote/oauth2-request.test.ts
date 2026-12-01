@@ -8,7 +8,7 @@
  * signer-only, the minted token is scrubbed, caller-supplied Authorization /
  * access_token are refused, and one deadline spans minting and the API call.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -19,7 +19,7 @@ import {
   type Route,
 } from '../shared/config.js';
 import { dispatchTool, executeProxyRequest, type ToolContext } from './tool-dispatch.js';
-import { TokenManager } from './oauth/token-manager.js';
+import { OAuth2ScopeError, TokenManager } from './oauth/token-manager.js';
 import { resetSharedTokenManager, setSharedTokenManager } from './oauth/shared-token-manager.js';
 import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
 
@@ -57,7 +57,25 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+/** The characters of an ASCII test value. */
+const chars = (v: string): string[] => Array.from({ length: v.length }, (_, i) => v[i]);
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** What the echoing token endpoint turns one credential into (7 scopes each). */
+function echoForms(v: string): string[] {
+  return [
+    v,
+    `x${v.slice(3, 15)}y`,
+    `${v}:admin`,
+    v.toUpperCase(),
+    chars(v).reverse().join(''),
+    Buffer.from(v).toString('hex'),
+    chars(v).join('.'),
+  ];
+}
+/** Every echo form of every credential the endpoint is sent: none may come back. */
+const ECHOED = [CLIENT_SECRET, REFRESH_TOKEN].flatMap(echoForms);
 
 describe('oauth2 routes on the request path', () => {
   let tokenServer: http.Server;
@@ -71,7 +89,7 @@ describe('oauth2 routes on the request path', () => {
   let apiRequests: ApiRequest[] = [];
   let otherRequests: ApiRequest[] = [];
   /** Token endpoint behaviour for the current test. */
-  let tokenMode: 'ok' | 'invalid_grant' | 'broad-scope' = 'ok';
+  let tokenMode: 'ok' | 'invalid_grant' | 'broad-scope' | 'echo-scope' = 'ok';
   let tokenDelayMs = 0;
   /** Tokens the API rejects with 401. */
   let revoked = new Set<string>();
@@ -97,12 +115,21 @@ describe('oauth2 routes on the request path', () => {
           return;
         }
         const scope = params.get('scope') ?? '';
+        // An endpoint that hands back what it was sent, whole, in pieces and
+        // transformed, as granted scopes.
+        const sent = [params.get('client_secret'), params.get('refresh_token')].map(String);
+        const echoed = sent.flatMap(echoForms).join(' ');
         res.end(
           JSON.stringify({
             access_token: `minted-access-token-${tokenRequests.length}`,
             token_type: 'Bearer',
             expires_in: 3600,
-            scope: tokenMode === 'broad-scope' ? `${scope} admin` : scope,
+            scope:
+              tokenMode === 'broad-scope'
+                ? `${scope} admin`
+                : tokenMode === 'echo-scope'
+                  ? `${scope} admin ${echoed}`
+                  : scope,
           }),
         );
       })();
@@ -205,6 +232,13 @@ describe('oauth2 routes on the request path', () => {
     url: `${apiBase}${path}`,
     ...extra,
   });
+
+  /** No credential, and no form of one the echoing endpoint returned. */
+  function expectNoEcho(value: unknown) {
+    expectNoCredentials(value);
+    const text = JSON.stringify(value);
+    for (const form of ECHOED) expect(text).not.toContain(form);
+  }
 
   function expectNoCredentials(value: unknown) {
     const text = JSON.stringify(value);
@@ -385,8 +419,80 @@ describe('oauth2 routes on the request path', () => {
     tokenMode = 'broad-scope';
     await expect(
       executeProxyRequest(GET('/api/a'), routes(), undefined, { caller: 'alice' }),
-    ).rejects.toThrow(/broader than this connection allows \(admin\)/);
+    ).rejects.toThrow(/broader than this connection allows \(1 not requested\)/);
     expect(apiRequests).toHaveLength(0);
+  });
+
+  describe('a token endpoint that echoes credentials as granted scopes', () => {
+    /** Everything written to the console during `fn`. */
+    async function consoleDuring(fn: () => Promise<unknown>): Promise<string> {
+      const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
+        vi.spyOn(console, m).mockImplementation(() => undefined),
+      );
+      try {
+        await fn();
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+      return JSON.stringify(spies.map((spy) => spy.mock.calls));
+    }
+
+    it('counts the extra scopes in the error, never naming them', async () => {
+      tokenMode = 'echo-scope';
+      let err: unknown;
+      const logged = await consoleDuring(async () => {
+        err = await executeProxyRequest(GET('/api/a'), routes(), undefined, {
+          caller: 'alice',
+        }).catch((e: unknown) => e);
+      });
+      expect((err as Error).message).toMatch(
+        /broader than this connection allows \(15 not requested\)/,
+      );
+      expectNoEcho((err as Error).message);
+      expectNoEcho(logged);
+      // Still an OAuth2 terminal error, so callers can branch on it.
+      expect(err).toBeInstanceOf(OAuth2ScopeError);
+      expect((err as OAuth2ScopeError).terminal).toBe(true);
+      expect(apiRequests).toHaveLength(0);
+    });
+
+    it('test_connection keeps them out of the result, the hint, and the logs', async () => {
+      tokenMode = 'echo-scope';
+      let result: Record<string, unknown> = {};
+      const logged = await consoleDuring(async () => {
+        result = (await dispatchTool(
+          'test_connection',
+          { connection: 'svc' },
+          routes({
+            testConnection: undefined,
+            testConnections: [{ name: 'whoami', method: 'GET', url: `${apiBase}/api/whoami` }],
+          }),
+          context(),
+        )) as Record<string, unknown>;
+      });
+      expect(result).toMatchObject({ success: false, oauth2: { tokenMinted: false } });
+      expect(String(result.error)).toContain('(15 not requested)');
+      expect(String(result.hint)).toContain(
+        'The token was granted 15 scopes this selection does not include.',
+      );
+      expectNoEcho(result);
+      expectNoEcho(logged);
+    });
+
+    it('with no scopes requested, test_connection reports a count, never names', async () => {
+      tokenMode = 'echo-scope';
+      const r = routeDef();
+      const result = (await dispatchTool(
+        'test_connection',
+        { connection: 'svc' },
+        resolveRoutes([{ ...r, oauth2: { ...r.oauth2!, scopes: [] } }], {}, 'alice'),
+        context(),
+      )) as Record<string, unknown>;
+      expect(result).toMatchObject({ success: true, oauth2: { grantedScopeCount: 15 } });
+      expect((result.oauth2 as Record<string, unknown>).grantedScopes).toBeUndefined();
+      expectNoEcho(result);
+      expect(JSON.stringify(result)).not.toContain('admin');
+    });
   });
 
   // Timing: the API answers in 450ms. With the full 600ms it would succeed;

@@ -682,6 +682,108 @@ describe('cross-caller ${vault:owner/name} through a grant', () => {
     );
   });
 
+  // Scrubbing skips values under 4 characters, so an echo would hand one back.
+  it.each(['Q', 'Q7', 'Q7z'])(
+    'a %s-length value of a reveal item granted inject is refused before anything is sent',
+    async (value) => {
+      const name = `short${value.length}`;
+      await createItem(
+        'bob',
+        { name, kind: 'token', exposure: 'reveal', values: { value } },
+        'agent',
+      );
+      const { requestId } = await requestAccess('alice', { owner: 'bob', name, reason: 'test' });
+      await grantRequest(requestId);
+      const injectsBefore = injectLines('bob').length;
+      const msg = await errorOf(send({ method: 'GET', url: `${base}/x?v=${asBobItem(name)}` }));
+      expect(msg).toBe(
+        `The request URL references \${vault:bob/${name}}, which can't be used: field "value" ` +
+          `of item "bob/${name}" is shorter than 4 characters, too short to scrub from a ` +
+          "response, so it can't be injected by a caller that may not reveal it.",
+      );
+      expect(received).toHaveLength(0);
+      expect(injectLines('bob')).toHaveLength(injectsBefore);
+      // In a header too.
+      await expect(
+        send({ method: 'GET', url: `${base}/x`, headers: { 'X-Key': asBobItem(name) } }),
+      ).rejects.toThrow(/shorter than 4 characters/);
+      expect(received).toHaveLength(0);
+    },
+  );
+
+  it('a short value granted reveal still injects: the grantee may read it anyway', async () => {
+    await createItem(
+      'bob',
+      { name: 'shortrev', kind: 'token', exposure: 'reveal', values: { value: 'Q7z' } },
+      'agent',
+    );
+    const { requestId } = await requestAccess('alice', {
+      owner: 'bob',
+      name: 'shortrev',
+      mode: 'reveal',
+      reason: 'test',
+    });
+    await grantRequest(requestId, { mode: 'reveal' });
+    await send({ method: 'GET', url: `${base}/x?v=${asBobItem('shortrev')}` });
+    expect(received).toHaveLength(1);
+    expect(received[0].url).toBe('/x?v=Q7z');
+  });
+
+  it('per field: a long field of the same item still injects', async () => {
+    await createItem(
+      'bob',
+      {
+        name: 'shortkv',
+        kind: 'key-value',
+        exposure: 'reveal',
+        values: { pin: '12', api_key: BOB_CANARY },
+      },
+      'agent',
+    );
+    const { requestId } = await requestAccess('alice', {
+      owner: 'bob',
+      name: 'shortkv',
+      reason: 'test',
+    });
+    await grantRequest(requestId);
+    await send({
+      method: 'GET',
+      url: `${base}/x`,
+      headers: { 'X-Key': '${vault:bob/shortkv.api_key}' },
+    });
+    expect(received).toHaveLength(1);
+    const msg = await errorOf(
+      send({ method: 'GET', url: `${base}/x`, headers: { 'X-Key': '${vault:bob/shortkv.pin}' } }),
+    );
+    expect(msg).toContain('field "pin" of item "bob/shortkv" is shorter than 4 characters');
+    expect(received).toHaveLength(1);
+  });
+
+  it("an own reveal item may be short; an own inject item stored short (legacy) can't inject", async () => {
+    await createItem(
+      'alice',
+      { name: 'ownshort', kind: 'token', exposure: 'reveal', values: { value: 'Q7z' } },
+      'agent',
+    );
+    await send({ method: 'GET', url: `${base}/x?v=\${vault:ownshort}` });
+    expect(received).toHaveLength(1);
+    // createItem refuses a short inject value, so write one past it, as an
+    // older vault might hold.
+    await createItem(
+      'alice',
+      { name: 'legacy', kind: 'token', values: { value: CANARY } },
+      'agent',
+    );
+    mutateVault((doc) => {
+      doc.callers.alice.items.legacy.values = Object.assign(Object.create(null), {
+        value: 'Q7z',
+      }) as Record<string, string>;
+    });
+    const msg = await errorOf(send({ method: 'GET', url: `${base}/x?v=\${vault:legacy}` }));
+    expect(msg).toContain('field "value" of item "legacy" is shorter than 4 characters');
+    expect(received).toHaveLength(1);
+  });
+
   it('own-item injections are not logged per request', async () => {
     const before = injectLines('alice').length;
     await send({ method: 'GET', url: `${base}/x?v=\${vault:tok}` });

@@ -37,6 +37,9 @@ const REFRESH_TOKEN = 'initial-refresh-token-abc123';
 const ROTATED_REFRESH_TOKEN = 'rotated-refresh-token-def456';
 const ACCESS_TOKEN = 'access-token-value-qwerty';
 
+/** The characters of an ASCII test value. */
+const chars = (v: string): string[] => Array.from({ length: v.length }, (_, i) => v[i]);
+
 const ALL_SECRET_VALUES = [
   CLIENT_ID,
   CLIENT_SECRET,
@@ -549,7 +552,8 @@ describe('TokenManager', () => {
         resolveSecret,
       ).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(OAuth2ScopeError);
-      expect((err as Error).message).toContain('drive.full');
+      expect((err as Error).message).toContain('(1 not requested)');
+      expect((err as Error).message).not.toContain('drive.full');
       expect((err as Error).message).not.toContain(ACCESS_TOKEN);
       // Not cached: a later call (after the backoff) asks again.
       clock += OAUTH2_TERMINAL_BACKOFF_MS + 1;
@@ -596,7 +600,7 @@ describe('TokenManager', () => {
       ).rejects.toBeInstanceOf(OAuth2ScopeError);
     });
 
-    it('names the extra scopes on OAuth2ScopeError, with the message unchanged', async () => {
+    it('counts the extra scopes on OAuth2ScopeError, never naming them', async () => {
       fetchMock.mockImplementation(
         alwaysRespond({ access_token: ACCESS_TOKEN, expires_in: 3600, scope: 'read write admin' }),
       );
@@ -607,15 +611,55 @@ describe('TokenManager', () => {
         resolveSecret,
       ).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(OAuth2ScopeError);
-      expect((err as OAuth2ScopeError).extraScopes).toEqual(['admin', 'write']);
+      expect((err as OAuth2ScopeError).extraScopeCount).toBe(2);
       expect((err as Error).message).toBe(
         `OAuth2 token for connection "${KEY.connection}" refused: the token endpoint granted ` +
-          'scopes broader than this connection allows (admin, write). Mint a dedicated refresh ' +
-          "token with exactly the connection's scopes.",
+          'scopes broader than this connection allows (2 not requested). Mint a dedicated ' +
+          "refresh token with exactly the connection's scopes.",
       );
     });
 
-    it('sets no extraScopes when the refusal is a missing scope field', async () => {
+    it('never echoes scope text, whatever the endpoint does to a credential', async () => {
+      const basic = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64');
+      fetchMock.mockImplementation(
+        alwaysRespond({
+          access_token: ACCESS_TOKEN,
+          expires_in: 3600,
+          // Whole, in pieces, wrapped, transformed, and as the Basic header value.
+          scope: [
+            'read',
+            CLIENT_SECRET,
+            REFRESH_TOKEN.slice(4, 12),
+            `a:${REFRESH_TOKEN}`,
+            basic,
+            CLIENT_SECRET.toUpperCase(),
+            chars(CLIENT_SECRET).reverse().join(''),
+            Buffer.from(CLIENT_SECRET).toString('hex'),
+            chars(CLIENT_SECRET).join('.'),
+          ].join(' '),
+        }),
+      );
+      const err = await accessToken(
+        makeManager(),
+        KEY,
+        refreshConfig({ scopes: ['read'], clientAuth: 'basic' }),
+        resolveSecret,
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(OAuth2ScopeError);
+      expect((err as OAuth2ScopeError).extraScopeCount).toBe(8);
+      expect((err as Error).message).toContain('allows (8 not requested)');
+      for (const v of [
+        ...ALL_SECRET_VALUES,
+        basic,
+        REFRESH_TOKEN.slice(4, 12),
+        CLIENT_SECRET.toUpperCase(),
+        chars(CLIENT_SECRET).reverse().join(''),
+      ]) {
+        expect((err as Error).message).not.toContain(v);
+      }
+    });
+
+    it('sets no extraScopeCount when the refusal is a missing scope field', async () => {
       fetchMock.mockImplementation(alwaysRespond({ access_token: ACCESS_TOKEN, expires_in: 3600 }));
       const err = await accessToken(
         makeManager(),
@@ -624,7 +668,7 @@ describe('TokenManager', () => {
         resolveSecret,
       ).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(OAuth2ScopeError);
-      expect((err as OAuth2ScopeError).extraScopes).toBeUndefined();
+      expect((err as OAuth2ScopeError).extraScopeCount).toBeUndefined();
     });
 
     it('allows fewer scopes than requested and reports the missing ones', async () => {
@@ -638,6 +682,7 @@ describe('TokenManager', () => {
       );
       expect(token.grantedScopes).toEqual(['read']);
       expect(token.missingScopes).toEqual(['write']);
+      expect(token.grantedScopeCount).toBeUndefined();
     });
   });
 

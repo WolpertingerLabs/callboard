@@ -698,3 +698,195 @@ test("actionSchema rejects an unparseable or non-web URL instead of throwing", (
   }
   assert.equal(actionSchema.safeParse({ type: "navigate", url: "https://example.com/a?b=1" }).success, true);
 });
+
+/**
+ * A driver call that ignores its abort cannot hold teardown: the session gets
+ * `abortGraceMs` to settle it, then cleanup proceeds without it, and whatever
+ * the call does once it settles is refused.
+ */
+const bounded = { actionTimeoutMs: 100, abortGraceMs: 50 };
+async function timed(fn) {
+  const started = Date.now();
+  await fn();
+  return Date.now() - started;
+}
+test("a never-settling driver call cannot hold up disposal; the browser is still closed and the row reaped", async () => {
+  let observing = 0;
+  const { service: s, calls } = setup(
+    { ...bounded, terminalRetentionMs: 0 },
+    {
+      observe: () => {
+        observing++;
+        return new Promise(() => {});
+      },
+    },
+  );
+  const l = await s.open(agent, "browser");
+  await assert.rejects(s.observe(agent, ref(l)), error("timeout"));
+  assert.equal(observing, 1);
+  assert.equal(s.status(agent)[0].state, "failed");
+  const elapsed = await timed(() => s.dispose());
+  assert.ok(elapsed < 400, `dispose took ${elapsed}ms`);
+  assert.equal(calls.release, 1);
+  assert.equal(calls.close, 1);
+  await delay(10);
+  assert.deepEqual(s.status(agent), []);
+});
+test("stop with a stranded call: the terminal row is reaped on time and dispose stays bounded", async () => {
+  const { service: s, calls } = setup({ ...bounded, actionTimeoutMs: 5000, terminalRetentionMs: 0 }, { observe: () => new Promise(() => {}) });
+  const l = await s.open(agent, "browser");
+  const observing = assert.rejects(s.observe(agent, ref(l)), error("cancelled"));
+  await delay(5);
+  await s.stop(agent, l.sessionId);
+  await observing;
+  await delay(200);
+  assert.equal(calls.close, 1);
+  assert.deepEqual(s.status(agent), []);
+  const elapsed = await timed(() => s.dispose());
+  assert.ok(elapsed < 100, `dispose took ${elapsed}ms`);
+  assert.equal(calls.close, 1);
+});
+test("a call that settles after teardown is ignored: no driver use, no second close, no event, no state change", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const { service: s, calls } = setup(bounded, {
+    act: async () => {
+      calls.act++;
+      await gate;
+    },
+  });
+  const events = [];
+  s.subscribe(agent, (e) => events.push(e.type));
+  const l = await s.open(agent, "browser");
+  l.frameId = (await s.observe(agent, ref(l))).frameId;
+  await assert.rejects(s.act(agent, action(l)), error("timeout"));
+  const elapsed = await timed(() => s.dispose());
+  assert.ok(elapsed < 400, `dispose took ${elapsed}ms`);
+  assert.equal(calls.close, 1);
+  const before = { ...calls, events: [...events], status: s.status(agent) };
+  settle();
+  await delay(20);
+  // The act's own `finally { releaseInput() }` ran against a retired session: refused, never reaching the closed driver.
+  assert.deepEqual({ ...calls, events, status: s.status(agent) }, before);
+  assert.equal(s.status(agent)[0].state, "stopped");
+  await assert.rejects(s.observe(agent, ref(l)), error("disposed"));
+});
+test("a late open after teardown is closed by itself and never installed", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake();
+  const original = f.driver.open;
+  f.driver.open = async () => {
+    await gate;
+    return original();
+  };
+  const s = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver: f.driver }], authorize: () => "allow", ...bounded });
+  await assert.rejects(s.open(agent, "browser"), error("timeout"));
+  const elapsed = await timed(() => s.dispose());
+  assert.ok(elapsed < 400, `dispose took ${elapsed}ms`);
+  assert.equal(f.calls.open, 0);
+  settle();
+  await delay(20);
+  assert.equal(f.calls.open, 1);
+  assert.equal(f.calls.close, 1);
+  assert.equal(s.status(agent)[0].state, "stopped");
+});
+test("a stranded desktop call keeps its input lock until it settles; disposal is bounded all the same", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake({
+    act: async () => {
+      f.calls.act++;
+      await gate;
+    },
+  });
+  f.driver.kind = "native-desktop";
+  f.driver.lockDomain = "fake-native-stranded";
+  const target = { id: "native", enabled: true, driver: f.driver };
+  const a = new ComputerUseService({ targets: [target], authorize: () => "allow", ...bounded }),
+    b = new ComputerUseService({ targets: [target], authorize: () => "allow" });
+  const l = await a.open(agent, "native");
+  l.frameId = (await a.observe(agent, ref(l))).frameId;
+  await assert.rejects(a.act(agent, action(l, "k", { type: "key", key: "a" })), error("timeout"));
+  const elapsed = await timed(() => a.dispose());
+  assert.ok(elapsed < 400, `dispose took ${elapsed}ms`);
+  // Input may still be going out: neither released nor closed, and nobody else gets the desktop.
+  assert.equal(f.calls.close, 0);
+  await assert.rejects(b.open(other, "native"), error("lease_conflict"));
+  settle();
+  await delay(20);
+  assert.equal(f.calls.release, 1);
+  assert.equal(f.calls.close, 1);
+  await b.open(other, "native");
+  await b.dispose();
+  assert.equal(f.calls.close, 2);
+});
+test("with nothing stuck, dispose waits for a healthy close in full, however long it takes", async () => {
+  let closed = false;
+  const { service: s } = setup(bounded, {
+    close: async () => {
+      await delay(3000);
+      closed = true;
+    },
+  });
+  const l = await s.open(agent, "browser");
+  await s.observe(agent, ref(l));
+  const elapsed = await timed(() => s.dispose());
+  assert.equal(closed, true);
+  assert.ok(elapsed >= 2900, `dispose returned after ${elapsed}ms, before close finished`);
+});
+test("a late open closes its driver even when releasing its input throws", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake({
+    releaseInput: async () => {
+      throw new ComputerUseError("driver_error");
+    },
+  });
+  const original = f.driver.open;
+  f.driver.open = async () => {
+    await gate;
+    return original();
+  };
+  const s = new ComputerUseService({ targets: [{ id: "browser", enabled: true, driver: f.driver }], authorize: () => "allow", ...bounded });
+  await assert.rejects(s.open(agent, "browser"), error("timeout"));
+  await s.dispose();
+  settle();
+  await delay(20);
+  assert.equal(f.calls.close, 1);
+});
+test("opening a desktop whose previous session's call is still stranded says so", async () => {
+  let settle;
+  const gate = new Promise((r) => (settle = r));
+  const f = fake({ act: () => gate });
+  f.driver.kind = "native-desktop";
+  f.driver.lockDomain = "fake-native-settling";
+  const s = new ComputerUseService({ targets: [{ id: "native", enabled: true, driver: f.driver }], authorize: () => "allow", ...bounded });
+  const l = await s.open(agent, "native");
+  l.frameId = (await s.observe(agent, ref(l))).frameId;
+  await assert.rejects(s.act(agent, action(l, "k", { type: "key", key: "a" })), error("timeout"));
+  await delay(150);
+  await assert.rejects(s.open(agent, "native"), (e) => e.code === "lease_conflict" && /still settling/.test(e.message));
+  settle();
+  await delay(20);
+  await s.open(agent, "native");
+  await s.dispose();
+});
+test("the pixel worker never restarts once the comparer is disposed", async () => {
+  const { ScreenComparer } = await import("../dist/screen-compare.js");
+  const { screen } = await import("./png-fixtures.mjs");
+  const png = screen().toString("base64");
+  const c = new ScreenComparer();
+  try {
+    const job = await c.prepare(png, png, 200, 120);
+    assert.equal(typeof job, "number");
+    assert.notEqual(c.worker, undefined);
+    await c.dispose();
+    // What a stranded screen check does once it settles after dispose: neither may start a worker again.
+    c.drop(job);
+    assert.equal(await c.prepare(png, png, 200, 120), undefined);
+    assert.equal(c.worker, undefined);
+  } finally {
+    await c.dispose();
+  }
+});

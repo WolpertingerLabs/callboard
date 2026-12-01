@@ -132,9 +132,13 @@ export interface OAuth2Token {
   mintedAt: number;
   /** Absolute epoch-ms at which the token hard-expires. */
   expiresAt: number;
-  /** Scopes the token endpoint reported granting, sorted. Absent when it
-   *  reported none (and verification was off). */
+  /** Requested scopes the token endpoint reported granting, sorted: our own
+   *  config strings, never the endpoint's text. Absent when it reported none
+   *  (and verification was off), or when no scopes were requested. */
   grantedScopes?: string[];
+  /** With no scopes requested, how many the token endpoint reported granting.
+   *  Their names are upstream text, so they are never echoed. */
+  grantedScopeCount?: number;
   /** Requested scopes the provider did not grant (fewer is allowed). */
   missingScopes?: string[];
 }
@@ -224,16 +228,22 @@ export class OAuth2InvalidGrantError extends OAuth2TerminalError {
   }
 }
 
-/** The token endpoint granted scopes outside the requested set, or none at all. */
+/**
+ * The token endpoint granted scopes outside the requested set, or none at all.
+ * The `scope` field is the endpoint's own text, and errors reach the agent and
+ * the logs, so a scope it wasn't asked for is never named, only counted: an
+ * endpoint that echoes (or transforms) a credential it was sent must not get
+ * it into a transcript.
+ */
 export class OAuth2ScopeError extends OAuth2TerminalError {
-  /** Granted scopes outside the requested set, when that is the reason.
-   *  Scope names only. */
-  readonly extraScopes?: string[];
+  /** How many granted scopes were outside the requested set, when that is the
+   *  reason. A count only. */
+  readonly extraScopeCount?: number;
 
-  constructor(message: string, extraScopes?: string[]) {
+  constructor(message: string, extraScopeCount?: number) {
     super(message);
     this.name = 'OAuth2ScopeError';
-    if (extraScopes !== undefined) this.extraScopes = extraScopes;
+    if (extraScopeCount !== undefined) this.extraScopeCount = extraScopeCount;
   }
 }
 
@@ -818,9 +828,9 @@ export class TokenManager {
       if (extra.length > 0) {
         throw new OAuth2ScopeError(
           `OAuth2 token for connection "${connection}" refused: the token endpoint granted ` +
-            `scopes broader than this connection allows (${extra.join(', ')}). Mint a ` +
-            "dedicated refresh token with exactly the connection's scopes.",
-          extra,
+            `scopes broader than this connection allows (${extra.length} not requested). ` +
+            "Mint a dedicated refresh token with exactly the connection's scopes.",
+          extra.length,
         );
       }
       const grantedSet = new Set(granted);
@@ -828,12 +838,17 @@ export class TokenManager {
       if (missing.length > 0) missingScopes = missing;
     }
 
+    const grantedList = granted;
     const mintedAt = this.now();
     return {
       accessToken,
       mintedAt,
       expiresAt: mintedAt + expiresIn * 1000,
-      ...(granted && { grantedScopes: granted }),
+      // Named from our own config, never from the endpoint's text.
+      ...(grantedList &&
+        (p.requestedScopes.length > 0
+          ? { grantedScopes: p.requestedScopes.filter((s) => grantedList.includes(s)) }
+          : { grantedScopeCount: grantedList.length })),
       ...(missingScopes && { missingScopes }),
     };
   }
