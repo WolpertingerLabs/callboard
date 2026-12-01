@@ -23,6 +23,19 @@ const CANVAS_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const CANVAS_HTML_CSP = "sandbox allow-scripts";
 
 /**
+ * Every canvas response — snapshots, usage, deletes and their errors — is
+ * private, agent-written data behind auth, so nothing may keep a copy: not a
+ * shared cache, and not the browser's own once the session ends.
+ */
+export const CANVAS_CACHE_CONTROL = "private, no-store";
+
+canvasRouter.use((_req, res, next) => {
+  res.setHeader("Cache-Control", CANVAS_CACHE_CONTROL);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+});
+
+/**
  * GET /api/canvas/:canvasId/:version
  *
  * Serves a canvas snapshot with the appropriate Content-Type.
