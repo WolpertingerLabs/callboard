@@ -18,10 +18,13 @@ export interface ComparisonResult {
 
 export class ScreenComparer {
   private worker?: Worker;
+  /** Set by {@link dispose}: no worker starts again, every later call fails as a mismatch. */
+  private disposed = false;
   private calls = new Map<number, (reply: Record<string, unknown>) => void>();
   private nextCall = 0;
   private nextJob = 0;
   private start(): Worker {
+    if (this.disposed) throw new Error("disposed");
     if (this.worker) return this.worker;
     const worker = new Worker(new URL("./pixel-worker.js", import.meta.url));
     worker.unref();
@@ -78,6 +81,7 @@ export class ScreenComparer {
     void this.call({ op: "drop", job });
   }
   async dispose(): Promise<void> {
+    this.disposed = true;
     const worker = this.worker;
     this.worker = undefined;
     await worker?.terminate();
