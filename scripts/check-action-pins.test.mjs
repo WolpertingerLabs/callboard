@@ -55,12 +55,58 @@ describe("findUses", () => {
       `      - uses: actions/checkout@${SHA} # v4.4.0`,
       "      - name: x",
       "        uses: 'actions/setup-node@v4'",
-      "      - run: echo uses: nothing",
+      '      - run: "echo uses: nothing"',
     ].join("\n");
     expect(findUses(yaml)).toEqual([
       { line: 3, ref: `org/repo/.github/workflows/x.yml@${SHA}`, comment: "v1.0.0" },
       { line: 6, ref: `actions/checkout@${SHA}`, comment: "v4.4.0" },
       { line: 8, ref: "actions/setup-node@v4", comment: "" },
+    ]);
+  });
+
+  it.each([
+    ["a flow mapping in a block sequence", "steps:\n  - { uses: actions/checkout@v4 }\n", 2],
+    ["a flow sequence of flow mappings", "steps: [{uses: actions/checkout@v4}]\n", 1],
+    ["a quoted key", 'steps:\n  - "uses": actions/checkout@v4\n', 2],
+    ["a space before the colon", "steps:\n  - uses : actions/checkout@v4\n", 2],
+    ["a single-quoted key in a flow mapping", "steps: [{'uses': actions/checkout@v4}]\n", 1],
+  ])("finds and rejects uses written as %s", (_, yaml, line) => {
+    expect(fileErrors("w.yml", yaml)).toEqual([`w.yml:${line}: actions/checkout@v4 is not pinned to a full 40-character commit SHA`]);
+  });
+
+  it("reads the version comment after a flow-style value", () => {
+    expect(fileErrors("w.yml", `steps:\n  - { uses: actions/checkout@${SHA} } # v4.4.0\n`)).toEqual([]);
+    expect(fileErrors("w.yml", `steps:\n  - { uses: actions/checkout@${SHA} }\n`)).toEqual([
+      `w.yml:2: actions/checkout@${SHA} has no trailing "# <version>" comment`,
+    ]);
+  });
+
+  it("does not take a # inside a quoted value as the comment", () => {
+    expect(fileErrors("w.yml", `steps:\n  - uses: "actions/checkout@${SHA} # v4"\n`)).toHaveLength(1);
+  });
+
+  it("rejects an alias, even to a pinned anchor", () => {
+    const yaml = `steps:\n  - uses: &co actions/checkout@${SHA} # v4.4.0\n  - uses: *co\n`;
+    expect(fileErrors("w.yml", yaml)).toEqual(["w.yml:3: uses is an alias; it must be a literal owner/repo@<sha>"]);
+  });
+
+  it("rejects an expression such as a matrix value", () => {
+    expect(fileErrors("w.yml", "steps:\n  - uses: ${{ matrix.action }}\n")).toHaveLength(1);
+    expect(fileErrors("w.yml", "steps:\n  - uses: actions/checkout@${{ matrix.ref }} # v4\n")).toHaveLength(1);
+  });
+
+  it("rejects an empty or non-string uses", () => {
+    expect(fileErrors("w.yml", "steps:\n  - uses:\n")).toEqual(["w.yml:2: uses is empty; it must be a literal owner/repo@<sha>"]);
+    expect(fileErrors("w.yml", "steps:\n  - uses: { a: b }\n")).toHaveLength(1);
+  });
+
+  it("fails a file that does not parse", () => {
+    expect(fileErrors("w.yml", "steps:\n  - uses: [actions/checkout@v4\n")[0]).toMatch(/YAML parse error/);
+  });
+
+  it("checks every document in a multi-document file", () => {
+    expect(fileErrors("w.yml", `a:\n  uses: actions/checkout@${SHA} # v4.4.0\n---\nb:\n  uses: actions/checkout@v4\n`)).toEqual([
+      "w.yml:5: actions/checkout@v4 is not pinned to a full 40-character commit SHA",
     ]);
   });
 

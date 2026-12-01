@@ -273,10 +273,14 @@ jobs:
     permissions:
       contents: write # push the release tag
     steps:
-      # Full history: a recovered tag can point at an older commit. The token
-      # is persisted for the push. Only git and the first-party script run.
+      # The commit build planned from (its `head` output), so the
+      # push-release-tag.sh that runs is the one that commit carries, even if
+      # the run's ref moves. Full history: a recovered tag can point at an
+      # older commit (tag_commit), which must be present to tag. The token is
+      # persisted for the push. Only git and the first-party script run.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.build.outputs.head }}
           fetch-depth: 0
 
       - name: Tag release

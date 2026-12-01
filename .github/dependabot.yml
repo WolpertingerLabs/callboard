@@ -8,8 +8,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Minor and patch updates arrive as one grouped PR; each major update gets
+    # its own PR, since a new major can change inputs or behaviour.
     groups:
       github-actions:
         patterns: ["*"]
+        update-types: [minor, patch]
     commit-message:
       prefix: ci

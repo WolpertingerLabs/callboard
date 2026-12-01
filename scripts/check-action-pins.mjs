@@ -18,11 +18,12 @@
  *
  *   node scripts/check-action-pins.mjs     # exit 1 and list offenders
  *
- * Node built-ins only.
+ * Node built-ins and `yaml` (a root dependency) only.
  */
 import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { LineCounter, isAlias, isScalar, parseAllDocuments, visit } from "yaml";
 
 const SHA = /^[0-9a-f]{40}$/;
 const DOCKER_DIGEST = /@sha256:[0-9a-f]{64}$/;
@@ -47,32 +48,46 @@ export function pinError(ref, comment) {
 }
 
 /**
- * Every `uses:` in a workflow or action YAML file, with its 1-based line.
- * Line-based on purpose: `uses:` only ever takes a scalar, and a YAML parser
- * would drop the comments this check requires.
+ * Every `uses` key in a workflow or action YAML file, with its 1-based line,
+ * found by parsing the YAML and walking every mapping at any depth, so block,
+ * flow (`- { uses: x }`, `steps: [{uses: x}]`), quoted-key (`"uses": x`) and
+ * spaced (`uses : x`) forms are all found. The trailing comment is the text
+ * after the value on the same line, since that is where the `# vX.Y.Z` sits.
+ * A value that isn't a literal string (an alias, a mapping, null) gets
+ * `error`, as does a file that doesn't parse.
  */
 export function findUses(text) {
+  const lineCounter = new LineCounter();
   const out = [];
-  text.split("\n").forEach((line, i) => {
-    const m = /^\s*(?:-\s+)?uses:\s*(.*)$/.exec(line);
-    if (!m) return;
-    let rest = m[1];
-    let comment = "";
-    const hash = rest.search(/\s#/);
-    if (hash !== -1) {
-      comment = rest.slice(hash).replace(/^\s*#/, "").trim();
-      rest = rest.slice(0, hash);
+  for (const doc of parseAllDocuments(text, { lineCounter })) {
+    for (const e of doc.errors) {
+      out.push({ line: lineCounter.linePos(e.pos[0]).line, ref: "", comment: "", error: `YAML parse error: ${e.message.split("\n")[0]}` });
     }
-    const ref = rest.trim().replace(/^(["'])(.*)\1$/, "$2");
-    out.push({ line: i + 1, ref, comment });
-  });
+    visit(doc, {
+      Pair(_, pair) {
+        if (!isScalar(pair.key) || pair.key.value !== "uses") return;
+        const line = lineCounter.linePos(pair.key.range?.[0] ?? 0).line;
+        const value = pair.value;
+        if (!isScalar(value) || typeof value.value !== "string") {
+          const what = isAlias(value) ? "an alias" : value == null || (isScalar(value) && value.value == null) ? "empty" : "not a string";
+          out.push({ line, ref: "", comment: "", error: `uses is ${what}; it must be a literal owner/repo@<sha>` });
+          return;
+        }
+        const after = value.range[1];
+        const eol = text.indexOf("\n", after);
+        const rest = text.slice(after, eol === -1 ? text.length : eol);
+        const hash = /(?:^|\s)#(.*)$/.exec(rest);
+        out.push({ line, ref: value.value.trim(), comment: hash ? hash[1].trim() : "" });
+      },
+    });
+  }
   return out;
 }
 
 /** Errors for one file's text, as `<file>:<line>: <message>`. */
 export function fileErrors(file, text) {
-  return findUses(text).flatMap(({ line, ref, comment }) => {
-    const err = pinError(ref, comment);
+  return findUses(text).flatMap(({ line, ref, comment, error }) => {
+    const err = error ?? pinError(ref, comment);
     return err ? [`${file}:${line}: ${err}`] : [];
   });
 }
