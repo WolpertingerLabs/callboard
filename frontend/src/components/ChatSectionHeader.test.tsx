@@ -68,6 +68,24 @@ describe("ChatSectionHeader", () => {
     expect(number.textContent).toBe("3");
   });
 
+  it("turns the running count yellow while a row is waiting on the user", () => {
+    render(<ChatSectionHeader label="Work" count={12} runningCount={3} waiting expanded onToggle={() => {}} isFolder />);
+    expect(screen.getByRole("button", { name: "Work (12) Waiting for your answer, 3 running" })).toBeTruthy();
+    const indicator = screen.getByTestId("section-running");
+    expect(indicator.style.color).toBe("var(--warning)");
+    expect(screen.getByTestId("running-dot").style.background).toBe("var(--warning)");
+    expect(indicator.children[1].textContent).toBe("3");
+  });
+
+  it("shows a yellow dot with no number when something is waiting and nothing is running", () => {
+    render(<ChatSectionHeader label="Work" count={2} waiting expanded={false} onToggle={() => {}} isFolder />);
+    expect(screen.getByRole("button", { name: "Work (2) Waiting for your answer" })).toBeTruthy();
+    const indicator = screen.getByTestId("section-running");
+    expect(indicator.getAttribute("data-tone")).toBe("waiting");
+    expect(indicator.style.flexShrink).toBe("0");
+    expect(indicator.textContent).toBe("Waiting for your answer");
+  });
+
   it("never shrinks the running indicator beside a long, ellipsizing label", () => {
     render(<ChatSectionHeader label={LONG} count={12} runningCount={2} expanded onToggle={() => {}} isFolder />);
     const button = screen.getByRole("button");

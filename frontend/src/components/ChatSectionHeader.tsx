@@ -28,10 +28,16 @@
  * three running, which is the number the user wants when deciding whether a
  * folder still has work in flight. Like the count it never shrinks, so a long
  * label ellipsizes before the indicator clips.
+ *
+ * While any row in the section is waiting on the user, the indicator is yellow
+ * like that row's own dot, so a question inside a collapsed folder still shows.
+ * The number stays the running count; with nothing running (an open approval
+ * outlives its run) it is the yellow dot alone, as on a row.
  */
 
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
-import { RunningCount } from "./RunningDot";
+import { visuallyHidden } from "../utils/visuallyHidden";
+import RunningDot, { RunningCount, WAITING_LABEL } from "./RunningDot";
 
 export default function ChatSectionHeader({
   label,
@@ -40,6 +46,7 @@ export default function ChatSectionHeader({
   onToggle,
   isFolder = false,
   runningCount = 0,
+  waiting = false,
 }: {
   label: string;
   count: number;
@@ -49,6 +56,8 @@ export default function ChatSectionHeader({
   isFolder?: boolean;
   /** Chats in this section with a live session; the indicator shows only when > 0. */
   runningCount?: number;
+  /** A row in this section is waiting on the user: the indicator shows, in yellow, even with nothing running. */
+  waiting?: boolean;
 }) {
   return (
     <button
@@ -84,7 +93,25 @@ export default function ChatSectionHeader({
       {/* The leading space keeps the accessible name "Label (n)"; the flex gap does the visual spacing. */}
       <span style={{ flexShrink: 0 }}> ({count})</span>
       {/* The dot is colour alone, so the name spells it out: "Label (n) 2 running". */}
-      {runningCount > 0 && <RunningCount count={runningCount} label={`${runningCount} running`} testId="section-running" style={{ marginLeft: 2 }} />}
+      {runningCount > 0 ? (
+        <RunningCount
+          count={runningCount}
+          label={waiting ? `${WAITING_LABEL}, ${runningCount} running` : `${runningCount} running`}
+          testId="section-running"
+          tone={waiting ? "waiting" : "running"}
+          style={{ marginLeft: 2 }}
+        />
+      ) : waiting ? (
+        <span
+          data-testid="section-running"
+          data-tone="waiting"
+          title={WAITING_LABEL}
+          style={{ display: "flex", alignItems: "center", flexShrink: 0, marginLeft: 2 }}
+        >
+          <RunningDot tone="waiting" />
+          <span style={visuallyHidden}>{WAITING_LABEL}</span>
+        </span>
+      ) : null}
     </button>
   );
 }
