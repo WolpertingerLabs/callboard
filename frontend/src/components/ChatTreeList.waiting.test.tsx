@@ -299,6 +299,14 @@ describe("section headers", () => {
     expect(tone("Alpha")).toBe("waiting");
   });
 
+  it("is yellow for a waiting aside folded into a filed chat, as that chat's row is", () => {
+    const aside = makeChat("as1", { chatRole: "aside", parentChatId: "a", rootChatId: "a" });
+    render(listUi({ chats: [filed("a", "Alpha"), aside], awaiting: ["as1"] }));
+    if (header("Alpha").getAttribute("aria-expanded") === "false") fireEvent.click(header("Alpha"));
+    expect(tone("Alpha")).toBe("waiting");
+    expect(screen.getByTestId("chat-running").getAttribute("data-tone")).toBe("waiting");
+  });
+
   it("is yellow for a waiting chat only the fetched tree knows, like the group row", async () => {
     mockTree();
     render(listUi({ chats: [filed("root", "Alpha"), child("mid")], awaiting: ["deepest"] }));
