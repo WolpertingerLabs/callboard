@@ -1601,7 +1601,25 @@ export default function ChatTreeList({
   const runningIn = (section: ChatSection<Row>) =>
     section.items.reduce((n, row) => n + [...row.members, ...row.foldedAsides].filter((member) => sessionStatusFor(member.id)?.active).length, 0);
 
-  const renderRow = ({ chat, rootKey, isGroup, members, activity, pinnedMembers, canFile, sidebarFolder, asideCount, asideIds, foldedAsides }: Row) => {
+  /**
+   * Whether a row's dot is yellow: any chat the row stands for is blocked on
+   * the user. One rule for the row and for the section header above it, so a
+   * header is yellow exactly when a row in its section is.
+   *
+   * Reads every chat the list holds for the row, folded asides included, plus
+   * the server's `awaitingBelow` for a waiting chat the list never loads (a
+   * triggered job/agent chat) — the only signal while a card is folded. A
+   * group's fetched tree is read too, when there is one, for members the list
+   * has not loaded and for its snapshot `waiting` status.
+   */
+  const rowWaiting = ({ rootKey, isGroup, members, foldedAsides }: Row): boolean => {
+    if ([...members, ...foldedAsides].some((member) => awaiting(member.id) || awaitingBelow(member.id))) return true;
+    const tree = isGroup ? trees[rootKey] : undefined;
+    return !!tree && (nodeIsWaiting(tree.tree, awaiting) || subtreeWaiting(tree.tree, awaiting));
+  };
+
+  const renderRow = (row: Row) => {
+    const { chat, rootKey, isGroup, members, activity, pinnedMembers, canFile, sidebarFolder, asideCount, asideIds, foldedAsides } = row;
     // What the front chat's asides need shows on their count; the row's own
     // status stays the parent's.
     const asideAttention = sumAttention(foldedAsides.filter((a) => asideIds.includes(a.id)).map((a) => chatSignals(a, isRunning(a.id), awaiting(a.id))));
@@ -1644,9 +1662,7 @@ export default function ChatTreeList({
           spaceChip={spaceChipFor?.(chat)}
           onMoveToSpace={onMoveToSpace && (() => onMoveToSpace(chat))}
           sessionStatus={sessionStatusFor(chat.id)}
-          // Its own prompt, one in an aside folded into it, or one in a child
-          // the list does not show (a triggered job/agent chat) — `awaitingBelow`.
-          waiting={awaiting(chat.id) || awaitingBelow(chat.id) || foldedAsides.some((a) => awaiting(a.id))}
+          waiting={rowWaiting(row)}
           dimmed={isDimmed?.(chat)}
           activity={foldedAsides.length > 0 ? activity : undefined}
           asideCount={asideCount}
@@ -1685,17 +1701,6 @@ export default function ChatTreeList({
      * (from the tree snapshot) inside an expanded tree is not in this count.
      */
     const groupRunningCount = groupLive.filter((member) => sessionStatusFor(member.id)?.active).length;
-    /**
-     * Yellow if any chat in the tree is blocked on the user: this one row
-     * stands for the whole tree, so a question three levels down must show
-     * here. The fetched tree is read too, when there is one, for members the
-     * list has not loaded (and for its snapshot `waiting` status), and the
-     * server's `awaitingBelow` for a waiting chat the list never loads at all
-     * (a triggered job/agent chat) — the only signal while the card is folded.
-     */
-    const groupWaiting =
-      groupLive.some((member) => awaiting(member.id) || awaitingBelow(member.id)) ||
-      (!!tree && (nodeIsWaiting(tree.tree, awaiting) || subtreeWaiting(tree.tree, awaiting)));
 
     return (
       <div key={rootKey} style={{ background: isExpanded ? "var(--chatlist-tree-group-bg)" : undefined }}>
@@ -1762,7 +1767,7 @@ export default function ChatTreeList({
               detaching={!!detachingIds?.has(chat.id)}
               sessionStatus={groupSessionStatus}
               runningCount={groupRunningCount}
-              waiting={groupWaiting}
+              waiting={rowWaiting(row)}
               // Identity above is the root's; the live-work signals are the
               // whole group's. See `RowActivity`.
               activity={activity}
@@ -1810,6 +1815,7 @@ export default function ChatTreeList({
               onToggle={() => sectionExpansion.toggle(section.key)}
               isFolder={section.key.startsWith("folder:")}
               runningCount={runningIn(section)}
+              waiting={section.items.some(rowWaiting)}
             />
             {sectionExpansion.isExpanded(section.key) && section.items.map(renderRow)}
           </Fragment>

@@ -267,3 +267,45 @@ describe("waiting on the user", () => {
     expect(groupDot().getAttribute("data-tone")).toBe("running");
   });
 });
+
+describe("section headers", () => {
+  const filed = (id: string, folder: string) => makeChat(id, { sidebarFolder: folder });
+  const header = (label: string) => screen.getAllByTestId("section-header").find((el) => el.textContent?.startsWith(label))!;
+  const tone = (label: string) => within(header(label)).queryByTestId("section-running")?.getAttribute("data-tone");
+
+  it("turns only the waiting chat's folder yellow, and back to green once answered", () => {
+    const chats = [filed("a", "Alpha"), filed("b", "Beta"), makeChat("c")];
+    const { rerender } = render(listUi({ chats, running: ["a", "b"], awaiting: ["a"] }));
+    expect(tone("Alpha")).toBe("waiting");
+    expect(tone("Beta")).toBe("running");
+    expect(tone("Recent")).toBeUndefined();
+
+    rerender(listUi({ chats, running: ["a", "b"] }));
+    expect(tone("Alpha")).toBe("running");
+  });
+
+  it("stays yellow while the folder is collapsed and its rows are hidden", () => {
+    render(listUi({ chats: [filed("a", "Alpha")], awaiting: ["a"] }));
+    if (header("Alpha").getAttribute("aria-expanded") === "true") fireEvent.click(header("Alpha"));
+    expect(screen.queryByTestId("chat-running")).toBeNull();
+    expect(tone("Alpha")).toBe("waiting");
+  });
+
+  it("is yellow for a waiting child of a filed tree, loaded or known only from awaitingBelow", () => {
+    const chats = [filed("root", "Alpha"), child("mid")];
+    const { rerender } = render(listUi({ chats, running: ["mid"], awaiting: ["mid"] }));
+    expect(tone("Alpha")).toBe("waiting");
+    rerender(listUi({ chats, running: ["mid"], awaitingBelow: ["root"] }));
+    expect(tone("Alpha")).toBe("waiting");
+  });
+
+  it("is yellow for a waiting chat only the fetched tree knows, like the group row", async () => {
+    mockTree();
+    render(listUi({ chats: [filed("root", "Alpha"), child("mid")], awaiting: ["deepest"] }));
+    expect(tone("Alpha")).toBeUndefined();
+    if (header("Alpha").getAttribute("aria-expanded") === "false") fireEvent.click(header("Alpha"));
+    await expand();
+    expect(tone("Alpha")).toBe("waiting");
+    expect(groupDot().getAttribute("data-tone")).toBe("waiting");
+  });
+});
