@@ -152,15 +152,29 @@ it("draws no group at all with neither", async () => {
   expect(starGroups()).toHaveLength(0);
 });
 
-it("shows the stars in the chat view only", async () => {
-  seed(2, [1]);
+it("stays in every view with its position, but only navigates in the chat view", async () => {
+  seed(3, [1, 3, 5]);
   await mount();
   await waitFor(() => expect(starGroups()).toHaveLength(1));
+  const [stars] = starGroups();
+  const position = () => within(stars).getByTestId("starred-position").textContent;
+  const arrows = () => within(stars).getAllByRole("button") as HTMLButtonElement[];
+  fireEvent.click(arrows()[0]);
+  fireEvent.click(arrows()[0]);
+  expect(position()).toBe("2 / 3");
+  expect(arrows().map((b) => b.disabled)).toEqual([false, false]);
+
   fireEvent.click(screen.getByRole("radio", { name: "Show debug metrics" }));
-  expect(starGroups()).toHaveLength(0);
-  expect(screen.getByTitle("Jump to top")).toBeTruthy();
+  // The same element, not a remounted copy.
+  expect(starGroups()).toEqual([stars]);
+  expect(arrows().map((b) => b.disabled)).toEqual([true, true]);
+  for (const arrow of arrows()) fireEvent.click(arrow);
+  expect(position()).toBe("2 / 3");
+
   fireEvent.click(screen.getByRole("radio", { name: "Show chat" }));
-  expect(starGroups()).toHaveLength(1);
+  expect(starGroups()).toEqual([stars]);
+  expect(position()).toBe("2 / 3");
+  expect(arrows().map((b) => b.disabled)).toEqual([false, false]);
 });
 
 it("sits in the action bar on mobile", async () => {
@@ -173,10 +187,18 @@ it("sits in the action bar on mobile", async () => {
   const [stars] = starGroups();
   const bar = stars.closest(".chat-mobile-action-bar")!;
   expect(buttonTitles(stars.parentElement!)).toEqual([...USER_ARROWS, ...STAR_ARROWS]);
-  // Marked to wrap (see index.css) only while the stars are in it.
+  // Marked to wrap (see index.css), in every view.
   expect(bar.classList.contains("chat-mobile-action-bar-starred")).toBe(true);
   fireEvent.click(screen.getByRole("radio", { name: "Show debug metrics" }));
-  expect(bar.className).toBe("chat-mobile-action-bar");
+  expect(bar.classList.contains("chat-mobile-action-bar-starred")).toBe(true);
+});
+
+it("leaves the mobile action bar unmarked without stars", async () => {
+  Object.defineProperty(window, "innerWidth", { value: 375, configurable: true });
+  seed(2, []);
+  await mount();
+  fireEvent.click(screen.getByTitle("Show actions"));
+  expect(screen.getByTitle("Jump to top").closest(".chat-mobile-action-bar")!.className).toBe("chat-mobile-action-bar");
 });
 
 it("puts an aside's own stars in the aside's header", async () => {

@@ -4430,15 +4430,17 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       </div>
     ) : null;
 
-  // Previous / next starred message. Only in the chat view, and only once
-  // something is starred. `divided` when it follows other segments.
-  const showStarNav = !!id && viewMode === "chat" && starNav.count > 0;
+  // Previous / next starred message, once something is starred. Outside the
+  // chat view there is no transcript to move through: the arrows are disabled
+  // rather than removed, which would shift the view switcher under the pointer.
+  // `divided` when it follows other segments.
+  const showStarNav = !!id && starNav.count > 0;
   const starNavSegments = (divided: boolean) => (
     <StarredMessageNavigator
       count={starNav.count}
       current={starNav.current}
-      canPrev={starNav.canPrev}
-      canNext={starNav.canNext}
+      canPrev={viewMode === "chat" && starNav.canPrev}
+      canNext={viewMode === "chat" && starNav.canNext}
       onPrev={starNav.goPrev}
       onNext={starNav.goNext}
       divided={divided}

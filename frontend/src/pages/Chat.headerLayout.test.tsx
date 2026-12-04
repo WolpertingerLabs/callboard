@@ -104,7 +104,7 @@ it("lets the mobile action bar scroll sideways while staying right-aligned when 
   for (const style of rest) expect(style.marginLeft).not.toBe("auto");
 });
 
-it("wraps the mobile action bar at phone widths only while it holds the star arrows", () => {
+it("wraps the mobile action bar at phone widths only in a chat with stars", () => {
   const { container } = render(<style>{css}</style>);
   const rules = [...container.querySelector("style")!.sheet!.cssRules];
   const phone = rules.find((rule) => rule.cssText.startsWith("@container") && (rule as CSSContainerRule).conditionText.includes("600px")) as CSSContainerRule;
