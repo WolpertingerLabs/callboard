@@ -4903,7 +4903,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       {/* Mobile: secondary action bar */}
       {!embedded && isMobile && showMobileActions && (
         <div
-          className="chat-mobile-action-bar"
+          className={`chat-mobile-action-bar${showStarNav ? " chat-mobile-action-bar-starred" : ""}`}
           style={{
             padding: "6px 16px",
             borderBottom: "1px solid var(--border)",

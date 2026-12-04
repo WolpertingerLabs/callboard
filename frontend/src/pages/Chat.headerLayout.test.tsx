@@ -62,7 +62,11 @@ it("reserves the identity-row stop and moves actions to a second row at narrow c
   const { container } = render(<style>{css}</style>);
   const rules = [...container.querySelector("style")!.sheet!.cssRules];
   const responsive = rules.filter((rule) => rule.cssText.startsWith("@container")) as CSSContainerRule[];
-  expect(responsive.map((rule) => rule.conditionText)).toEqual(["chat-layout (max-width: 900px)", "chat-layout (max-width: 620px)"]);
+  expect(responsive.map((rule) => rule.conditionText)).toEqual([
+    "chat-layout (max-width: 900px)",
+    "chat-layout (max-width: 620px)",
+    "chat-layout (max-width: 600px)",
+  ]);
   const declarations = (index: number, suffix: string) => {
     const inner = [...responsive[index].cssRules] as CSSStyleRule[];
     return inner.find((rule) => rule.selectorText === `.chat-header:not(.chat-header-mobile)${suffix}`)!.style;
@@ -98,4 +102,14 @@ it("lets the mobile action bar scroll sideways while staying right-aligned when 
   expect(first.marginLeft).toBe("auto");
   for (const style of [first, ...rest]) expect(style.flexShrink).toBe("0");
   for (const style of rest) expect(style.marginLeft).not.toBe("auto");
+});
+
+it("wraps the mobile action bar at phone widths only while it holds the star arrows", () => {
+  const { container } = render(<style>{css}</style>);
+  const rules = [...container.querySelector("style")!.sheet!.cssRules];
+  const phone = rules.find((rule) => rule.cssText.startsWith("@container") && (rule as CSSContainerRule).conditionText.includes("600px")) as CSSContainerRule;
+  const inner = [...phone.cssRules] as CSSStyleRule[];
+  expect(inner.map((rule) => rule.selectorText)).toEqual([".chat-mobile-action-bar-starred", ".chat-mobile-action-bar-starred > :first-child"]);
+  expect(inner[0].style.getPropertyValue("flex-wrap")).toBe("wrap");
+  expect(inner[1].style.getPropertyValue("margin-left")).toMatch(/^0(px)?$/);
 });

@@ -113,6 +113,21 @@ it("follows the user-message arrows in the desktop header's group, and navigates
   expect(within(stars).getByTestId("starred-position").textContent).toBe("2 / 2");
 });
 
+it("steps back and forward through the stars", async () => {
+  seed(3, [1, 3, 5]);
+  await mount();
+  await waitFor(() => expect(starGroups()).toHaveLength(1));
+  const position = () => screen.getByTestId("starred-position").textContent;
+  const previous = screen.getByRole("button", { name: "Previous starred message" });
+  expect(position()).toBe("– / 3");
+  fireEvent.click(previous);
+  expect(position()).toBe("3 / 3");
+  fireEvent.click(previous);
+  expect(position()).toBe("2 / 3");
+  fireEvent.click(screen.getByRole("button", { name: "Next starred message" }));
+  expect(position()).toBe("3 / 3");
+});
+
 it("stands alone, with no divider, when there are too few user messages for the other arrows", async () => {
   seed(1, [1]);
   await mount();
@@ -156,8 +171,12 @@ it("sits in the action bar on mobile", async () => {
   fireEvent.click(screen.getByTitle("Show actions"));
   await waitFor(() => expect(starGroups()).toHaveLength(1));
   const [stars] = starGroups();
-  expect(stars.closest(".chat-mobile-action-bar")).toBeTruthy();
+  const bar = stars.closest(".chat-mobile-action-bar")!;
   expect(buttonTitles(stars.parentElement!)).toEqual([...USER_ARROWS, ...STAR_ARROWS]);
+  // Marked to wrap (see index.css) only while the stars are in it.
+  expect(bar.classList.contains("chat-mobile-action-bar-starred")).toBe(true);
+  fireEvent.click(screen.getByRole("radio", { name: "Show debug metrics" }));
+  expect(bar.className).toBe("chat-mobile-action-bar");
 });
 
 it("puts an aside's own stars in the aside's header", async () => {

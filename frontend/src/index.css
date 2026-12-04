@@ -864,6 +864,19 @@ pre {
     width: 100%;
   }
 }
+/* With stars, a phone's action bar wraps instead of scrolling: the star arrows
+   would start past the right edge, with nothing to show they are there. Packed
+   from the left, where the scrolling bar starts too, so the view switcher stays
+   put when leaving the chat view hides the stars. Wider bars have room for the
+   stars on their one row. */
+@container chat-layout (max-width: 600px) {
+  .chat-mobile-action-bar-starred {
+    flex-wrap: wrap;
+  }
+  .chat-mobile-action-bar-starred > :first-child {
+    margin-left: 0;
+  }
+}
 
 /* Git diff view styles */
 .diff-file-header {
