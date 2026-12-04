@@ -291,6 +291,8 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
     codexUseOpenRouter,
     claudeCodeOpenRouterDetected,
     codexOpenRouterDetected,
+    // Claude Code's own truthy spellings; "0" and "" leave caching on.
+    promptCachingDisabledByEnv: /^(1|true|yes|on)$/i.test(process.env.DISABLE_PROMPT_CACHING?.trim() ?? ""),
     codexConfigured,
     codexAuthSource,
     codexAuthNote,

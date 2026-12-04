@@ -23,6 +23,7 @@ const FULL: AgentSettings = {
   claudeCodeOpenRouterHaikuModel: "anthropic/claude-haiku-x",
   claudeCodeOpenRouterSubagentModel: "anthropic/claude-sub-x",
   claudeCodeSubscriptionViaOpenRouter: true,
+  disablePromptCaching: true,
   openRouterApiKey: "sk-or-svc",
   openRouterBaseUrl: "https://or.example/v1",
   openRouterUtilityCompletions: true,

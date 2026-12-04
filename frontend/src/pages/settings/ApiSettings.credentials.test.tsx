@@ -457,3 +457,32 @@ describe("Settings → API route subscription through OpenRouter", () => {
     expect(screen.queryByText(/unavailable while an API key or auth token is set/)).toBeNull();
   });
 });
+
+describe("Settings → API → Claude: Disable prompt caching", () => {
+  afterEach(cleanup);
+  const box = () => screen.getByLabelText("Disable prompt caching") as HTMLInputElement;
+  const envNote = () => screen.queryByText(/Claude Code runs without caching even with this off/);
+
+  it.each([
+    ["Anthropic", {}],
+    ["OpenRouter", { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or" }],
+    ["subscription via OpenRouter", { claudeCodeSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or" }],
+  ])("is offered with the %s credential, and sent by Save", async (_mode, settings) => {
+    h.updateAgentSettings.mockReset();
+    h.updateAgentSettings.mockImplementation(async (patch: Record<string, unknown>) => ({ ...h.settings, ...patch }));
+    await renderSettings(settings);
+    expect(box().checked).toBe(false);
+    expect(envNote()).toBeNull();
+    fireEvent.click(box());
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(h.updateAgentSettings.mock.calls[0][0]).toMatchObject({ disablePromptCaching: true });
+  });
+
+  it("says so when the environment already turns caching off and the box is unticked", async () => {
+    await renderSettings({}, { promptCachingDisabledByEnv: true });
+    expect(envNote()).toBeTruthy();
+    fireEvent.click(box());
+    expect(envNote()).toBeNull();
+  });
+});
