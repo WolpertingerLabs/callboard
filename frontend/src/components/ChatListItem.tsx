@@ -273,7 +273,8 @@ export default function ChatListItem({
 }: Props) {
   const [hovered, setHovered] = useState(false);
   // The kebab popup escapes the sidebar's overflow:auto scroll container via
-  // position:fixed, anchored to the button's viewport rect at open time.
+  // position:fixed, placed against the button's viewport rect at open time
+  // (PopupMenu keeps it there if a list refresh moves the row).
   const [menuPos, setMenuPos] = useState<PopupMenuPosition | null>(null);
   const menuOpen = menuPos !== null;
   const kebabRef = useRef<HTMLButtonElement>(null);
@@ -800,7 +801,7 @@ export default function ChatListItem({
           )}
           {/* Portaled to the body — see PopupMenu for why. */}
           {menuOpen && (
-            <PopupMenu position={menuPos} onClose={() => setMenuPos(null)} label={`Actions for ${displayName}`} returnFocusTo={kebabRef}>
+            <PopupMenu position={menuPos} onClose={() => setMenuPos(null)} label={`Actions for ${displayName}`} triggerRef={kebabRef}>
               {onToggleBookmark && (
                 <MenuRow
                   icon={

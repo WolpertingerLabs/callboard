@@ -1182,7 +1182,7 @@ function TreeNodeRow({
           label={`Actions for ${label}`}
           minWidth={TREE_MENU_WIDTH}
           openedByTouch={menu.openedByTouch}
-          returnFocusTo={rowRef}
+          triggerRef={rowRef}
         >
           {archivable && (
             <MenuRow

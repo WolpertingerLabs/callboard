@@ -140,9 +140,10 @@ export default function AsideListButton({
     };
   }, [open]);
 
-  // Not PopupMenu: that one closes on any scroll, and the transcript under
-  // this header scrolls on every streamed frame. Like the fork-point
-  // marker's menu, closed by a press outside.
+  // Not PopupMenu: that one closes when its trigger is scrolled, and this
+  // button sits in an action bar that scrolls sideways on mobile, so this menu
+  // follows it instead (above). Like the fork-point marker's menu, closed by a
+  // press outside.
   useEffect(() => {
     if (!open) return;
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
