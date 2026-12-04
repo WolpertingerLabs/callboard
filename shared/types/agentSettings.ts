@@ -118,6 +118,15 @@ export interface AgentSettings {
   subagentModel?: string;
 
   /**
+   * DISABLE_PROMPT_CACHING: send no `cache_control` directives, for workspaces
+   * that refuse them (Anthropic answers 403 in a HIPAA-enabled one). Applies in
+   * every Claude Code credential mode, and to pi (its `cacheRetention: "none"`).
+   * Absent or `false` injects nothing, so a value exported in the daemon's own
+   * environment still applies.
+   */
+  disablePromptCaching?: boolean;
+
+  /**
    * Absolute path to a `claude` binary to run instead of the one Callboard would
    * find for itself.
    *

@@ -32,6 +32,7 @@ import { assertPiModelReasoningEffort, assertPiModelResolved } from "./modelCata
 import { join } from "node:path";
 import {
   SettingsManager,
+  type ModelRuntime,
   type CreateAgentSessionServicesOptions,
   type CreateAgentSessionFromServicesOptions,
   type ToolDefinition as PiToolDefinition,
@@ -77,6 +78,8 @@ export interface PiRunOptions {
   baseUrl?: string;
   /** Reasoning effort for capable models. */
   effort?: EffortLevel;
+  /** Send no prompt-cache directives (`AgentSettings.disablePromptCaching`). */
+  disablePromptCaching?: boolean;
   /**
    * Texts appended to pi's system prompt, after anything pi itself appends
    * (an `APPEND_SYSTEM.md` it discovers). Additive: pi's own prompt is kept.
@@ -170,6 +173,22 @@ export function createPiSettingsManager(cwd: string, agentDir: string): Settings
   const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
   settingsManager.getCacheWarmingMode = () => PI_CACHE_WARMING_MODE;
   return settingsManager;
+}
+
+/**
+ * Make every request through `runtime` ask for no prompt caching.
+ *
+ * `cacheRetention: "none"` is pi-ai's own switch and covers every provider
+ * format (Anthropic `cache_control`, the same markers on OpenRouter, Bedrock
+ * cache points, OpenAI cache keys), but pi-coding-agent exposes no setting for
+ * it and `PI_CACHE_RETENTION` only understands `"long"`. Session requests,
+ * retries and summaries all go through `streamSimple`, so it is wrapped on this
+ * turn's own runtime. Wrapping `agent.streamFunction` instead would lose pi's
+ * mark that the stream resolves its own auth.
+ */
+export function disablePiPromptCaching(runtime: Pick<ModelRuntime, "streamSimple">): void {
+  const streamSimple = runtime.streamSimple.bind(runtime);
+  runtime.streamSimple = (model, context, options) => streamSimple(model, context, { ...options, cacheRetention: "none" });
 }
 
 export interface BuildPiServicesInput {

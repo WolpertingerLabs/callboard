@@ -241,6 +241,20 @@ describe("buildSystemInfo", () => {
     expect(info.codexAuthNote).toBeUndefined();
   });
 
+  it.each([
+    ["1", true],
+    ["true", true],
+    ["0", false],
+    ["", false],
+  ])("DISABLE_PROMPT_CACHING=%j in the environment: promptCachingDisabledByEnv is %s", async (value, expected) => {
+    vi.stubEnv("DISABLE_PROMPT_CACHING", value);
+    try {
+      expect((await buildSystemInfo({ pkgRoot: PKG_ROOT })).promptCachingDisabledByEnv).toBe(expected);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("reports its own version as unknown for a package root with no manifest", async () => {
     // Not a crash, and not a fabricated number.
     const empty = mkdtempSync(join(tmpdir(), "callboard-no-manifest-"));

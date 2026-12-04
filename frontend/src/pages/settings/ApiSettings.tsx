@@ -13,6 +13,7 @@ import {
   ExternalLink,
   AlertTriangle,
   CheckCircle2,
+  DatabaseZap,
   HardDrive,
   ShieldCheck,
   Mic,
@@ -921,6 +922,7 @@ export default function ApiSettings() {
     codexHome,
     codexSandboxMode,
     claudeProjectHooks,
+    disablePromptCaching,
     codexUseOpenRouter,
     codexOpenRouterApiKey,
     codexOpenRouterBaseUrl,
@@ -1666,6 +1668,34 @@ export default function ApiSettings() {
               <SecretField id="authToken" value={authToken} onChange={bind("authToken")} placeholder="Bearer token value" />
               <div style={helpStyle}>Sent as the Authorization: Bearer header. Use for gateways that require a bearer token.</div>
             </div>
+          </div>
+
+          {/* Applies to every credential mode, so never conditional on one. */}
+          <div style={sectionStyle}>
+            <div style={headerStyle}>
+              <DatabaseZap size={16} style={{ color: "var(--accent-text)" }} />
+              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Prompt Caching</span>
+            </div>
+            <label htmlFor="disablePromptCaching" style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+              <input
+                id="disablePromptCaching"
+                type="checkbox"
+                checked={disablePromptCaching}
+                onChange={(e) => setField("disablePromptCaching", e.target.checked)}
+                style={{ flexShrink: 0 }}
+              />
+              <span style={{ fontSize: 13, color: "var(--text)" }}>Disable prompt caching</span>
+            </label>
+            <div style={{ ...helpStyle, lineHeight: 1.5 }}>
+              Sets <code>DISABLE_PROMPT_CACHING=1</code> for Claude Code, with any credential, and turns caching off for pi chats too. For workspaces that
+              refuse <code>cache_control</code>, such as HIPAA-enabled ones. Without caching, requests cost more and may be slower.
+            </div>
+            {systemInfo?.promptCachingDisabledByEnv && !disablePromptCaching && (
+              <div style={{ ...helpStyle, color: "var(--warning)" }}>
+                Callboard&rsquo;s environment already sets <code>DISABLE_PROMPT_CACHING</code>, so Claude Code runs without caching even with this off. pi chats
+                still use it.
+              </div>
+            )}
           </div>
 
           {/* Binary — deliberately OUTSIDE the OpenRouter guard above. Routing

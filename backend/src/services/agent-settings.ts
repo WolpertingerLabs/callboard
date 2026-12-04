@@ -725,6 +725,10 @@ export function getApiEnvOverrides(settings?: AgentSettings): Record<string, str
     if (s.subagentModel) env.CLAUDE_CODE_SUBAGENT_MODEL = s.subagentModel;
   }
 
+  // Whichever credential is in use. Never injected as "0": off leaves the
+  // user's own exported value alone.
+  if (s.disablePromptCaching) env.DISABLE_PROMPT_CACHING = "1";
+
   // ── Codex provider env ──────────────────────────────────────────
   // CODEX_HOME is injected ALWAYS so callboard controls where the Codex CLI
   // reads auth.json + sessions/ from (defaults to ~/.codex when unset). In

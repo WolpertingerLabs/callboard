@@ -2155,6 +2155,8 @@ export interface SystemInfo {
   claudeCodeOpenRouterDetected?: boolean;
   /** True when the ambient env already points Codex at OpenRouter (OPENAI base / config.toml). Defaults the toggle on. */
   codexOpenRouterDetected?: boolean;
+  /** True when the daemon's own environment sets DISABLE_PROMPT_CACHING to a truthy value. */
+  promptCachingDisabledByEnv?: boolean;
   /**
    * True when the Codex provider has usable credentials — an `OPENAI_API_KEY`
    * in Settings → API (api-key mode), a parseable `$CODEX_HOME/auth.json` from

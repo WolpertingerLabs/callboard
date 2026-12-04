@@ -23,6 +23,7 @@ const FULL: AgentSettings = {
   claudeCodeOpenRouterHaikuModel: "anthropic/claude-haiku-x",
   claudeCodeOpenRouterSubagentModel: "anthropic/claude-sub-x",
   claudeCodeSubscriptionViaOpenRouter: true,
+  disablePromptCaching: true,
   openRouterApiKey: "sk-or-svc",
   openRouterBaseUrl: "https://or.example/v1",
   openRouterUtilityCompletions: true,
@@ -72,12 +73,13 @@ describe("formFromSettings / settingsFromForm", () => {
 
   it("sends every field on Save — a snapshot, with blanks as empty strings", () => {
     const body = settingsFromForm(EMPTY_API_SETTINGS_FORM);
-    expect(Object.keys(body)).toHaveLength(44);
+    expect(Object.keys(body)).toHaveLength(45);
     expect(body.apiKey).toBe("");
     expect(body.codexAuthMode).toBe("subscription");
     expect(body.openRouterUtilityCompletions).toBe(false);
     // Sent as false, never omitted, so Save cannot resurrect a stale flag.
     expect(body.claudeCodeSubscriptionViaOpenRouter).toBe(false);
+    expect(body.disablePromptCaching).toBe(false);
     expect(body.codexSubscriptionViaOpenRouter).toBe(false);
     // Blank ⇒ the server's default voice model.
     expect(body.openRouterVoiceModel).toBe("");

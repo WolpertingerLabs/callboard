@@ -37,6 +37,8 @@ export interface ApiSettingsForm {
   // Written instantly by its checkbox, but carried here too so the page's Save
   // (a full snapshot) never sends back a stale value.
   claudeCodeSubscriptionViaOpenRouter: boolean;
+  // Every Claude Code credential mode, and pi.
+  disablePromptCaching: boolean;
   // OpenRouter as a service: the account key, plus the utility completions it
   // can pay for (chat titles, branch names, themes). Not a harness — see the
   // SettingsTab doc-comment in ApiSettings.tsx.
@@ -112,6 +114,7 @@ export function formFromSettings(s: AgentSettings): ApiSettingsForm {
     claudeCodeOpenRouterHaikuModel: s.claudeCodeOpenRouterHaikuModel ?? "",
     claudeCodeOpenRouterSubagentModel: s.claudeCodeOpenRouterSubagentModel ?? "",
     claudeCodeSubscriptionViaOpenRouter: Boolean(s.claudeCodeSubscriptionViaOpenRouter),
+    disablePromptCaching: Boolean(s.disablePromptCaching),
     openRouterApiKey: s.openRouterApiKey ?? "",
     openRouterBaseUrl: s.openRouterBaseUrl ?? "",
     openRouterUtilityCompletions: Boolean(s.openRouterUtilityCompletions),
@@ -169,6 +172,7 @@ export function settingsFromForm(form: ApiSettingsForm): Partial<AgentSettings> 
     claudeCodeOpenRouterHaikuModel: form.claudeCodeOpenRouterHaikuModel,
     claudeCodeOpenRouterSubagentModel: form.claudeCodeOpenRouterSubagentModel,
     claudeCodeSubscriptionViaOpenRouter: form.claudeCodeSubscriptionViaOpenRouter,
+    disablePromptCaching: form.disablePromptCaching,
     openRouterApiKey: form.openRouterApiKey,
     openRouterBaseUrl: form.openRouterBaseUrl,
     openRouterUtilityCompletions: form.openRouterUtilityCompletions,

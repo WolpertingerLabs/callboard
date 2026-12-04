@@ -84,7 +84,14 @@ import type { AgentQuery } from "../../ports/AgentProvider.js";
 import type { AgentEvent } from "../../ports/events.js";
 import type { ToolServerSpec } from "../../ports/tools.js";
 import { buildTerminalResult, recordTerminalSignal, translatePiEvent, type PiTurnAccounting } from "./messageAdapter.js";
-import { buildPiServicesOptions, buildPiSessionOptions, resolvePiAgentDir, DEFAULT_PI_PROVIDER_ID, type PiRunOptions } from "./optionsAdapter.js";
+import {
+  buildPiServicesOptions,
+  buildPiSessionOptions,
+  disablePiPromptCaching,
+  resolvePiAgentDir,
+  DEFAULT_PI_PROVIDER_ID,
+  type PiRunOptions,
+} from "./optionsAdapter.js";
 import { assertPiTrustDenied, buildPermissionExtension, buildToolFilters, type PiPermissionContext } from "./permissionAdapter.js";
 import { getPiModels, resolvePiModelForRun, type PiModelOption } from "./modelCatalog.js";
 import { buildPiTools } from "./toolAdapter.js";
@@ -323,6 +330,8 @@ export class PiAgentQuery implements AgentQuery {
       // deadline for exactly that reason.
       allowModelNetwork: false,
     });
+
+    if (this.opts.pi.disablePromptCaching) disablePiPromptCaching(runtime);
 
     const apiKey = this.opts.pi.apiKey?.trim();
     const providerId = this.opts.pi.providerId?.trim() || DEFAULT_PI_PROVIDER_ID;

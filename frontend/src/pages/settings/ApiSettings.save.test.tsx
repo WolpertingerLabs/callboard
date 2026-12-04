@@ -80,6 +80,7 @@ describe("Settings → API Save payload", () => {
       claudeCodeOpenRouterHaikuModel: "",
       claudeCodeOpenRouterSubagentModel: "",
       claudeCodeSubscriptionViaOpenRouter: false,
+      disablePromptCaching: false,
       openRouterApiKey: "",
       openRouterBaseUrl: "",
       openRouterUtilityCompletions: true,
