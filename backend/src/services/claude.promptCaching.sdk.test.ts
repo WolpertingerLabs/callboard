@@ -6,7 +6,7 @@
  * caching (HIPAA) fails the whole request on a single directive, so each case
  * has a control with the setting off showing the same traffic does carry them.
  *
- * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / data dir, a bogus key, loopback API.
+ * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / CODEX_HOME / data dir, a bogus key, loopback API.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
@@ -17,8 +17,15 @@ import type { StreamEvent } from "shared/types/index.js";
 
 const root = mkdtempSync(join(tmpdir(), "callboard-promptcache-"));
 const home = join(root, "home");
-for (const d of [join(root, "data"), join(home, ".claude")]) mkdirSync(d, { recursive: true });
-process.env.CALLBOARD_DATA_DIR = join(root, "data");
+for (const d of [join(root, "data"), join(home, ".claude"), join(home, ".codex")]) mkdirSync(d, { recursive: true });
+const savedEnv = { ...process.env };
+// Before the imports below: paths.ts fixes the transcript root from HOME when it loads.
+Object.assign(process.env, {
+  CALLBOARD_DATA_DIR: join(root, "data"),
+  HOME: home,
+  CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  CODEX_HOME: join(home, ".codex"),
+});
 
 // The SDK's bundled CLI, never a host `claude` on PATH.
 vi.mock("./claude-binary.js", async (importOriginal) => ({
@@ -94,20 +101,16 @@ const api = http.createServer((req, res) => {
   });
 });
 
-let savedEnv: NodeJS.ProcessEnv;
 let url = "";
 beforeAll(async () => {
   await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
   url = `http://127.0.0.1:${(api.address() as { port: number }).port}`;
-  savedEnv = { ...process.env };
   for (const k of Object.keys(process.env)) {
     if (/^(ANTHROPIC_|OPENROUTER_|CLAUDE_CODE_|AWS_|GOOGLE_|CLOUD_ML_|PI_)/.test(k) || /PROMPT_CACHING/.test(k) || k === "CLAUDECODE" || /_PROXY$/i.test(k))
       delete process.env[k];
   }
   // PI_OFFLINE: setting pi's key must not refresh its model catalog over the network.
   Object.assign(process.env, {
-    HOME: home,
-    CLAUDE_CONFIG_DIR: join(home, ".claude"),
     ANTHROPIC_API_KEY: "sk-invalid",
     ANTHROPIC_BASE_URL: url,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
