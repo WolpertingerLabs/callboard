@@ -9,31 +9,25 @@ interface Props {
   canNext: boolean;
   onPrev: () => void;
   onNext: () => void;
-  style?: CSSProperties;
+  /** Draw a divider on the left: other segments come before these in the group. */
+  divided?: boolean;
 }
 
 /**
- * Up/down through the chat's starred messages, floating over the transcript.
- * Renders nothing when there are none, so the call site can include it
- * unconditionally.
+ * Up/down through the chat's starred messages, as segments of a bordered
+ * button group in the chat header: the caller draws the group's outline. The
+ * arrows take the star's colour and flank the position, to tell them from the
+ * user-message arrows beside them. Renders nothing when there are no stars.
  */
-export default function StarredMessageNavigator({ count, current, canPrev, canNext, onPrev, onNext, style }: Props) {
+export default function StarredMessageNavigator({ count, current, canPrev, canNext, onPrev, onNext, divided = false }: Props) {
   if (count === 0) return null;
-  const label = `${current === null ? "–" : current + 1} / ${count}`;
   return (
     <div
       role="group"
       aria-label="Starred messages"
       style={{
         display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        background: "var(--surface)",
-        border: "1px solid var(--border)",
-        borderRadius: 8,
-        boxShadow: "var(--shadow-md)",
-        overflow: "hidden",
-        ...style,
+        borderLeft: divided ? "1px solid var(--border)" : "none",
       }}
     >
       <button onClick={onPrev} disabled={!canPrev} title="Previous starred message" aria-label="Previous starred message" style={arrowStyle(canPrev)}>
@@ -43,10 +37,24 @@ export default function StarredMessageNavigator({ count, current, canPrev, canNe
         data-testid="starred-position"
         aria-live="polite"
         title={`${count} starred message${count === 1 ? "" : "s"}`}
-        style={{ display: "flex", alignItems: "center", gap: 3, padding: "2px 6px", fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 4,
+          padding: "0 8px",
+          background: "var(--bg-secondary, var(--surface))",
+          borderLeft: "1px solid var(--border)",
+          borderRight: "1px solid var(--border)",
+          fontSize: 12,
+          fontVariantNumeric: "tabular-nums",
+          color: "var(--text-muted)",
+          whiteSpace: "nowrap",
+        }}
       >
-        <Star size={10} fill="currentColor" style={{ color: "var(--warning)" }} />
-        {label}
+        <Star size={12} fill="currentColor" style={{ color: "var(--warning)", flexShrink: 0 }} />
+        {/* As wide as "count / count", so the next arrow stays put under the pointer. */}
+        <span style={{ minWidth: `${String(count).length * 2 + 2}ch`, textAlign: "center" }}>{`${current === null ? "–" : current + 1} / ${count}`}</span>
       </div>
       <button onClick={onNext} disabled={!canNext} title="Next starred message" aria-label="Next starred message" style={arrowStyle(canNext)}>
         <ChevronDown size={16} />
@@ -56,14 +64,14 @@ export default function StarredMessageNavigator({ count, current, canPrev, canNe
 }
 
 const arrowStyle = (enabled: boolean): CSSProperties => ({
-  width: "100%",
-  padding: "6px 8px",
-  background: "transparent",
+  padding: "8px",
+  background: "var(--bg-secondary, var(--surface))",
   border: "none",
-  color: enabled ? "var(--text)" : "var(--text-muted)",
+  color: enabled ? "var(--warning)" : "var(--text-muted)",
   opacity: enabled ? 1 : 0.4,
   cursor: enabled ? "pointer" : "default",
   display: "flex",
   alignItems: "center",
   justifyContent: "center",
+  transition: "all 0.15s ease",
 });
