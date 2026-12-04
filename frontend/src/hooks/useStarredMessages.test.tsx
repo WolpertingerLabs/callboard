@@ -540,4 +540,12 @@ describe("StarredMessageNavigator", () => {
     rerender(<StarredMessageNavigator count={3} current={0} canPrev={false} canNext onPrev={onPrev} onNext={onNext} />);
     expect((screen.getByRole("button", { name: "Previous starred message" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("draws a divider only when other segments come before it", () => {
+    const { rerender } = render(<StarredMessageNavigator {...props} count={2} current={null} />);
+    const group = () => screen.getByRole("group", { name: "Starred messages" });
+    expect(group().style.borderLeft).not.toContain("var(--border)");
+    rerender(<StarredMessageNavigator {...props} count={2} current={null} divided />);
+    expect(group().style.borderLeft).toContain("var(--border)");
+  });
 });
