@@ -864,6 +864,17 @@ pre {
     width: 100%;
   }
 }
+/* In a chat with stars, a phone's action bar wraps instead of scrolling, which
+   could leave the star arrows past the right edge. The first child's auto
+   margin would right-align the first row only. */
+@container chat-layout (max-width: 600px) {
+  .chat-mobile-action-bar-starred {
+    flex-wrap: wrap;
+  }
+  .chat-mobile-action-bar-starred > :first-child {
+    margin-left: 0;
+  }
+}
 
 /* Git diff view styles */
 .diff-file-header {

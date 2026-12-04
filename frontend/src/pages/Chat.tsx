@@ -4430,6 +4430,114 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       </div>
     ) : null;
 
+  // Previous / next starred message, once something is starred. Outside the
+  // chat view there is no transcript to move through: the arrows are disabled
+  // rather than removed, which would shift the view switcher under the pointer.
+  // `divided` when it follows other segments.
+  const showStarNav = !!id && starNav.count > 0;
+  const starNavSegments = (divided: boolean) => (
+    <StarredMessageNavigator
+      count={starNav.count}
+      current={starNav.current}
+      canPrev={viewMode === "chat" && starNav.canPrev}
+      canNext={viewMode === "chat" && starNav.canNext}
+      onPrev={starNav.goPrev}
+      onNext={starNav.goNext}
+      divided={divided}
+    />
+  );
+
+  // Header arrows: top / user messages / bottom, then the starred messages.
+  // Either half can be there without the other. Rendered in the desktop header
+  // or the mobile action bar, never both.
+  const showUserMessageNav = !!id && userMessageIndices.length > 1;
+  const messageNavGroup =
+    showUserMessageNav || showStarNav ? (
+      <div style={{ display: "flex", borderRadius: 6, overflow: "hidden", border: "1px solid var(--border)", flexShrink: 0 }}>
+        {showUserMessageNav && (
+          <>
+            <button
+              onClick={scrollToTop}
+              style={{
+                background: "var(--bg-secondary, var(--surface))",
+                color: "var(--text)",
+                padding: "8px",
+                border: "none",
+                borderRight: "1px solid var(--border)",
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                transition: "all 0.15s ease",
+              }}
+              title="Jump to top"
+            >
+              <ArrowUpToLine size={16} />
+            </button>
+            <button
+              onClick={navigatePrevUserMessage}
+              disabled={userMsgNavIndex === 0}
+              style={{
+                background: "var(--bg-secondary, var(--surface))",
+                color: userMsgNavIndex === 0 ? "var(--text-muted)" : "var(--text)",
+                padding: "8px",
+                border: "none",
+                borderRight: "1px solid var(--border)",
+                cursor: userMsgNavIndex === 0 ? "default" : "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: userMsgNavIndex === 0 ? 0.4 : 1,
+                transition: "all 0.15s ease",
+              }}
+              title="Previous user message"
+            >
+              <ChevronUp size={16} />
+            </button>
+            <button
+              onClick={navigateNextUserMessage}
+              disabled={userMsgNavIndex === null}
+              style={{
+                background: "var(--bg-secondary, var(--surface))",
+                color: userMsgNavIndex === null ? "var(--text-muted)" : "var(--text)",
+                padding: "8px",
+                border: "none",
+                borderRight: isMobile ? "none" : "1px solid var(--border)",
+                cursor: userMsgNavIndex === null ? "default" : "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: userMsgNavIndex === null ? 0.4 : 1,
+                transition: "all 0.15s ease",
+              }}
+              title="Next user message"
+            >
+              <ChevronDown size={16} />
+            </button>
+            <button
+              onClick={scrollToBottom}
+              style={{
+                background: "var(--bg-secondary, var(--surface))",
+                color: "var(--text)",
+                padding: "8px",
+                border: "none",
+                borderLeft: "1px solid var(--border)",
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                transition: "all 0.15s ease",
+              }}
+              title="Jump to bottom"
+            >
+              <ArrowDownToLine size={16} />
+            </button>
+          </>
+        )}
+        {showStarNav && starNavSegments(showUserMessageNav)}
+      </div>
+    ) : null;
+
   const stopButton = (
     <button
       className="chat-header-generation-stop"
@@ -4487,7 +4595,15 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
             minWidth: 0,
           }}
         >
-          <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 6 }}>{embedded.title}</div>
+          {/* The star arrows wrap below the title when the panel is too narrow for both. */}
+          <div style={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 8px" }}>
+            <div style={{ flex: "1 1 120px", minWidth: 0, display: "flex", alignItems: "center", gap: 6 }}>{embedded.title}</div>
+            {showStarNav && (
+              <div style={{ display: "flex", borderRadius: 6, overflow: "hidden", border: "1px solid var(--border)", flexShrink: 0 }}>
+                {starNavSegments(false)}
+              </div>
+            )}
+          </div>
           {(networkError || streamUnavailable) && (
             <button
               onClick={handleReconnect}
@@ -4644,86 +4760,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
 
               {asideListButton}
 
-              {id && userMessageIndices.length > 1 && (
-                <div style={{ display: "flex", borderRadius: 6, overflow: "hidden", border: "1px solid var(--border)" }}>
-                  <button
-                    onClick={scrollToTop}
-                    style={{
-                      background: "var(--bg-secondary, var(--surface))",
-                      color: "var(--text)",
-                      padding: "8px",
-                      border: "none",
-                      borderRight: "1px solid var(--border)",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      transition: "all 0.15s ease",
-                    }}
-                    title="Jump to top"
-                  >
-                    <ArrowUpToLine size={16} />
-                  </button>
-                  <button
-                    onClick={navigatePrevUserMessage}
-                    disabled={userMsgNavIndex === 0}
-                    style={{
-                      background: "var(--bg-secondary, var(--surface))",
-                      color: userMsgNavIndex === 0 ? "var(--text-muted)" : "var(--text)",
-                      padding: "8px",
-                      border: "none",
-                      borderRight: "1px solid var(--border)",
-                      cursor: userMsgNavIndex === 0 ? "default" : "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      opacity: userMsgNavIndex === 0 ? 0.4 : 1,
-                      transition: "all 0.15s ease",
-                    }}
-                    title="Previous user message"
-                  >
-                    <ChevronUp size={16} />
-                  </button>
-                  <button
-                    onClick={navigateNextUserMessage}
-                    disabled={userMsgNavIndex === null}
-                    style={{
-                      background: "var(--bg-secondary, var(--surface))",
-                      color: userMsgNavIndex === null ? "var(--text-muted)" : "var(--text)",
-                      padding: "8px",
-                      border: "none",
-                      borderRight: "1px solid var(--border)",
-                      cursor: userMsgNavIndex === null ? "default" : "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      opacity: userMsgNavIndex === null ? 0.4 : 1,
-                      transition: "all 0.15s ease",
-                    }}
-                    title="Next user message"
-                  >
-                    <ChevronDown size={16} />
-                  </button>
-                  <button
-                    onClick={scrollToBottom}
-                    style={{
-                      background: "var(--bg-secondary, var(--surface))",
-                      color: "var(--text)",
-                      padding: "8px",
-                      border: "none",
-                      borderLeft: "1px solid var(--border)",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      transition: "all 0.15s ease",
-                    }}
-                    title="Jump to bottom"
-                  >
-                    <ArrowDownToLine size={16} />
-                  </button>
-                </div>
-              )}
+              {messageNavGroup}
 
               {hasTodoList && (
                 <button
@@ -4868,7 +4905,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       {/* Mobile: secondary action bar */}
       {!embedded && isMobile && showMobileActions && (
         <div
-          className="chat-mobile-action-bar"
+          className={`chat-mobile-action-bar${showStarNav ? " chat-mobile-action-bar-starred" : ""}`}
           style={{
             padding: "6px 16px",
             borderBottom: "1px solid var(--border)",
@@ -4880,81 +4917,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
 
           {asideListButton}
 
-          {id && userMessageIndices.length > 1 && (
-            <div style={{ display: "flex", borderRadius: 6, overflow: "hidden", border: "1px solid var(--border)", flexShrink: 0 }}>
-              <button
-                onClick={scrollToTop}
-                style={{
-                  background: "var(--bg-secondary, var(--surface))",
-                  color: "var(--text)",
-                  padding: "8px",
-                  border: "none",
-                  borderRight: "1px solid var(--border)",
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-                title="Jump to top"
-              >
-                <ArrowUpToLine size={16} />
-              </button>
-              <button
-                onClick={navigatePrevUserMessage}
-                disabled={userMsgNavIndex === 0}
-                style={{
-                  background: "var(--bg-secondary, var(--surface))",
-                  color: userMsgNavIndex === 0 ? "var(--text-muted)" : "var(--text)",
-                  padding: "8px",
-                  border: "none",
-                  borderRight: "1px solid var(--border)",
-                  cursor: userMsgNavIndex === 0 ? "default" : "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  opacity: userMsgNavIndex === 0 ? 0.4 : 1,
-                }}
-                title="Previous user message"
-              >
-                <ChevronUp size={16} />
-              </button>
-              <button
-                onClick={navigateNextUserMessage}
-                disabled={userMsgNavIndex === null}
-                style={{
-                  background: "var(--bg-secondary, var(--surface))",
-                  color: userMsgNavIndex === null ? "var(--text-muted)" : "var(--text)",
-                  padding: "8px",
-                  border: "none",
-                  cursor: userMsgNavIndex === null ? "default" : "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  opacity: userMsgNavIndex === null ? 0.4 : 1,
-                }}
-                title="Next user message"
-              >
-                <ChevronDown size={16} />
-              </button>
-              <button
-                onClick={scrollToBottom}
-                style={{
-                  background: "var(--bg-secondary, var(--surface))",
-                  color: "var(--text)",
-                  padding: "8px",
-                  border: "none",
-                  borderLeft: "1px solid var(--border)",
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-                title="Jump to bottom"
-              >
-                <ArrowDownToLine size={16} />
-              </button>
-            </div>
-          )}
+          {messageNavGroup}
 
           {hasTodoList && (
             <button
@@ -5372,21 +5335,6 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
               </ServeChatContext.Provider>
             )}
           </div>
-        )}
-
-        {/* Starred-message navigator — only once something is starred. Sits
-            over the jump-to-bottom button's corner, lifted clear of it while
-            that button is showing. */}
-        {id && viewMode === "chat" && (
-          <StarredMessageNavigator
-            count={starNav.count}
-            current={starNav.current}
-            canPrev={starNav.canPrev}
-            canNext={starNav.canNext}
-            onPrev={starNav.goPrev}
-            onNext={starNav.goNext}
-            style={{ position: "absolute", right: 20, bottom: autoScroll ? 20 : 72, zIndex: 10 }}
-          />
         )}
 
         {/* Jump-to-bottom button - appears when the user has scrolled up
