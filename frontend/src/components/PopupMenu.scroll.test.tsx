@@ -5,9 +5,9 @@
  *
  *  - the transcript scrolls itself on every new message, which must not close
  *    a menu in the sidebar beside it;
- *  - a scroll that moves the trigger (the sidebar list, the document) must;
- *  - the list refresh that follows a message can reorder the rows, and the
- *    menu goes with its row.
+ *  - the list refresh that follows can scroll the sidebar (the browser clamps
+ *    it when the list gets shorter) and reorder the rows. The menu stays open
+ *    and goes with its row, whichever of the two moved it.
  *
  * jsdom has no layout and no auto-scroll: the scrolls are dispatched, and the
  * geometry is stubbed.
@@ -145,31 +145,39 @@ describe.each(MENUS)("$name", ({ label, trigger, open }) => {
     expect(document.activeElement).toBe(focused);
   });
 
-  it("closes when the sidebar scrolls under it", async () => {
-    await renderOpen();
-    fireEvent.scroll(screen.getByTestId("sidebar"));
-    expect(menu()).toBeNull();
-  });
-
-  it("closes when the document scrolls", async () => {
-    await renderOpen();
-    fireEvent.scroll(document);
-    expect(menu()).toBeNull();
-  });
-
-  it("follows its row when a list refresh moves it, and stays inside the viewport", async () => {
-    let triggerTop = 100;
+  /** Stub the geometry jsdom lacks: a 200px menu, and a trigger at the `top` last set. */
+  function stubLayout() {
+    const layout = { triggerTop: 100 };
     const rectAt = (top: number, height: number) => ({ top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
       if (this.getAttribute("role") === "menu") return rectAt(parseFloat((this as HTMLElement).style.top), 200);
-      return this === trigger() ? rectAt(triggerTop, 20) : rectAt(0, 0);
+      return this === trigger() ? rectAt(layout.triggerTop, 20) : rectAt(0, 0);
     });
+    return layout;
+  }
+  const menuTop = () => parseFloat(menu()!.style.top);
+
+  it.each([
+    ["the sidebar", () => screen.getByTestId("sidebar")],
+    ["the document", () => document],
+  ])("stays open and follows its row when %s scrolls", async (_, scroller) => {
+    const layout = stubLayout();
+    await renderOpen();
+    const openedAt = menuTop();
+
+    layout.triggerTop = 116;
+    fireEvent.scroll(scroller());
+    expect(menuTop()).toBe(openedAt + 16);
+  });
+
+  it("follows its row when a list refresh moves it, and stays inside the viewport", async () => {
+    const layout = stubLayout();
     const { rerender } = await renderOpen();
-    const openedAt = parseFloat(menu()!.style.top);
+    const openedAt = menuTop();
     const refreshTo = (top: number) => {
-      triggerTop = top;
+      layout.triggerTop = top;
       rerender(<Page chats={[ROOT, CHILD, LONE]} />);
-      return parseFloat(menu()!.style.top);
+      return menuTop();
     };
 
     expect(refreshTo(155)).toBe(openedAt + 55);
@@ -177,6 +185,15 @@ describe.each(MENUS)("$name", ({ label, trigger, open }) => {
     expect(refreshTo(5000)).toBe(window.innerHeight - 200 - 8);
     expect(refreshTo(-500)).toBe(8);
     expect(refreshTo(100)).toBe(openedAt);
+  });
+
+  it("hands focus back on Escape without scrolling the list to the row", async () => {
+    await renderOpen();
+    const focus = vi.spyOn(trigger(), "focus");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(menu()).toBeNull();
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(document.activeElement).toBe(trigger());
   });
 
   it("suspends the sidebar's scroll anchoring only while it is open", async () => {

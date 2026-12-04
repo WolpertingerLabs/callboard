@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { MenuRoleContext } from "./MenuRow";
 
@@ -28,13 +28,12 @@ const VIEWPORT_MARGIN = 8;
  * the stopPropagation calls below keep a click in the menu (or on the
  * backdrop) from reaching the row's own onClick.
  *
- * Closes on a backdrop click or right-click, on Escape, on a resize, and on a
- * scroll of anything the trigger is inside (the sidebar list, the document),
- * which would leave the menu floating over the wrong row. Any other scroll is
- * ignored: the transcript scrolls itself on every new message.
- *
- * A list refresh can also move the trigger without a scroll — a new message
- * reorders the rows — and then the menu follows it, vertically.
+ * Closes on a backdrop click or right-click, on Escape and on a resize. Never
+ * on a scroll: a new message scrolls the transcript, and the list refresh that
+ * follows it can scroll the sidebar too (the browser clamps or adjusts it when
+ * rows move or go). Instead the menu follows its trigger up and down, whether a
+ * refresh or a scroll moved it, and stops at the viewport's edge if the trigger
+ * goes out of view.
  *
  * Escape hands focus back to `triggerRef`.
  *
@@ -63,8 +62,8 @@ export default function PopupMenu({
    */
   openedByTouch?: boolean;
   /**
-   * What the menu hangs off: scrolling something it is inside closes the menu,
-   * the menu follows it when a re-render moves it, and Escape focuses it again.
+   * What the menu hangs off: the menu follows it when a re-render or a scroll
+   * moves it, and Escape focuses it again.
    */
   triggerRef: RefObject<HTMLElement | null>;
   children: ReactNode;
@@ -78,29 +77,32 @@ export default function PopupMenu({
     onCloseRef.current = onClose;
   });
 
-  // Follow the trigger. No dependency array: the row that owns this menu
-  // re-renders with its list, so this runs after every commit that can have
-  // moved it. `anchor` is the geometry at open, so clamping never accumulates.
+  // Follow the trigger: after each render of the row that owns this menu, which
+  // covers every change to the list, and on scroll (below). Something above the
+  // list that resizes without re-rendering it is missed until the next of those.
+  // `anchor` is the geometry at open, so clamping never accumulates.
   const anchor = useRef<{ triggerTop: number; offset: number } | null>(null);
   const [followedTop, setFollowedTop] = useState<number | null>(null);
-  // Cannot loop: the trigger does not move with the menu, so a second pass sets the same value.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useLayoutEffect(() => {
+  const follow = useCallback(() => {
     const trigger = triggerRef.current;
     const menu = menuRef.current;
     if (!trigger || !menu) return;
     const triggerTop = trigger.getBoundingClientRect().top;
     const { top, height } = menu.getBoundingClientRect();
-    anchor.current ??= { triggerTop, offset: top - triggerTop };
-    if (followedTop === null && triggerTop === anchor.current.triggerTop) return;
+    const { triggerTop: openedAtTop, offset } = (anchor.current ??= { triggerTop, offset: top - triggerTop });
     const lowest = window.innerHeight - height - VIEWPORT_MARGIN;
-    setFollowedTop(Math.max(VIEWPORT_MARGIN, Math.min(triggerTop + anchor.current.offset, lowest)));
-  });
+    const next = Math.max(VIEWPORT_MARGIN, Math.min(triggerTop + offset, lowest));
+    // Until the trigger first moves, the menu stays exactly where it was placed.
+    setFollowedTop((prev) => (prev === null && triggerTop === openedAtTop ? null : next));
+  }, [triggerRef]);
+  // Cannot loop: the trigger does not move with the menu, so a second pass sets the same value.
+  useLayoutEffect(follow);
 
   // Scroll anchoring off around the trigger while the menu is open. When a
-  // refresh reorders the rows, the browser's adjustment scrolls the list by
-  // itself (Chrome can send it to the top), and that scroll would close the
-  // menu as if the user had made it.
+  // refresh reorders the rows of a scrolled list, Chrome's adjustment can throw
+  // it back to the top. The menu would follow, but its row can end up far out
+  // of view; without the adjustment the row moves only as far as the reorder
+  // moved it.
   useLayoutEffect(() => {
     const restore: (() => void)[] = [];
     for (let el = triggerRef.current?.parentElement; el; el = el.parentElement) {
@@ -120,12 +122,12 @@ export default function PopupMenu({
       // Claimed, so page-level Escape handlers (the quote bar) leave it be.
       e.preventDefault();
       close();
-      triggerRef.current?.focus();
+      // The row may have moved out of view; focusing it must not scroll the list.
+      triggerRef.current?.focus({ preventScroll: true });
     };
     const onScroll = (e: Event) => {
       const trigger = triggerRef.current;
-      if (trigger && e.target instanceof Node && !e.target.contains(trigger)) return;
-      close();
+      if (trigger && e.target instanceof Node && e.target.contains(trigger)) follow();
     };
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", close);
@@ -135,7 +137,7 @@ export default function PopupMenu({
       window.removeEventListener("resize", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [triggerRef]);
+  }, [triggerRef, follow]);
 
   const onMenuKeyDown = (e: React.KeyboardEvent) => {
     const items = [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])') ?? [])];
