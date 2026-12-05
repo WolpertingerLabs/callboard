@@ -80,6 +80,36 @@ describe("MessageBubble fork affordance", () => {
     expect(screen.queryByText("OpenRouter")).toBeNull();
   });
 
+  // Menu text in document order: header and item labels only.
+  const menuEntries = () =>
+    Array.from(document.querySelectorAll(".fork-affordance > div > *"))
+      .map((el) => el.textContent ?? "")
+      .filter(Boolean);
+
+  it("leads with a This chat section holding Fork here, before Continue in", () => {
+    renderBubble();
+    fireEvent.click(screen.getByTitle("Fork conversation from here"));
+    // No onRewrite/onRerun: the section is still there, with Fork here alone.
+    expect(menuEntries()).toEqual(["This chat", "Fork here", "Continue in", "Codex", "pi"]);
+    expect(screen.getByText("Fork here").title).toBe("Branch a new chat from this message beside this one; this chat is unchanged");
+  });
+
+  it("puts rerun and the rewrite actions after Fork here, inside This chat", () => {
+    render(<MessageBubble message={message} onFork={vi.fn()} forkCurrentProvider="codex" onRerun={vi.fn()} onRewrite={vi.fn()} />);
+    fireEvent.click(screen.getByTitle("Fork conversation from here"));
+    expect(menuEntries()).toEqual([
+      "This chat",
+      "Fork here",
+      "Rerun from here",
+      "Continue from here",
+      "Compress earlier messages",
+      "Compress later messages",
+      "Continue in",
+      "Claude Code",
+      "pi",
+    ]);
+  });
+
   it("forks in place with no argument, and hands off with a target", () => {
     const { onFork } = renderBubble();
 
