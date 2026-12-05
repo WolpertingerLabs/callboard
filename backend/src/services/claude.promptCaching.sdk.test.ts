@@ -2,9 +2,8 @@
  * "Disable prompt caching" on the wire: no `cache_control` anywhere in a request
  * body, through the production paths (`sendMessage`, the one-shot completions)
  * with the **real** bundled Claude Code CLI and the real pi library, against a
- * local stand-in for the Anthropic API. An Anthropic workspace that refuses
- * caching (HIPAA) fails the whole request on a single directive, so each case
- * has a control with the setting off showing the same traffic does carry them.
+ * local stand-in for the Anthropic API. A single directive is enough to count
+ * as caching, so each case has a control with the setting off showing the same traffic does carry them.
  *
  * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / CODEX_HOME / data dir, a bogus key, loopback API.
  */
