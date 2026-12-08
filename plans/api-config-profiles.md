@@ -218,7 +218,7 @@ the `settings?`-defaulting helpers.
 | `claude.ts:2054` sendMessage `agentSettings` | global | `resolveEffectiveSettings({kind:"chat"…})` for resumes, or `new-chat` (then stamped). One object for the whole turn. |
 | `claude.ts:1302`, `:1339` `resolveCodexExecutionRoute(getAgentSettings(), …)` | global | the same effective object (resolved before these lines, by moving the resolve up) |
 | `claude.ts:2253` env `getApiEnvOverrides(agentSettings)` | already threaded | unchanged, now effective |
-| `claude.ts:2800` `generateChatTitle(titleSource)` | global | chat scope (§5) |
+| `claude.ts:2800` `generateChatTitle(titleSource)` | global | chat scope (§5), resolved when the title is generated (`liveApiSettingsResolver`) |
 | `claude.ts:2313` `claudeProjectHooks` | live global | **unchanged** (global field) |
 | `provider-session-options.ts` `buildCodexExtras` / `buildPiExtras` | `ctx.agentSettings` | type becomes `EffectiveSettings`; pi reads `piDisablePromptCaching` |
 | `codex-execution-route.ts:225` env | param | `EffectiveSettings`. Any memo of the probe result must include the profile id in its key (currently not cached, per `:217`; add a test that keeps it so). |
@@ -229,7 +229,7 @@ the `settings?`-defaulting helpers.
 | `quick-completion.ts:228` `getApiEnvOverrides()` | global | from caller (§5) |
 | `openrouter-completion.ts:88,99,181` | global | from caller |
 | `openrouter-endpoint.ts:31` | global | required |
-| `voice-transcription.ts:124`, `read-aloud.ts:308`, `openrouter-voice-models.ts:59`, `openrouter-speech-models.ts:122` | global | chat scope when the request carries a `chatId`, else background |
+| `voice-transcription.ts:124`, `read-aloud.ts:308`, `openrouter-voice-models.ts:59`, `openrouter-speech-models.ts:122` | global | chat scope when the request carries a `chatId`, else background. PR 1 accepts an optional `chatId` on `POST /api/voice/transcribe` and `/speech` (unknown → 404 `CHAT_NOT_FOUND`, non-string → 400 `INVALID_CHAT_ID`, never a silent background fallback). The frontend does not send it yet: **PR 3** passes the chat's id from the read-aloud button and the composer's dictation. The model-list routes stay background. |
 | `openrouter-models.ts:238` catalog | global | background. The cache key gets the endpoint and a key fingerprint, so switching the active OpenRouter profile doesn't serve the old catalog. |
 | `sdk-info.ts:97` | global | background; refreshed when the active Claude Code profile, or its contents, change |
 | `codex-models.ts:225`, `:370` | global | `?profile=` → new-chat scope; cache keyed by profile id |
@@ -241,7 +241,7 @@ the `settings?`-defaulting helpers.
 | `routes/stream.ts:210` `assertReasoningEffort`; `:244` branch-name generation | global | new-chat scope |
 | `routes/chats.ts:1598` fork effort check; `:2262` compression | global | chat scope (fork: the target provider's scope, §6) |
 | `routes/themes.ts:122`, `agent-tools.ts:922` `generateThemeCSS` | global | background |
-| `permission-review.ts:258` `quickCompletion` | global | chat scope (§5) |
+| `permission-review.ts:258` `quickCompletion` | global | chat scope (§5), resolved **per review** from the live chat record (`PermissionReviewHooks.getApiSettings`), not frozen at turn start: a run can last hours, and a rotated key, utility routing turned off or (PR 2) a mid-run profile switch must apply to the next review, as the review-chain settings already do. The turn's own spawn env stays on the turn-start object. |
 | `claude-auth-status.ts` | env | background |
 | **Global only, no change:** `auth.ts`, `index.ts`, `proxy-singleton.ts`, `local-daemon.ts`, `protected-paths.ts`, `card-archive-unpin.ts`, `engine-install.ts`, `claude-binary.ts`, `model-alias-tools.ts`, `session-callbacks.ts`, `interrupted-runs.ts` (resumes go through sendMessage), `mcp-tool-registry.ts:1448` (proxyMode), `sessionParser.ts` (`codexHome`), the favourites routes. These form the §3 allowlist. |
 
@@ -452,7 +452,13 @@ existing `claude.*.test.ts`):
 - Job steps and cron actions pass `apiProfile` through.
 - Chat-scoped title, branch, review and compression use the chat's profile,
   and a named-profile pi chat never reaches the Claude Code SDK on the active
-  profile.
+  profile. PR 1 pins this only through the compiler; PR 2 asserts it: with a
+  non-default profile stamped on the chat, the reviewer (`ReviewOptions.settings`),
+  `generateChatTitle`, `generateChatTitleFromTranscript` and the compression
+  summary each receive *that chat's* resolved object (its profile's endpoint
+  and key), not the active profile's (#698 review, nit 7).
+- A profile switch mid-run reaches the next permission review (extends
+  `claude.liveApiSettings.test.ts`).
 
 **Guards:**
 - the `settings-access.test.ts` allowlist

@@ -87,6 +87,9 @@ export const VOICE_ERROR_CODES = {
   tooLarge: "LIMIT_FILE_SIZE",
   failed: "TRANSCRIPTION_FAILED",
   timeout: "TRANSCRIPTION_TIMEOUT",
+  // Either route: a `chatId` that is not a string, or names no chat.
+  invalidChatId: "INVALID_CHAT_ID",
+  chatNotFound: "CHAT_NOT_FOUND",
   // Read aloud (`POST /api/voice/speech`). `notConfigured` is shared.
   noText: "NO_TEXT",
   textTooLong: "TEXT_TOO_LONG",

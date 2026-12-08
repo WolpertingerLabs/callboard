@@ -5,10 +5,11 @@
  * lands on ANTHROPIC_BASE_URL (covered here); the Codex side lands on the
  * injected config.toml provider block (covered in the codex optionsAdapter test).
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import { getApiEnvOverrides, migrateOpenRouterRoutingModels, migrateOpenRouterUtilityCompletions, OPENROUTER_ANTHROPIC_BASE_URL } from "./agent-settings.js";
 import type { AgentSettings } from "shared";
 import { effectiveSettingsForTest } from "./effective-settings.js";
+import { provideAnthropicRoleModels } from "./anthropic-role-models.js";
 
 /** Settings with Claude-Code-via-OpenRouter routing satisfied (toggle + key). */
 const routed = (extra?: Partial<AgentSettings>): AgentSettings => ({
@@ -118,6 +119,14 @@ describe("getApiEnvOverrides — Claude Code routed by the ambient environment",
   });
 
   it("injects the routed model overrides the user set, and invents none they didn't", () => {
+    // A warm catalog, so "invents none" is tested rather than true by default:
+    // with no lookup registered there would be nothing to invent from.
+    provideAnthropicRoleModels(() => ({ opus: "anthropic/claude-opus-9", sonnet: "anthropic/claude-sonnet-9", haiku: "anthropic/claude-haiku-9" }));
+    onTestFinished(() => provideAnthropicRoleModels(() => ({})));
+    // The same catalog does fill a stored-key config's blank roles.
+    expect(getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterApiKey: "sk-or-test" }))).ANTHROPIC_DEFAULT_OPUS_MODEL).toBe(
+      "anthropic/claude-opus-9",
+    );
     const env = getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterModel: "anthropic/claude-opus-4.8" })));
     expect(env.ANTHROPIC_MODEL).toBe("anthropic/claude-opus-4.8");
     // The catalog role defaults are a stored-key convenience; against an

@@ -37,7 +37,14 @@ vi.mock("../services/openrouter-speech-models.js", async (importOriginal) => ({
   getReadAloudModelsAsync: vi.fn(async () => []),
 }));
 
+vi.mock("../services/effective-settings.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../services/effective-settings.js")>();
+  return { ...real, resolveEffectiveSettings: vi.fn(real.resolveEffectiveSettings) };
+});
+
 const { voiceRouter } = await import("./voice.js");
+const { resolveEffectiveSettings } = await import("../services/effective-settings.js");
+const { chatFileService } = await import("../services/chat-file-service.js");
 const { transcribeAudio, VoiceNotConfiguredError, VoiceUpstreamError } = await import("../services/voice-transcription.js");
 const { getVoiceModelsAsync } = await import("../services/openrouter-voice-models.js");
 const { DEFAULT_VOICE_MODEL, MAX_VOICE_UPLOAD_BYTES, VOICE_NOT_CONFIGURED_MESSAGE } = await import("shared");
@@ -49,6 +56,8 @@ const mockTranscribe = vi.mocked(transcribeAudio);
 const mockModels = vi.mocked(getVoiceModelsAsync);
 const mockSynthesize = vi.mocked(synthesizeSpeech);
 const mockSpeechModels = vi.mocked(getReadAloudModelsAsync);
+const mockResolve = vi.mocked(resolveEffectiveSettings);
+const VOICE_CHAT_ID = "voice-chat-1";
 
 let server: RawServer;
 
@@ -57,6 +66,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use("/api/voice", voiceRouter);
   server = await listenRaw(app);
+  chatFileService.upsertChat(VOICE_CHAT_ID, DATA, "voice-session-1", { metadata: JSON.stringify({ provider: "codex", title: "t" }) });
 });
 
 afterAll(async () => {
@@ -131,6 +141,26 @@ describe("POST /api/voice/transcribe", () => {
   it("passes a valid language hint through", async () => {
     await transcribe(formWith(wav(), "audio/wav", { language: "de" }));
     expect(mockTranscribe.mock.calls[0][0].language).toBe("de");
+  });
+
+  it("runs in the background scope when no chatId is given", async () => {
+    await transcribe(formWith(wav()));
+    expect(mockResolve).toHaveBeenCalledWith({ kind: "background" });
+    expect(mockTranscribe.mock.calls[0][0].settings).toBeDefined();
+  });
+
+  it("runs on the named chat's settings", async () => {
+    const res = await transcribe(formWith(wav(), "audio/wav", { chatId: VOICE_CHAT_ID }));
+    expect(res.status).toBe(200);
+    expect(mockResolve).toHaveBeenCalledWith(expect.objectContaining({ kind: "chat", provider: "codex", meta: expect.objectContaining({ title: "t" }) }));
+    expect(mockResolve).not.toHaveBeenCalledWith({ kind: "background" });
+  });
+
+  it("is a 404 CHAT_NOT_FOUND for an unknown chatId, never the background scope", async () => {
+    const res = await transcribe(formWith(wav(), "audio/wav", { chatId: "no-such-chat" }));
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe("CHAT_NOT_FOUND");
+    expect(mockTranscribe).not.toHaveBeenCalled();
   });
 
   it("refuses a malformed language hint", async () => {
@@ -291,6 +321,23 @@ describe("POST /api/voice/speech", () => {
     const res = await speak(body);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "No text to read aloud", code: "NO_TEXT" });
+    expect(mockSynthesize).not.toHaveBeenCalled();
+  });
+
+  it("runs on the named chat's settings", async () => {
+    const res = await speak({ text: "Hello there.", chatId: VOICE_CHAT_ID });
+    expect(res.status).toBe(200);
+    expect(mockResolve).toHaveBeenCalledWith(expect.objectContaining({ kind: "chat", provider: "codex" }));
+    expect(mockSynthesize.mock.calls[0][0].settings).toBeDefined();
+  });
+
+  it("is a 404 CHAT_NOT_FOUND for an unknown chatId, and a 400 INVALID_CHAT_ID for a non-string one", async () => {
+    const unknown = await speak({ text: "Hello there.", chatId: "no-such-chat" });
+    expect(unknown.status).toBe(404);
+    expect(((await unknown.json()) as { code?: string }).code).toBe("CHAT_NOT_FOUND");
+    const malformed = await speak({ text: "Hello there.", chatId: 42 });
+    expect(malformed.status).toBe(400);
+    expect(((await malformed.json()) as { code?: string }).code).toBe("INVALID_CHAT_ID");
     expect(mockSynthesize).not.toHaveBeenCalled();
   });
 

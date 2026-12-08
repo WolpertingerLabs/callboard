@@ -98,7 +98,7 @@ function setup(hookAskOverride?: { reason: string }) {
   const hooks: PermissionReviewHooks = {
     getSettings: () => ({ modelReview: true, parentAnswers: true }),
     getParentChatId: () => "parent-1",
-    apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     reviewer,
     notifyParent: vi.fn(),

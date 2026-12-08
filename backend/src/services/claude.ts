@@ -492,8 +492,13 @@ export interface PermissionReviewHooks {
   /** The chat's direct parent (metadata `parentChatId`), if any. */
   getParentChatId: () => string | undefined;
   cwd: string;
-  /** The chat's own settings; the model reviewer runs on them (see ReviewOptions.settings). */
-  apiSettings: EffectiveSettings;
+  /**
+   * The chat's own settings, resolved per review (see ReviewOptions.settings).
+   * A function, not a value: a run can last hours, and a settings change (a
+   * rotated key, utility routing turned off, a profile switch) must apply to
+   * the next review, as the review-chain settings above do.
+   */
+  getApiSettings: () => EffectiveSettings;
   /** Short excerpt of what the chat is doing, for the reviewer. Cheap or absent. */
   getTaskExcerpt?: () => string | undefined;
   /** Injected in tests; defaults to {@link reviewToolCall}. */
@@ -790,10 +795,19 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
           }
           const before = settings;
           auditTrace = beginAudit("model", excerpt);
-          verdict = await reviewer(
-            { toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) },
-            { signal, settings: review.apiSettings },
-          );
+          // Resolved per review, so a settings change mid-run applies here.
+          let apiSettings: EffectiveSettings | undefined;
+          try {
+            apiSettings = review.getApiSettings();
+          } catch (err) {
+            log.warn(`[PERM-DIAG] Could not resolve API settings for review of ${toolName}: ${(err as Error).message}`);
+          }
+          verdict = apiSettings
+            ? await reviewer(
+                { toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) },
+                { signal, settings: apiSettings },
+              )
+            : { verdict: "escalate", reason: "The chat's API settings could not be read, so the reviewer did not run.", failure: "error" };
           auditVerdict = verdict;
           if (signal.aborted) return audited({ behavior: "deny", message: "Aborted" }, "aborted");
           // The review can take up to a minute. Re-read: a user who turned
@@ -992,6 +1006,17 @@ export function liveChatMetadataReader(ctx: {
     }
     return ctx.initialMetadata;
   };
+}
+
+/**
+ * A chat's settings for calls made on its behalf during a run (permission
+ * reviews, the title): each call resolves afresh, from the settings file and
+ * the chat's live metadata, so a change made mid-run — a rotated key, utility
+ * routing turned off, a profile switch — applies to the next call. Matches the
+ * live re-read of the review-chain settings themselves.
+ */
+export function liveApiSettingsResolver(provider: string | undefined, readLiveMetadata: () => Record<string, unknown>): () => EffectiveSettings {
+  return () => resolveEffectiveSettings({ kind: "chat", provider, meta: readLiveMetadata() });
 }
 
 export interface SendMessageOptions {
@@ -1723,6 +1748,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     chatId: opts.chatId,
     initialMetadata,
   });
+  // The chat's settings for a call made on its behalf later in the run (its
+  // permission reviews, its title), resolved at call time from the live record
+  // so a settings or profile change applies to the next call. The turn itself
+  // keeps `agentSettings`: its process was spawned with that env.
+  const resolveLiveApiSettings = liveApiSettingsResolver(initialMetadata.provider, readLiveMetadata);
 
   // Stored records are normalized on read: a legacy record may lack
   // `browserControl`/`computerControl`/`sandboxControl`, and absence must read as deny, never as "not set".
@@ -1839,7 +1869,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       return answeringParentFor(parent, childCreatedAt);
     },
     cwd: folder,
-    apiSettings: agentSettings,
+    getApiSettings: resolveLiveApiSettings,
     getTaskExcerpt: () => {
       const title = readLiveMetadata().title;
       return (
@@ -2832,7 +2862,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                       : null;
                   if (titleSource) {
                     const chatId = trackingId;
-                    generateChatTitle(titleSource, agentSettings)
+                    generateChatTitle(titleSource, resolveLiveApiSettings())
                       .then((title) => {
                         if (title) {
                           chatFileService.updateChatMetadata(chatId, { title });

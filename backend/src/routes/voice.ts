@@ -40,34 +40,45 @@ import {
   synthesizeSpeech,
 } from "../services/read-aloud.js";
 import { createLogger } from "../utils/logger.js";
-import { ApiProfileMissingError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
-import { findChat } from "../utils/chat-lookup.js";
+import { chatFileService } from "../services/chat-file-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
-
-/**
- * The settings a recording or a message's text is sent with. Audio and text
- * from a chat are that chat's content, so they use its OpenRouter credential:
- * the one its API profile links, or none. A chat id that names no chat, and a
- * request naming nothing, fall back to background work (the active profile).
- * A chat whose profile was deleted throws ApiProfileMissingError (409).
- */
-function voiceSettingsFor(body: unknown): EffectiveSettings {
-  const fields = (body ?? {}) as Record<string, unknown>;
-  const chatId = typeof fields.chatId === "string" && fields.chatId ? fields.chatId : undefined;
-  const chat = chatId ? findChat(chatId, false) : null;
-  if (chat) {
-    const meta = parseChatMetadata(chat.metadata);
-    return resolveEffectiveSettings({ kind: "chat", provider: typeof meta.provider === "string" ? meta.provider : undefined, meta });
-  }
-  const provider = typeof fields.provider === "string" && fields.provider ? fields.provider : undefined;
-  const apiProfile = typeof fields.apiProfile === "string" && fields.apiProfile ? fields.apiProfile : undefined;
-  if (provider || apiProfile) return resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) });
-  return resolveEffectiveSettings({ kind: "background" });
-}
+import { ApiProfileMissingError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
 
 const log = createLogger("voice");
 
 export const voiceRouter = Router();
+
+/**
+ * The settings a voice request runs with. A request that names a chat (its
+ * `chatId` field: the message read aloud, the composer dictated into) runs on
+ * that chat's settings; one that names none runs on the background scope. A
+ * `chatId` that is present but malformed or unknown is refused, never quietly
+ * run in the background scope: that would send a chat's content somewhere its
+ * own settings may not allow.
+ */
+function voiceSettings(body: unknown): { settings: EffectiveSettings } | { status: 400 | 404 | 409; error: string; code: string } {
+  const fields = (body ?? {}) as Record<string, unknown>;
+  const raw = fields.chatId;
+  try {
+    if (raw === undefined || raw === "") {
+      // A chat not created yet (the new-chat composer): its engine and API
+      // profile, so the recording goes where that chat's content will.
+      const provider = typeof fields.provider === "string" && fields.provider ? fields.provider : undefined;
+      const apiProfile = typeof fields.apiProfile === "string" && fields.apiProfile ? fields.apiProfile : undefined;
+      if (provider || apiProfile) return { settings: resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) }) };
+      return { settings: resolveEffectiveSettings({ kind: "background" }) };
+    }
+    if (typeof raw !== "string") return { status: 400, error: "chatId must be a string", code: VOICE_ERROR_CODES.invalidChatId };
+    const chat = chatFileService.getChat(raw);
+    if (!chat) return { status: 404, error: "Chat not found", code: VOICE_ERROR_CODES.chatNotFound };
+    const meta = parseChatMetadata(chat.metadata);
+    return { settings: resolveEffectiveSettings({ kind: "chat", provider: typeof meta.provider === "string" ? meta.provider : undefined, meta }) };
+  } catch (error) {
+    // A chat on a deleted profile, or a new chat naming an unknown one: never another profile's credential.
+    if (error instanceof ApiProfileMissingError) return { status: 409, error: error.message, code: error.code };
+    throw error;
+  }
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -126,7 +137,7 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
           properties: {
             audio: { type: "string", format: "binary" },
             language: { type: "string", example: "en" },
-            chatId: { type: "string", description: "The chat being dictated into: the recording goes to that chat's OpenRouter credential (its API profile's). Omit for a new chat (then provider/apiProfile) or none." },
+            chatId: { type: "string", description: "The chat this is dictated into: runs on its settings (its API profile's OpenRouter credential). Omit for none." },
             provider: { type: "string", description: "For a chat not created yet: its engine." },
             apiProfile: { type: "string", description: "For a chat not created yet: its API profile." }
           }
@@ -135,7 +146,8 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
     }
   } */
   /* #swagger.responses[200] = { description: "{ text, model, durationMs, costUsd? } — text is empty when no speech was detected" } */
-  /* #swagger.responses[400] = { description: "NO_AUDIO, UNSUPPORTED_AUDIO, INVALID_LANGUAGE, or a refused multipart body" } */
+  /* #swagger.responses[400] = { description: "NO_AUDIO, UNSUPPORTED_AUDIO, INVALID_LANGUAGE, INVALID_CHAT_ID, or a refused multipart body" } */
+  /* #swagger.responses[404] = { description: "CHAT_NOT_FOUND — chatId names no chat" } */
   /* #swagger.responses[409] = { description: "OPENROUTER_NOT_CONFIGURED — no OpenRouter API key" } */
   /* #swagger.responses[413] = { description: "LIMIT_FILE_SIZE — recording over 12MB" } */
   /* #swagger.responses[502] = { description: "TRANSCRIPTION_FAILED — OpenRouter refused or failed the request" } */
@@ -158,6 +170,11 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
     }
     language = rawLanguage;
   }
+  const scoped = voiceSettings(req.body);
+  if ("status" in scoped) {
+    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    return;
+  }
 
   // `res` rather than `req`: a request's "close" fires as soon as its body has
   // been read, which multer has already done. The response closing before it
@@ -168,16 +185,12 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
   });
 
   try {
-    const result: TranscribeResponse = await transcribeAudio({ wav: file.buffer, language, signal: controller.signal, settings: voiceSettingsFor(req.body) });
+    const result: TranscribeResponse = await transcribeAudio({ wav: file.buffer, language, signal: controller.signal, settings: scoped.settings });
     res.json(result);
   } catch (err) {
     if (controller.signal.aborted) return; // Nobody left to answer.
     if (err instanceof VoiceNotConfiguredError) {
       res.status(409).json({ error: err.message, code: VOICE_ERROR_CODES.notConfigured });
-      return;
-    }
-    if (err instanceof ApiProfileMissingError) {
-      res.status(409).json({ error: err.message, code: err.code });
       return;
     }
     if ((err as { name?: string })?.name === "TimeoutError") {
@@ -226,10 +239,11 @@ voiceRouter.post("/speech", async (req, res) => {
   // #swagger.description = 'Synthesizes the speakable plain text of one message with the read-aloud model and voice configured in Settings → API, billed to the account-wide OpenRouter key, and answers one mp3 stream. Text over 12,000 characters (after whitespace normalization) is cut at a sentence boundary and flagged with X-Read-Aloud-Truncated: 1. Synthesized chunks are cached in memory, so a replay is free.'
   /* #swagger.requestBody = {
     required: true,
-    content: { "application/json": { schema: { type: "object", required: ["text"], properties: { text: { type: "string", example: "Hello there." }, chatId: { type: "string", description: "The chat the text came from: it is read with that chat's OpenRouter credential (its API profile's). Omit for the active one." } } } } }
+    content: { "application/json": { schema: { type: "object", required: ["text"], properties: { text: { type: "string", example: "Hello there." }, chatId: { type: "string", description: "The chat whose message this is: runs on its settings. Omit for none." } } } } }
   } */
   /* #swagger.responses[200] = { description: "audio/mpeg bytes. Headers: X-Read-Aloud-Model, X-Read-Aloud-Voice (empty when none was sent), X-Read-Aloud-Duration-Ms (when known), X-Read-Aloud-Truncated (1 when capped), X-Read-Aloud-Chunks, X-Read-Aloud-Cache (hit|partial|miss)" } */
-  /* #swagger.responses[400] = { description: "NO_TEXT, or READ_ALOUD_MODEL_UNSUPPORTED for a PCM-only model" } */
+  /* #swagger.responses[400] = { description: "NO_TEXT, INVALID_CHAT_ID, or READ_ALOUD_MODEL_UNSUPPORTED for a PCM-only model" } */
+  /* #swagger.responses[404] = { description: "CHAT_NOT_FOUND — chatId names no chat" } */
   /* #swagger.responses[409] = { description: "OPENROUTER_NOT_CONFIGURED — no OpenRouter API key" } */
   /* #swagger.responses[413] = { description: "TEXT_TOO_LONG — text over 100,000 characters" } */
   /* #swagger.responses[502] = { description: "SPEECH_FAILED — OpenRouter refused or failed the request" } */
@@ -244,6 +258,11 @@ voiceRouter.post("/speech", async (req, res) => {
     return;
   }
   if (!normalizeSpeechInput(raw)) return void noText();
+  const scoped = voiceSettings(req.body);
+  if ("status" in scoped) {
+    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    return;
+  }
 
   // The body is already parsed, so the request's own "close" has fired; the
   // response closing before it finished is what "the client went away" is.
@@ -253,7 +272,7 @@ voiceRouter.post("/speech", async (req, res) => {
   });
 
   try {
-    const result = await synthesizeSpeech({ text: raw, signal: controller.signal, settings: voiceSettingsFor(req.body) });
+    const result = await synthesizeSpeech({ text: raw, signal: controller.signal, settings: scoped.settings });
     res.set({
       "Content-Type": "audio/mpeg",
       "Content-Length": String(result.audio.length),
@@ -270,10 +289,6 @@ voiceRouter.post("/speech", async (req, res) => {
     if (controller.signal.aborted) return; // Nobody left to answer.
     if (err instanceof ReadAloudNotConfiguredError) {
       res.status(409).json({ error: err.message, code: VOICE_ERROR_CODES.notConfigured });
-      return;
-    }
-    if (err instanceof ApiProfileMissingError) {
-      res.status(409).json({ error: err.message, code: err.code });
       return;
     }
     if (err instanceof ReadAloudUnsupportedModelError) {

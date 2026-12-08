@@ -215,14 +215,18 @@ gitRouter.post("/generate-branch-name", async (req, res) => {
     }
   } */
   /* #swagger.responses[200] = { description: "Generated branch name" } */
-  /* #swagger.responses[400] = { description: "Missing prompt" } */
+  /* #swagger.responses[400] = { description: "Missing prompt, or a provider that is not a routable harness" } */
   /* #swagger.responses[500] = { description: "Failed to generate branch name" } */
   const { prompt, provider } = req.body;
   if (!prompt) return res.status(400).json({ error: "prompt is required" });
+  // Absent means Claude Code. A provider that is present but not one a chat
+  // can run on is refused rather than read as absent, which would send the
+  // prompt with Claude Code's settings instead of that chat's.
+  if (provider !== undefined && !isRoutableProvider(provider)) return res.status(400).json({ error: "Unknown provider" });
 
   try {
     // The prompt is the new chat's, so it goes where that chat's turns will go.
-    const settings = resolveEffectiveSettings({ kind: "new-chat", provider: isRoutableProvider(provider) ? provider : undefined });
+    const settings = resolveEffectiveSettings({ kind: "new-chat", provider });
     const branchName = await generateBranchName(prompt, settings);
     if (!branchName) {
       return res.status(500).json({ error: "Failed to generate branch name" });
