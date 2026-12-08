@@ -122,7 +122,7 @@ export interface ApiProfile<P extends ApiProfileProvider = ApiProfileProvider> {
   name: string;               // unique per provider, case-insensitive, 1–60 chars
   fields: Pick<AgentSettings, ApiProfileField<P>>;
   /** Harness profiles only (claude-code, codex, pi). See §5. */
-  openRouterProfileId?: string; // absent ⇒ "active"; "none"; "default"; or an OpenRouter profile id
+  openRouterProfileId?: string; // absent ⇒ "none" (named profiles); "active"; "default"; or an OpenRouter profile id
   createdAt: number; updatedAt: number;
 }
 
@@ -254,8 +254,9 @@ the **chat** scope.
 
 Harness profiles carry `openRouterProfileId`, which picks the OpenRouter
 fields in the chat's effective settings:
-- **absent / "active"**: the active OpenRouter profile. This is today's
-  behaviour, and what Default harness profiles always use.
+- **"active"**: the active OpenRouter profile. This is today's behaviour,
+  and what Default harness profiles always use. (Absent on a *named* profile
+  means **"none"**, per decision 1.)
 - **"default"**, or **an id**: that OpenRouter profile. This is how the HIPAA
   Claude Code profile points at a HIPAA OpenRouter credential.
 - **"none"**: every OpenRouter field in the effective object is cleared. That
@@ -494,24 +495,21 @@ It could be done as two PRs by folding 1 into 2. I'd rather not: PR 2's
 reviewer should be judging semantics and secrets, not scanning 30 files of
 signature changes.
 
-## 11. Open questions
+## 11. Decisions (answered 2026-12-08)
 
-1. **The OpenRouter link and "none".** §5 adds `openRouterProfileId` to harness
-   profiles, so a HIPAA chat's titles, voice and subscription routing can use a
-   HIPAA OpenRouter credential or none. The simpler alternative is no link:
-   named-profile chats would never use OpenRouter for chat-scoped calls, and
-   voice and read-aloud would always use the active OpenRouter profile. That
-   is less UI, but read-aloud of a HIPAA chat would then go to the regular key.
-   I recommend the link.
-2. **Can Default be renamed?** The plan shows "Default" as a fixed label. A
-   `defaultApiProfileLabels` map would let it read "Regular". It is cheap;
-   include it?
-3. **Deleting a profile that chats use.** The plan allows the delete, and those
-   chats refuse until switched. Counting the affected chats first means a
-   metadata scan, which is feasible and would let the confirm say "12 chats use
-   this". Worth it?
-4. **Multiple ChatGPT logins for Codex.** These need a per-profile
-   `CODEX_HOME`, which is out of scope for the reasons in §1. Confirm that's
-   acceptable.
-5. **Jobs inheriting the spawning chat's profile** (§6) protects HIPAA runs but
-   is more machinery. Keep it in PR 2, or defer it and use the active profile?
+1. **OpenRouter link: yes.** Harness profiles carry `openRouterProfileId`. A
+   *named* harness profile defaults it to **"none"** (so chat-scoped calls stay
+   on the chat's own provider/profile, never the regular OpenRouter key); only
+   Default harness profiles follow the active OpenRouter profile. Claude Code /
+   Codex "subscription via OpenRouter" in a named profile uses the **linked**
+   OpenRouter profile's key; with "none" that mode is inert and the profile
+   editor and session start say so.
+2. **Default is renamable**: `defaultApiProfileLabels?: Partial<Record<ApiProfileProvider, string>>`;
+   the id stays `"default"`.
+3. **Delete confirm shows an in-use count** when a cheap source exists (an
+   existing chat-metadata index); deleting stays allowed and affected chats
+   refuse with a clear error.
+4. **One ChatGPT login / one `CODEX_HOME` per install.**
+5. **Jobs (PR 2):** explicit profile on steps/defaults; a run spawned from a
+   chat inherits that chat's profile for same-provider steps; otherwise the
+   active profile.
