@@ -37,7 +37,7 @@ function setup(opts: { settings: PermissionReviewSettings; verdict?: ReviewVerdi
   const hooks: PermissionReviewHooks = {
     getSettings: () => opts.settings,
     getParentChatId: () => opts.parent,
-    apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     getTaskExcerpt: () => "Chat title: fix the build",
     reviewer,
@@ -196,7 +196,7 @@ describe("buildCanUseTool — review chain", () => {
     const hooks: PermissionReviewHooks = {
       getSettings: () => ({ modelReview: true, parentAnswers: false }),
       getParentChatId: () => undefined,
-      apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+      getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
       cwd: "/repo",
       reviewer: (req, opts) =>
         reviewToolCall(req, {
@@ -237,7 +237,7 @@ describe("buildCanUseTool — review chain", () => {
       {
         getSettings: () => ({ modelReview: true, parentAnswers: true }),
         getParentChatId: () => "p",
-        apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/",
         reviewer,
       },
@@ -312,7 +312,7 @@ describe("settings re-read and strict fallback", () => {
       {
         getSettings,
         getParentChatId: () => "parent-1",
-        apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/repo",
         reviewer,
         notifyParent,

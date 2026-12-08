@@ -215,7 +215,7 @@ async function run(s: Scenario, variant: AuditVariant | "ordering", opts: { inpu
       return settings;
     },
     getParentChatId: () => s.parent,
-    apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     getTaskExcerpt: opts.excerpt ?? (() => "Chat title: fix the build"),
     reviewer,
@@ -354,7 +354,7 @@ describe("audit records of a screened ask", () => {
       {
         getSettings: () => ({ modelReview: true, parentAnswers: true }),
         getParentChatId: () => undefined,
-        apiSettings: effectiveSettingsForTest({ proxyMode: "local" }),
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/repo",
         getTaskExcerpt: () => "Chat title: fix the build",
         reviewer,

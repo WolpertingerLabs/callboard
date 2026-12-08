@@ -68,12 +68,17 @@ export async function dropUnsupportedActionEfforts(alias: string, fileName: stri
   for (const entry of parsed) {
     const action = entry && typeof entry === "object" ? (entry as { action?: Record<string, unknown> }).action : undefined;
     if (!action || typeof action !== "object" || action.effort === undefined || action.effort === "") continue;
+    // Only the fields the check reads, each narrowed: a spread of the parsed
+    // archive would carry anything (a `codexRoute`, say) into the probe.
+    const provider = typeof action.provider === "string" ? action.provider : undefined;
     try {
       await assertStoredReasoningEffort({
-        ...action,
+        provider,
+        model: typeof action.model === "string" ? action.model : undefined,
+        effort: action.effort,
         cwd,
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: typeof action.provider === "string" ? action.provider : undefined }),
-      } as Parameters<typeof assertStoredReasoningEffort>[0]);
+        settings: resolveEffectiveSettings({ kind: "new-chat", provider }),
+      });
     } catch (error) {
       const label = typeof (entry as { name?: unknown }).name === "string" ? (entry as { name: string }).name : ((entry as { id?: string }).id ?? "?");
       log.warn(`Import: ${fileName} for ${alias}: dropping reasoning effort "${String(action.effort)}" on "${label}": ${(error as Error).message}`);
