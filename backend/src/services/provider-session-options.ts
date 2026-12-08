@@ -436,7 +436,7 @@ export async function buildPiExtras(
     ...(agentSettings.piApiKey?.trim() && { apiKey: agentSettings.piApiKey.trim() }),
     ...(agentSettings.piBaseUrl?.trim() && { baseUrl: agentSettings.piBaseUrl.trim() }),
     ...(chatEffort && { effort: chatEffort }),
-    ...(agentSettings.disablePromptCaching && { disablePromptCaching: true }),
+    ...(agentSettings.piDisablePromptCaching && { disablePromptCaching: true }),
     ...(piResumePath && { resumeSessionPath: piResumePath }),
     // The accessor, not its value. sendMessage's `toolPermissionPolicy` holds this
     // same function and calls it per tool call; handing the adapter a

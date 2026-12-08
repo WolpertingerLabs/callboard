@@ -1,7 +1,7 @@
 import { bindChatView, ChatViewError } from "../services/chat-view.js";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { ApiProfileMissingError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
 import { assertNativeAgentStoppable } from "../services/codex-native-agents.js";
 import { Router } from "express";
 import { NOTHING_TO_SEND, startChatTurn } from "../services/chat-turn.js";
@@ -93,6 +93,7 @@ streamRouter.post("/new/message", async (req, res) => {
             agentAlias: { type: "string", description: "Agent alias — injects Callboard agent tools MCP server into the session" },
             model: { type: "string", description: "Model for the provider of the chat. OpenRouter: a model slug (e.g. anthropic/claude-opus-4.7) or alias. Claude Code: an Anthropic model alias (opus, sonnet, haiku, opusplan) or full model ID (e.g. claude-sonnet-4-6). Omit to use the global default of the provider." },
             requireExplicitCompletion: { type: "boolean", description: "Require the session to call the objective_complete tool before it is considered done; if the stream ends without it, the session is re-prompted to continue (up to a cap). Persisted for the chat. Default: false." },
+            apiProfile: { type: "string", description: "API profile for the chat: a profile id or name of its provider's profiles (GET /api/agent-settings/profiles), or \"default\". Omit for the provider's active profile. Persisted for the chat, so every later turn uses it. An unknown profile is a 400 (code api_profile_missing)." },
             spaceId: { type: "string", description: "Space to file the new chat into. Ignored when parentChatId links it into an existing tree (a tree never spans two spaces); unknown or archived ids fall back to the folder rules, then the default space." },
             parentChatId: { type: "string", description: "Chat ID of the chat that spawned this one — links the new chat into the cross-engine chat parentage tree. Ignored when the parent has no stored record." },
             chatRole: { type: "string", description: "Free-form role label (max 40 chars) for the tree node of the new chat, e.g. subagent, monitor, engine-switch. Only used with parentChatId." },
@@ -135,6 +136,7 @@ streamRouter.post("/new/message", async (req, res) => {
     requireExplicitCompletion,
     modelReview,
     parentAnswers,
+    apiProfile,
     parentChatId,
     chatRole,
     spaceId,
@@ -209,7 +211,19 @@ streamRouter.post("/new/message", async (req, res) => {
 
   // The settings the chat being created will run with — for the effort check
   // and for the branch name generated from its prompt.
-  const newChatSettings = resolveEffectiveSettings({ kind: "new-chat", provider: isRoutableProvider(provider) ? provider : undefined });
+  // An unknown profile is refused here, before any branch or worktree exists.
+  const requestedProfile = typeof apiProfile === "string" && apiProfile.trim() ? apiProfile.trim() : undefined;
+  let newChatSettings: EffectiveSettings;
+  try {
+    newChatSettings = resolveEffectiveSettings({
+      kind: "new-chat",
+      provider: isRoutableProvider(provider) ? provider : undefined,
+      ...(requestedProfile && { profile: requestedProfile }),
+    });
+  } catch (error) {
+    if (error instanceof ApiProfileMissingError) return res.status(400).json({ error: error.message, code: error.code });
+    throw error;
+  }
   try {
     await assertReasoningEffort({ provider: isRoutableProvider(provider) ? provider : undefined, model, effort, cwd: folder, settings: newChatSettings });
   } catch (error) {
@@ -389,6 +403,7 @@ streamRouter.post("/new/message", async (req, res) => {
       ...(safeProvider && { provider: safeProvider }),
       ...(safeEffort && { effort: safeEffort }),
       ...(safeModel && { model: safeModel }),
+      ...(requestedProfile && { apiProfile: requestedProfile }),
       ...(safeClientTrackingId && { clientTrackingId: safeClientTrackingId }),
       ...(workspaceId && { workspaceId }),
       // Boolean-validated at the route boundary; anything else is dropped
@@ -464,7 +479,8 @@ streamRouter.post("/:id/message", async (req, res) => {
             acknowledgeBranchDrift: { type: "boolean", description: "Acknowledge and proceed despite branch drift (branch changed since last message)" },
             model: { type: "string", description: "Model to persist for this chat. Claude Code chats: an Anthropic model alias (opus, sonnet, haiku, opusplan) or full model ID. Other harnesses: whatever model identifier that harness accepts. Empty string clears the per-chat override and reverts to the global default." },
             effort: { type: "string", enum: ["persistent", "ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", ""], description: "Reasoning-effort level to persist for this chat. Only honored for harnesses that take one (codex, pi); ignored otherwise. Omit to leave the existing effort untouched; pass empty string to clear the per-chat override." },
-            requireExplicitCompletion: { type: "boolean", description: "Override the explicit-completion requirement for this message only. Omit to inherit the persisted setting of the chat." }
+            requireExplicitCompletion: { type: "boolean", description: "Override the explicit-completion requirement for this message only. Omit to inherit the persisted setting of the chat." },
+            apiProfile: { type: "string", description: "Switch the chat to this API profile (id or name of its provider's profiles, or \"default\") from this message on; persisted. Omit to keep the chat's profile. Unknown profile: 400 (code api_profile_missing)." }
           }
         }
       }
@@ -472,7 +488,7 @@ streamRouter.post("/:id/message", async (req, res) => {
   } */
   /* #swagger.responses[200] = { description: "SSE stream opening with a server_info frame, then message_update, permission_request, message_complete, and message_error events" } */
   /* #swagger.responses[400] = { description: "Missing prompt (and no imageIds)" } */
-  const { prompt: rawPrompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion } = req.body;
+  const { prompt: rawPrompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, apiProfile } = req.body;
   log.debug(`POST /${req.params.id}/message — chatId=${req.params.id}, promptLen=${rawPrompt?.length || 0}, images=${imageIds?.length || 0}`);
   const prompt: string = rawPrompt || "";
   if (nothingToSend(prompt, imageIds)) return res.status(400).json(NOTHING_TO_SEND);
@@ -498,6 +514,7 @@ streamRouter.post("/:id/message", async (req, res) => {
       model,
       effort,
       requireExplicitCompletion,
+      apiProfile,
       chatView,
     });
     if (!turn.ok) return res.status(turn.status).json(turn.body);
@@ -520,6 +537,9 @@ streamRouter.post("/:id/message", async (req, res) => {
       return;
     }
     if (err instanceof ChatContextChangedError) return res.status(409).json({ error: err.message, code: "chat_context_changed" });
+    // The chat's profile was deleted: never run it on another one. The client
+    // can switch the chat (apiProfile) and send again.
+    if (err instanceof ApiProfileMissingError) return res.status(409).json({ error: err.message, code: err.code });
     // A chat pinned to a removed harness is a client-state condition, not a
     // server fault — see sendRetiredProviderError. Logged at warn for the same
     // reason: nothing here needs fixing.

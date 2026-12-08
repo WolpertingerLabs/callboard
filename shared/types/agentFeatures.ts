@@ -32,6 +32,13 @@ export interface CronAction {
    */
   effort?: EffortLevel;
   /**
+   * API profile for the session — a profile name or id of the action
+   * provider's profiles (Settings → API), or "default". Omit for the
+   * provider's active profile. One that no longer exists when the action fires
+   * fails that run, never falls back.
+   */
+  apiProfile?: string;
+  /**
    * Require the spawned session to explicitly call the objective_complete
    * tool before it is considered done. If the session's message stream ends
    * without the call, it is re-prompted to continue (up to a cap). Default:

@@ -504,6 +504,7 @@ export function createRun(
   parent?: RunParentLink,
   rootChatId?: string,
   executionKey?: ExecutionKey,
+  spawnApiProfile?: JobRun["spawnApiProfile"],
 ): JobRun {
   const now = new Date().toISOString();
   const run: JobRun = {
@@ -528,6 +529,7 @@ export function createRun(
     // the spawning chat's tree, never caller-chosen (membership is lineage).
     ...(rootChatId && { rootChatId }),
     ...(executionKey && { executionKey }),
+    ...(spawnApiProfile && { spawnApiProfile }),
     createdAt: now,
     updatedAt: now,
   };
@@ -889,6 +891,11 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
   // Step-level `outputs` is a string[] (the definition-level `outputs` is a
   // Record) — reject the wrong shape here so the runner's iterations never
   // throw on it.
+  // A profile's existence is checked when the step starts — profiles can be
+  // created and deleted after the job is saved — so only the shape here.
+  const checkApiProfile = (label: string, apiProfile: unknown): void => {
+    if (apiProfile !== undefined && (typeof apiProfile !== "string" || !apiProfile.trim())) errors.push(`${label}: apiProfile must be a profile name or id`);
+  };
   const checkStepOutputs = (stepId: string, outputs: unknown): void => {
     if (outputs === undefined) return;
     if (!Array.isArray(outputs) || outputs.some((key) => typeof key !== "string")) {
@@ -948,6 +955,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         else checkTemplate(step.id, "prompt", step.prompt);
         checkStepOutputs(step.id, step.outputs);
         if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        checkApiProfile(`step "${step.id}"`, step.apiProfile);
         if (step.retry && (!Number.isInteger(step.retry.attempts) || step.retry.attempts < 1)) {
           errors.push(`step "${step.id}": retry.attempts must be a positive integer`);
         }
@@ -965,6 +973,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         if (!(step.intervalMinutes >= 1)) errors.push(`step "${step.id}": intervalMinutes must be >= 1`);
         if (!Number.isInteger(step.maxAttempts) || step.maxAttempts < 1) errors.push(`step "${step.id}": maxAttempts must be a positive integer`);
         if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        checkApiProfile(`step "${step.id}"`, step.apiProfile);
         checkTarget(step.id, "onTimeout", step.onTimeout, true);
         break;
       case "wait_event":
@@ -1033,6 +1042,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
           if (branch.model && branch.provider && !MODEL_CAPABLE_PROVIDERS.includes(branch.provider)) {
             errors.push(`${label}: ${MODEL_PROVIDER_ERROR}`);
           }
+          checkApiProfile(label, (branch as { apiProfile?: unknown }).apiProfile);
         });
         break;
       }

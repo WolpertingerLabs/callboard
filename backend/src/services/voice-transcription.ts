@@ -17,7 +17,7 @@
  * ./openrouter-completion.ts}): 429/5xx/network failures retry twice with
  * backoff; a 4xx, a timeout or a caller cancellation does not.
  */
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
 import { resolveVoiceModel, resolveVoiceModelKind } from "./openrouter-voice-models.js";
@@ -105,6 +105,12 @@ export interface TranscribeAudioRequest {
   language?: string;
   /** Caller cancellation, composed with the per-attempt timeout. */
   signal?: AbortSignal;
+  /**
+   * The settings of the chat being dictated into (or background work): its
+   * OpenRouter credential. A chat on a profile linked to no OpenRouter
+   * credential has none, and is refused like an unconfigured install.
+   */
+  settings: EffectiveSettings;
 }
 
 interface RawTranscriptionResponse {
@@ -121,7 +127,7 @@ interface RawChatResponse {
 
 /** Transcribe one recording. See the module comment for the two paths. */
 export async function transcribeAudio(req: TranscribeAudioRequest): Promise<TranscribeResponse> {
-  const settings = resolveEffectiveSettings({ kind: "background" });
+  const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new VoiceNotConfiguredError();
 

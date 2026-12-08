@@ -1,0 +1,351 @@
+/**
+ * API profiles on the wire: a chat on a named profile sends everything it sends
+ * — its turns, its resume, its title, summary and permission review — to that
+ * profile's endpoint with that profile's credential, and never touches the
+ * regular endpoint or the account-wide OpenRouter key. Through the production
+ * paths (`sendMessage`, the one-shot completions, voice and read aloud), with
+ * the **real** bundled Claude Code CLI and the real pi library, against three
+ * local stand-ins:
+ *
+ * - `regular`: the Default Claude Code / pi endpoint;
+ * - `hipaa`: the "HIPAA" profile's OpenRouter-style Anthropic gateway;
+ * - `openrouter`: the account-wide OpenRouter API (Default OpenRouter
+ *   profile), which does utility completions, voice and read aloud.
+ *
+ * Hermetic: temp HOME / CLAUDE_CONFIG_DIR / CODEX_HOME / data dir, bogus keys, loopback APIs.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import http from "node:http";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { StreamEvent } from "shared/types/index.js";
+
+const root = mkdtempSync(join(tmpdir(), "callboard-apiprofiles-"));
+const home = join(root, "home");
+for (const d of [join(root, "data"), join(home, ".claude"), join(home, ".codex")]) mkdirSync(d, { recursive: true });
+const savedEnv = { ...process.env };
+// Before the imports below: paths.ts fixes the data dir and transcript root when it loads.
+Object.assign(process.env, {
+  CALLBOARD_DATA_DIR: join(root, "data"),
+  HOME: home,
+  CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  CODEX_HOME: join(home, ".codex"),
+});
+
+// The SDK's bundled CLI, never a host `claude` on PATH.
+vi.mock("./claude-binary.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./claude-binary.js")>()),
+  getClaudeCodeExecutablePath: async () => undefined,
+}));
+vi.mock("./proxy-singleton.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./proxy-singleton.js")>()),
+  ensureCallerEnrolled: async () => true,
+  fetchProxyRoutes: async () => ({ routes: [], configured: false, stale: false }),
+}));
+
+const { sendMessage } = await import("./claude.js");
+const { generateChatTitle } = await import("./quick-completion.js");
+const { runChatModelCompletion } = await import("./chat-model-completion.js");
+const { reviewToolCall } = await import("./permission-review.js");
+const { transcribeAudio, VoiceNotConfiguredError } = await import("./voice-transcription.js");
+const { synthesizeSpeech, ReadAloudNotConfiguredError } = await import("./read-aloud.js");
+const { updateAgentSettings } = await import("./agent-settings.js");
+const { createApiProfile, updateApiProfile, deleteApiProfile, setActiveApiProfile } = await import("./api-profiles.js");
+const { resolveEffectiveSettings, ApiProfileMissingError } = await import("./effective-settings.js");
+const { chatFileService } = await import("./chat-file-service.js");
+const { startChatTurn } = await import("./chat-turn.js");
+const { parseChatMetadata } = await import("../utils/chat-metadata.js");
+
+interface Hit {
+  path: string;
+  authorization?: string;
+  apiKey?: string;
+  cachePaths: string[];
+  body: string;
+}
+
+/** JSON paths of every `cache_control` key in `v`. */
+function cachePaths(v: unknown, path = ""): string[] {
+  if (!v || typeof v !== "object") return [];
+  return Object.entries(v).flatMap(([k, x]) => (k === "cache_control" ? [`${path}.${k}`] : cachePaths(x, `${path}.${k}`)));
+}
+
+/** A Messages API / OpenAI-compatible stand-in recording every request it gets. */
+function stub() {
+  const hits: Hit[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      hits.push({
+        path: req.url ?? "",
+        authorization: req.headers.authorization,
+        apiKey: req.headers["x-api-key"] as string | undefined,
+        cachePaths: cachePaths(body),
+        body: raw,
+      });
+      if (!req.url?.includes("/v1/messages") || req.url.includes("count_tokens")) {
+        // Anything else (OpenRouter chat completions included) answers like a chat completion.
+        return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+      }
+      const msg = { id: "msg_1", type: "message", role: "assistant", model: "claude-test", content: [], stop_reason: null, stop_sequence: null };
+      const usage = { input_tokens: 1, output_tokens: 1 };
+      if (!body.stream) {
+        // A plain-text answer: the review parser reads JSON, a title reads text.
+        const text = JSON.stringify({ verdict: "escalate", reason: "stub" });
+        return void res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ ...msg, content: [{ type: "text", text }], stop_reason: "end_turn", usage }));
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
+      ev("message_start", { message: { ...msg, usage } });
+      ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "ok" } });
+      ev("content_block_stop", { index: 0 });
+      ev("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
+      ev("message_stop", {});
+      res.end();
+    });
+  });
+  return { hits, server, url: "" };
+}
+
+const regular = stub();
+const hipaa = stub();
+const openrouter = stub();
+const reset = () => {
+  for (const s of [regular, hipaa, openrouter]) s.hits.length = 0;
+};
+
+beforeAll(async () => {
+  for (const s of [regular, hipaa, openrouter]) {
+    await new Promise<void>((r) => s.server.listen(0, "127.0.0.1", r));
+    s.url = `http://127.0.0.1:${(s.server.address() as { port: number }).port}`;
+  }
+  for (const k of Object.keys(process.env)) {
+    if (
+      /^(ANTHROPIC_|OPENROUTER_|OPENAI_|CLAUDE_CODE_|AWS_|GOOGLE_|CLOUD_ML_|PI_)/.test(k) ||
+      /PROMPT_CACHING/.test(k) ||
+      k === "CLAUDECODE" ||
+      /_PROXY$/i.test(k)
+    )
+      delete process.env[k];
+  }
+  Object.assign(process.env, { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", PI_OFFLINE: "1" });
+  // Default: the regular endpoint, caching on, and an account-wide OpenRouter
+  // key that does utility completions, voice and read aloud.
+  updateAgentSettings({
+    apiBaseUrl: regular.url,
+    apiKey: "sk-ant-regular-0000",
+    openRouterApiKey: "sk-or-default-0000",
+    openRouterBaseUrl: `${openrouter.url}/api/v1`,
+    openRouterUtilityCompletions: true,
+    piProviderId: "anthropic",
+    piModel: "claude-opus-4-5",
+    piApiKey: "pi-regular-0000",
+    piBaseUrl: regular.url,
+  });
+});
+afterAll(() => {
+  for (const s of [regular, hipaa, openrouter]) s.server.close();
+  process.env = savedEnv;
+  rmSync(root, { recursive: true, force: true });
+});
+
+let n = 0;
+/** One turn through sendMessage; returns the chat id. */
+async function turn(opts: Record<string, unknown>): Promise<string> {
+  const emitter = await sendMessage({
+    clientTrackingId: `apiprofiles-${++n}`,
+    triggered: true,
+    defaultPermissions: { fileRead: "allow", fileWrite: "allow", codeExecution: "allow", webAccess: "allow" },
+    ...opts,
+  } as never);
+  return new Promise((resolve, reject) => {
+    let chatId = "";
+    const timer = setTimeout(() => reject(new Error("turn timed out")), 60_000);
+    emitter.on("event", (e: StreamEvent & { chatId?: string; message?: string }) => {
+      if (e.chatId) chatId = e.chatId;
+      if (e.type !== "done" && e.type !== "error") return;
+      clearTimeout(timer);
+      if (e.type === "error") reject(new Error(e.message));
+      else resolve(chatId);
+    });
+  });
+}
+
+/** Resolve when a turn's emitter finishes. */
+function done(emitter: import("node:events").EventEmitter): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("turn timed out")), 60_000);
+    emitter.on("event", (e: StreamEvent & { message?: string }) => {
+      if (e.type !== "done" && e.type !== "error") return;
+      clearTimeout(timer);
+      if (e.type === "error") reject(new Error(e.message));
+      else resolve();
+    });
+  });
+}
+
+function chatSettings(chatId: string) {
+  const meta = parseChatMetadata(chatFileService.getChat(chatId)!.metadata);
+  return { meta, settings: resolveEffectiveSettings({ kind: "chat", provider: typeof meta.provider === "string" ? meta.provider : undefined, meta }) };
+}
+
+/**
+ * What may reach the account-wide OpenRouter endpoint during a HIPAA chat: the
+ * shared model catalog (`GET …/models`), which carries no credential and no
+ * chat content. Anything else — a completion, audio, a key — is a leak.
+ */
+const leaks = (hits: Hit[]) => hits.filter((h) => !(h.path.endsWith("/models") && !h.authorization && !h.apiKey && !h.body));
+
+const messageHits = (hits: Hit[]) => hits.filter((h) => h.path.includes("/v1/messages") && !h.path.includes("count_tokens"));
+
+describe("a Claude Code chat on the HIPAA profile", () => {
+  let hipaaId = "";
+  let chatId = "";
+
+  beforeAll(() => {
+    // OpenRouter-routed, its own gateway and key, prompt caching off. No
+    // OpenRouter link: a new named profile's link is "none".
+    const profile = createApiProfile("claude-code", { name: "HIPAA" });
+    updateApiProfile("claude-code", profile.id, {
+      fields: {
+        claudeCodeUseOpenRouter: true,
+        claudeCodeOpenRouterApiKey: "sk-or-hipaa-1111",
+        claudeCodeOpenRouterBaseUrl: hipaa.url,
+        disablePromptCaching: true,
+      },
+    });
+    hipaaId = profile.id;
+  });
+
+  it("runs every turn on the HIPAA gateway with its own token, no cache_control, and is stamped with the profile", async () => {
+    reset();
+    const repo = join(root, "repo-hipaa");
+    mkdirSync(repo, { recursive: true });
+    chatId = await turn({ prompt: "hipaa-probe", folder: repo, apiProfile: "hipaa" });
+
+    expect(chatSettings(chatId).meta.apiProfileId).toBe(hipaaId);
+    const sent = messageHits(hipaa.hits);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer sk-or-hipaa-1111");
+      expect(hit.apiKey).toBeUndefined();
+      expect(hit.cachePaths).toEqual([]);
+    }
+    expect(regular.hits).toEqual([]);
+    expect(leaks(openrouter.hits)).toEqual([]);
+    // Nothing of Default's credentials reached the gateway either.
+    expect(JSON.stringify(hipaa.hits)).not.toMatch(/sk-ant-regular|sk-or-default/);
+  }, 120_000);
+
+  it("resumes on HIPAA even after another profile becomes active", async () => {
+    const other = createApiProfile("claude-code", { name: "Other" });
+    updateApiProfile("claude-code", other.id, { fields: { apiBaseUrl: regular.url, apiKey: "sk-ant-other-2222" } });
+    setActiveApiProfile("claude-code", other.id);
+    try {
+      reset();
+      await turn({ prompt: "hipaa second turn", chatId });
+      expect(messageHits(hipaa.hits).some((h) => h.body.includes("hipaa second turn"))).toBe(true);
+      expect(regular.hits).toEqual([]);
+    } finally {
+      setActiveApiProfile("claude-code", "default");
+    }
+  }, 120_000);
+
+  it("its title, summary and permission review go to the HIPAA gateway; voice and read aloud have no credential", async () => {
+    const { settings } = chatSettings(chatId);
+    reset();
+    await generateChatTitle("title-probe", settings);
+    await runChatModelCompletion({ provider: "claude-code", prompt: "summary-probe", settings });
+    await reviewToolCall({ toolName: "Bash", input: { command: "ls" }, cwd: root, category: "codeExecution" }, { settings });
+    await expect(transcribeAudio({ wav: Buffer.alloc(64), settings })).rejects.toBeInstanceOf(VoiceNotConfiguredError);
+    await expect(synthesizeSpeech({ text: "read-aloud-probe", settings })).rejects.toBeInstanceOf(ReadAloudNotConfiguredError);
+
+    const bodies = messageHits(hipaa.hits).map((h) => h.body);
+    for (const probe of ["title-probe", "summary-probe", "Bash"]) expect(bodies.some((b) => b.includes(probe))).toBe(true);
+    for (const hit of messageHits(hipaa.hits)) {
+      expect(hit.authorization).toBe("Bearer sk-or-hipaa-1111");
+      expect(hit.cachePaths).toEqual([]);
+    }
+    expect(leaks(openrouter.hits)).toEqual([]);
+    expect(regular.hits).toEqual([]);
+  }, 120_000);
+
+  it("control: a Default chat's title goes to the account-wide OpenRouter key", async () => {
+    reset();
+    const repo = join(root, "repo-default");
+    mkdirSync(repo, { recursive: true });
+    const defaultChat = await turn({ prompt: "default-probe", folder: repo });
+    expect(chatSettings(defaultChat).meta.apiProfileId).toBeUndefined();
+    expect(messageHits(regular.hits).length).toBeGreaterThan(0);
+    expect(messageHits(regular.hits).every((h) => h.apiKey === "sk-ant-regular-0000")).toBe(true);
+    await generateChatTitle("default-title-probe", chatSettings(defaultChat).settings);
+    expect(openrouter.hits.some((h) => h.authorization === "Bearer sk-or-default-0000" && h.body.includes("default-title-probe"))).toBe(true);
+    expect(hipaa.hits).toEqual([]);
+  }, 120_000);
+
+  it("a Default chat switched to HIPAA (POST /:id/message apiProfile) runs there from that message on", async () => {
+    const repo = join(root, "repo-switch");
+    mkdirSync(repo, { recursive: true });
+    const switching = await turn({ prompt: "before switch", folder: repo });
+    reset();
+    const refused = await startChatTurn({ chatId: switching, prompt: "x", apiProfile: "No such profile" });
+    expect(refused).toMatchObject({ ok: false, status: 400 });
+    const result = await startChatTurn({ chatId: switching, prompt: "after switch", apiProfile: "HIPAA" });
+    if (!result.ok) throw new Error(JSON.stringify(result.body));
+    await done(result.emitter);
+    expect(chatSettings(switching).meta.apiProfileId).toBe(hipaaId);
+    expect(messageHits(hipaa.hits).some((h) => h.body.includes("after switch"))).toBe(true);
+    expect(regular.hits).toEqual([]);
+  }, 120_000);
+
+  it("once the profile is deleted the chat refuses to run, and sends nothing anywhere", async () => {
+    deleteApiProfile("claude-code", hipaaId);
+    reset();
+    await expect(turn({ prompt: "after delete", chatId })).rejects.toBeInstanceOf(ApiProfileMissingError);
+    expect([...hipaa.hits, ...regular.hits, ...leaks(openrouter.hits)]).toEqual([]);
+  }, 60_000);
+});
+
+describe("a pi chat on a named profile", () => {
+  it("hands pi the profile's key, endpoint and cacheRetention none — not Default's", async () => {
+    const profile = createApiProfile("pi", { name: "pi HIPAA" });
+    updateApiProfile("pi", profile.id, {
+      fields: { piProviderId: "anthropic", piModel: "claude-opus-4-5", piApiKey: "pi-hipaa-3333", piBaseUrl: hipaa.url, piDisablePromptCaching: true },
+    });
+    reset();
+    const repo = join(root, "pi-hipaa");
+    mkdirSync(repo, { recursive: true });
+    const chatId = await turn({ provider: "pi", prompt: "pi-probe", folder: repo, apiProfile: profile.id });
+    await turn({ prompt: "pi second turn", chatId });
+
+    const sent = messageHits(hipaa.hits);
+    expect(sent.some((h) => h.body.includes("pi second turn"))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.apiKey).toBe("pi-hipaa-3333");
+      expect(hit.cachePaths).toEqual([]);
+    }
+    expect(regular.hits).toEqual([]);
+    expect(leaks(openrouter.hits)).toEqual([]);
+  }, 120_000);
+
+  it("control: Default pi still runs on the regular endpoint with its own key", async () => {
+    reset();
+    const repo = join(root, "pi-default");
+    mkdirSync(repo, { recursive: true });
+    await turn({ provider: "pi", prompt: "pi-default-probe", folder: repo });
+    expect(messageHits(regular.hits).length).toBeGreaterThan(0);
+    expect(messageHits(regular.hits).every((h) => h.apiKey === "pi-regular-0000")).toBe(true);
+    expect(hipaa.hits).toEqual([]);
+  }, 60_000);
+});

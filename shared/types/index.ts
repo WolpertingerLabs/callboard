@@ -252,8 +252,37 @@ export type {
   QuietHours,
 } from "./agentFeatures.js";
 
-export type { AgentSettings, KeyAliasInfo, EnrolledCaller, EnrolledCallerAgent, SecretSettingField } from "./agentSettings.js";
-export { SECRET_SETTING_FIELDS, SECRET_MASK_PREFIX, maskSecret, isMaskedSecret, DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS } from "./agentSettings.js";
+export type {
+  AgentSettings,
+  KeyAliasInfo,
+  EnrolledCaller,
+  EnrolledCallerAgent,
+  SecretSettingField,
+  ApiProfile,
+  ApiProfiles,
+  ApiProfileField,
+  ApiProfileProvider,
+  ApiProfileSummary,
+  ApiProfilesListing,
+  HarnessApiProfileProvider,
+  OpenRouterProfileLink,
+} from "./agentSettings.js";
+export {
+  SECRET_SETTING_FIELDS,
+  SECRET_MASK_PREFIX,
+  maskSecret,
+  isMaskedSecret,
+  DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS,
+  API_PROFILE_PROVIDERS,
+  API_PROFILE_FIELDS,
+  GLOBAL_SETTING_FIELDS,
+  DEFAULT_API_PROFILE_ID,
+  OPENROUTER_LINK_NONE,
+  OPENROUTER_LINK_ACTIVE,
+  defaultApiProfileLabel,
+  apiProfileProviderForHarness,
+  apiProfileSecretFields,
+} from "./agentSettings.js";
 
 export type {
   InterruptedChatItem,

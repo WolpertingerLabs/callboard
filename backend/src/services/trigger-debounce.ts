@@ -138,6 +138,7 @@ function flushBatch(key: string): void {
     ...(trigger.action.provider && { provider: trigger.action.provider }),
     ...(trigger.action.model && { model: trigger.action.model }),
     ...(trigger.action.effort && { effort: trigger.action.effort }),
+    ...(trigger.action.apiProfile && { apiProfile: trigger.action.apiProfile }),
     ...(trigger.action.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   }).catch((err) => {
     log.error(`[${key}] Debounced trigger dispatch failed: ${err.message}`);

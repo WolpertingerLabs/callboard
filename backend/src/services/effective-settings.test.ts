@@ -29,9 +29,10 @@ const SCOPES = [
   { kind: "chat", provider: undefined, meta: {} },
 ] as const;
 
-describe("resolveEffectiveSettings (no profiles yet)", () => {
-  it.each(SCOPES)("resolves %o to the stored settings, unchanged", (scope) => {
-    expect(resolveEffectiveSettings(scope)).toEqual(stored);
+describe("resolveEffectiveSettings with no profiles", () => {
+  it.each(SCOPES)("resolves %o to the stored settings, plus pi's resolved prompt-cache switch", (scope) => {
+    // With no profiles, the only addition: pi's Default follows the old shared switch.
+    expect(resolveEffectiveSettings(scope)).toEqual({ ...stored, piDisablePromptCaching: true });
   });
 
   it("uses a base the caller already read instead of reading again", () => {

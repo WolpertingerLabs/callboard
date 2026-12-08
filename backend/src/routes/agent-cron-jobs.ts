@@ -76,7 +76,7 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     await assertReasoningEffort({
       ...cronAction,
       cwd: getAgentWorkspacePath(alias),
-      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider }),
+      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider, profile: cronAction.apiProfile }),
     });
   } catch (error) {
     res.status(400).json({ error: (error as Error).message });
@@ -121,7 +121,7 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
       await assertReasoningEffort({
         ...safeUpdates.action,
         cwd: getAgentWorkspacePath(alias),
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: safeUpdates.action.provider }),
+        settings: resolveEffectiveSettings({ kind: "new-chat", provider: safeUpdates.action.provider, profile: safeUpdates.action.apiProfile }),
       });
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
@@ -173,6 +173,7 @@ agentCronJobsRouter.post("/:jobId/run", async (req: Request, res: Response): Pro
     ...(job.action?.provider && { provider: job.action.provider }),
     ...(job.action?.model && { model: job.action.model }),
     ...(job.action?.effort && { effort: job.action.effort }),
+    ...(job.action?.apiProfile && { apiProfile: job.action.apiProfile }),
     ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   }).catch((err) => {
     log.error(`Manual cron run failed for job ${jobId}: ${err}`);

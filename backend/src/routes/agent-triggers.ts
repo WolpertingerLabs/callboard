@@ -147,7 +147,7 @@ agentTriggersRouter.post("/", async (req: Request, res: Response): Promise<void>
     await assertReasoningEffort({
       ...cronAction,
       cwd: getAgentWorkspacePath(alias),
-      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider }),
+      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider, profile: cronAction.apiProfile }),
     });
   } catch (error) {
     res.status(400).json({ error: (error as Error).message });
@@ -206,7 +206,7 @@ agentTriggersRouter.put("/:triggerId", async (req: Request, res: Response): Prom
       await assertReasoningEffort({
         ...updates.action,
         cwd: getAgentWorkspacePath(alias),
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: updates.action.provider }),
+        settings: resolveEffectiveSettings({ kind: "new-chat", provider: updates.action.provider, profile: updates.action.apiProfile }),
       });
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });

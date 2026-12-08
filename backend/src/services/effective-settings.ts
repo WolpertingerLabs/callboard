@@ -25,12 +25,51 @@
  *   will create one: cron actions, triggers, job steps).
  * - `chat`: an existing chat, identified by its parsed metadata.
  *
- * Today every scope resolves to the stored settings unchanged; the scopes exist
- * so profile selection lands in one function. `settings-access.test.ts` keeps
- * new files from reading the global settings around this door.
+ * ## API profiles
+ *
+ * A provider's API fields can come from a named profile (plans/api-config-profiles.md).
+ * Resolution, for one read of the stored settings:
+ *
+ * 1. The scope's own harness runs on the chat's stamped profile (`chat`), the
+ *    profile the request named (`new-chat`), or else that provider's active
+ *    one. A profile that does not exist throws {@link ApiProfileMissingError}
+ *    — never a fallback to Default, which could send a chat's content to an
+ *    endpoint the user moved it off.
+ * 2. Every other harness, and every harness for `background`, uses its active
+ *    profile.
+ * 3. A profile replaces ALL of its provider's fields: a field it leaves blank is
+ *    blank, not Default's value.
+ * 4. The OpenRouter fields come from the active OpenRouter profile, except for
+ *    a chat (or new chat) on a NAMED harness profile, which uses the
+ *    OpenRouter profile that profile links — `"none"` (the default) clears
+ *    them, so that chat's title, review, voice and read aloud never reach the
+ *    account-wide OpenRouter key.
+ * 5. pi's Default prompt-cache switch follows the old shared
+ *    `disablePromptCaching` until `piDisablePromptCaching` is set.
+ *
+ * With no profiles defined, steps 1–4 change nothing: every scope resolves to
+ * the stored settings (plus the resolved pi switch). `settings-access.test.ts`
+ * keeps new files from reading the global settings around this door.
  */
-import type { AgentSettings } from "shared/types/index.js";
+import {
+  API_PROFILE_FIELDS,
+  DEFAULT_API_PROFILE_ID,
+  OPENROUTER_LINK_ACTIVE,
+  OPENROUTER_LINK_NONE,
+  apiProfileProviderForHarness,
+  type AgentSettings,
+  type ApiProfileProvider,
+  type HarnessApiProfileProvider,
+} from "shared/types/index.js";
 import { getAgentSettings } from "./agent-settings.js";
+import { ApiProfileMissingError, activeApiProfileId, apiProfileName, findApiProfile, resolveApiProfileRef } from "./api-profiles.js";
+import { createLogger } from "../utils/logger.js";
+import { recordProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
+
+export { ApiProfileMissingError } from "./api-profiles.js";
+export { effectiveProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
+
+const log = createLogger("effective-settings");
 
 declare const EFFECTIVE_SETTINGS: unique symbol;
 
@@ -50,10 +89,97 @@ export type SettingsScope =
   /**
    * A chat about to be created on `provider` (undefined ⇒ claude-code), or an
    * automation definition (cron action, trigger, job step) that will create one.
+   * `profile` is the profile it asked for — an id or a name; omitted ⇒ the
+   * provider's active profile.
    */
-  | { kind: "new-chat"; provider: string | undefined }
+  | { kind: "new-chat"; provider: string | undefined; profile?: string }
   /** An existing chat: every turn, resume and utility call made on its behalf. */
   | { kind: "chat"; provider: string | undefined; meta: ChatSettingsMeta };
+
+export interface ApiProfileSelection extends ApiProfileProvenance {
+  settings: EffectiveSettings;
+  /** The display name of the harness's profile. */
+  profileName: string;
+}
+
+const HARNESSES: readonly HarnessApiProfileProvider[] = ["claude-code", "codex", "pi"];
+
+/** Replace every field of `provider` with the profile's (absent ⇒ unset, never Default's). */
+function applyFields(out: Record<string, unknown>, provider: ApiProfileProvider, fields: Record<string, unknown> | undefined): void {
+  for (const field of API_PROFILE_FIELDS[provider]) {
+    const value = fields?.[field];
+    if (value === undefined) delete out[field];
+    else out[field] = value;
+  }
+}
+
+const warnedStaleActive = new Set<string>();
+
+/**
+ * Resolve `scope` and report which profiles it used. Throws
+ * {@link ApiProfileMissingError} when the scope's own harness names a profile
+ * that does not exist (a stamped one, a requested one, or a stale active one).
+ */
+export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSettings = getAgentSettings()): ApiProfileSelection {
+  const out: Record<string, unknown> = { ...base };
+  if (base.piDisablePromptCaching === undefined && base.disablePromptCaching !== undefined) out.piDisablePromptCaching = base.disablePromptCaching;
+
+  const harness = scope.kind === "background" ? undefined : apiProfileProviderForHarness(scope.provider);
+  let profileId = DEFAULT_API_PROFILE_ID;
+  if (harness && scope.kind === "chat") {
+    const stamped = scope.meta.apiProfileId;
+    profileId = typeof stamped === "string" && stamped ? stamped : DEFAULT_API_PROFILE_ID;
+    if (profileId !== DEFAULT_API_PROFILE_ID && !findApiProfile(base, harness, profileId)) throw new ApiProfileMissingError(harness, profileId, "chat");
+  } else if (harness && scope.kind === "new-chat") {
+    profileId = scope.profile?.trim() ? resolveApiProfileRef(base, harness, scope.profile) : activeApiProfileId(base, harness);
+    if (profileId !== DEFAULT_API_PROFILE_ID && !findApiProfile(base, harness, profileId)) throw new ApiProfileMissingError(harness, profileId);
+  }
+
+  const namedProviders: ApiProfileProvider[] = [];
+  for (const provider of HARNESSES) {
+    const id = provider === harness ? profileId : activeApiProfileId(base, provider);
+    if (id === DEFAULT_API_PROFILE_ID) continue;
+    const profile = findApiProfile(base, provider, id);
+    if (profile) {
+      applyFields(out, provider, profile.fields);
+      namedProviders.push(provider);
+    } else if (!warnedStaleActive.has(`${provider}:${id}`)) {
+      // Only reachable by hand-editing: deleting the active profile resets it.
+      warnedStaleActive.add(`${provider}:${id}`);
+      log.warn(`The active ${provider} API profile ${id} does not exist; work that names no ${provider} profile uses Default`);
+    }
+  }
+
+  let openRouterProfileId: string;
+  if (harness && profileId !== DEFAULT_API_PROFILE_ID) {
+    const link = findApiProfile(base, harness, profileId)?.openRouterProfileId ?? OPENROUTER_LINK_NONE;
+    openRouterProfileId = link === OPENROUTER_LINK_ACTIVE ? activeApiProfileId(base, "openrouter") : link;
+    // A link to a deleted profile fails closed.
+    if (
+      openRouterProfileId !== OPENROUTER_LINK_NONE &&
+      openRouterProfileId !== DEFAULT_API_PROFILE_ID &&
+      !findApiProfile(base, "openrouter", openRouterProfileId)
+    ) {
+      openRouterProfileId = OPENROUTER_LINK_NONE;
+    }
+  } else {
+    openRouterProfileId = activeApiProfileId(base, "openrouter");
+    if (openRouterProfileId !== DEFAULT_API_PROFILE_ID && !findApiProfile(base, "openrouter", openRouterProfileId))
+      openRouterProfileId = DEFAULT_API_PROFILE_ID;
+  }
+  if (openRouterProfileId === OPENROUTER_LINK_NONE) {
+    applyFields(out, "openrouter", undefined);
+    namedProviders.push("openrouter");
+  } else if (openRouterProfileId !== DEFAULT_API_PROFILE_ID) {
+    applyFields(out, "openrouter", findApiProfile(base, "openrouter", openRouterProfileId)?.fields);
+    namedProviders.push("openrouter");
+  }
+
+  const settings = out as AgentSettings as EffectiveSettings;
+  const resolved: ApiProfileProvenance = { harness, profileId, openRouterProfileId, namedProviders };
+  recordProvenance(settings, resolved);
+  return { settings, ...resolved, profileName: (harness && apiProfileName(base, harness, profileId)) || "Default" };
+}
 
 /**
  * Resolve the settings `scope` runs with. Reads the settings file once (or uses
@@ -61,8 +187,7 @@ export type SettingsScope =
  * of work and pass the result down, rather than re-resolving per helper.
  */
 export function resolveEffectiveSettings(scope: SettingsScope, base: AgentSettings = getAgentSettings()): EffectiveSettings {
-  void scope;
-  return base as EffectiveSettings;
+  return resolveApiProfileSelection(scope, base).settings;
 }
 
 /**

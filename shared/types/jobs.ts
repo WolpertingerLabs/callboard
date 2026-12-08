@@ -46,6 +46,15 @@ interface JobSessionFields {
   model?: string;
   /** Reasoning effort. Honored on the reasoning-capable harnesses. */
   effort?: EffortLevel;
+  /**
+   * API profile for the step's session — a profile name or id of its
+   * provider's profiles (Settings → API), or "default". Omit to use, in order:
+   * the job's `defaults.apiProfile` (when the step runs on the default
+   * provider), the profile of the chat that spawned the run (same provider
+   * only), then the provider's active profile. One that does not exist when
+   * the step starts fails the step.
+   */
+  apiProfile?: string;
   /** Run the session as a configured agent (identity prompt + workspace). */
   agentAlias?: string;
   maxTurns?: number;
@@ -188,6 +197,12 @@ export interface JobDefinition {
      * Claude Code or Codex step.
      */
     model?: string;
+    /**
+     * API profile for steps on the default harness (`provider`, claude-code
+     * when unset). Like `model`, a step on another harness does not inherit
+     * it: profiles belong to one provider.
+     */
+    apiProfile?: string;
     agentAlias?: string;
     /**
      * Space the run's chats are filed into when the run has no root chat to
@@ -406,6 +421,13 @@ export interface JobRun {
   createdAt: string;
   updatedAt: string;
   endedAt?: string;
+  /**
+   * The API profile of the chat that spawned this run, recorded at spawn.
+   * Steps on that same provider that name no profile run on it, so a run
+   * started from a chat on a "HIPAA" profile stays there. Inherited by child
+   * runs. Absent for runs spawned outside a chat.
+   */
+  spawnApiProfile?: { provider: string; apiProfileId: string };
   /** Status the run was in when paused, restored on resume. */
   pausedFrom?: JobRunStatus;
   /** When the run was paused — used to extend nextWakeAt by the paused duration on resume. */

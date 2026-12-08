@@ -45,7 +45,10 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import { resolveEffectiveSettings, ApiProfileMissingError } from "./effective-settings.js";
+import { childApiProfile } from "./api-profile-choice.js";
+import { currentApiProfilesListing, resolveApiProfileRefNow } from "./api-profiles.js";
+import { DEFAULT_API_PROFILE_ID, apiProfileProviderForHarness } from "shared/types/index.js";
 
 const log = createLogger("callboard-tools");
 
@@ -204,6 +207,13 @@ export function buildCallboardToolsSpec(
      * inheritance in the session-starting tools when the caller omits `model`.
      */
     getModel?: () => string | undefined;
+    /**
+     * The API profile this turn runs on (`"default"` for Default). A plain
+     * value: the tool spec is built per turn, and a profile switch takes effect
+     * on the next turn. `start_chat_session` hands it to a child on the same
+     * engine, and `spawn_job` records it for the run's same-engine steps.
+     */
+    apiProfileId?: string;
     /**
      * Live read of the calling session's effective permissions — the same
      * getter its `ToolPermissionPolicy` decides with. It is the ceiling for
@@ -665,6 +675,13 @@ export function buildCallboardToolsSpec(
                 "and you answer with list_pending_requests / respond_to_request (you may only allow what this chat itself is allowed). The user sees and can answer the same prompt; first answer wins. Default: false.",
             ),
           ...providerModelSchema,
+          apiProfile: z
+            .string()
+            .optional()
+            .describe(
+              'API profile for the new session — a profile name or id of its engine\'s profiles (Settings → API; list_api_profiles names them), or "default". ' +
+                "Omit to inherit THIS chat's profile when the child runs on the same engine, else that engine's active profile. A profile that does not exist is an error, never a fallback.",
+            ),
         },
         async (args) => {
           try {
@@ -692,6 +709,12 @@ export function buildCallboardToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
+            // The child's API profile: explicit, else this chat's own when the
+            // child runs on the same engine (a HIPAA chat's children stay on
+            // HIPAA), else the engine's active one. Resolved now, so a profile
+            // that does not exist is refused before a worktree is made.
+            const childProfile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
+            if (!childProfile.ok) return jsonResult({ ok: false, error: "api_profile_missing", message: childProfile.message });
             // Before any worktree is made: a folder inside Callboard's
             // control files can't be a session's folder (protected-paths.ts).
             const refusedFolder = protectedFolderRefusal([args.folder]);
@@ -700,7 +723,7 @@ export function buildCallboardToolsSpec(
               ...providerModel,
               effort: args.effort,
               cwd: args.folder,
-              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+              settings: childProfile.settings,
             });
 
             // Never looser than the caller (permission-ceiling.ts). An
@@ -784,6 +807,7 @@ export function buildCallboardToolsSpec(
               provider: providerModel.provider,
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
+              apiProfile: childProfile.id,
               ...(args.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
               ...(parentChat && !independent && { parentChatId: parentChat.id, ...(args.role && { chatRole: args.role }) }),
               ...(workspaceId && { workspaceId }),
@@ -834,6 +858,10 @@ export function buildCallboardToolsSpec(
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
               modelSource: providerModel.modelSource,
+              // Which API profile the child runs on, and why — so a caller
+              // that expected "same profile as me" can see when it did not hold.
+              apiProfile: { id: childProfile.id, name: childProfile.name },
+              apiProfileSource: childProfile.source,
               ...(providerModel.inheritanceNote && { inheritanceNote: providerModel.inheritanceNote }),
               // Advisory only — the session is already running. Speaks only
               // from a live, already-cached catalog (never fetches here).
@@ -880,6 +908,21 @@ export function buildCallboardToolsSpec(
           } catch (err: any) {
             log.error(`list_anthropic_models failed: ${err.message}`);
             return textResult(`Error listing models: ${err.message}`);
+          }
+        },
+      ),
+
+      // ── API profiles ───────────────────────────────────────────────
+
+      defineTool(
+        "list_api_profiles",
+        "List the API configuration profiles of each engine (Settings → API): names and ids only, never a credential. Pass a name or id as `apiProfile` to start_chat_session, continue_chat, a job step or a cron/trigger action to run that session on it. `active` is what a session naming no profile uses.",
+        {},
+        async () => {
+          try {
+            return jsonResult(currentApiProfilesListing());
+          } catch (err: any) {
+            return textResult(`Error listing API profiles: ${err.message}`);
           }
         },
       ),
@@ -1092,6 +1135,12 @@ export function buildCallboardToolsSpec(
             .describe(
               "Override the chat's explicit-completion requirement for this message: true forces the session to call objective_complete before it counts as done (re-prompted if it ends without the call), false disables the requirement for this message. Omit to inherit the chat's persisted setting.",
             ),
+          apiProfile: z
+            .string()
+            .optional()
+            .describe(
+              "Switch the chat to this API profile (a profile name or id of its engine's profiles, or \"default\") from this message on. Omit to keep the chat's own profile. A profile that does not exist is an error.",
+            ),
         },
         async (args) => {
           try {
@@ -1159,6 +1208,22 @@ export function buildCallboardToolsSpec(
                   `Chat "${args.chatId}" runs with a different connection-proxy identity than this chat, so continuing it from here would let this chat ` +
                   "act as that identity. Ask the user to continue it.",
               });
+            }
+
+            // An API profile switch is validated and stored before the send, so
+            // the continuation (and every later turn) runs on it.
+            if (args.apiProfile !== undefined) {
+              const harness = apiProfileProviderForHarness(typeof targetMeta.provider === "string" ? targetMeta.provider : undefined);
+              if (!harness)
+                return jsonResult({ ok: false, error: "api_profile_unsupported", message: `Chat "${args.chatId}" runs on an engine without API profiles.` });
+              let profileId: string;
+              try {
+                profileId = resolveApiProfileRefNow(harness, args.apiProfile);
+              } catch (err) {
+                if (err instanceof ApiProfileMissingError) return jsonResult({ ok: false, error: "api_profile_missing", message: err.message });
+                throw err;
+              }
+              chatFileService.updateChatMetadata(args.chatId, { apiProfileId: profileId === DEFAULT_API_PROFILE_ID ? undefined : profileId });
             }
 
             const sendMessage = getSendMessage();
@@ -1547,6 +1612,7 @@ export function buildCallboardToolsSpec(
             getPrincipal: () => jobPrincipalFor(callerIdentity()),
             via: "chat",
             ...(getChatId && { getChatId }),
+            ...(opts?.provider && { getApiProfile: () => ({ provider: opts.provider!, apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID }) }),
             ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),
           })
         : []),

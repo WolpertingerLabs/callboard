@@ -108,6 +108,7 @@ function checkAction(p: Problems, action: unknown): void {
   p.string(action, "provider", { max: 64 });
   p.string(action, "model", { max: 256 });
   p.string(action, "effort", { max: 64 });
+  p.string(action, "apiProfile", { max: 128 });
   p.boolean(action, "requireExplicitCompletion");
   const turns = action.maxTurns;
   if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > 10_000)) {
@@ -392,7 +393,7 @@ function pick<T>(source: Obj, keys: readonly string[]): T {
   return out as T;
 }
 
-const ACTION_KEYS = ["type", "prompt", "folder", "maxTurns", "provider", "model", "effort", "requireExplicitCompletion"] as const;
+const ACTION_KEYS = ["type", "prompt", "folder", "maxTurns", "provider", "model", "effort", "apiProfile", "requireExplicitCompletion"] as const;
 const QUIET_HOURS_KEYS = ["enabled", "start", "end"] as const;
 
 /**

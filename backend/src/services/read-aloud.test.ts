@@ -39,6 +39,9 @@ import {
 import { RETRY_DELAYS_MS } from "./openrouter-completion.js";
 import { SPEECH_MODEL_LOOKUP_TIMEOUT_MS, lookupReadAloudModel } from "./openrouter-speech-models.js";
 import { getAgentSettings } from "./agent-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const mockSettings = vi.mocked(getAgentSettings);
 const mockLookup = vi.mocked(lookupReadAloudModel);
@@ -104,7 +107,7 @@ const sentBody = (call = 0) => JSON.parse(sentInit(call).body as string) as any;
 
 describe("the upstream request", () => {
   it("posts mp3 synthesis to /audio/speech with the key, the default model and af_heart — and never speed", async () => {
-    const result = await synthesizeSpeech({ text: "Hello there." });
+    const result = await synthesizeSpeech(withSettings({ text: "Hello there." }));
 
     expect(sentUrl()).toBe("https://openrouter.ai/api/v1/audio/speech");
     expect(sentInit().method).toBe("POST");
@@ -125,13 +128,13 @@ describe("the upstream request", () => {
 
   it("honours an openRouterBaseUrl override", async () => {
     mockSettings.mockReturnValue(configured({ openRouterBaseUrl: "https://mirror.example/v1/" }));
-    await synthesizeSpeech({ text: "Hi." });
+    await synthesizeSpeech(withSettings({ text: "Hi." }));
     expect(sentUrl()).toBe("https://mirror.example/v1/audio/speech");
   });
 
   it("sends a configured voice verbatim", async () => {
     mockSettings.mockReturnValue(configured({ openRouterTtsVoice: "bf_emma" }));
-    const result = await synthesizeSpeech({ text: "Hi." });
+    const result = await synthesizeSpeech(withSettings({ text: "Hi." }));
     expect(sentBody().voice).toBe("bf_emma");
     expect(result.voice).toBe("bf_emma");
   });
@@ -146,7 +149,7 @@ describe("the upstream request", () => {
       formats: ["mp3", "pcm"],
       mp3: true,
     });
-    await synthesizeSpeech({ text: "Hi." });
+    await synthesizeSpeech(withSettings({ text: "Hi." }));
     expect(sentBody()).toMatchObject({ model: "deepgram/aura-2", voice: "asteria" });
     expect(mockLookup).toHaveBeenCalledTimes(1);
   });
@@ -154,13 +157,13 @@ describe("the upstream request", () => {
   it("omits voice for a model whose voices are unknown, or a slug the listing cannot place", async () => {
     mockSettings.mockReturnValue(configured({ openRouterTtsModel: "fish-audio/s1" }));
     mockLookup.mockResolvedValue({ id: "fish-audio/s1", name: "S1", voices: null, defaultVoice: null, formats: ["mp3", "pcm"], mp3: true });
-    const result = await synthesizeSpeech({ text: "One." });
+    const result = await synthesizeSpeech(withSettings({ text: "One." }));
     expect(sentBody()).not.toHaveProperty("voice");
     expect(result.voice).toBeNull();
 
     mockSettings.mockReturnValue(configured({ openRouterTtsModel: "someone/custom" }));
     mockLookup.mockResolvedValue(null);
-    await synthesizeSpeech({ text: "Two." });
+    await synthesizeSpeech(withSettings({ text: "Two." }));
     expect(sentBody(1)).not.toHaveProperty("voice");
   });
 });
@@ -168,23 +171,23 @@ describe("the upstream request", () => {
 describe("refusals before anything is billed", () => {
   it("throws ReadAloudNotConfiguredError with no key, or a whitespace key", async () => {
     mockSettings.mockReturnValue({ proxyMode: "local" });
-    await expect(synthesizeSpeech({ text: "Hi." })).rejects.toBeInstanceOf(ReadAloudNotConfiguredError);
+    await expect(synthesizeSpeech(withSettings({ text: "Hi." }))).rejects.toBeInstanceOf(ReadAloudNotConfiguredError);
     mockSettings.mockReturnValue({ proxyMode: "local", openRouterApiKey: "   " });
-    await expect(synthesizeSpeech({ text: "Hi." })).rejects.toBeInstanceOf(ReadAloudNotConfiguredError);
+    await expect(synthesizeSpeech(withSettings({ text: "Hi." }))).rejects.toBeInstanceOf(ReadAloudNotConfiguredError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("refuses a model the listing knows as PCM-only", async () => {
     mockSettings.mockReturnValue(configured({ openRouterTtsModel: "google/gemini-3.8-flash-tts" }));
     mockLookup.mockResolvedValue({ id: "google/gemini-3.8-flash-tts", name: "G", voices: ["Kore"], defaultVoice: "Kore", formats: ["pcm"], mp3: false });
-    const err = await synthesizeSpeech({ text: "Hi." }).catch((e: unknown) => e);
+    const err = await synthesizeSpeech(withSettings({ text: "Hi." })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ReadAloudUnsupportedModelError);
     expect((err as Error).message).toMatch(/google\/gemini-3\.8-flash-tts/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("refuses blank text", async () => {
-    await expect(synthesizeSpeech({ text: " \n\t " })).rejects.toThrow(/No text/);
+    await expect(synthesizeSpeech(withSettings({ text: " \n\t " }))).rejects.toThrow(/No text/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -233,7 +236,7 @@ describe("text preparation", () => {
 
   it("reports truncation on the synthesis result", async () => {
     const sentences = Array.from({ length: 30 }, (_, i) => sentence(String(i), 500));
-    const result = await synthesizeSpeech({ text: sentences.join(" ") });
+    const result = await synthesizeSpeech(withSettings({ text: sentences.join(" ") }));
     expect(result.truncated).toBe(true);
     const sent = fetchMock.mock.calls.map((_, i) => sentBody(i).input as string).join(" ");
     expect(sent.length).toBeLessThanOrEqual(MAX_READ_ALOUD_CHARS);
@@ -255,7 +258,7 @@ describe("multi-chunk synthesis", () => {
       return audioResponse(mp3For(input));
     });
 
-    const result = await synthesizeSpeech({ text: sentences.join(" ") });
+    const result = await synthesizeSpeech(withSettings({ text: sentences.join(" ") }));
     expect(result.chunks).toBe(7);
     expect(peak).toBe(READ_ALOUD_CONCURRENCY);
     expect(result.audio.equals(Buffer.concat(sentences.map(mp3For)))).toBe(true);
@@ -270,7 +273,7 @@ describe("multi-chunk synthesis", () => {
       await new Promise((r) => setTimeout(r, 10));
       return audioResponse(mp3For(input));
     });
-    const err = await synthesizeSpeech({ text: sentences.join(" ") }).catch((e: unknown) => e);
+    const err = await synthesizeSpeech(withSettings({ text: sentences.join(" ") })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ReadAloudUpstreamError);
     expect((err as Error).message).toBe("Invalid voice");
     expect(fetchMock).toHaveBeenCalledTimes(READ_ALOUD_CONCURRENCY);
@@ -292,14 +295,14 @@ describe("retries", () => {
     ["a network failure", () => Promise.reject(new TypeError("fetch failed"))],
   ])("retries %s", async (_label, fail) => {
     fetchMock.mockImplementationOnce(fail).mockImplementation(echoUpstream());
-    const result = (await settle(synthesizeSpeech({ text: "Hi." }))) as { audio: Buffer };
+    const result = (await settle(synthesizeSpeech(withSettings({ text: "Hi." })))) as { audio: Buffer };
     expect(result.audio.equals(mp3For("Hi."))).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("does not retry a 400, and surfaces OpenRouter's message capped at 300 characters", async () => {
     fetchMock.mockImplementation(async () => errorResponse(400, "v".repeat(500)));
-    const err = (await settle(synthesizeSpeech({ text: "Hi." }))) as ReadAloudUpstreamError;
+    const err = (await settle(synthesizeSpeech(withSettings({ text: "Hi." })))) as ReadAloudUpstreamError;
     expect(err).toBeInstanceOf(ReadAloudUpstreamError);
     expect(err.status).toBe(400);
     expect(err.message).toBe("v".repeat(300));
@@ -308,7 +311,7 @@ describe("retries", () => {
 
   it("gives up after three attempts", async () => {
     fetchMock.mockImplementation(async () => errorResponse(503, "unavailable"));
-    const err = (await settle(synthesizeSpeech({ text: "Hi." }))) as ReadAloudUpstreamError;
+    const err = (await settle(synthesizeSpeech(withSettings({ text: "Hi." })))) as ReadAloudUpstreamError;
     expect(err.status).toBe(503);
     expect(fetchMock).toHaveBeenCalledTimes(RETRY_DELAYS_MS.length + 1);
   });
@@ -324,7 +327,7 @@ describe("retries", () => {
     ["a 200 of HTML", () => new Response("<html></html>", { status: 200, headers: { "Content-Type": "text/html" } }), /non-audio/],
   ])("never retries %s — it may already be billed", async (_label, respond, message) => {
     fetchMock.mockImplementation(async () => respond());
-    const err = (await settle(synthesizeSpeech({ text: "Hi." }))) as ReadAloudUpstreamError;
+    const err = (await settle(synthesizeSpeech(withSettings({ text: "Hi." })))) as ReadAloudUpstreamError;
     expect(err).toBeInstanceOf(ReadAloudUpstreamError);
     expect(err.retryable).toBe(false);
     expect(err.message).toMatch(message);
@@ -333,7 +336,7 @@ describe("retries", () => {
 
   it("accepts an octet-stream 200 whose bytes are mp3", async () => {
     fetchMock.mockImplementation(async () => audioResponse(mp3For("Hi."), "application/octet-stream"));
-    const result = (await settle(synthesizeSpeech({ text: "Hi." }))) as { audio: Buffer };
+    const result = (await settle(synthesizeSpeech(withSettings({ text: "Hi." })))) as { audio: Buffer };
     expect(result.audio.equals(mp3For("Hi."))).toBe(true);
   });
 });
@@ -349,7 +352,7 @@ describe("time limits and cancellation", () => {
 
   it("times an attempt out as a TimeoutError, without retrying", async () => {
     fetchMock.mockImplementation(hang);
-    const pending = synthesizeSpeech({ text: "Hi." }).catch((e: unknown) => e);
+    const pending = synthesizeSpeech(withSettings({ text: "Hi." })).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(READ_ALOUD_ATTEMPT_TIMEOUT_MS + 10);
     const err = (await pending) as Error;
     expect(err.name).toBe("TimeoutError");
@@ -359,11 +362,11 @@ describe("time limits and cancellation", () => {
   it("rejects with an AbortError as soon as the caller aborts", async () => {
     fetchMock.mockImplementation(hang);
     const controller = new AbortController();
-    const pending = synthesizeSpeech({ text: "Hi.", signal: controller.signal }).catch((e: unknown) => e);
+    const pending = synthesizeSpeech(withSettings({ text: "Hi.", signal: controller.signal })).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(10);
     controller.abort();
     expect(((await pending) as Error).name).toBe("AbortError");
-    await expect(synthesizeSpeech({ text: "Hi.", signal: AbortSignal.abort() })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(synthesizeSpeech(withSettings({ text: "Hi.", signal: AbortSignal.abort() }))).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("turns the overall deadline into a timeout", async () => {
@@ -379,7 +382,7 @@ describe("time limits and cancellation", () => {
     const sentences = Array.from({ length: 10 }, (_, i) => sentence(String(i), 1000));
     const started = Date.now();
     let settledAt = 0;
-    const pending = synthesizeSpeech({ text: sentences.join(" ") })
+    const pending = synthesizeSpeech(withSettings({ text: sentences.join(" ") }))
       .catch((e: unknown) => e)
       .finally(() => (settledAt = Date.now()));
     await vi.advanceTimersByTimeAsync(READ_ALOUD_SERVER_BUDGET_MS + 1_000);
@@ -397,7 +400,7 @@ describe("time limits and cancellation", () => {
     );
     const sentences = Array.from({ length: 2 }, (_, i) => sentence(String(i), 1000));
     const controller = new AbortController();
-    const first = synthesizeSpeech({ text: sentences.join(" "), signal: controller.signal }).catch((e: unknown) => e);
+    const first = synthesizeSpeech(withSettings({ text: sentences.join(" "), signal: controller.signal })).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     controller.abort();
@@ -406,7 +409,7 @@ describe("time limits and cancellation", () => {
     for (const r of release) r();
     await vi.advanceTimersByTimeAsync(0);
 
-    const again = await synthesizeSpeech({ text: sentences.join(" ") });
+    const again = await synthesizeSpeech(withSettings({ text: sentences.join(" ") }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(again.cache).toBe("hit");
   });
@@ -423,8 +426,8 @@ describe("the chunk cache", () => {
   const two = [sentence("a", 1000), sentence("b", 1000)];
 
   it("answers a repeat from the cache, with no new fetches", async () => {
-    const first = await synthesizeSpeech({ text: two.join(" ") });
-    const second = await synthesizeSpeech({ text: two.join(" ") });
+    const first = await synthesizeSpeech(withSettings({ text: two.join(" ") }));
+    const second = await synthesizeSpeech(withSettings({ text: two.join(" ") }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(first.cache).toBe("miss");
     expect(second.cache).toBe("hit");
@@ -432,42 +435,42 @@ describe("the chunk cache", () => {
   });
 
   it("reports a partial hit when only some chunks are cached", async () => {
-    await synthesizeSpeech({ text: two.join(" ") });
-    const result = await synthesizeSpeech({ text: [two[0], sentence("c", 1000)].join(" ") });
+    await synthesizeSpeech(withSettings({ text: two.join(" ") }));
+    const result = await synthesizeSpeech(withSettings({ text: [two[0], sentence("c", 1000)].join(" ") }));
     expect(result.cache).toBe("partial");
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("misses when the voice or the model changes", async () => {
-    await synthesizeSpeech({ text: "Hi." });
+    await synthesizeSpeech(withSettings({ text: "Hi." }));
     mockSettings.mockReturnValue(configured({ openRouterTtsVoice: "bf_emma" }));
-    expect((await synthesizeSpeech({ text: "Hi." })).cache).toBe("miss");
+    expect((await synthesizeSpeech(withSettings({ text: "Hi." }))).cache).toBe("miss");
     mockSettings.mockReturnValue(configured({ openRouterTtsModel: "deepgram/aura-2", openRouterTtsVoice: "bf_emma" }));
-    expect((await synthesizeSpeech({ text: "Hi." })).cache).toBe("miss");
+    expect((await synthesizeSpeech(withSettings({ text: "Hi." }))).cache).toBe("miss");
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("evicts the least recently used chunk past the byte cap", async () => {
     resetReadAloudCacheForTesting(384 * 2); // room for two frames
-    await synthesizeSpeech({ text: "One." });
-    await synthesizeSpeech({ text: "Two." });
-    await synthesizeSpeech({ text: "One." }); // touch: "Two." is now oldest
-    await synthesizeSpeech({ text: "Three." });
+    await synthesizeSpeech(withSettings({ text: "One." }));
+    await synthesizeSpeech(withSettings({ text: "Two." }));
+    await synthesizeSpeech(withSettings({ text: "One." })); // touch: "Two." is now oldest
+    await synthesizeSpeech(withSettings({ text: "Three." }));
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect((await synthesizeSpeech({ text: "One." })).cache).toBe("hit");
-    expect((await synthesizeSpeech({ text: "Two." })).cache).toBe("miss");
+    expect((await synthesizeSpeech(withSettings({ text: "One." }))).cache).toBe("hit");
+    expect((await synthesizeSpeech(withSettings({ text: "Two." }))).cache).toBe("miss");
   });
 
   it("coalesces concurrent requests for the same chunk into one upstream call", async () => {
-    const [a, b] = await Promise.all([synthesizeSpeech({ text: "Same text." }), synthesizeSpeech({ text: "Same text." })]);
+    const [a, b] = await Promise.all([synthesizeSpeech(withSettings({ text: "Same text." })), synthesizeSpeech(withSettings({ text: "Same text." }))]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(a.audio.equals(b.audio)).toBe(true);
   });
 
   it("does not cache a failure", async () => {
     fetchMock.mockImplementationOnce(async () => errorResponse(400, "nope"));
-    await expect(synthesizeSpeech({ text: "Hi." })).rejects.toThrow("nope");
-    expect((await synthesizeSpeech({ text: "Hi." })).cache).toBe("miss");
+    await expect(synthesizeSpeech(withSettings({ text: "Hi." }))).rejects.toThrow("nope");
+    expect((await synthesizeSpeech(withSettings({ text: "Hi." }))).cache).toBe("miss");
   });
 });
 

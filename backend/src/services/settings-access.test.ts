@@ -25,6 +25,8 @@ const GLOBAL_SETTINGS_READERS: Record<string, string> = {
   "services/agent-settings.ts": "the settings store itself",
   "services/effective-settings.ts": "the door: resolves every scope from the stored settings",
   "routes/agent-settings.ts": "the Settings → API read/write routes, on the stored values",
+  "routes/api-profiles.ts": "the API profile routes, on the stored profiles",
+  "services/api-profiles.ts": "profile lookups and writes (names, ids, the active profile — never resolved fields)",
   "auth.ts": "remote-access IP allowlist",
   "index.ts": "startup: proxy mode and migrations",
   "services/local-daemon.ts": "drawlatch daemon: tunnel flag",

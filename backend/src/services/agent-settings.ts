@@ -33,6 +33,7 @@ import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
+import { effectiveProvenance } from "./settings-provenance.js";
 
 const log = createLogger("agent-settings");
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
@@ -638,8 +639,13 @@ export function resolveSessionModel(
  * regular subscription-based login flow) stays in effect.
  */
 export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, string> {
-  // Migrating a resolved object yields the same resolution, migrated.
-  const s = migrateOpenRouterRoutingModels(settings) as EffectiveSettings;
+  // The legacy model relocation applies to the top-level fields only, which
+  // every read has already migrated; this pass is for callers holding a
+  // legacy-shaped object. A profile's fields are never legacy — its native
+  // `model` beside `claudeCodeUseOpenRouter` is deliberate — so an object whose
+  // harness fields came from a named profile is left exactly as resolved.
+  const named = effectiveProvenance(settings)?.namedProviders ?? [];
+  const s = named.includes("claude-code") || named.includes("codex") ? settings : (migrateOpenRouterRoutingModels(settings) as EffectiveSettings);
   const env: Record<string, string> = {};
 
   // ── Claude Code → OpenRouter endpoint routing ───────────────────
@@ -842,6 +848,17 @@ export function getRemoteMcpConfigDir(): string {
 export function getActiveMcpConfigDir(): string {
   const { proxyMode } = loadSettings();
   return getMcpConfigDirForMode(proxyMode === "remote" ? "remote" : "local");
+}
+
+/**
+ * Read, change and save the settings in one synchronous step, so no other write
+ * in this process can land between the read and the save. For changes that are
+ * not a flat merge — the API profile routes rewrite nested maps.
+ */
+export function updateAgentSettingsWith(change: (current: AgentSettings) => AgentSettings): AgentSettings {
+  const updated = change(loadSettings());
+  saveSettings(updated);
+  return updated;
 }
 
 /** Merge updates into current settings and persist. */

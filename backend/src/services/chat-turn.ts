@@ -13,7 +13,9 @@
 import type { EventEmitter } from "events";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import { ApiProfileMissingError, resolveEffectiveSettings } from "./effective-settings.js";
+import { resolveApiProfileRefNow } from "./api-profiles.js";
+import { DEFAULT_API_PROFILE_ID, apiProfileProviderForHarness } from "shared/types/index.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
 import { sendMessage, type SendMessageOptions } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
@@ -42,6 +44,11 @@ export interface ChatTurnRequest {
   effort?: unknown;
   /** Per-message override of the chat's persisted setting. */
   requireExplicitCompletion?: unknown;
+  /**
+   * Switch the chat to this API profile (id or name of its provider's
+   * profiles, or "default"); persisted. Omitted ⇒ the chat keeps its own.
+   */
+  apiProfile?: unknown;
   chatView?: SendMessageOptions["chatView"];
 }
 
@@ -82,7 +89,7 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
 }
 
 async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | null): Promise<ChatTurnResult> {
-  const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, chatView } = req;
+  const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, apiProfile, chatView } = req;
   try {
     assertNativeAgentControllable(chatId);
   } catch (error) {
@@ -114,16 +121,31 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
     };
   }
   const ownershipExpectation = { sessionId: chatRecord.session_id, provider: meta.provider };
+  // An API profile switch: resolved against the chat's own provider. An
+  // unknown profile is refused before anything is written.
+  let switchedProfileId: string | undefined;
+  if (typeof apiProfile === "string" && apiProfile.trim()) {
+    const harness = apiProfileProviderForHarness(meta.provider);
+    if (!harness) return { ok: false, status: 400, body: { error: "This chat's engine has no API profiles." } };
+    try {
+      switchedProfileId = resolveApiProfileRefNow(harness, apiProfile);
+    } catch (error) {
+      if (error instanceof ApiProfileMissingError) return { ok: false, status: 400, body: { error: error.message, code: error.code } };
+      throw error;
+    }
+  }
+  const turnMeta =
+    switchedProfileId === undefined ? meta : { ...meta, apiProfileId: switchedProfileId === DEFAULT_API_PROFILE_ID ? undefined : switchedProfileId };
   // Validate the merged configuration before any metadata changes. Clearing
   // effort permits recovery from stale saved overrides without weakening it.
-  if (model !== undefined || effort !== undefined) {
+  if (model !== undefined || effort !== undefined || switchedProfileId !== undefined) {
     try {
       await assertReasoningEffort({
         cwd: chatRecord.folder,
         provider: meta.provider,
         model: typeof model === "string" ? model.trim() || undefined : meta.model,
         effort: effort !== undefined ? effort : meta.effort,
-        settings: resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta }),
+        settings: resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta: turnMeta }),
       });
     } catch (error) {
       return { ok: false, status: 400, body: { error: (error as Error).message } };
@@ -172,6 +194,8 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
     fields.model = trimmed.length > 0 ? trimmed : undefined;
   }
   if (typeof effort === "string") fields.effort = effort.trim() || undefined;
+  // Default is stored as no stamp at all, like a chat that never had one.
+  if (switchedProfileId !== undefined) fields.apiProfileId = switchedProfileId === DEFAULT_API_PROFILE_ID ? undefined : switchedProfileId;
 
   // One write, not up to four read-modify-writes of the same file. Adopt /
   // repair only after preflight succeeds. In particular, malformed legacy
