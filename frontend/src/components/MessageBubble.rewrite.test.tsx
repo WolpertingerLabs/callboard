@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
- * The fork menu's "This chat" section: continue from here and compress
- * earlier/later, offered only when the caller passes `onRewrite`.
+ * The fork menu's "This chat" section: beside the always-present "Fork here",
+ * continue from here and compress earlier/later, offered only when the caller
+ * passes `onRewrite`, and rerun, only with `onRerun`.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -18,9 +19,12 @@ describe("MessageBubble in-place actions", () => {
   it("are absent without onRewrite", () => {
     render(<MessageBubble message={message} onFork={vi.fn()} forkCurrentProvider="claude-code" />);
     open();
+    // The section stays, holding Fork here alone.
+    expect(screen.getByText("This chat")).toBeTruthy();
     expect(screen.getByText("Fork here")).toBeTruthy();
-    expect(screen.queryByText("This chat")).toBeNull();
     expect(screen.queryByText("Continue from here")).toBeNull();
+    expect(screen.queryByText("Compress earlier messages")).toBeNull();
+    expect(screen.queryByText("Compress later messages")).toBeNull();
   });
 
   it.each([
