@@ -186,6 +186,22 @@ How resolution works, given one `getAgentSettings()` read:
 5. Brand the result and record provenance, so log lines can say which profile
    is in use.
 
+### Unreadable settings fail closed
+
+A settings file that exists but cannot be read (garbage, `chmod 000`, a torn
+in-place write) makes the store fall back to `{ proxyMode: "local" }`: no
+endpoint, no key, so the ambient env or the subscription login. With profiles
+that is a HIPAA chat on the default credentials. So `resolveEffectiveSettings`
+throws `SettingsUnreadableError` on that fallback (recognised by identity,
+`settings-read-state.ts`, so no second read): always for `chat` and
+`new-chat`, and for `background` unless the caller passes
+`ifUnreadable: "defaults"`. Only content-free work says that: status cards
+(`system-info`, `engine-status`) and catalog/model listings
+(`openrouter-models`, `openrouter-listing-cache`, `sdk-info`, `codex-models`).
+Voice, read aloud and theme generation send content and refuse. PR 2's
+profile store must keep the same property: a profiles file that cannot be read
+refuses, never resolves to Default.
+
 ### Why a brand and required parameters
 Every helper that reads profile fields stops taking `settings?: AgentSettings`
 with a silent `?? loadSettings()` fallback. Instead it requires

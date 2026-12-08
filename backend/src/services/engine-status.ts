@@ -517,7 +517,7 @@ export async function claudeCodeCredentials(): Promise<EngineCredentials> {
   // The status card describes what a chat started now, naming no profile, would use.
   let settings: EffectiveSettings | undefined;
   try {
-    settings = resolveEffectiveSettings({ kind: "background" });
+    settings = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
   } catch {
     settings = undefined;
   }
@@ -693,7 +693,7 @@ export async function getEngineStatuses(opts: { refresh?: boolean; capability?: 
 async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]> {
   let settings: EffectiveSettings | undefined;
   try {
-    settings = resolveEffectiveSettings({ kind: "background" });
+    settings = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
   } catch {
     settings = undefined;
   }

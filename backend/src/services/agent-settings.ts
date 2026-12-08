@@ -31,6 +31,7 @@ import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGr
 import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
+import { markUnreadableSettings } from "./settings-read-state.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 
@@ -142,7 +143,10 @@ export function readAgentSettings(): AgentSettingsRead {
     return { settings: repaired, state: "ok" };
   } catch (err: any) {
     log.warn(`Failed to load agent settings: ${err.message}`);
-    return { settings: { proxyMode: "local" }, state: "unreadable", error: err?.message ?? String(err) };
+    const error = err?.message ?? String(err);
+    // Marked, so resolveEffectiveSettings refuses it instead of running a
+    // chat's work on the ambient credentials (settings-read-state.ts).
+    return { settings: markUnreadableSettings({ proxyMode: "local" }, error), state: "unreadable", error };
   }
 }
 

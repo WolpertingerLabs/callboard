@@ -224,7 +224,10 @@ async function fetchCodexModels(): Promise<CodexModelsCache> {
 
     // One shared catalog, so it is fetched as background work: with the
     // settings a chat naming no profile would run with.
-    const env = { ...sanitizeInheritedAgentEnv(process.env), ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background" })) };
+    const env = {
+      ...sanitizeInheritedAgentEnv(process.env),
+      ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" })),
+    };
     const { stdout } = await execFileAsync(command, args, {
       env,
       timeout: REFRESH_TIMEOUT_MS,

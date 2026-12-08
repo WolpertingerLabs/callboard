@@ -120,7 +120,7 @@ themesRouter.post("/generate", async (req: Request, res: Response): Promise<void
   }
 
   try {
-    const result = await generateThemeCSS(name.trim(), description, resolveEffectiveSettings({ kind: "background" }));
+    const result = await generateThemeCSS(name.trim(), description, resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }));
     if (!result.ok) {
       // Which pairings, not just that there were some — the settings page can
       // show them, and a caller that can see the clash can describe its way out

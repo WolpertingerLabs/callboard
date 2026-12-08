@@ -1019,6 +1019,32 @@ export function liveApiSettingsResolver(provider: string | undefined, readLiveMe
   return () => resolveEffectiveSettings({ kind: "chat", provider, meta: readLiveMetadata() });
 }
 
+/**
+ * Generate a chat's title off the stream loop. The settings are resolved
+ * inside the chain, so a resolver that throws (an unreadable settings file:
+ * `SettingsUnreadableError`) rejects this promise instead of throwing out of
+ * the loop that called it. Title generation is non-critical: every failure
+ * resolves to "no title". Resolves to the title it saved, if any.
+ */
+export function generateTitleInBackground(
+  titleSource: string,
+  resolveSettings: () => EffectiveSettings,
+  save: (title: string) => void,
+  generate: typeof generateChatTitle = generateChatTitle,
+): Promise<string | null> {
+  return Promise.resolve()
+    .then(() => generate(titleSource, resolveSettings()))
+    .then((title) => {
+      if (!title) return null;
+      save(title);
+      return title;
+    })
+    .catch((err) => {
+      log.debug(`Title generation skipped: ${(err as Error)?.message ?? err}`);
+      return null;
+    });
+}
+
 export interface SendMessageOptions {
   chatView?: ChatViewBinding;
   prompt: string | AsyncIterable<unknown>;
@@ -2840,19 +2866,14 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                       : null;
                   if (titleSource) {
                     const chatId = trackingId;
-                    generateChatTitle(titleSource, resolveLiveApiSettings())
-                      .then((title) => {
-                        if (title) {
-                          chatFileService.updateChatMetadata(chatId, { title });
-                          log.debug(`Generated title for chat ${chatId}: "${title}"`);
-                          // No card-side write: the card's title defaults to
-                          // the chat title, so this one call covers both —
-                          // only a card whose metadata.card.title was set
-                          // explicitly diverges, and that is the point of
-                          // setting it.
-                        }
-                      })
-                      .catch(() => {}); // Title generation is non-critical
+                    // No card-side write: the card's title defaults to the chat
+                    // title, so this one call covers both — only a card whose
+                    // metadata.card.title was set explicitly diverges, and
+                    // that is the point of setting it.
+                    void generateTitleInBackground(titleSource, resolveLiveApiSettings, (title) => {
+                      chatFileService.updateChatMetadata(chatId, { title });
+                      log.debug(`Generated title for chat ${chatId}: "${title}"`);
+                    });
                   }
                 }
               } else {

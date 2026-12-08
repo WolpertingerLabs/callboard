@@ -307,7 +307,7 @@ const deadlineTimeout = () => new OpenRouterAbortError(`Read aloud exceeded its 
 /** Synthesize `text`. See the module comment. */
 export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<SynthesizeSpeechResult> {
   const deadline = Date.now() + READ_ALOUD_SERVER_BUDGET_MS;
-  const settings = req.settings ?? resolveEffectiveSettings({ kind: "background" });
+  const settings = req.settings ?? resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" });
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new ReadAloudNotConfiguredError();
   if (req.signal?.aborted) throw callerAbort();
