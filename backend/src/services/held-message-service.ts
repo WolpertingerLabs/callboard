@@ -23,6 +23,7 @@ import { DATA_DIR } from "../utils/paths.js";
 import { atomicWriteFileSync } from "../utils/atomic-write.js";
 import { createLogger } from "../utils/logger.js";
 import { sessionRegistry } from "./session-registry.js";
+import { isPlainChatId } from "../utils/chat-id.js";
 
 export type { HeldMessage };
 
@@ -30,16 +31,11 @@ const log = createLogger("held-messages");
 
 const heldDir = join(DATA_DIR, "held");
 
-/**
- * Chat ids become file names, and Express hands routes a percent-decoded
- * param (`..%2Fvictim` arrives as `../victim`). Chat and session ids are
- * UUIDs or similar word-character tokens; anything else is refused.
- */
-const CHAT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const HELD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Chat ids become file names here; see {@link isPlainChatId}. */
 export function isValidHeldChatId(chatId: string): boolean {
-  return CHAT_ID.test(chatId);
+  return isPlainChatId(chatId);
 }
 
 export function isValidHeldId(id: string): boolean {

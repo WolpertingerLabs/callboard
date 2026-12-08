@@ -7,9 +7,9 @@
  * services/voice-transcription.test.ts. What is asserted here is the contract
  * the composer reads — status, `error`, `code`.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import express from "express";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listenRaw, type RawServer } from "./__fixtures__/raw-http.js";
@@ -145,7 +145,7 @@ describe("POST /api/voice/transcribe", () => {
 
   it("runs in the background scope when no chatId is given", async () => {
     await transcribe(formWith(wav()));
-    expect(mockResolve).toHaveBeenCalledWith({ kind: "background" });
+    expect(mockResolve).toHaveBeenCalledWith({ kind: "background", ifUnreadable: "refuse" });
     expect(mockTranscribe.mock.calls[0][0].settings).toBeDefined();
   });
 
@@ -153,7 +153,7 @@ describe("POST /api/voice/transcribe", () => {
     const res = await transcribe(formWith(wav(), "audio/wav", { chatId: VOICE_CHAT_ID }));
     expect(res.status).toBe(200);
     expect(mockResolve).toHaveBeenCalledWith(expect.objectContaining({ kind: "chat", provider: "codex", meta: expect.objectContaining({ title: "t" }) }));
-    expect(mockResolve).not.toHaveBeenCalledWith({ kind: "background" });
+    expect(mockResolve).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "background" }));
   });
 
   it("is a 404 CHAT_NOT_FOUND for an unknown chatId, never the background scope", async () => {
@@ -329,6 +329,47 @@ describe("POST /api/voice/speech", () => {
     expect(res.status).toBe(200);
     expect(mockResolve).toHaveBeenCalledWith(expect.objectContaining({ kind: "chat", provider: "codex" }));
     expect(mockSynthesize.mock.calls[0][0].settings).toBeDefined();
+  });
+
+  // The second column is the chatId exactly as it appears in the JSON body.
+  it.each([
+    ["a traversal to the settings file", '"../agent-settings"'],
+    ["a traversal out of the data dir", '"../../../../etc/passwd"'],
+    ["a percent-encoded traversal", '"..%2Fagent-settings"'],
+    ["a JSON-escaped traversal (arrives as ../)", '"..\\u002Fagent-settings"'],
+    ["a backslash traversal", '"..\\\\agent-settings"'],
+    ["a leading dot", '".hidden"'],
+    ["an over-long id", `"${"a".repeat(129)}"`],
+  ])("is a 400 INVALID_CHAT_ID for %s, before any lookup", async (_label, wireChatId) => {
+    const getChat = vi.spyOn(chatFileService, "getChat");
+    onTestFinished(() => getChat.mockRestore());
+    const res = await speak(`{"text":"Hello there.","chatId":${wireChatId}}`);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code?: string }).code).toBe("INVALID_CHAT_ID");
+    expect(getChat).not.toHaveBeenCalled();
+    expect(mockSynthesize).not.toHaveBeenCalled();
+  });
+
+  it("is a 503 SETTINGS_UNREADABLE when the settings file cannot be read, with or without a chat", async () => {
+    writeFileSync(join(DATA, "agent-settings.json"), "{ not json");
+    onTestFinished(() => rmSync(join(DATA, "agent-settings.json"), { force: true }));
+    for (const body of [{ text: "Hello there." }, { text: "Hello there.", chatId: VOICE_CHAT_ID }]) {
+      const res = await speak(body);
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as { code?: string }).code).toBe("SETTINGS_UNREADABLE");
+    }
+    const dictated = await transcribe(formWith(wav()));
+    expect(dictated.status).toBe(503);
+    expect(dictated.body.code).toBe("SETTINGS_UNREADABLE");
+    expect(mockSynthesize).not.toHaveBeenCalled();
+    expect(mockTranscribe).not.toHaveBeenCalled();
+  });
+
+  it("is a 400 INVALID_CHAT_ID for a traversing chatId on transcribe too", async () => {
+    const res = await transcribe(formWith(wav(), "audio/wav", { chatId: "../agent-settings" }));
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("INVALID_CHAT_ID");
+    expect(mockTranscribe).not.toHaveBeenCalled();
   });
 
   it("is a 404 CHAT_NOT_FOUND for an unknown chatId, and a 400 INVALID_CHAT_ID for a non-string one", async () => {

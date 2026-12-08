@@ -103,7 +103,7 @@ async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRout
     // try so that a bad configured endpoint fails like any other fetch failure:
     // this function is contracted never to reject, since callers treat its
     // promise as the cache itself.
-    const url = endpoint ?? resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background" }));
+    const url = endpoint ?? resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
     log.info(`Fetching OpenRouter models from ${url}...`);
 
     const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -180,7 +180,7 @@ function isFresh(entry: OpenRouterModelsCache): boolean {
 function checkCacheEndpoint(): void {
   let endpoint: string;
   try {
-    endpoint = resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background" }));
+    endpoint = resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
   } catch {
     endpoint = "invalid-endpoint";
   }
@@ -238,7 +238,7 @@ function ensureOpenRouterModels(opts?: { force?: boolean }): Promise<OpenRouterM
  */
 function isOpenRouterInUse(): boolean {
   try {
-    const s = resolveEffectiveSettings({ kind: "background" });
+    const s = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
     const configured = [s.claudeCodeOpenRouterApiKey, s.openRouterApiKey, s.codexOpenRouterApiKey];
     return Boolean(s.claudeCodeUseOpenRouter || s.codexUseOpenRouter) || configured.some((key) => typeof key === "string" && key.trim().length > 0);
   } catch (err) {

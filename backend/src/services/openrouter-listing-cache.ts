@@ -57,7 +57,7 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   /** Never rejects: a failure resolves to the last known-good items. */
   async function load(previous: T[]): Promise<OpenRouterListing<T>> {
     try {
-      const url = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background" }));
+      const url = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
       const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
       const body = (await res.json()) as { data?: unknown };
@@ -80,7 +80,7 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   function checkCacheEndpoint(): void {
     let endpoint: string;
     try {
-      endpoint = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background" }));
+      endpoint = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
     } catch {
       endpoint = "invalid-endpoint";
     }

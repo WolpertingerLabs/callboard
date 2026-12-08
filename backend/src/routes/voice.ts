@@ -42,7 +42,8 @@ import {
 import { createLogger } from "../utils/logger.js";
 import { chatFileService } from "../services/chat-file-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
-import { ApiProfileMissingError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
+import { ApiProfileMissingError, SettingsUnreadableError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
+import { isPlainChatId } from "../utils/chat-id.js";
 
 const log = createLogger("voice");
 
@@ -52,11 +53,14 @@ export const voiceRouter = Router();
  * The settings a voice request runs with. A request that names a chat (its
  * `chatId` field: the message read aloud, the composer dictated into) runs on
  * that chat's settings; one that names none runs on the background scope. A
- * `chatId` that is present but malformed or unknown is refused, never quietly
- * run in the background scope: that would send a chat's content somewhere its
- * own settings may not allow.
+ * `chatId` that is present but not a plain id, or names no chat, is refused,
+ * never quietly run in the background scope: that would send a chat's content
+ * somewhere its own settings may not allow. The id is checked before the
+ * lookup because the lookup reads `<chatsDir>/<id>.json`: a traversing id
+ * would load (or probe for) any JSON file the daemon can read. An unreadable
+ * settings file is a 503, never the ambient credentials.
  */
-function voiceSettings(body: unknown): { settings: EffectiveSettings } | { status: 400 | 404 | 409; error: string; code: string } {
+function voiceSettings(body: unknown): { settings: EffectiveSettings } | { status: 400 | 404 | 409 | 503; error: string; code: string } {
   const fields = (body ?? {}) as Record<string, unknown>;
   const raw = fields.chatId;
   try {
@@ -66,9 +70,9 @@ function voiceSettings(body: unknown): { settings: EffectiveSettings } | { statu
       const provider = typeof fields.provider === "string" && fields.provider ? fields.provider : undefined;
       const apiProfile = typeof fields.apiProfile === "string" && fields.apiProfile ? fields.apiProfile : undefined;
       if (provider || apiProfile) return { settings: resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) }) };
-      return { settings: resolveEffectiveSettings({ kind: "background" }) };
+      return { settings: resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }) };
     }
-    if (typeof raw !== "string") return { status: 400, error: "chatId must be a string", code: VOICE_ERROR_CODES.invalidChatId };
+    if (!isPlainChatId(raw)) return { status: 400, error: "chatId must be a plain chat id", code: VOICE_ERROR_CODES.invalidChatId };
     const chat = chatFileService.getChat(raw);
     if (!chat) return { status: 404, error: "Chat not found", code: VOICE_ERROR_CODES.chatNotFound };
     const meta = parseChatMetadata(chat.metadata);
@@ -76,6 +80,7 @@ function voiceSettings(body: unknown): { settings: EffectiveSettings } | { statu
   } catch (error) {
     // A chat on a deleted profile, or a new chat naming an unknown one: never another profile's credential.
     if (error instanceof ApiProfileMissingError) return { status: 409, error: error.message, code: error.code };
+    if (error instanceof SettingsUnreadableError) return { status: 503, error: error.message, code: VOICE_ERROR_CODES.settingsUnreadable };
     throw error;
   }
 }
@@ -147,6 +152,7 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
   } */
   /* #swagger.responses[200] = { description: "{ text, model, durationMs, costUsd? } — text is empty when no speech was detected" } */
   /* #swagger.responses[400] = { description: "NO_AUDIO, UNSUPPORTED_AUDIO, INVALID_LANGUAGE, INVALID_CHAT_ID, or a refused multipart body" } */
+  /* #swagger.responses[503] = { description: "SETTINGS_UNREADABLE — the settings file could not be read; nothing was sent" } */
   /* #swagger.responses[404] = { description: "CHAT_NOT_FOUND — chatId names no chat" } */
   /* #swagger.responses[409] = { description: "OPENROUTER_NOT_CONFIGURED — no OpenRouter API key" } */
   /* #swagger.responses[413] = { description: "LIMIT_FILE_SIZE — recording over 12MB" } */
@@ -243,6 +249,7 @@ voiceRouter.post("/speech", async (req, res) => {
   } */
   /* #swagger.responses[200] = { description: "audio/mpeg bytes. Headers: X-Read-Aloud-Model, X-Read-Aloud-Voice (empty when none was sent), X-Read-Aloud-Duration-Ms (when known), X-Read-Aloud-Truncated (1 when capped), X-Read-Aloud-Chunks, X-Read-Aloud-Cache (hit|partial|miss)" } */
   /* #swagger.responses[400] = { description: "NO_TEXT, INVALID_CHAT_ID, or READ_ALOUD_MODEL_UNSUPPORTED for a PCM-only model" } */
+  /* #swagger.responses[503] = { description: "SETTINGS_UNREADABLE — the settings file could not be read; nothing was sent" } */
   /* #swagger.responses[404] = { description: "CHAT_NOT_FOUND — chatId names no chat" } */
   /* #swagger.responses[409] = { description: "OPENROUTER_NOT_CONFIGURED — no OpenRouter API key" } */
   /* #swagger.responses[413] = { description: "TEXT_TOO_LONG — text over 100,000 characters" } */

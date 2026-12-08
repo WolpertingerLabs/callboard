@@ -14,6 +14,31 @@
  * that needs the global settings for one of those belongs on the list, with
  * its reason. A new file that needs an endpoint, key, model or prompt-cache
  * setting calls `resolveEffectiveSettings` with its scope instead.
+ *
+ * What it checks, on comment-stripped source (a small lexer keeps string,
+ * template and regex literals intact):
+ * - reaching the store: naming a store reader (any import form, rename,
+ *   re-export, destructure), a namespace import, `export *`, `import()` or
+ *   `require()` of the store, an `import()`/`require()` of a computed
+ *   specifier, or naming `agent-settings.json` itself;
+ * - hiding the brand: `as T` / `<T>x` where `T` carries it (directly, through
+ *   another type, or as `Parameters<typeof f>` of a function taking it, also
+ *   via a type alias), and `as any` / `as unknown` / `<any>` inside the
+ *   arguments of a call to a function that takes it.
+ *
+ * Known gaps — a regex guard cannot close these, and review has to:
+ * - `// @ts-expect-error` / `@ts-ignore` / `@ts-nocheck` over a call without
+ *   settings (there are none in backend/src today);
+ * - values typed `any` that never pass through an assertion: `JSON.parse(…)`,
+ *   an `any` parameter, an untyped catch variable, a `{ … } as any` stored in
+ *   a variable first and passed later;
+ * - a carrier function called through an alias (`const f = assertStored…`),
+ *   a method, or a callback, with a loose cast in its arguments;
+ * - the settings file read through a path built at runtime (no literal
+ *   `agent-settings.json`), or by a child process;
+ * - declarations the regexes do not parse (arrow functions with a settings
+ *   parameter are not carrier functions; nested parentheses in a parameter
+ *   list can end it early).
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -45,6 +70,14 @@ const GLOBAL_SETTINGS_READERS: Record<string, string> = {
   "services/claude.ts": "claudeProjectHooks, a security policy read live on each spawn",
 };
 
+/**
+ * Files that may name the settings file (`agent-settings.json`) without being
+ * readers, and why. Anything else that names it could read it around the store.
+ */
+const SETTINGS_FILE_NAMERS: Record<string, string> = {
+  "services/secret-inventory.ts": "redaction list: names the file to keep it out of exports, never reads it",
+};
+
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -53,9 +86,93 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-/** Source text with comments removed, so a doc-comment naming the function is not a read. */
+/**
+ * Source text with comments removed, so a doc-comment naming the function is
+ * not a read. A small lexer rather than a regex: string, template and regex
+ * literals are copied through untouched, so a `//` inside one (`"a//b"`,
+ * `"https://…"`, `/\/\//`) cannot make the rest of its line look like a
+ * comment and hide a call after it.
+ */
 function code_(text: string): string {
-  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  let out = "";
+  let i = 0;
+  let braces = 0;
+  // Brace depth at which each open template's `${` started.
+  const templates: number[] = [];
+  // Last significant character emitted in code: decides whether `/` starts a regex.
+  let prev = "";
+  const scanTemplate = () => {
+    // At the character after a backtick or a closing `}` of `${…}`.
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\") {
+        out += text.slice(i, i + 2);
+        i += 2;
+      } else if (c === "`") {
+        out += c;
+        i++;
+        prev = "`";
+        return;
+      } else if (c === "$" && text[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        templates.push(braces);
+        braces++;
+        prev = "{";
+        return;
+      } else {
+        out += c;
+        i++;
+      }
+    }
+  };
+  while (i < text.length) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (c === "/" && n === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+    } else if (c === "/" && n === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += " ";
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+      prev = c;
+    } else if (c === "`") {
+      out += c;
+      i++;
+      scanTemplate();
+    } else if (c === "}" && templates.length > 0 && templates[templates.length - 1] === braces - 1) {
+      templates.pop();
+      braces--;
+      out += c;
+      i++;
+      scanTemplate();
+    } else if (c === "/" && (prev === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev))) {
+      // A regex literal: to the closing unescaped `/` outside a class.
+      let j = i + 1;
+      let inClass = false;
+      while (j < text.length && text[j] !== "\n" && (inClass || text[j] !== "/")) {
+        if (text[j] === "\\") j++;
+        else if (text[j] === "[") inClass = true;
+        else if (text[j] === "]") inClass = false;
+        j++;
+      }
+      out += text.slice(i, j + 1);
+      i = j + 1;
+      prev = "/";
+    } else {
+      if (c === "{") braces++;
+      else if (c === "}") braces--;
+      out += c;
+      if (!/\s/.test(c)) prev = c;
+      i++;
+    }
+  }
+  return out;
 }
 
 const files = sourceFiles(SRC).map((path) => ({ rel: relative(SRC, path).split("\\").join("/"), text: code_(readFileSync(path, "utf-8")) }));
@@ -64,9 +181,13 @@ const files = sourceFiles(SRC).map((path) => ({ rel: relative(SRC, path).split("
 const STORE_READERS = ["getAgentSettings", "readAgentSettings", "updateAgentSettings"] as const;
 const STORE_MODULE = "services/agent-settings.ts";
 
-/** Every module specifier in `text`: static import/export-from and dynamic `import()`. */
-function specifiers(text: string): { spec: string; kind: "named" | "namespace" | "star-export" | "dynamic" }[] {
+/** Every module specifier in `text`: static import/export-from, dynamic `import()` and `require()`. */
+function specifiers(text: string): { spec: string; kind: "named" | "namespace" | "star-export" | "dynamic" | "require" }[] {
   const out: ReturnType<typeof specifiers> = [];
+  // `require(…)` from `createRequire(import.meta.url)`, named or called inline.
+  for (const m of text.matchAll(/(?:\brequire|\bcreateRequire\s*\([^)]*\))\s*\(\s*([^)]*?)\s*\)/g)) {
+    out.push({ spec: m[1].replace(/^["'`]|["'`]$/g, ""), kind: "require" });
+  }
   for (const m of text.matchAll(/\bimport\s+(?:type\s+)?\*\s*as\s+\w+\s+from\s*["']([^"']+)["']/g)) out.push({ spec: m[1], kind: "namespace" });
   for (const m of text.matchAll(/\bexport\s+(?:type\s+)?\*(?:\s+as\s+\w+)?\s+from\s*["']([^"']+)["']/g)) out.push({ spec: m[1], kind: "star-export" });
   for (const m of text.matchAll(/\bimport\s*\(\s*([^)]*?)\s*\)/g)) out.push({ spec: m[1].replace(/^["'`]|["'`]$/g, ""), kind: "dynamic" });
@@ -90,13 +211,16 @@ function isStoreModule(rel: string, spec: string): boolean {
  * store reader catches named imports, `as` renames, re-exports and members
  * read off a namespace or a dynamic import; a namespace import, `export *` or
  * `import()` of the store module is flagged whatever it then does with it, and
- * so is a dynamic `import()` whose specifier is not a plain literal.
+ * so is an `import()` or `require()` whose specifier is not a plain literal.
  */
+
+/** Whether `text` names the settings file itself (a read around the store). */
+const namesSettingsFile = (text: string) => /agent-settings\.json/.test(text);
 function storeAccess(rel: string, text: string): string | undefined {
   const named = STORE_READERS.find((name) => new RegExp(`\\b${name}\\b`).test(text));
   if (named) return `names ${named}`;
   for (const { spec, kind } of specifiers(text)) {
-    if (kind === "dynamic" && !/^[\w./@:-]+$/.test(spec)) return `dynamic import of a computed specifier (${spec})`;
+    if ((kind === "dynamic" || kind === "require") && !/^[\w./@:-]+$/.test(spec)) return `${kind} of a computed specifier (${spec})`;
     if (isStoreModule(rel, spec) && kind !== "named") return `${kind} import of the settings store`;
   }
   return undefined;
@@ -118,29 +242,66 @@ function brandCarriers(sources: { text: string }[]): { types: Set<string>; funct
     }
     for (const m of text.matchAll(/\bfunction\s+(\w+)\s*(?:<[^(]*>)?\s*\(([\s\S]*?)\)\s*(?::[^{]*)?\{/g)) fnDecls.push([m[1], m[2]]);
   }
-  // Transitively: a type holding a carrier carries the brand too, and a
-  // function taking any carrier is one whose `Parameters<>` must not be cast to.
+  // Transitively, to a fixpoint: a type holding a carrier carries the brand,
+  // a function taking a carrier is a carrier function, and a type built from
+  // one (`type R = Parameters<typeof assertStoredReasoningEffort>[0]`) is a
+  // carrier too.
   const types = new Set(["EffectiveSettings"]);
-  const mentionsCarrier = (body: string) => [...types].some((t) => new RegExp(`\\b${t}\\b`).test(body));
+  const functions = new Set<string>();
+  const mentionsType = (body: string) => [...types].some((t) => new RegExp(`\\b${t}\\b`).test(body));
+  const mentionsFunction = (body: string) => [...functions].some((f) => new RegExp(`\\btypeof\\s+${f}\\b`).test(body));
   for (let grew = true; grew; ) {
     grew = false;
     for (const [name, body] of typeDecls) {
-      if (!types.has(name) && mentionsCarrier(body)) {
+      if (!types.has(name) && (mentionsType(body) || mentionsFunction(body))) {
         types.add(name);
         grew = true;
       }
     }
+    for (const [name, params] of fnDecls) {
+      if (!functions.has(name) && mentionsType(params)) {
+        functions.add(name);
+        grew = true;
+      }
+    }
   }
-  const functions = new Set(fnDecls.filter(([, params]) => mentionsCarrier(params)).map(([name]) => name));
   return { types, functions };
 }
 
-/** A type assertion in `text` whose target names a brand carrier, if any. */
+/** The argument text of the call whose `(` is at `open`, by paren matching. */
+function callArgs(text: string, open: number): string {
+  let depth = 0;
+  for (let j = open; j < text.length; j++) {
+    if (text[j] === "(") depth++;
+    else if (text[j] === ")" && --depth === 0) return text.slice(open + 1, j);
+  }
+  return text.slice(open + 1);
+}
+
+/**
+ * A type assertion in `text` that could hide the brand, if any:
+ * - `as T` or `<T>expr` where `T` names a carrier type, or is
+ *   `Parameters<typeof f>` / `ReturnType<typeof f>` of a carrier function;
+ * - an `as any` / `as unknown` / `<any>` assertion inside the arguments of a
+ *   call to a carrier function (`assertStoredReasoningEffort({ … } as any)`).
+ */
 function brandCast(text: string, carriers: { types: Set<string>; functions: Set<string> }): string | undefined {
+  const isCarrier = (target: string) =>
+    [...carriers.types].some((name) => new RegExp(`\\b${name}\\b`).test(target)) ||
+    [...carriers.functions].some((name) => new RegExp(`(Parameters|ReturnType)<\\s*typeof\\s+${name}\\b`).test(target));
   for (const m of text.matchAll(/(?<![\w$.])as\s+([^;,)\]}=\n]+)/g)) {
-    const target = m[1];
-    for (const name of carriers.types) if (new RegExp(`\\b${name}\\b`).test(target)) return `as ${target.trim()}`;
-    for (const name of carriers.functions) if (new RegExp(`(Parameters|ReturnType)<\\s*typeof\\s+${name}\\b`).test(target)) return `as ${target.trim()}`;
+    if (isCarrier(m[1])) return `as ${m[1].trim()}`;
+  }
+  // Angle-bracket assertions; a `<` after an identifier, `)`, `]` or `>` is a type argument list instead.
+  for (const m of text.matchAll(/(?<![\w$.)\]>\s])\s*<\s*([A-Z][\w.]*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?(?:\[[^\]]*\])?)\s*>\s*(?=[\w{([])/g)) {
+    if (isCarrier(m[1])) return `<${m[1].trim()}>`;
+  }
+  for (const name of carriers.functions) {
+    for (const m of text.matchAll(new RegExp(`\\b${name}\\s*(?:<[^>]*>)?\\s*\\(`, "g"))) {
+      const args = callArgs(text, m.index + m[0].length - 1);
+      const loose = /(?<![\w$.])as\s+(any|unknown)\b|<\s*(any|unknown)\s*>/.exec(args);
+      if (loose) return `${name}(… ${loose[0]} …)`;
+    }
   }
   return undefined;
 }
@@ -154,6 +315,12 @@ describe("settings access", () => {
       return why && !(f.rel in GLOBAL_SETTINGS_READERS) ? [`${f.rel}: ${why}`] : [];
     });
     expect(readers).toEqual([]);
+  });
+
+  it("only the listed files name the settings file", () => {
+    const namers = files.filter((f) => namesSettingsFile(f.text) && !(f.rel in GLOBAL_SETTINGS_READERS) && !(f.rel in SETTINGS_FILE_NAMERS)).map((f) => f.rel);
+    expect(namers).toEqual([]);
+    expect(Object.keys(SETTINGS_FILE_NAMERS).filter((rel) => !files.some((f) => f.rel === rel && namesSettingsFile(f.text)))).toEqual([]);
   });
 
   it("the allowlist names no file that no longer reaches them", () => {
@@ -221,6 +388,12 @@ describe("settings access guard — self-tests", () => {
     ["a dynamic import, member read", `const m = await import("./agent-settings.js");\nm["readAgent" + "Settings"]();`],
     ["a dynamic import, computed specifier", `const m = await import(\`./agent-\${"settings"}.js\`);`],
     ["an extensionless specifier", `import * as s from "./agent-settings";`],
+    ["createRequire, inline", `import { createRequire } from "node:module";\nconst s = createRequire(import.meta.url)("./agent-settings.js");`],
+    ["createRequire, named", `const require = createRequire(import.meta.url);\nconst s = require("./agent-settings.js");`],
+    ["require of a computed specifier", `const s = require("./agent-" + "settings.js");`],
+    ["a call after a string containing //", code_(`const sep = "a//b"; getAgentSettings().apiKey;`)],
+    ["a call after a URL in a template", code_(`const u = \`https://x/\${1}\`; getAgentSettings();`)],
+    ["a call after a regex literal containing //", code_(`const ok = /["']\\/\\//.test(x); getAgentSettings();`)],
   ])("catches %s", (_label, text) => {
     expect(reaches(text)).toBe(true);
   });
@@ -237,6 +410,22 @@ describe("settings access guard — self-tests", () => {
 
   it("ignores a mention in a comment", () => {
     expect(reaches(code_(`// getAgentSettings() reads the file\nconst x = 1;`))).toBe(false);
+    expect(reaches(code_(`/* getAgentSettings() */ const x = 1;`))).toBe(false);
+    expect(reaches(code_(`const u = "https://x"; // getAgentSettings()`))).toBe(false);
+    expect(reaches(code_(`const t = \`\${a}\`; // getAgentSettings()`))).toBe(false);
+  });
+
+  it("keeps the code of a template's substitutions, and its closing", () => {
+    expect(code_("const t = `a${f({ b: 1 })}c`; g(); // x")).toBe("const t = `a${f({ b: 1 })}c`; g(); ");
+  });
+
+  it("allows a literal require of another module", () => {
+    expect(reaches(`const require = createRequire(import.meta.url);\nconst pkg = require("../../package.json");`)).toBe(false);
+  });
+
+  it("flags naming the settings file", () => {
+    expect(namesSettingsFile(code_(`readFileSync(join(DATA_DIR, "agent-settings.json"))`))).toBe(true);
+    expect(namesSettingsFile(code_(`// agent-settings.json\nconst x = 1;`))).toBe(false);
   });
 
   it("flags casts to a brand carrier, not other casts", () => {
@@ -246,6 +435,15 @@ describe("settings access guard — self-tests", () => {
     expect(brandCast(`const s = raw as unknown as EffectiveSettings;`, c)).toBeDefined();
     expect(brandCast(`const s = raw as AgentSettings;`, c)).toBeUndefined();
     expect(brandCast(`const n = m as unknown as Parameters<typeof isRetryable>[0];`, c)).toBeUndefined();
+    // Angle-bracket assertions.
+    expect(brandCast(`f(<ReasoningRequest>{ provider: "codex" });`, c)).toBeDefined();
+    expect(brandCast(`const r = <Parameters<typeof assertStoredReasoningEffort>[0]>x;`, c)).toBeDefined();
+    expect(brandCast(`const xs = new Map<string, ReasoningRequest>(); g<ReasoningRequest>(y);`, c)).toBeUndefined();
+    // Loose assertions in a carrier function's arguments.
+    expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", effort: "high" } as any);`, c)).toBeDefined();
+    expect(brandCast(`await assertStoredReasoningEffort(\n  { ...action, cwd } as unknown as X,\n);`, c)).toBeDefined();
+    expect(brandCast(`assertStoredReasoningEffort(<any>{ effort: "high" });`, c)).toBeDefined();
+    expect(brandCast(`other({ a: 1 } as any); assertStoredReasoningEffort(req);`, c)).toBeUndefined();
   });
 
   it("finds carriers in declarations", () => {
@@ -261,5 +459,9 @@ describe("settings access guard — self-tests", () => {
     ]);
     expect([...t.types].sort()).toEqual(["EffectiveSettings", "Inner", "Outer"]);
     expect([...t.functions]).toEqual(["check"]);
+    // A type built from a carrier function's parameters is a carrier.
+    const a = brandCarriers([{ text: `function go(s: EffectiveSettings) {\n}\ntype R = Parameters<typeof go>[0];\ninterface Wraps {\n  r: R;\n}\n` }]);
+    expect([...a.types].sort()).toEqual(["EffectiveSettings", "R", "Wraps"]);
+    expect(brandCast(`const x = y as R;`, a)).toBeDefined();
   });
 });

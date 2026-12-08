@@ -930,7 +930,7 @@ export function buildAgentToolsSpec(
             if (existing) {
               return textResult(`Theme "${args.name}" already exists. Use a different name or delete it first.`);
             }
-            const result = await generateThemeCSS(args.name, args.description, resolveEffectiveSettings({ kind: "background" }));
+            const result = await generateThemeCSS(args.name, args.description, resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }));
             if (!result.ok) {
               // The pairings, not a pointer to a log this caller cannot open.
               // You are a model reading a tool result; "see the server log" is
