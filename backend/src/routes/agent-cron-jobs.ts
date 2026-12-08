@@ -7,6 +7,7 @@ import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 
 const log = createLogger("cron-jobs-api");
 
@@ -72,7 +73,11 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
 
   const cronAction: CronAction = action || { type: "start_session" };
   try {
-    await assertReasoningEffort({ ...cronAction, cwd: getAgentWorkspacePath(alias) });
+    await assertReasoningEffort({
+      ...cronAction,
+      cwd: getAgentWorkspacePath(alias),
+      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider }),
+    });
   } catch (error) {
     res.status(400).json({ error: (error as Error).message });
     return;
@@ -113,7 +118,11 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
 
   if (safeUpdates.action !== undefined) {
     try {
-      await assertReasoningEffort({ ...safeUpdates.action, cwd: getAgentWorkspacePath(alias) });
+      await assertReasoningEffort({
+        ...safeUpdates.action,
+        cwd: getAgentWorkspacePath(alias),
+        settings: resolveEffectiveSettings({ kind: "new-chat", provider: safeUpdates.action.provider }),
+      });
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
       return;

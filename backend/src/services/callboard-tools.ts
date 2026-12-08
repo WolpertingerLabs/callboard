@@ -45,6 +45,7 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 const log = createLogger("callboard-tools");
 
@@ -695,7 +696,12 @@ export function buildCallboardToolsSpec(
             // control files can't be a session's folder (protected-paths.ts).
             const refusedFolder = protectedFolderRefusal([args.folder]);
             if (refusedFolder) return jsonResult({ ok: false, error: "protected_folder", message: refusedFolder });
-            await assertReasoningEffort({ ...providerModel, effort: args.effort, cwd: args.folder });
+            await assertReasoningEffort({
+              ...providerModel,
+              effort: args.effort,
+              cwd: args.folder,
+              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+            });
 
             // Never looser than the caller (permission-ceiling.ts). An
             // unattended caller is itself allow-all, so its children are
@@ -813,7 +819,10 @@ export function buildCallboardToolsSpec(
               onComplete = { registered, ...(note && { note }) };
             }
 
-            const catalogWarning = providerModel.provider === "codex" ? cachedCodexCatalogWarning(providerModel.model) : null;
+            const catalogWarning =
+              providerModel.provider === "codex"
+                ? cachedCodexCatalogWarning(providerModel.model, resolveEffectiveSettings({ kind: "new-chat", provider: "codex" }))
+                : null;
             return jsonResult({
               chatId,
               status: "started",

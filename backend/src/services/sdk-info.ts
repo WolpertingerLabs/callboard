@@ -9,6 +9,7 @@ import { getAgentProvider } from "../agents/factory.js";
 import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
 
@@ -94,7 +95,7 @@ async function fetchSdkInfo(): Promise<SdkInfoCache> {
           // Apply user-configured API / auth / model overrides so the
           // account + supported models reported here match what the
           // actual sessions will use.
-          ...getApiEnvOverrides(),
+          ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background" })),
           CLAUDECODE: undefined,
         },
       },

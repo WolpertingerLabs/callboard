@@ -15,6 +15,7 @@
  * can wait (a Settings picker, a request about to call OpenRouter anyway).
  */
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -56,7 +57,7 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   /** Never rejects: a failure resolves to the last known-good items. */
   async function load(previous: T[]): Promise<OpenRouterListing<T>> {
     try {
-      const url = resolveOpenRouterApiUrl(opts.path);
+      const url = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background" }));
       const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
       const body = (await res.json()) as { data?: unknown };
@@ -79,7 +80,7 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   function checkCacheEndpoint(): void {
     let endpoint: string;
     try {
-      endpoint = resolveOpenRouterApiUrl(opts.path);
+      endpoint = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background" }));
     } catch {
       endpoint = "invalid-endpoint";
     }

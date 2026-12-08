@@ -38,6 +38,10 @@ vi.mock("./claude-binary.js", () => ({
 
 import { quickCompletion, generateChatTitle, generateBranchName } from "./quick-completion.js";
 import { getAgentSettings, getApiEnvOverrides } from "./agent-settings.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const mockGetAgentSettings = vi.mocked(getAgentSettings);
 const mockGetApiEnvOverrides = vi.mocked(getApiEnvOverrides);
@@ -107,7 +111,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "Make me a title", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "Make me a title", model: "haiku" }));
     await fireReturnResult(mock, "A Great Title");
 
     const result = await resultPromise;
@@ -127,7 +131,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider({ events: script });
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "anything", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "anything", model: "haiku" }));
     await fireReturnResult(mock, "captured");
 
     const result = await resultPromise;
@@ -140,7 +144,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "x", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "x", model: "haiku" }));
     await fireReturnResult(mock, "x");
     await resultPromise;
 
@@ -155,7 +159,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "y", model: "sonnet" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "y", model: "sonnet" }));
     await fireReturnResult(mock, "y");
     await resultPromise;
 
@@ -177,7 +181,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider({ events: [{ type: "result", status: "success" }] });
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "z", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "z", model: "haiku" }));
     await fireReturnResult(mock, "z");
 
     const result = await resultPromise;
@@ -193,7 +197,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "x", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "x", model: "haiku" }));
     await fireReturnResult(mock, "x");
     await resultPromise;
 
@@ -210,14 +214,14 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     // carry it as "" — the SDK reads a present-but-empty value as unset.
     const real = await vi.importActual<typeof import("./agent-settings.js")>("./agent-settings.js");
     mockGetApiEnvOverrides.mockImplementation(() =>
-      real.getApiEnvOverrides({ proxyMode: "local", claudeCodeSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" }),
+      real.getApiEnvOverrides(effectiveSettingsForTest({ proxyMode: "local", claudeCodeSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" })),
     );
     vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-inherited");
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "inherited-token");
     try {
       const mock = new MockAgentProvider();
       setAgentProviderForTesting(mock);
-      const resultPromise = quickCompletion({ prompt: "x", model: "haiku" });
+      const resultPromise = quickCompletion(withSettings({ prompt: "x", model: "haiku" }));
       await fireReturnResult(mock, "x");
       await resultPromise;
 
@@ -239,7 +243,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "hi", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "hi", model: "haiku" }));
     await fireReturnResult(mock, "ok");
     await resultPromise;
 
@@ -264,7 +268,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     });
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "title", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "title", model: "haiku" }));
     await fireReturnResult(mock, "Captured Title");
 
     await expect(resultPromise).resolves.toMatchObject({ text: "Captured Title" });
@@ -282,7 +286,7 @@ describe("quickCompletion — the Claude Code branch, through MockAgentProvider"
     });
     setAgentProviderForTesting(mock);
 
-    const result = await quickCompletion({ prompt: "no tool", model: "haiku" });
+    const result = await quickCompletion(withSettings({ prompt: "no tool", model: "haiku" }));
     expect(result.text).toBe("Fallback Title");
   });
 });
@@ -295,7 +299,7 @@ describe("quickCompletion — backend selection", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const result = await quickCompletion({ prompt: "title please", model: "haiku", effort: "medium" });
+    const result = await quickCompletion(withSettings({ prompt: "title please", model: "haiku", effort: "medium" }));
 
     expect(result.text).toBe("OR Title");
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 3, costUsd: 0.0001 });
@@ -316,7 +320,7 @@ describe("quickCompletion — backend selection", () => {
       ["opus", "~anthropic/claude-opus-latest"],
     ] as const) {
       const fetchMock = stubOpenRouter("x");
-      await quickCompletion({ prompt: "x", model: tier });
+      await quickCompletion(withSettings({ prompt: "x", model: tier }));
       expect(JSON.parse(fetchMock.mock.calls[0][1].body).model).toBe(slug);
     }
   });
@@ -329,7 +333,7 @@ describe("quickCompletion — backend selection", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "title", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "title", model: "haiku" }));
     await fireReturnResult(mock, "CC Title");
 
     await expect(resultPromise).resolves.toMatchObject({ text: "CC Title" });
@@ -342,7 +346,7 @@ describe("quickCompletion — backend selection", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "title", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "title", model: "haiku" }));
     await fireReturnResult(mock, "CC Title");
 
     await expect(resultPromise).resolves.toMatchObject({ text: "CC Title" });
@@ -353,7 +357,7 @@ describe("quickCompletion — backend selection", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = quickCompletion({ prompt: "title", model: "haiku" });
+    const resultPromise = quickCompletion(withSettings({ prompt: "title", model: "haiku" }));
     await fireReturnResult(mock, "CC Title");
 
     await expect(resultPromise).resolves.toMatchObject({ text: "CC Title" });
@@ -366,7 +370,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateChatTitle("Add dark mode to my app");
+    const resultPromise = generateChatTitle("Add dark mode to my app", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "  Add Dark Mode  ");
     expect(await resultPromise).toBe("Add Dark Mode");
   });
@@ -375,7 +379,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateChatTitle("anything");
+    const resultPromise = generateChatTitle("anything", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "   ");
     expect(await resultPromise).toBeNull();
   });
@@ -384,7 +388,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateChatTitle("anything");
+    const resultPromise = generateChatTitle("anything", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "x".repeat(101));
     expect(await resultPromise).toBeNull();
   });
@@ -393,7 +397,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateBranchName("add a dark mode toggle");
+    const resultPromise = generateBranchName("add a dark mode toggle", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "feat/add-dark-mode-toggle");
     expect(await resultPromise).toBe("feat/add-dark-mode-toggle");
   });
@@ -405,7 +409,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     // Passes the structural <type>/<desc> check, then sanitization strips chars
     // outside [a-z0-9-/] (spaces, punctuation, uppercase) and collapses runs of
     // "-"/"/" — proving the regex pipeline at the tail of generateBranchName.
-    const resultPromise = generateBranchName("fix the thing");
+    const resultPromise = generateBranchName("fix the thing", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "fix/Login  Redirect!!--loop");
     const branch = await resultPromise;
 
@@ -419,7 +423,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateBranchName("whatever");
+    const resultPromise = generateBranchName("whatever", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "just some free text");
     expect(await resultPromise).toBeNull();
   });
@@ -428,7 +432,7 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const resultPromise = generateBranchName("long one");
+    const resultPromise = generateBranchName("long one", resolveEffectiveSettings({ kind: "background" }));
     await fireReturnResult(mock, "feat/" + "a".repeat(70));
     expect(await resultPromise).toBeNull();
   });
@@ -438,15 +442,17 @@ describe("generateChatTitle / generateBranchName — public wrappers", () => {
     // quickCompletion were untouched by the re-plumbing.
     mockGetAgentSettings.mockReturnValue(orUtility());
     stubOpenRouter("  feat/add-dark-mode  ");
-    expect(await generateBranchName("add dark mode")).toBe("feat/add-dark-mode");
+    expect(await generateBranchName("add dark mode", resolveEffectiveSettings({ kind: "background" }))).toBe("feat/add-dark-mode");
   });
 
   it("returns null rather than throwing when the backend fails", async () => {
     mockGetAgentSettings.mockReturnValue(orUtility());
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 401, statusText: "Unauthorized", text: async () => "bad key", json: async () => ({}) } as unknown as Response),
+      vi
+        .fn()
+        .mockResolvedValue({ ok: false, status: 401, statusText: "Unauthorized", text: async () => "bad key", json: async () => ({}) } as unknown as Response),
     );
-    expect(await generateChatTitle("hello")).toBeNull();
+    expect(await generateChatTitle("hello", resolveEffectiveSettings({ kind: "background" }))).toBeNull();
   });
 });

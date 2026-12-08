@@ -30,8 +30,9 @@ import { createAgent, getAgent, listAgents, readLegacyBinding } from "./agent-fi
 import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGrantKey, setCallerGrant, type CallerGrants } from "./caller-grants.js";
 import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
-import { getLatestAnthropicRoleModels } from "./openrouter-models.js";
+import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 
 const log = createLogger("agent-settings");
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
@@ -492,8 +493,7 @@ export function detectClaudeCodeOpenRouterEnv(): boolean {
  * on a *stored* key left their endpoint override dead: process.env stayed
  * authoritative over the one setting that exists to override it.
  */
-export function isClaudeCodeRoutedThroughOpenRouter(settings?: AgentSettings): boolean {
-  const s = settings ?? loadSettings();
+export function isClaudeCodeRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.claudeCodeUseOpenRouter) return false;
   return Boolean(s.claudeCodeOpenRouterApiKey?.trim()) || detectClaudeCodeOpenRouterEnv();
 }
@@ -506,7 +506,7 @@ export function isClaudeCodeRoutedThroughOpenRouter(settings?: AgentSettings): b
  * `env_http_headers` for Codex), so a key containing CR or LF is refused rather
  * than trusted: a pasted newline would inject a header line of its own.
  */
-export function subscriptionRoutingKey(s: AgentSettings): string | undefined {
+export function subscriptionRoutingKey(s: EffectiveSettings): string | undefined {
   const key = s.openRouterApiKey?.trim();
   if (!key || /[\r\n]/.test(key)) return undefined;
   return key;
@@ -529,8 +529,7 @@ export function subscriptionRoutingKey(s: AgentSettings): string | undefined {
  * through to a different OpenRouter mode would be a third behaviour the page
  * never offered.
  */
-export function isClaudeCodeSubscriptionRoutedThroughOpenRouter(settings?: AgentSettings): boolean {
-  const s = settings ?? loadSettings();
+export function isClaudeCodeSubscriptionRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.claudeCodeSubscriptionViaOpenRouter || s.claudeCodeUseOpenRouter) return false;
   if (s.apiKey?.trim() || s.authToken?.trim()) return false;
   return subscriptionRoutingKey(s) !== undefined;
@@ -546,8 +545,7 @@ export function isClaudeCodeSubscriptionRoutedThroughOpenRouter(settings?: Agent
  * it) because {@link getApiEnvOverrides} needs it, and `codexAuth.ts` already
  * imports this module.
  */
-export function isCodexSubscriptionRoutedThroughOpenRouter(settings?: AgentSettings): boolean {
-  const s = settings ?? loadSettings();
+export function isCodexSubscriptionRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.codexSubscriptionViaOpenRouter || s.codexUseOpenRouter) return false;
   if ((s.codexAuthMode ?? "subscription") !== "subscription") return false;
   return subscriptionRoutingKey(s) !== undefined;
@@ -639,8 +637,9 @@ export function resolveSessionModel(
  * overrides. Empty/unset fields are omitted so that process.env (i.e. the
  * regular subscription-based login flow) stays in effect.
  */
-export function getApiEnvOverrides(settings?: AgentSettings): Record<string, string> {
-  const s = migrateOpenRouterRoutingModels(settings ?? loadSettings());
+export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, string> {
+  // Migrating a resolved object yields the same resolution, migrated.
+  const s = migrateOpenRouterRoutingModels(settings) as EffectiveSettings;
   const env: Record<string, string> = {};
 
   // ── Claude Code → OpenRouter endpoint routing ───────────────────
@@ -696,7 +695,7 @@ export function getApiEnvOverrides(settings?: AgentSettings): Record<string, str
     // Skipped when the credentials came from the environment: that setup already
     // works, and its own ANTHROPIC_DEFAULT_*_MODEL vars are not ours to replace
     // with catalog picks the user never asked for.
-    const roleDefaults: { opus?: string; sonnet?: string; haiku?: string } = claudeCodeOpenRouterKey ? getLatestAnthropicRoleModels() : {};
+    const roleDefaults: { opus?: string; sonnet?: string; haiku?: string } = claudeCodeOpenRouterKey ? latestAnthropicRoleModels() : {};
     if (!s.claudeCodeOpenRouterOpusModel && roleDefaults.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = roleDefaults.opus;
     if (!s.claudeCodeOpenRouterSonnetModel && roleDefaults.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = roleDefaults.sonnet;
     if (!s.claudeCodeOpenRouterHaikuModel && roleDefaults.haiku) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = roleDefaults.haiku;

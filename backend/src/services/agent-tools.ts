@@ -48,6 +48,7 @@ import { resolveAgentKeyAlias, stripCallerBinding } from "./agent-settings.js";
 import type { CronJob, Trigger, AgentConfig } from "shared";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 const log = createLogger("agent-tools");
 
@@ -175,7 +176,12 @@ export function buildAgentToolsSpec(
               return textResult(`Error: ${providerModel.error}`);
             }
             const workspacePath = getAgentWorkspacePath(args.targetAlias);
-            await assertReasoningEffort({ ...providerModel, effort: args.effort, cwd: workspacePath });
+            await assertReasoningEffort({
+              ...providerModel,
+              effort: args.effort,
+              cwd: workspacePath,
+              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+            });
 
             // 3. Compile target agent's identity and workspace context
             const fullSystemPrompt = compileSystemPrompt(targetConfig, workspacePath).prompt;
@@ -305,7 +311,12 @@ export function buildAgentToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
-            await assertReasoningEffort({ ...providerModel, effort: args.effort, cwd: getAgentWorkspacePath(args.targetAlias) });
+            await assertReasoningEffort({
+              ...providerModel,
+              effort: args.effort,
+              cwd: getAgentWorkspacePath(args.targetAlias),
+              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+            });
 
             // 2. Execute the agent using the shared helper (linked into the
             // caller's chat parentage tree when the calling chat is resolvable)
@@ -919,7 +930,7 @@ export function buildAgentToolsSpec(
             if (existing) {
               return textResult(`Theme "${args.name}" already exists. Use a different name or delete it first.`);
             }
-            const result = await generateThemeCSS(args.name, args.description);
+            const result = await generateThemeCSS(args.name, args.description, resolveEffectiveSettings({ kind: "background" }));
             if (!result.ok) {
               // The pairings, not a pointer to a log this caller cannot open.
               // You are a model reading a tool result; "see the server log" is

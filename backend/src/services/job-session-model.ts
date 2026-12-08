@@ -1,6 +1,6 @@
-import { findModelAlias, getAgentSettings, isClaudeCodeRoutedThroughOpenRouter, isClaudeCodeSubscriptionRoutedThroughOpenRouter } from "./agent-settings.js";
+import { findModelAlias, isClaudeCodeRoutedThroughOpenRouter, isClaudeCodeSubscriptionRoutedThroughOpenRouter } from "./agent-settings.js";
 import { isCodexRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
-import type { AgentSettings } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 
 interface SessionModel {
   provider?: string;
@@ -25,7 +25,7 @@ interface SessionModel {
  * through OpenRouter accepts `anthropic/…` and other vendors' slugs as well as
  * native names), or Codex's full OpenRouter mode.
  */
-export function resolveJobSessionModel(step: SessionModel, defaults: SessionModel, settings: AgentSettings = getAgentSettings()): string | undefined {
+export function resolveJobSessionModel(step: SessionModel, defaults: SessionModel, settings: EffectiveSettings): string | undefined {
   if (step.model) return step.model;
   const model = defaults.model?.trim();
   if (!model) return undefined;

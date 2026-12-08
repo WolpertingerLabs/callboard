@@ -13,6 +13,7 @@
 import type { EventEmitter } from "events";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
 import { sendMessage, type SendMessageOptions } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
@@ -122,6 +123,7 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
         provider: meta.provider,
         model: typeof model === "string" ? model.trim() || undefined : meta.model,
         effort: effort !== undefined ? effort : meta.effort,
+        settings: resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta }),
       });
     } catch (error) {
       return { ok: false, status: 400, body: { error: (error as Error).message } };

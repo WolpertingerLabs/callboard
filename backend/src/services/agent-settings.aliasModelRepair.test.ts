@@ -61,6 +61,7 @@ vi.mock("fs", async (importOriginal) => {
 
 import { getAgentSettings, getApiEnvOverrides, readAgentSettings, updateAgentSettings } from "./agent-settings.js";
 import { resolveUtilityModel } from "./openrouter-completion.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
 
@@ -114,8 +115,8 @@ describe("alias names saved in OpenRouter-only model fields", () => {
       openRouterModelAliases: { planner: SLUG },
     });
 
-    expect(getApiEnvOverrides().ANTHROPIC_MODEL).toBe(SLUG);
-    expect(resolveUtilityModel("haiku")).toBe(SLUG);
+    expect(getApiEnvOverrides(resolveEffectiveSettings({ kind: "background" })).ANTHROPIC_MODEL).toBe(SLUG);
+    expect(resolveUtilityModel("haiku", resolveEffectiveSettings({ kind: "background" }))).toBe(SLUG);
   });
 
   it("are repaired from the cross-harness registry once the legacy map has been retired, case-insensitively", () => {

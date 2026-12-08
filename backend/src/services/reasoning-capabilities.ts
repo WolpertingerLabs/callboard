@@ -1,5 +1,6 @@
 /** Model/route resolution shared by execution, API validation and the picker. */
-import { getAgentSettings, resolveSessionModel } from "./agent-settings.js";
+import { resolveSessionModel } from "./agent-settings.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveCodexExecutionRoute, safeApiRoot, type CodexExecutionRoute } from "./codex-execution-route.js";
 import { getCodexModelsAsync } from "./codex-models.js";
 import { getOpenRouterModelsAsync } from "./openrouter-models.js";
@@ -21,10 +22,17 @@ export interface ReasoningRequest {
   folder?: string;
   /** A route the caller already probed for this cwd — the probe spawns the CLI, so one sendMessage resolves it once. */
   codexRoute?: CodexExecutionRoute;
+  /**
+   * The settings the session being judged runs with — resolved for the chat (or
+   * the chat about to be created) by the caller, so a probe cannot judge one
+   * profile's route and models while the chat runs on another.
+   */
+  settings: EffectiveSettings;
 }
 
 /** Exactly the defaults/alias namespace passed to each execution adapter. */
-export async function resolveReasoningTarget(input: ReasoningRequest, settings = getAgentSettings()) {
+export async function resolveReasoningTarget(input: ReasoningRequest) {
+  const { settings } = input;
   const provider = input.provider ?? "claude-code";
   const codexRoute = provider === "codex" ? (input.codexRoute ?? (await resolveCodexExecutionRoute(settings, input.cwd ?? input.folder))) : undefined;
   const injectedOpenRouter = codexRoute?.injectedOpenRouter ?? false;
@@ -33,13 +41,7 @@ export async function resolveReasoningTarget(input: ReasoningRequest, settings =
   const endpoint = codexRoute?.endpoint ?? safeApiRoot(configuredBaseUrl?.trim() || (providerId === "openrouter" ? "https://openrouter.ai/api/v1" : undefined));
   const route = codexRoute?.route ?? (providerId === "openrouter" || (endpoint && new URL(endpoint).hostname === "openrouter.ai") ? "openrouter" : providerId);
   const fallback =
-    provider === "codex"
-      ? injectedOpenRouter
-        ? settings.codexOpenRouterModel
-        : settings.codexModel
-      : provider === "pi"
-        ? settings.piModel
-        : undefined;
+    provider === "codex" ? (injectedOpenRouter ? settings.codexOpenRouterModel : settings.codexModel) : provider === "pi" ? settings.piModel : undefined;
   const model = provider === "codex" || provider === "pi" ? resolveSessionModel(input.model, fallback, provider, settings) : input.model;
   // `model` is what execution pins on the thread; `defaultModel` is what the CLI
   // runs when it pins nothing, and is only ever consulted for capabilities.

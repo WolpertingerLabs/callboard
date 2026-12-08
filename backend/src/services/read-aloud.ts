@@ -40,7 +40,7 @@ import {
   READ_ALOUD_SERVER_BUDGET_MS,
   type ReadAloudCacheStatus,
 } from "shared";
-import { getAgentSettings } from "./agent-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
 import { lookupReadAloudModel, resolveReadAloudModel, resolveReadAloudVoice } from "./openrouter-speech-models.js";
@@ -305,7 +305,7 @@ const deadlineTimeout = () => new OpenRouterAbortError(`Read aloud exceeded its 
 /** Synthesize `text`. See the module comment. */
 export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<SynthesizeSpeechResult> {
   const deadline = Date.now() + READ_ALOUD_SERVER_BUDGET_MS;
-  const settings = getAgentSettings();
+  const settings = resolveEffectiveSettings({ kind: "background" });
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new ReadAloudNotConfiguredError();
   if (req.signal?.aborted) throw callerAbort();

@@ -105,7 +105,7 @@ describe("actual POST /:id/message provenance preflight", () => {
       const response = await post(id, { effort: "high", model: "gpt-5.5" });
       expect(response.status).toBe(200);
       expect(response.streamed).toBe(true);
-      expect(calls.validate).toHaveBeenCalledWith({ cwd: dir, provider: "codex", model: "gpt-5.5", effort: "high" });
+      expect(calls.validate).toHaveBeenCalledWith({ cwd: dir, provider: "codex", model: "gpt-5.5", effort: "high", settings: expect.anything() });
       expect(executionMetadata).toMatchObject({ provider: "codex", effort: "high", model: "gpt-5.5", lastBranch: "main" });
       expect(calls.execute).toHaveBeenCalledOnce();
     },
@@ -117,7 +117,13 @@ describe("actual POST /:id/message provenance preflight", () => {
     setSessionProvidersForTesting([wrongOwner]);
     chatFileService.upsertChat(id, dir, id, { metadata: JSON.stringify(metadata) });
     expect((await post(id, { model: "vendor-model" })).streamed).toBe(true);
-    expect(calls.validate).toHaveBeenCalledWith({ cwd: dir, provider: metadata.provider, model: "vendor-model", effort: undefined });
+    expect(calls.validate).toHaveBeenCalledWith({
+      cwd: dir,
+      provider: metadata.provider,
+      model: "vendor-model",
+      effort: undefined,
+      settings: expect.anything(),
+    });
     expect(executionMetadata).toMatchObject(metadata);
     expect(wrongOwner.resolveSession).not.toHaveBeenCalled();
   });

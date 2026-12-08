@@ -17,7 +17,7 @@
  * `QuickCompletionResult` exactly, so the helpers built on it (titles, branch
  * names, themes) do not care which backend ran.
  */
-import { getAgentSettings } from "./agent-settings.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { createLogger } from "../utils/logger.js";
 import type { AgentSettings } from "shared";
@@ -38,6 +38,8 @@ export interface OpenRouterCompletionRequest {
   effort?: OpenRouterCompletionEffort;
   /** Caller cancellation, composed with the internal timeout. */
   signal?: AbortSignal;
+  /** The settings this call runs with: its key, endpoint and models. */
+  settings: EffectiveSettings;
 }
 
 export interface OpenRouterCompletionResult {
@@ -84,8 +86,7 @@ const TIER_SETTING: Record<"haiku" | "sonnet" | "opus", keyof AgentSettings> = {
  * cannot serve, and a key without the toggle belongs to some other feature
  * (a routed native harness) and must not be spent here.
  */
-export function isOpenRouterUtilityCompletionEnabled(settings?: AgentSettings): boolean {
-  const s = settings ?? getAgentSettings();
+export function isOpenRouterUtilityCompletionEnabled(s: EffectiveSettings): boolean {
   return Boolean(s.openRouterUtilityCompletions) && Boolean(s.openRouterApiKey?.trim());
 }
 
@@ -95,8 +96,7 @@ export function isOpenRouterUtilityCompletionEnabled(settings?: AgentSettings): 
  * server-side to the current model of each tier, so the cheap tier stays cheap
  * without a version number maintained in this repo.
  */
-export function resolveUtilityModel(tier: "haiku" | "sonnet" | "opus", settings?: AgentSettings): string {
-  const s = settings ?? getAgentSettings();
+export function resolveUtilityModel(tier: "haiku" | "sonnet" | "opus", s: EffectiveSettings): string {
   const configured = s[TIER_SETTING[tier]];
   const slug = typeof configured === "string" ? configured.trim() : "";
   return slug || `~anthropic/claude-${tier}-latest`;
@@ -178,7 +178,7 @@ export class OpenRouterAbortError extends Error {
  * response carries no usable text.
  */
 export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest): Promise<OpenRouterCompletionResult> {
-  const settings = getAgentSettings();
+  const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) {
     throw new Error("OpenRouter is selected for utility completions but no API key is configured in Settings → API.");
@@ -218,7 +218,13 @@ export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest):
 }
 
 /** One HTTP attempt, with its own timeout composed onto the caller's signal. */
-async function attemptCompletion(opts: { url: string; apiKey: string; body: string; signal?: AbortSignal; startedAt: number }): Promise<OpenRouterCompletionResult> {
+async function attemptCompletion(opts: {
+  url: string;
+  apiKey: string;
+  body: string;
+  signal?: AbortSignal;
+  startedAt: number;
+}): Promise<OpenRouterCompletionResult> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
 
@@ -235,7 +241,13 @@ async function attemptCompletion(opts: { url: string; apiKey: string; body: stri
 }
 
 /** The request itself, once the effective signal is settled. */
-async function sendCompletion(opts: { url: string; apiKey: string; body: string; signal: AbortSignal; startedAt: number }): Promise<OpenRouterCompletionResult> {
+async function sendCompletion(opts: {
+  url: string;
+  apiKey: string;
+  body: string;
+  signal: AbortSignal;
+  startedAt: number;
+}): Promise<OpenRouterCompletionResult> {
   const res = await fetch(opts.url, {
     method: "POST",
     headers: {

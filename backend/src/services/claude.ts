@@ -61,6 +61,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { resumeProxyCaller, stampNewChatIdentity } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
@@ -491,6 +492,8 @@ export interface PermissionReviewHooks {
   /** The chat's direct parent (metadata `parentChatId`), if any. */
   getParentChatId: () => string | undefined;
   cwd: string;
+  /** The chat's own settings; the model reviewer runs on them (see ReviewOptions.settings). */
+  apiSettings: EffectiveSettings;
   /** Short excerpt of what the chat is doing, for the reviewer. Cheap or absent. */
   getTaskExcerpt?: () => string | undefined;
   /** Injected in tests; defaults to {@link reviewToolCall}. */
@@ -787,7 +790,10 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
           }
           const before = settings;
           auditTrace = beginAudit("model", excerpt);
-          verdict = await reviewer({ toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) }, { signal });
+          verdict = await reviewer(
+            { toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) },
+            { signal, settings: review.apiSettings },
+          );
           auditVerdict = verdict;
           if (signal.aborted) return audited({ behavior: "deny", message: "Aborted" }, "aborted");
           // The review can take up to a minute. Re-read: a user who turned
@@ -1254,6 +1260,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // checking, resolve it once here and hand the same answer to the adapter
   // options below; with no effort the adapter block is the only consumer.
   let codexRoute: CodexExecutionRoute | undefined;
+  // The settings this whole turn runs with — resolved once, for this chat (or
+  // the chat being created), and handed to every probe, env builder and
+  // per-harness options builder below. Nothing past this point reads the
+  // global settings for an API, credential or model field.
+  let agentSettings: EffectiveSettings;
 
   if (opts.chatId) {
     // Existing chat flow — check file storage first, then fall back to filesystem.
@@ -1299,8 +1310,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Stored settings are revalidated on the execution path: refused only when
     // the catalog knows the model and rules the effort out, never because a
     // probe could not answer — see assertStoredReasoningEffort.
-    if (initialMetadata.provider === "codex" && initialMetadata.effort) codexRoute = await resolveCodexExecutionRoute(getAgentSettings(), folder);
-    await assertStoredReasoningEffort({ ...initialMetadata, cwd: folder, codexRoute });
+    agentSettings = resolveEffectiveSettings({ kind: "chat", provider: initialMetadata.provider, meta: initialMetadata });
+    if (initialMetadata.provider === "codex" && initialMetadata.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
+    await assertStoredReasoningEffort({ ...initialMetadata, cwd: folder, codexRoute, settings: agentSettings });
     assertChatContextUnchanged(expectedContext, chatFileService.getChat(chat.id));
     assertNativeAgentControllable(opts.chatId, ownershipExpectation);
     if (!storedChat) {
@@ -1336,8 +1348,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Every route/tool/runner that hands a new chat here validated the explicit
     // selection fail-closed already; this pass only guards against a stored
     // automation setting the catalog has since ruled out.
-    if (opts.provider === "codex" && opts.effort) codexRoute = await resolveCodexExecutionRoute(getAgentSettings(), folder);
-    await assertStoredReasoningEffort({ provider: opts.provider, model: opts.model, effort: opts.effort, cwd: folder, codexRoute });
+    agentSettings = resolveEffectiveSettings({ kind: "new-chat", provider: opts.provider });
+    if (opts.provider === "codex" && opts.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
+    await assertStoredReasoningEffort({ provider: opts.provider, model: opts.model, effort: opts.effort, cwd: folder, codexRoute, settings: agentSettings });
     initialMetadata = {
       ...(defaultPermissions && { defaultPermissions }),
       // Who besides the human may answer an "ask" — stored beside
@@ -1807,6 +1820,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       return answeringParentFor(parent, childCreatedAt);
     },
     cwd: folder,
+    apiSettings: agentSettings,
     getTaskExcerpt: () => {
       const title = readLiveMetadata().title;
       return (
@@ -2051,7 +2065,6 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   }
 
   // ── Proxy tools: injected for ALL sessions (regular + agent) ──
-  const agentSettings = getAgentSettings();
   // The agent's resolved caller alias, looked up once: it is both the agent's
   // drawlatch identity below and the MCP_KEY_ALIAS stamped further down.
   const agentConfig = opts.agentAlias ? getAgent(opts.agentAlias) : undefined;
@@ -2797,7 +2810,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                       : null;
                   if (titleSource) {
                     const chatId = trackingId;
-                    generateChatTitle(titleSource)
+                    generateChatTitle(titleSource, agentSettings)
                       .then((title) => {
                         if (title) {
                           chatFileService.updateChatMetadata(chatId, { title });

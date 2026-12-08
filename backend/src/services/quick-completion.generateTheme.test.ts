@@ -35,6 +35,7 @@ import { BUILTIN_PALETTE } from "./theme-contrast-palette.js";
 import { auditThemeVars, measureMode } from "./theme-contrast.js";
 import { getAgentSettings } from "./agent-settings.js";
 import type { AgentSettings } from "shared";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 const mockGetAgentSettings = vi.mocked(getAgentSettings);
 
@@ -86,7 +87,7 @@ describe("generateThemeCSS — contrast gate", () => {
     setAgentProviderForTesting(mock);
 
     // amber-500 as triggered-badge text: 1.71:1, the worst pairing #293 met.
-    const pending = generateThemeCSS("Amber", "amber everything");
+    const pending = generateThemeCSS("Amber", "amber everything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { "status-triggered": "#f59e0b" }));
     const { theme } = expectOk(await pending);
 
@@ -99,7 +100,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Pale", "barely-there pastels");
+    const pending = generateThemeCSS("Pale", "barely-there pastels", resolveEffectiveSettings({ kind: "background" }));
     // A near-white hover fill whose ink is aliased to --bg: the fill is an
     // identity colour and --bg is a surface, so no lightness move inside the
     // budget rescues it and this attempt must be rejected rather than clamped.
@@ -117,7 +118,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Invisible", "white on white");
+    const pending = generateThemeCSS("Invisible", "white on white", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { "accent-hover": "#fdfdfd", "text-on-accent": "var(--bg)" }));
     await answerOnce(mock, themeJson({}, { "accent-hover": "#fefefe", "text-on-accent": "var(--bg)" }));
 
@@ -133,7 +134,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Invisible", "white on white");
+    const pending = generateThemeCSS("Invisible", "white on white", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { "accent-hover": "#fdfdfd", "text-on-accent": "var(--bg)" }));
     await answerOnce(mock, themeJson({}, { "accent-hover": "#fefefe", "text-on-accent": "var(--bg)" }));
     const result = await pending;
@@ -158,7 +159,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Recovered", "anything");
+    const pending = generateThemeCSS("Recovered", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, "I'm afraid I can't do that.");
     await answerOnce(mock, themeJson());
     const { theme } = expectOk(await pending);
@@ -170,7 +171,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Broken", "anything");
+    const pending = generateThemeCSS("Broken", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, "I'm afraid I can't do that.");
     await answerOnce(mock, "Still not doing it.");
     const result = await pending;
@@ -185,7 +186,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Complete", "anything");
+    const pending = generateThemeCSS("Complete", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { "status-triggered": "#f59e0b" }));
     const { theme } = expectOk(await pending);
 
@@ -203,7 +204,7 @@ describe("generateThemeCSS — contrast gate", () => {
     payload.light["chatlist-badge-triggered-bg"] = "#ff00ff";
     payload.light["not-a-real-variable"] = "#123456";
 
-    const pending = generateThemeCSS("Overreach", "anything");
+    const pending = generateThemeCSS("Overreach", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, JSON.stringify(payload));
     const { theme, dropped } = expectOk(await pending);
 
@@ -219,7 +220,7 @@ describe("generateThemeCSS — contrast gate", () => {
 
     // A named CSS colour. Silently treating an unparseable value as black would
     // let a theme through on a measurement that never happened.
-    const pending = generateThemeCSS("Named", "goldenrod everything");
+    const pending = generateThemeCSS("Named", "goldenrod everything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { warning: "goldenrod" }));
     await answerOnce(mock, themeJson({}, { warning: "goldenrod" }));
     const result = await pending;
@@ -236,7 +237,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Hsl", "anything");
+    const pending = generateThemeCSS("Hsl", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { warning: "hsl(35, 90%, 28%)" }));
     const { theme } = expectOk(await pending);
 
@@ -248,7 +249,7 @@ describe("generateThemeCSS — contrast gate", () => {
     const mock = new MockAgentProvider();
     setAgentProviderForTesting(mock);
 
-    const pending = generateThemeCSS("Clean", "anything");
+    const pending = generateThemeCSS("Clean", "anything", resolveEffectiveSettings({ kind: "background" }));
     await answerOnce(mock, themeJson({}, { "status-triggered": "#f59e0b", warning: "#ca8a04" }));
     const { theme } = expectOk(await pending);
 
@@ -285,7 +286,7 @@ describe("generateThemeCSS — over the OpenRouter backend", () => {
   it("parses the model's JSON and runs it through the same contrast gate", async () => {
     const fetchMock = stubOpenRouter(themeJson({}, { "status-triggered": "#f59e0b" }));
 
-    const { theme } = expectOk(await generateThemeCSS("Amber", "amber everything"));
+    const { theme } = expectOk(await generateThemeCSS("Amber", "amber everything", resolveEffectiveSettings({ kind: "background" })));
 
     // Corrected in flight, exactly as on the Claude Code branch.
     expect(theme.light["status-triggered"]).not.toBe("#f59e0b");
@@ -296,7 +297,7 @@ describe("generateThemeCSS — over the OpenRouter backend", () => {
 
   it("still spends its retry when the first answer is not a theme", async () => {
     stubOpenRouter("I'm afraid I can't do that.", themeJson());
-    const { theme } = expectOk(await generateThemeCSS("Recovered", "anything"));
+    const { theme } = expectOk(await generateThemeCSS("Recovered", "anything", resolveEffectiveSettings({ kind: "background" })));
     expect(theme.name).toBe("Recovered");
   });
 });

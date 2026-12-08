@@ -2,6 +2,7 @@ import { resolveJobSessionFolder } from "./job-session-folder.js";
 import { runLandingSpace } from "./job-space-scope.js";
 import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 /**
  * Job runner — the deterministic state machine behind job runs.
  *
@@ -1251,7 +1252,7 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   // The job-level default model belongs to the job-level default harness; a
   // step on another harness, or a native step handed an OpenRouter slug, gets
   // none — see resolveJobSessionModel.
-  const model = resolveJobSessionModel(sessionFields ?? {}, defaults);
+  const model = resolveJobSessionModel(sessionFields ?? {}, defaults, resolveEffectiveSettings({ kind: "new-chat", provider }));
 
   const promptIterable = toPromptIterable(prompt);
 

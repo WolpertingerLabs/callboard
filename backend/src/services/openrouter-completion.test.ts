@@ -16,6 +16,10 @@ vi.mock("./agent-settings.js", () => ({
 import { isOpenRouterUtilityCompletionEnabled, resolveUtilityModel, runOpenRouterCompletion } from "./openrouter-completion.js";
 import { OPENROUTER_DEFAULT_BASE_URL, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { getAgentSettings } from "./agent-settings.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const mockGetAgentSettings = vi.mocked(getAgentSettings);
 
@@ -79,45 +83,51 @@ function sentBody(call = 0): SentBody {
 
 describe("resolveOpenRouterApiUrl — shared with the model catalog", () => {
   it("defaults to OpenRouter's v1 API", () => {
-    expect(resolveOpenRouterApiUrl("/chat/completions")).toBe(`${OPENROUTER_DEFAULT_BASE_URL}/chat/completions`);
+    expect(resolveOpenRouterApiUrl("/chat/completions", resolveEffectiveSettings({ kind: "background" }))).toBe(
+      `${OPENROUTER_DEFAULT_BASE_URL}/chat/completions`,
+    );
     // The catalog resolves through the same helper, which is the point: a key
     // configured for a mirror must not fetch its model list from another host.
-    expect(resolveOpenRouterApiUrl("/models")).toBe(`${OPENROUTER_DEFAULT_BASE_URL}/models`);
+    expect(resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background" }))).toBe(`${OPENROUTER_DEFAULT_BASE_URL}/models`);
   });
 
   it("honors a configured base URL, trimming whitespace and trailing slashes", () => {
     mockGetAgentSettings.mockReturnValue(configured({ openRouterBaseUrl: "  https://eu.openrouter.ai/api/v1///  " }));
-    expect(resolveOpenRouterApiUrl("/chat/completions")).toBe("https://eu.openrouter.ai/api/v1/chat/completions");
+    expect(resolveOpenRouterApiUrl("/chat/completions", resolveEffectiveSettings({ kind: "background" }))).toBe(
+      "https://eu.openrouter.ai/api/v1/chat/completions",
+    );
   });
 
   it("falls back to the default when the configured value is blank", () => {
     mockGetAgentSettings.mockReturnValue(configured({ openRouterBaseUrl: "   " }));
-    expect(resolveOpenRouterApiUrl("/models")).toBe(`${OPENROUTER_DEFAULT_BASE_URL}/models`);
+    expect(resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background" }))).toBe(`${OPENROUTER_DEFAULT_BASE_URL}/models`);
   });
 });
 
 describe("isOpenRouterUtilityCompletionEnabled", () => {
   it("requires both the opt-in and a key", () => {
-    expect(isOpenRouterUtilityCompletionEnabled(configured())).toBe(true);
+    expect(isOpenRouterUtilityCompletionEnabled(effectiveSettingsForTest(configured()))).toBe(true);
     // A key on its own belongs to some other feature (a routed native harness) and must not be spent on titles.
-    expect(isOpenRouterUtilityCompletionEnabled({ proxyMode: "local", openRouterApiKey: "sk-or-test" })).toBe(false);
+    expect(isOpenRouterUtilityCompletionEnabled(effectiveSettingsForTest({ proxyMode: "local", openRouterApiKey: "sk-or-test" }))).toBe(false);
     // The toggle on its own is a request we cannot serve.
-    expect(isOpenRouterUtilityCompletionEnabled({ proxyMode: "local", openRouterUtilityCompletions: true })).toBe(false);
-    expect(isOpenRouterUtilityCompletionEnabled({ proxyMode: "local", openRouterUtilityCompletions: true, openRouterApiKey: "  " })).toBe(false);
+    expect(isOpenRouterUtilityCompletionEnabled(effectiveSettingsForTest({ proxyMode: "local", openRouterUtilityCompletions: true }))).toBe(false);
+    expect(
+      isOpenRouterUtilityCompletionEnabled(effectiveSettingsForTest({ proxyMode: "local", openRouterUtilityCompletions: true, openRouterApiKey: "  " })),
+    ).toBe(false);
   });
 });
 
 describe("resolveUtilityModel", () => {
   it("falls back to OpenRouter's dynamic tier aliases", () => {
-    expect(resolveUtilityModel("haiku", configured())).toBe("~anthropic/claude-haiku-latest");
-    expect(resolveUtilityModel("sonnet", configured())).toBe("~anthropic/claude-sonnet-latest");
-    expect(resolveUtilityModel("opus", configured())).toBe("~anthropic/claude-opus-latest");
+    expect(resolveUtilityModel("haiku", effectiveSettingsForTest(configured()))).toBe("~anthropic/claude-haiku-latest");
+    expect(resolveUtilityModel("sonnet", effectiveSettingsForTest(configured()))).toBe("~anthropic/claude-sonnet-latest");
+    expect(resolveUtilityModel("opus", effectiveSettingsForTest(configured()))).toBe("~anthropic/claude-opus-latest");
   });
 
   it("uses the configured slug for a tier, ignoring blanks", () => {
     const s = configured({ openRouterUtilityHaikuModel: "  google/gemini-2.0-flash  ", openRouterUtilitySonnetModel: "   " });
-    expect(resolveUtilityModel("haiku", s)).toBe("google/gemini-2.0-flash");
-    expect(resolveUtilityModel("sonnet", s)).toBe("~anthropic/claude-sonnet-latest");
+    expect(resolveUtilityModel("haiku", effectiveSettingsForTest(s))).toBe("google/gemini-2.0-flash");
+    expect(resolveUtilityModel("sonnet", effectiveSettingsForTest(s))).toBe("~anthropic/claude-sonnet-latest");
   });
 });
 
@@ -125,7 +135,7 @@ describe("runOpenRouterCompletion — the request", () => {
   it("posts one system + user message to the resolved endpoint with the key and app title", async () => {
     fetchMock.mockResolvedValue(okBody("A Great Title"));
 
-    const result = await runOpenRouterCompletion({ prompt: "name this chat", systemPrompt: "be brief", model: "~anthropic/claude-haiku-latest" });
+    const result = await runOpenRouterCompletion(withSettings({ prompt: "name this chat", systemPrompt: "be brief", model: "~anthropic/claude-haiku-latest" }));
 
     expect(result.text).toBe("A Great Title");
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -147,20 +157,20 @@ describe("runOpenRouterCompletion — the request", () => {
 
   it("sends no tools — a one-shot answer needs no capture apparatus", async () => {
     fetchMock.mockResolvedValue(okBody("x"));
-    await runOpenRouterCompletion({ prompt: "x", model: "m" });
+    await runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }));
     expect(sentBody().tools).toBeUndefined();
   });
 
   it("omits the system message when there is none, and forwards the effort", async () => {
     fetchMock.mockResolvedValue(okBody("x"));
-    await runOpenRouterCompletion({ prompt: "x", systemPrompt: "  ", model: "m", effort: "medium" });
+    await runOpenRouterCompletion(withSettings({ prompt: "x", systemPrompt: "  ", model: "m", effort: "medium" }));
     expect(sentBody().messages).toEqual([{ role: "user", content: "x" }]);
     expect(sentBody().reasoning).toEqual({ effort: "medium" });
   });
 
   it("throws before any request when no API key is configured", async () => {
     mockGetAgentSettings.mockReturnValue({ proxyMode: "local", openRouterUtilityCompletions: true });
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m" })).rejects.toThrow(/no API key is configured/i);
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }))).rejects.toThrow(/no API key is configured/i);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -168,25 +178,25 @@ describe("runOpenRouterCompletion — the request", () => {
 describe("runOpenRouterCompletion — the response", () => {
   it("maps OpenRouter's usage fields onto the QuickCompletionResult shape", async () => {
     fetchMock.mockResolvedValue(okBody("answer", { prompt_tokens: 123, completion_tokens: 45, cost: 0.00678 }));
-    const result = await runOpenRouterCompletion({ prompt: "x", model: "m" });
+    const result = await runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }));
     expect(result.usage).toEqual({ inputTokens: 123, outputTokens: 45, costUsd: 0.00678 });
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 
   it("defaults usage to zeros when the response reports none", async () => {
     fetchMock.mockResolvedValue(okBody("answer"));
-    const result = await runOpenRouterCompletion({ prompt: "x", model: "m" });
+    const result = await runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }));
     expect(result.usage).toEqual({ inputTokens: 0, outputTokens: 0, costUsd: 0 });
   });
 
   it("trims the answer", async () => {
     fetchMock.mockResolvedValue(okBody("  Padded Title \n"));
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m" })).resolves.toMatchObject({ text: "Padded Title" });
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }))).resolves.toMatchObject({ text: "Padded Title" });
   });
 
   it("rejects an empty completion rather than returning a blank title", async () => {
     fetchMock.mockResolvedValue(okBody("   "));
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m" })).rejects.toThrow(/no completion text/i);
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }))).rejects.toThrow(/no completion text/i);
   });
 
   it("surfaces a provider error delivered inside a 200 body", async () => {
@@ -197,7 +207,7 @@ describe("runOpenRouterCompletion — the response", () => {
       json: async () => ({ error: { message: "upstream refused" } }),
       text: async () => "",
     } as unknown as Response);
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m" })).rejects.toThrow(/upstream refused/);
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }))).rejects.toThrow(/upstream refused/);
   });
 });
 
@@ -229,40 +239,40 @@ describe("runOpenRouterCompletion — retries", () => {
 
   it("retries a 500 and succeeds on the second attempt", async () => {
     fetchMock.mockResolvedValueOnce(errorBody(500)).mockResolvedValueOnce(okBody("Recovered"));
-    const result = await settle(runOpenRouterCompletion({ prompt: "x", model: "m" }));
+    const result = await settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })));
     expect(result.text).toBe("Recovered");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("retries a 429 and a network failure", async () => {
     fetchMock.mockResolvedValueOnce(errorBody(429)).mockRejectedValueOnce(new Error("ECONNRESET")).mockResolvedValueOnce(okBody("Recovered"));
-    const result = await settle(runOpenRouterCompletion({ prompt: "x", model: "m" }));
+    const result = await settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })));
     expect(result.text).toBe("Recovered");
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("gives up after three attempts and reports the last failure", async () => {
     fetchMock.mockResolvedValue(errorBody(503, "overloaded"));
-    await expect(settle(runOpenRouterCompletion({ prompt: "x", model: "m" }))).rejects.toThrow(/503.*overloaded/);
+    await expect(settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })))).rejects.toThrow(/503.*overloaded/);
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("does NOT retry a 401 — the key will never be allowed to make that request", async () => {
     fetchMock.mockResolvedValue(errorBody(401, "invalid key"));
-    await expect(settle(runOpenRouterCompletion({ prompt: "x", model: "m" }))).rejects.toThrow(/401/);
+    await expect(settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })))).rejects.toThrow(/401/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does NOT retry a 400", async () => {
     fetchMock.mockResolvedValue(errorBody(400, "bad model"));
-    await expect(settle(runOpenRouterCompletion({ prompt: "x", model: "m" }))).rejects.toThrow(/400/);
+    await expect(settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })))).rejects.toThrow(/400/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does NOT retry an abort — the caller asked for it to stop", async () => {
     const aborted = Object.assign(new Error("aborted"), { name: "AbortError" });
     fetchMock.mockRejectedValue(aborted);
-    await expect(settle(runOpenRouterCompletion({ prompt: "x", model: "m" }))).rejects.toThrow(/aborted/);
+    await expect(settle(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" })))).rejects.toThrow(/aborted/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -298,7 +308,7 @@ describe("runOpenRouterCompletion — timeouts and cancellation", () => {
     // this synchronously — retrying would hold an HTTP request open for minutes
     // against a dead endpoint.
     fetchMock.mockRejectedValue(await realTimeoutReason());
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m" })).rejects.toThrow();
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }))).rejects.toThrow();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -312,7 +322,7 @@ describe("runOpenRouterCompletion — timeouts and cancellation", () => {
         }),
     );
 
-    await expect(runOpenRouterCompletion({ prompt: "x", model: "m", signal: controller.signal })).rejects.toThrow(/cancelled by the caller/i);
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "x", model: "m", signal: controller.signal }))).rejects.toThrow(/cancelled by the caller/i);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

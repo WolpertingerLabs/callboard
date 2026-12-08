@@ -1,7 +1,8 @@
 import { Router, type Request, type Response } from "express";
 import { folderService } from "../services/folder-service.js";
 import { requireSessionAuth } from "../auth.js";
-import { getAgentSettings, getApiEnvOverrides } from "../services/agent-settings.js";
+import { getApiEnvOverrides } from "../services/agent-settings.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 import {
   decideRepoConfig,
   isFolderTrusted,
@@ -131,7 +132,8 @@ foldersRouter.get("/repo-config", (req: Request, res: Response) => {
   /* #swagger.parameters['codeExecution'] = { in: 'query', type: 'string', description: 'allow | ask | deny; include a decision for that level' } */
   const folder = folderParam(req.query.folder);
   if (!folder) return res.status(400).json({ error: "folder query parameter (an absolute path) is required" });
-  const settings = getAgentSettings();
+  // Describes a Claude Code session about to start in this folder.
+  const settings = resolveEffectiveSettings({ kind: "new-chat", provider: "claude-code" });
   const mode = normalizeClaudeProjectHooksMode(settings.claudeProjectHooks);
   const trust = isFolderTrusted(folder);
   const ce = req.query.codeExecution;

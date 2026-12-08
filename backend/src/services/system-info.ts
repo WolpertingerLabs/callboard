@@ -40,7 +40,8 @@ import {
   isCodexSubscriptionRoutedThroughOpenRouter,
   type CodexAuthSource,
 } from "../agents/adapters/codex/codexAuth.js";
-import { getAgentSettings, detectClaudeCodeOpenRouterEnv, isClaudeCodeRoutedThroughOpenRouter } from "./agent-settings.js";
+import { detectClaudeCodeOpenRouterEnv, isClaudeCodeRoutedThroughOpenRouter } from "./agent-settings.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 export interface BuildSystemInfoOptions {
   /**
@@ -206,7 +207,7 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
   let readAloudAvailable = false;
   let codexSubscriptionViaOpenRouter = false;
   try {
-    const s = getAgentSettings();
+    const s = resolveEffectiveSettings({ kind: "background" });
     claudeCodeUseOpenRouter = isClaudeCodeRoutedThroughOpenRouter(s);
     codexUseOpenRouter = isCodexRoutedThroughOpenRouter(s);
     codexSubscriptionViaOpenRouter = isCodexSubscriptionRoutedThroughOpenRouter(s);
@@ -224,7 +225,7 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
   let codexConfigured = false;
   let codexAuthSource: CodexAuthSource = null;
   try {
-    codexAuthSource = getCodexAuthSource();
+    codexAuthSource = getCodexAuthSource(resolveEffectiveSettings({ kind: "background" }));
     codexConfigured = codexAuthSource !== null;
   } catch {
     // Treat any failure as unconfigured.

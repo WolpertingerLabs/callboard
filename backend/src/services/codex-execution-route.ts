@@ -3,7 +3,7 @@ import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import type { AgentSettings } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { getApiEnvOverrides, getCodexExecutablePath, OPENROUTER_CODEX_BASE_URL } from "./agent-settings.js";
 import { isCodexRoutedThroughOpenRouter, isCodexSubscriptionRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
 const require = createRequire(import.meta.url);
@@ -217,7 +217,7 @@ export function routeFromCodexConfig(config: RouteConfig, env: NodeJS.ProcessEnv
  * Do not cache completed reads: project/config changes must affect validation
  * immediately. Concurrent identical reads share work only while in flight. */
 const inFlight = new Map<string, Promise<Omit<CodexExecutionRoute, "injectedOpenRouter">>>();
-export async function resolveCodexExecutionRoute(settings: AgentSettings, cwd?: string): Promise<CodexExecutionRoute> {
+export async function resolveCodexExecutionRoute(settings: EffectiveSettings, cwd?: string): Promise<CodexExecutionRoute> {
   const injectedOpenRouter = isCodexRoutedThroughOpenRouter(settings);
   // The probe below reads the user's NATIVE config (our provider block is not
   // injected into it), so config/read and model/list never reach OpenRouter.

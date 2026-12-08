@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ParsedMessage } from "shared/types/index.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const prompts = vi.hoisted(() => [] as string[]);
 vi.mock("./chat-model-completion.js", () => ({
@@ -32,7 +35,7 @@ describe("summariseForCompression", () => {
       { role: "assistant", type: "text", content: big, timestamp: t(1) },
       { role: "user", type: "text", content: "keep me", timestamp: t(5) },
     ] as ParsedMessage[];
-    const { summary, chunks } = await summariseForCompression({ messages, timestamp: t(5), direction: "before", provider: "claude-code" });
+    const { summary, chunks } = await summariseForCompression(withSettings({ messages, timestamp: t(5), direction: "before", provider: "claude-code" }));
     expect(chunks).toBe(2);
     expect(prompts).toHaveLength(3);
     expect(prompts[0]).toContain("part 1 of 2");

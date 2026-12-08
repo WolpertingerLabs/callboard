@@ -13,6 +13,7 @@ import {
 } from "./codex-execution-route.js";
 import { translateCodexOptions } from "../agents/adapters/codex/optionsAdapter.js";
 import { skipWithoutCodexCli } from "../__tests__/codex-cli.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 // The installed-CLI cases need a runnable Codex; without one they skip.
 const noCli = skipWithoutCodexCli("codex-execution-route.test.ts");
@@ -33,7 +34,7 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
     await config(
       `model_provider='openai'\n# https://openrouter.ai/api/v1\n[model_providers.unused]\nname='Unused'\nbase_url='https://openrouter.ai/api/v1'\nwire_api='responses'\n`,
     );
-    const resolved = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const resolved = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(resolved.route).toBe("codex");
     const { codexOpts } = translateCodexOptions({ codex: { reasoningRoute: "native", reasoningEffort: "none" } });
     expect(codexOpts.config?.model_reasoning_effort).toBeUndefined();
@@ -41,11 +42,19 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
   });
   it("honors settings API base over ambient OR; explicit OR API base genuinely disables", async () => {
     vi.stubEnv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1");
-    expect((await resolveCodexExecutionRoute({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://api.openai.com/v1" }, home)).route).toBe(
-      "codex",
-    );
+    expect(
+      (
+        await resolveCodexExecutionRoute(
+          effectiveSettingsForTest({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://api.openai.com/v1" }),
+          home,
+        )
+      ).route,
+    ).toBe("codex");
     vi.stubEnv("OPENAI_BASE_URL", "https://api.openai.com/v1");
-    const route = await resolveCodexExecutionRoute({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://openrouter.ai/api/v1" }, home);
+    const route = await resolveCodexExecutionRoute(
+      effectiveSettingsForTest({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://openrouter.ai/api/v1" }),
+      home,
+    );
     expect(route).toMatchObject({ route: "openrouter", endpoint: "https://openrouter.ai/api/v1", injectedOpenRouter: false });
     expect(translateCodexOptions({ codex: { reasoningRoute: "openrouter", reasoningEffort: "none" } }).codexOpts.config?.model_reasoning_effort).toBe("none");
   });
@@ -53,9 +62,14 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
     await config(
       `model_provider='my.gateway'\nopenai_base_url='https://api.openai.com/v1'\n[model_providers."my.gateway"]\nname='Gateway'\nbase_url='https://openrouter.ai/api/v1'\nwire_api='responses'\n`,
     );
-    expect((await resolveCodexExecutionRoute({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://api.openai.com/v1" }, home)).route).toBe(
-      "openrouter",
-    );
+    expect(
+      (
+        await resolveCodexExecutionRoute(
+          effectiveSettingsForTest({ codexHome: home, codexAuthMode: "api-key", codexBaseUrl: "https://api.openai.com/v1" }),
+          home,
+        )
+      ).route,
+    ).toBe("openrouter");
   });
   it("includes trusted project layers and re-reads changes instead of stale cached route", async () => {
     const project = join(home, "project");
@@ -67,30 +81,33 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
       join(project, ".codex", "config.toml"),
       `model='gpt-6-astra'\nmodel_reasoning_effort='ultra'\nopenai_base_url='https://openrouter.ai/api/v1'\n`,
     );
-    const first = await resolveCodexExecutionRoute({ codexHome: home }, project);
+    const first = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), project);
     expect(first.model).toBe("gpt-6-astra");
     // CLI filters endpoint overrides from project layers; do not reimplement them.
     expect(first.route).toBe("codex");
     await writeFile(join(project, ".codex", "config.toml"), `model='gpt-5.5'\n`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, project)).model).toBe("gpt-5.5");
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), project)).model).toBe("gpt-5.5");
   });
   it("asks the CLI which model it runs when config names none, and only then", async () => {
     // Subscription-mode production settings leave codexModel null and most
     // chats store no model; the CLI still has a default and can name it.
-    const unconfigured = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const unconfigured = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(unconfigured.route).toBe("codex");
     expect(unconfigured.model).toBeUndefined();
     expect(typeof unconfigured.defaultModel).toBe("string");
     expect(unconfigured.defaultModel!.length).toBeGreaterThan(0);
     await config(`model='gpt-5.5'\n`);
-    const configured = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const configured = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(configured).toMatchObject({ route: "codex", model: "gpt-5.5" });
     expect(configured.defaultModel).toBeUndefined();
   });
   it("subscription via OpenRouter keeps native models, points at OpenRouter, and withholds direct-UI", async () => {
     await config(`model_provider='openai'\nmodel='gpt-5.5'\n`);
-    const native = await resolveCodexExecutionRoute({ codexHome: home }, home);
-    const routed = await resolveCodexExecutionRoute({ codexHome: home, codexSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" }, home);
+    const native = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
+    const routed = await resolveCodexExecutionRoute(
+      effectiveSettingsForTest({ codexHome: home, codexSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" }),
+      home,
+    );
     expect(routed).toMatchObject({
       route: "codex",
       model: "gpt-5.5",
@@ -105,11 +122,21 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
     expect(native.subscriptionViaOpenRouter).toBeUndefined();
     // Inert in api-key mode, and the full OpenRouter mode wins.
     expect(
-      (await resolveCodexExecutionRoute({ codexHome: home, codexAuthMode: "api-key", codexSubscriptionViaOpenRouter: true, openRouterApiKey: "k" }, home))
-        .subscriptionViaOpenRouter,
+      (
+        await resolveCodexExecutionRoute(
+          effectiveSettingsForTest({ codexHome: home, codexAuthMode: "api-key", codexSubscriptionViaOpenRouter: true, openRouterApiKey: "k" }),
+          home,
+        )
+      ).subscriptionViaOpenRouter,
     ).toBeUndefined();
     const full = await resolveCodexExecutionRoute(
-      { codexHome: home, codexUseOpenRouter: true, codexOpenRouterApiKey: "k2", codexSubscriptionViaOpenRouter: true, openRouterApiKey: "k" },
+      effectiveSettingsForTest({
+        codexHome: home,
+        codexUseOpenRouter: true,
+        codexOpenRouterApiKey: "k2",
+        codexSubscriptionViaOpenRouter: true,
+        openRouterApiKey: "k",
+      }),
       home,
     );
     expect(full).toMatchObject({ route: "openrouter", injectedOpenRouter: true });
@@ -121,24 +148,27 @@ describe.skipIf(noCli)("installed Codex effective config/read", () => {
     await config(
       `model_provider='private'\nmodel='llama3'\n[model_providers.private]\nname='Private'\nbase_url='https://private.example/v1'\nwire_api='responses'\n`,
     );
-    const routed = await resolveCodexExecutionRoute({ codexHome: home, codexSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" }, home);
+    const routed = await resolveCodexExecutionRoute(
+      effectiveSettingsForTest({ codexHome: home, codexSubscriptionViaOpenRouter: true, openRouterApiKey: "sk-or-test" }),
+      home,
+    );
     expect(routed).toMatchObject({ route: "unknown", model: "llama3", endpoint: "https://openrouter.ai/api/v1", subscriptionViaOpenRouter: true });
   });
   it("private custom endpoints and malformed config are unknown, not assumed native", async () => {
     await config(`model_provider='private'\n[model_providers.private]\nname='Private'\nbase_url='https://private.example/v1'\nwire_api='responses'\n`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, home)).route).toBe("unknown");
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home)).route).toBe("unknown");
     await config(`model_provider = [ malformed`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, home)).route).toBe("unknown");
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home)).route).toBe("unknown");
   });
   it("explicit Callboard OR injection is scoped independently of utility routing", async () => {
     const result = await resolveCodexExecutionRoute(
-      {
+      effectiveSettingsForTest({
         codexHome: home,
         codexUseOpenRouter: true,
         codexOpenRouterApiKey: "fake",
         codexOpenRouterBaseUrl: "https://private.example/api/v1/",
         openRouterBaseUrl: "https://unrelated.example/v1",
-      },
+      }),
       home,
     );
     expect(result).toMatchObject({ route: "openrouter", endpoint: "https://private.example/api/v1", injectedOpenRouter: true });
@@ -178,13 +208,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     { mode: 0o700 },
   );
   const result = await resolveCodexExecutionRoute(
-    {
+    effectiveSettingsForTest({
       codexHome: home,
       codexPathOverride: wrapper,
       codexAuthMode: "api-key",
       codexBaseUrl: "https://api.openai.com/v1",
       codexApiKey: "sentinel-intentional-key",
-    },
+    }),
     home,
   );
   expect(JSON.parse(result.model!)).toEqual({
@@ -212,7 +242,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 `,
     { mode: 0o700 },
   );
-  const result = await resolveCodexExecutionRoute({ codexHome: home, codexPathOverride: wrapper }, home);
+  const result = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home, codexPathOverride: wrapper }), home);
   expect(result).toMatchObject({ route: "codex", injectedOpenRouter: false });
   expect(result.model).toBeUndefined();
   expect(result.defaultModel).toBeUndefined();
@@ -221,7 +251,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 describe.skipIf(noCli)("developer_instructions from the effective config", () => {
   it("reads the user's value as the CLI merges it, project layer included, and null when none is set", async () => {
     await config(`developer_instructions = "USER RULES"\n`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, home)).developerInstructions).toBe("USER RULES");
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home)).developerInstructions).toBe("USER RULES");
 
     // A trusted project's own config layer is merged over CODEX_HOME's by the CLI.
     const project = join(home, "project");
@@ -229,10 +259,10 @@ describe.skipIf(noCli)("developer_instructions from the effective config", () =>
     execFileSync("git", ["init", project], { stdio: "ignore" });
     await config(`developer_instructions = "USER RULES"\n[projects.${JSON.stringify(project)}]\ntrust_level='trusted'\n`);
     await writeFile(join(project, ".codex", "config.toml"), `developer_instructions = "PROJECT RULES"\n`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, project)).developerInstructions).toBe("PROJECT RULES");
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), project)).developerInstructions).toBe("PROJECT RULES");
 
     await config(`model_provider='openai'\n`);
-    expect((await resolveCodexExecutionRoute({ codexHome: home }, home)).developerInstructions).toBeNull();
+    expect((await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home)).developerInstructions).toBeNull();
   });
 
   it("treats a blank or absent value as none", () => {
@@ -255,7 +285,7 @@ describe("codexMcpServerNames", () => {
 describe.skipIf(noCli)("probe failures from the installed CLI", () => {
   it("records the real CLI's config error by structure only", async () => {
     await config("model = 5\n");
-    const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(route.mcpServerNames).toBeUndefined();
     expect(route.probeFailure).toEqual({ kind: "config", message: "a value has the wrong type in `model`" });
     expect(describeCodexProbeFailure(route.probeFailure)).toBe("the Codex config could not be read (a value has the wrong type in `model`)");
@@ -269,7 +299,7 @@ describe.skipIf(noCli)("probe failures from the installed CLI", () => {
     "never lets a config value the real CLI quotes into the failure: %s",
     async (_name, body) => {
       await config(body);
-      const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+      const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
       expect(JSON.stringify(route)).not.toContain(MARKER);
       expect(describeCodexProbeFailure(route.probeFailure)).not.toContain(MARKER);
     },
@@ -281,7 +311,7 @@ describe("probe failures are recorded for an actionable refusal", () => {
   it("records an executable that can't start", async () => {
     const broken = join(home, "broken-codex");
     await writeFile(broken, `#!${process.execPath}\nprocess.exit(3);\n`, { mode: 0o700 });
-    const failed = await resolveCodexExecutionRoute({ codexHome: home, codexPathOverride: broken }, home);
+    const failed = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home, codexPathOverride: broken }), home);
     expect(failed.mcpServerNames).toBeUndefined();
     expect(failed.probeFailure).toMatchObject({ kind: "executable" });
     expect(describeCodexProbeFailure(failed.probeFailure)).toMatch(/^the Codex executable failed \(exited with code 3 before reading the config\)$/);

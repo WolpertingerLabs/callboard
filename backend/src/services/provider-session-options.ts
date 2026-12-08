@@ -11,7 +11,8 @@
  */
 import { CALLBOARD_SERVER_KEYS, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import { CALLBOARD_UI_SERVER } from "shared/types/callboard-ui-tools.js";
-import { normalizePermissions, type AgentSettings, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
+import { normalizePermissions, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
 import { codexPolicyNote, codexUnconfinedToolsBlocker, resolveCodexPolicy } from "../agents/adapters/codex/permissionAdapter.js";
 import type { PiAdapterOptions } from "../agents/adapters/pi/PiAdapter.js";
@@ -43,7 +44,8 @@ const log = createLogger("claude");
 
 /** Everything the per-harness builders read from sendMessage — and nothing else. */
 export interface ProviderOptionsContext {
-  agentSettings: AgentSettings;
+  /** The settings this chat runs with (effective-settings.ts) — never the global read. */
+  agentSettings: EffectiveSettings;
   /** Working directory for the session (may be a worktree). */
   folder: string;
   /** The per-chat model override from chat metadata, when it is a string. */
@@ -108,7 +110,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       throw error;
     }
   }
-  const reasoningTarget = await resolveReasoningTarget({ provider: "codex", model: chatModel, cwd: folder, codexRoute }, agentSettings);
+  const reasoningTarget = await resolveReasoningTarget({ provider: "codex", model: chatModel, cwd: folder, codexRoute, settings: agentSettings });
   const useOpenRouter = reasoningTarget.injectedOpenRouter;
   // The ChatGPT login sent via OpenRouter: native model + reasoning (the route
   // says "codex"), only the provider block differs. Never alongside the full
@@ -410,7 +412,7 @@ export async function buildPiExtras(
   ctx: ProviderOptionsContext & { resumeSessionId: string | undefined; chatId: string | undefined },
 ): Promise<PiAdapterOptions> {
   const { agentSettings, chatModel, getDefaultPermissions, trackingId, resumeSessionId } = ctx;
-  const piModel = (await resolveReasoningTarget({ provider: "pi", model: chatModel }, agentSettings)).model;
+  const piModel = (await resolveReasoningTarget({ provider: "pi", model: chatModel, settings: agentSettings })).model;
   const chatEffort = ctx.chatEffort;
 
   // id → path. A chat whose session file has been removed resolves to nothing;

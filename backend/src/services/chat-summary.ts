@@ -18,6 +18,7 @@ import type { InternalProviderKind } from "../agents/ports/AgentProvider.js";
 import { compressionSpans, hasConversation, transcriptBlocksForSummary, type CompressDirection } from "../agents/compression.js";
 import { createHash } from "node:crypto";
 import { runChatModelCompletion } from "./chat-model-completion.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 
 /** Per-call transcript budget, in characters (~4 chars per token). */
 export const MAX_CHUNK_CHARS = 160_000;
@@ -103,6 +104,8 @@ export interface SummariseOptions {
   model?: string;
   effort?: EffortLevel;
   signal?: AbortSignal;
+  /** The compressed chat's settings: its transcript goes only where its turns go. */
+  settings: EffectiveSettings;
 }
 
 /**
@@ -154,6 +157,7 @@ export async function summariseForCompression(opts: SummariseOptions): Promise<{
       prompt,
       systemPrompt: SUMMARISER_SYSTEM_PROMPT,
       signal: opts.signal,
+      settings: opts.settings,
     });
 
   if (chunks.length === 1) return { summary: await run(summaryPrompt(opts.direction, chunks[0]!)), chunks: 1, fingerprint };
