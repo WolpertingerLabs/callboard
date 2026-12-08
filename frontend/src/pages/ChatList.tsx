@@ -1185,7 +1185,11 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
   // not folded into its parent's count: it is a running chat in its parent's
   // thread until it stops. Every `buildRows` call here and in ChatTreeList
   // reads this one set, so they agree on which rows exist.
-  const liveChatIds = useMemo(() => new Set<string>([...activeSessions.keys(), ...awaitingChatIds]), [activeSessions, awaitingChatIds]);
+  // Keyed on its sorted contents: the poll replaces both inputs whenever the
+  // session version moves, often with the same ids, and a new set each time
+  // would rebuild every row for nothing.
+  const liveKey = useMemo(() => [...new Set([...activeSessions.keys(), ...awaitingChatIds])].sort().join("\n"), [activeSessions, awaitingChatIds]);
+  const liveChatIds = useMemo<ReadonlySet<string>>(() => new Set(liveKey ? liveKey.split("\n") : []), [liveKey]);
   const rows = useMemo(() => buildRows(filteredChats, activeChatId, foldAsides, liveChatIds), [filteredChats, activeChatId, foldAsides, liveChatIds]);
   const rowChats = useMemo(() => new Map(rows.map((row) => [row.chat.id, row.chat])), [rows]);
   /**

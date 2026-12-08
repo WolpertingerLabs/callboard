@@ -146,10 +146,15 @@ describe("live asides are not folded", () => {
     expect(visibleChildren(tree, false, opts).map((c) => c.chatId)).toEqual(["run", "c"]);
   });
 
-  it("unfolds one the fetched snapshot reports ongoing or waiting", () => {
-    expect(isFoldedAside(makeNode("a", { role: "aside", status: "ongoing" }), OPTS)).toBe(false);
-    expect(isFoldedAside(makeNode("a", { role: "aside", status: "waiting" }), OPTS)).toBe(false);
-    expect(isFoldedAside(makeNode("a", { role: "aside", status: "stopped" }), OPTS)).toBe(true);
+  it("reads the live set alone, never the snapshot's status (the rows fold by that set)", () => {
+    const none: TreeVisibility = { ...OPTS, isLive: live() };
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "ongoing" }), none)).toBe(true);
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "waiting" }), none)).toBe(true);
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "stopped" }), { ...OPTS, isLive: live("a") })).toBe(false);
+  });
+
+  it("folds every aside without a live set, as the rows do", () => {
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "ongoing" }), OPTS)).toBe(true);
   });
 
   it("counts a live aside below a collapsed node once, as a row", () => {

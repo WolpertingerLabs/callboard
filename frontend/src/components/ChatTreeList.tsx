@@ -166,7 +166,8 @@ interface Props {
    * its parent's thread, so the row's running dot and working count include
    * it and the expanded tree shows it as a node, until it stops. Pass the set
    * ChatList's own `buildRows` calls read, so the rows it selects over are the
-   * rows rendered here. Absent, every aside folds as before.
+   * rows rendered here. Absent, every aside folds as before, in the rows and
+   * in expanded trees alike.
    */
   liveChatIds?: ReadonlySet<string>;
 }
@@ -485,6 +486,11 @@ export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = tru
   const groupPinned = new Map<string, Chat[]>();
   // Folded asides, counted per parent chat; see `Row.asideCount`.
   const folded = new Set<string>();
+  // Asides that would fold but are members only because they are open or
+  // live. They never front a row: the row stays the one it would be with them
+  // folded, so an aside starting or stopping does not change its title, click
+  // target, aside count or actions.
+  const lifted = new Set<string>();
   const asidesOfParent = new Map<string, string[]>();
   const groupAsides = new Map<string, Chat[]>();
   for (const chat of chats) {
@@ -502,6 +508,7 @@ export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = tru
       else groupAsides.set(info.rootKey, [chat]);
       continue;
     }
+    if (foldAsides && isFoldedAside(chat, byId, parents)) lifted.add(chat.id);
     const members = groupMembers.get(info.rootKey);
     if (members) members.push(chat);
     else groupMembers.set(info.rootKey, [chat]);
@@ -537,7 +544,16 @@ export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = tru
     // row with a chat that is not one of its members would double-count it
     // against the row ChatList's selection expects to find it in.
     const root = byId.get(rootKey);
-    const front = isGroup && root && infoById.get(root.id)!.rootKey === rootKey && !folded.has(root.id) ? root : isAside ? members[0]! : chat;
+    //
+    // Without the root, the most recently updated member that is not a lifted
+    // aside — `members` is in the prop's order, so this is `chat` whenever
+    // `chat` is neither folded nor lifted. A lifted aside is usually the newest
+    // thing in its tree, and fronting by it would hand the row's identity to
+    // the side question while it runs.
+    const front =
+      isGroup && root && infoById.get(root.id)!.rootKey === rootKey && !folded.has(root.id) && !lifted.has(root.id)
+        ? root
+        : (members.find((m) => !lifted.has(m.id)) ?? members[0]!);
     const frontMeta = chatMeta(front);
     const canFile = isSidebarFolderEligible(frontMeta, front.id);
     result.push({
@@ -773,6 +789,7 @@ function TreeNodeRow({
   isAwaiting,
   isAwaitingBelow,
   foldAsides = true,
+  liveChatIds,
   treeCollapse,
   isMobile = false,
 }: {
@@ -792,6 +809,8 @@ function TreeNodeRow({
   isAwaitingBelow?: (chatId: string) => boolean;
   /** See `Props.foldAsides`: off while a search is up. */
   foldAsides?: boolean;
+  /** See `Props.liveChatIds`: the live asides, which are nodes rather than counts. */
+  liveChatIds?: ReadonlySet<string>;
   /** Which nodes are folded; absent, nothing is collapsible. */
   treeCollapse?: ChatTreeCollapse;
   /** `useIsMobile()`, read once by the list: the root row's toggle is wider on touch. */
@@ -882,9 +901,10 @@ function TreeNodeRow({
     showArchived: !!childArchive?.showArchived,
     activeChatId,
     foldAsides,
-    // The live registry, as `Props.liveChatIds` is for the rows: a running or
-    // waiting aside is a node of its own (see `isFoldedAside`).
-    isLive: (chatId) => !!isRunning?.(chatId) || !!isAwaiting?.(chatId),
+    // The very set the rows fold by, so the row's aside count and the tree's
+    // nodes never both claim one aside (see `isFoldedAside`). Absent, every
+    // aside folds here as it does in the rows.
+    isLive: liveChatIds && ((chatId) => liveChatIds.has(chatId)),
   };
   // Hidden archived children (and their whole subtrees) never reach here:
   // the parent renders only `visibleChildren`, which drops them — except the
@@ -1254,6 +1274,7 @@ function TreeNodeRow({
             isAwaiting={isAwaiting}
             isAwaitingBelow={isAwaitingBelow}
             foldAsides={foldAsides}
+            liveChatIds={liveChatIds}
             treeCollapse={treeCollapse}
             isMobile={isMobile}
           />
@@ -1671,28 +1692,42 @@ export default function ChatTreeList({
       // is the definition the roll-up matches, not a second one to keep in
       // step — see `rollUpActivity`. Unless asides are folded into it: then
       // their unread output, summons and waiting jobs are the row's too.
+      //
+      // The same element tree as a group row below, keyed the same (a lone
+      // row's `rootKey` is its chat's id), with holes where the chevron and the
+      // expanded tree go. A row turns lone <-> group whenever an aside of it
+      // starts or stops (see `Props.liveChatIds`); matching shapes let React
+      // keep the `ChatListItem` — its open menu, hover and keyboard focus —
+      // across that, instead of remounting it.
       return (
-        <ChatListItem
-          key={chat.id}
-          chat={chat}
-          isActive={chat.id === activeChatId}
-          onClick={() => onChatClick(chat)}
-          onDelete={() => onDelete(chat)}
-          onToggleBookmark={(bookmarked) => onToggleBookmark(chat, bookmarked)}
-          {...pinProps}
-          {...folderProps}
-          onEditTitle={onEditTitle && (() => onEditTitle(chat))}
-          cardMenu={cardMenuFor(chat)}
-          spaceChip={spaceChipFor?.(chat)}
-          onMoveToSpace={onMoveToSpace && (() => onMoveToSpace(chat))}
-          sessionStatus={sessionStatusFor(chat.id)}
-          waiting={rowWaiting(row)}
-          dimmed={isDimmed?.(chat)}
-          activity={foldedAsides.length > 0 ? activity : undefined}
-          asideCount={asideCount}
-          asideAttention={asideAttention}
-          {...selectionFor?.(chat)}
-        />
+        <div key={rootKey}>
+          <div style={{ display: "flex", alignItems: "stretch", minWidth: 0 }}>
+            {null}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <ChatListItem
+                chat={chat}
+                isActive={chat.id === activeChatId}
+                onClick={() => onChatClick(chat)}
+                onDelete={() => onDelete(chat)}
+                onToggleBookmark={(bookmarked) => onToggleBookmark(chat, bookmarked)}
+                {...pinProps}
+                {...folderProps}
+                onEditTitle={onEditTitle && (() => onEditTitle(chat))}
+                cardMenu={cardMenuFor(chat)}
+                spaceChip={spaceChipFor?.(chat)}
+                onMoveToSpace={onMoveToSpace && (() => onMoveToSpace(chat))}
+                sessionStatus={sessionStatusFor(chat.id)}
+                waiting={rowWaiting(row)}
+                dimmed={isDimmed?.(chat)}
+                activity={foldedAsides.length > 0 ? activity : undefined}
+                asideCount={asideCount}
+                asideAttention={asideAttention}
+                {...selectionFor?.(chat)}
+              />
+            </div>
+          </div>
+          {null}
+        </div>
       );
     }
 
@@ -1815,6 +1850,7 @@ export default function ChatTreeList({
               isAwaiting={awaiting}
               isAwaitingBelow={awaitingBelow}
               foldAsides={foldAsides}
+              liveChatIds={liveChatIds}
               treeCollapse={treeCollapse}
               isMobile={isMobile}
             />

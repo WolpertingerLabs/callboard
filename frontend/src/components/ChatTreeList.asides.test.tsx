@@ -7,7 +7,7 @@
  * still be reached.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { resetChatTreeCollapse } from "../hooks/useChatTreeCollapse";
 import type { Chat, ChatTreeNode } from "../api";
@@ -284,4 +284,148 @@ it("folds an aside whose only child is archived and hidden, in the tree as in th
   const rootNode = screen.getAllByTestId("chat-tree-node").find((el) => el.getAttribute("data-chat-id") === "root")!;
   expect(within(rootNode).getByRole("img", { name: "1 aside" })).toBeTruthy();
   expect(screen.queryByText("Aside: with an archived fork")).toBeNull();
+});
+
+/** A list whose callbacks and live set the test controls, for `render` and `rerender` alike. */
+function listOf(
+  chats: Chat[],
+  live: string[],
+  cb: { onChatClick?: (c: Chat) => void; onDelete?: (c: Chat) => void; onTogglePin?: (c: Chat[], pinned: boolean) => void } = {},
+  liveSet: ReadonlySet<string> | null = new Set(live),
+) {
+  return (
+    <MemoryRouter>
+      <ChatTreeList
+        chats={chats}
+        refreshToken={0}
+        onChatClick={cb.onChatClick ?? (() => {})}
+        onDelete={cb.onDelete ?? (() => {})}
+        onToggleBookmark={() => {}}
+        onTogglePin={cb.onTogglePin ?? (() => {})}
+        cardMenuFor={() => ({})}
+        sessionStatusFor={(id) => (live.includes(id) ? { active: true, type: "web" } : undefined)}
+        isAwaiting={() => false}
+        liveChatIds={liveSet ?? undefined}
+      />
+    </MemoryRouter>
+  );
+}
+
+describe("a live aside never fronts its row", () => {
+  // P is a fork of X, and X is not loaded (archived, filtered, or outside the
+  // window), so no root fronts the row. A and B are asides of P; A is newest.
+  const A = makeChat("A", { title: "Side question", chatRole: "aside", parentChatId: "P", rootChatId: "X" }, "2026-07-28T12:00:00Z");
+  const P = makeChat("P", { title: "Parent work", parentChatId: "X", rootChatId: "X" }, "2026-07-28T11:00:00Z");
+  const B = makeChat("B", { chatRole: "aside", parentChatId: "P", rootChatId: "X" }, "2026-07-28T10:00:00Z");
+
+  it("keeps the front, the count and the folded asides the parent's while the aside runs", () => {
+    const idle = buildRows([A, P, B], undefined, true, new Set());
+    expect(idle).toHaveLength(1);
+    expect(idle[0]).toMatchObject({ asideCount: 2 });
+    expect(idle[0]!.chat.id).toBe("P");
+
+    const live = buildRows([A, P, B], undefined, true, new Set(["A"]));
+    expect(live).toHaveLength(1);
+    expect(live[0]!.chat.id).toBe("P");
+    expect(live[0]).toMatchObject({ isGroup: true, asideCount: 1, asideIds: ["B"] });
+    expect(live[0]!.members.map((m) => m.id)).toEqual(["A", "P"]);
+    expect(live[0]!.foldedAsides.map((m) => m.id)).toEqual(["B"]);
+  });
+
+  it("nor does the open aside", () => {
+    expect(buildRows([A, P, B], "A", true, new Set())[0]!.chat.id).toBe("P");
+  });
+
+  it("keeps the row's title, click target, badge and actions on the parent", () => {
+    const clicked: string[] = [];
+    const deleted: string[] = [];
+    const pinned: string[][] = [];
+    const cb = {
+      onChatClick: (c: Chat) => clicked.push(c.id),
+      onDelete: (c: Chat) => deleted.push(c.id),
+      onTogglePin: (cs: Chat[]) => pinned.push(cs.map((c) => c.id)),
+    };
+    const { rerender } = render(listOf([A, P, B], [], cb));
+    expect(screen.getByText("Parent work")).toBeTruthy();
+    expect(screen.getByRole("img", { name: "2 asides" })).toBeTruthy();
+
+    rerender(listOf([A, P, B], ["A"], cb));
+    expect(screen.getByText("Parent work")).toBeTruthy();
+    expect(screen.queryByText("Side question")).toBeNull();
+    expect(screen.getByRole("img", { name: "1 aside" })).toBeTruthy();
+    fireEvent.click(screen.getByText("Parent work"));
+    expect(clicked).toEqual(["P"]);
+
+    // The kebab is revealed by hovering the row.
+    fireEvent.mouseEnter(screen.getByText("Parent work"));
+    fireEvent.click(screen.getByTitle("Chat actions"));
+    fireEvent.click(screen.getByText("Pin"));
+    expect(pinned).toEqual([["P"]]);
+    fireEvent.mouseEnter(screen.getByText("Parent work"));
+    fireEvent.click(screen.getByTitle("Chat actions"));
+    fireEvent.click(screen.getByText("Delete"));
+    expect(deleted).toEqual(["P"]);
+  });
+});
+
+describe("one source decides what folds: the live set", () => {
+  const tree = (asideStatus: ChatTreeNode["status"]) => ({
+    targetChatId: "root",
+    rootChatId: "root",
+    ancestors: [],
+    tree: makeNode("root", "Root chat", { children: [makeNode("child", "Child"), makeNode("a1", "Aside: one", { role: "aside", status: asideStatus })] }),
+  });
+  const chats = [makeChat("root", { title: "Root chat" }), makeChat("child", { parentChatId: "root", rootChatId: "root" }), aside("a1", "root")];
+  const rootNode = () => screen.getAllByTestId("chat-tree-node").find((el) => el.getAttribute("data-chat-id") === "root")!;
+
+  it("folds a stopped aside at once though the snapshot still says ongoing: counted once, on the badge", async () => {
+    vi.mocked(getChatTree).mockResolvedValue(tree("ongoing"));
+    render(listOf(chats, []));
+    (await screen.findByTitle("Expand chat tree")).click();
+    await screen.findByText("Child");
+    expect(screen.queryByText("Aside: one")).toBeNull();
+    expect(within(rootNode()).getByRole("img", { name: /^1 aside/ })).toBeTruthy();
+  });
+
+  it("unfolds a live aside though the snapshot still says stopped: counted once, as a node", async () => {
+    vi.mocked(getChatTree).mockResolvedValue(tree("stopped"));
+    render(listOf(chats, ["a1"]));
+    (await screen.findByTitle("Expand chat tree")).click();
+    expect(await screen.findByText("Aside: one")).toBeTruthy();
+    expect(within(rootNode()).queryByRole("img", { name: /aside/ })).toBeNull();
+    // The header row agrees: no aside count there either.
+    expect(screen.queryAllByRole("img", { name: /^\d+ asides?/ })).toHaveLength(0);
+  });
+
+  it("without a live set, rows and tree nodes both fold every aside, as before", async () => {
+    vi.mocked(getChatTree).mockResolvedValue(tree("ongoing"));
+    // a1 has a session, but no live set is passed.
+    render(listOf(chats, ["a1"], {}, null));
+    (await screen.findByTitle("Expand chat tree")).click();
+    await screen.findByText("Child");
+    expect(screen.queryByText("Aside: one")).toBeNull();
+    expect(within(rootNode()).getByRole("img", { name: /^1 aside/ })).toBeTruthy();
+    expect(buildRows(chats)[0]).toMatchObject({ asideCount: 1 });
+  });
+});
+
+describe("a row keeps its identity as an aside starts and stops", () => {
+  it("keeps the row's open menu and the item's DOM node across lone -> group -> lone", () => {
+    const chats = [makeChat("main", { title: "Main chat" }), aside("a1", "main")];
+    const { rerender } = render(listOf(chats, []));
+    const item = screen.getByText("Main chat");
+    fireEvent.mouseEnter(item);
+    fireEvent.click(screen.getByTitle("Chat actions"));
+    expect(screen.getByText("Delete")).toBeTruthy();
+
+    rerender(listOf(chats, ["a1"]));
+    expect(screen.getByTitle("Expand chat tree")).toBeTruthy();
+    expect(screen.getByText("Main chat")).toBe(item);
+    expect(screen.getByText("Delete")).toBeTruthy();
+
+    rerender(listOf(chats, []));
+    expect(screen.queryByTitle("Expand chat tree")).toBeNull();
+    expect(screen.getByText("Main chat")).toBe(item);
+    expect(screen.getByText("Delete")).toBeTruthy();
+  });
 });

@@ -19,9 +19,10 @@ export interface TreeVisibility {
   /** Asides fold into their parent's count (`Props.foldAsides`; off while searching). */
   foldAsides: boolean;
   /**
-   * Chats with live work by the live registry: a session running, or blocked
-   * on the user. A live aside is not folded — it is a node of its own, with
-   * its own dot, until it finishes (see `isFoldedAside`).
+   * Chats with live work — a session running, or blocked on the user: the
+   * same set the list's rows fold by (`Props.liveChatIds`). A live aside is
+   * not folded; it is a node of its own, with its own dot, until it finishes
+   * (see `isFoldedAside`). Absent, every aside folds, as the rows do then.
    */
   isLive?: (chatId: string) => boolean;
 }
@@ -37,12 +38,18 @@ export function isHiddenArchivedChild(child: ChatTreeNode, opts: TreeVisibility)
 
 /**
  * An aside folded into its parent's row (see `Row.asideCount`), unless it has
- * children of its own to hang off it, is the chat open, or is live — running
- * or waiting on the user, by the live registry or the fetched snapshot (the
- * same either-or {@link nodeIsRunning} and {@link nodeIsWaiting} read). A
- * live aside is a running chat like any other, so it gets a node and a dot of
- * its own in its thread, and folds back once it stops. "Of its own" means
- * visible: an archived child the list is not showing does not count.
+ * children of its own to hang off it, is the chat open, or is live
+ * (`opts.isLive`). A live aside is a running chat like any other, so it gets
+ * a node and a dot of its own in its thread, and folds back once it stops.
+ * "Of its own" means visible: an archived child the list is not showing does
+ * not count.
+ *
+ * Liveness is `isLive` ALONE, never the fetched snapshot's `status`: the
+ * row's aside count is folded by the same live set, and the snapshot lags it
+ * by a refetch. Reading both would, for that round trip after an aside stops,
+ * count it on the row's badge and show it as a node at once. An aside is
+ * always a chat with a session in the registry — unlike a native sub-agent,
+ * which is why {@link nodeIsRunning} still falls back to the snapshot.
  */
 export function isFoldedAside(child: ChatTreeNode, opts: TreeVisibility): boolean {
   return (
@@ -50,7 +57,6 @@ export function isFoldedAside(child: ChatTreeNode, opts: TreeVisibility): boolea
     child.role === ASIDE_ROLE &&
     !child.children.some((c) => opts.showArchived || !c.childArchived) &&
     child.chatId !== opts.activeChatId &&
-    child.status === "stopped" &&
     !opts.isLive?.(child.chatId)
   );
 }
