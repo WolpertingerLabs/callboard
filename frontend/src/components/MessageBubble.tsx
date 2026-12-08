@@ -353,14 +353,17 @@ const REWRITE_ACTIONS: { action: ChatRewriteAction; label: string; title: string
  * Fork affordance: opens a menu to fork (here, or into another harness) or to
  * rewrite this chat in place from this message.
  *
- * The same-harness fork is listed first and separately because it is the
- * higher-fidelity path — the backend copies the native session log rather than
- * replaying a flattened transcript.
+ * The menu has two sections:
  *
- * The "This chat" section appears only when `onRewrite` or `onRerun` is
- * given: those actions replace the open chat in the sidebar
- * rather than adding a branch beside it, so the caller decides when they are on
- * offer.
+ * - "This chat" comes first and is always shown, because "Fork here" — the
+ *   same-harness fork, and the menu's first item — is always on offer. It is
+ *   the higher-fidelity path: the backend copies the native session log rather
+ *   than replaying a flattened transcript. After it come "Rerun from here" and
+ *   the rewrite actions, each only when the caller passes `onRerun` /
+ *   `onRewrite`: unlike a fork, which adds a branch beside this chat, those
+ *   replace the open chat in the sidebar, so the caller decides when they are
+ *   on offer.
+ * - "Continue in" lists the other harnesses to hand the conversation off to.
  */
 function ForkButton({
   onFork,
@@ -435,9 +438,36 @@ function ForkButton({
             overflow: "hidden",
           }}
         >
-          <button onClick={() => choose()} style={forkMenuItemStyle}>
+          <div style={forkMenuHeaderStyle}>This chat</div>
+          <button title={FORK_HERE_TITLE} onClick={() => choose()} style={forkMenuItemStyle}>
             Fork here
           </button>
+          {onRerun && (
+            <button
+              title={RERUN_TITLE}
+              onClick={() => {
+                setOpen(false);
+                onRerun();
+              }}
+              style={forkMenuItemStyle}
+            >
+              Rerun from here
+            </button>
+          )}
+          {onRewrite &&
+            REWRITE_ACTIONS.map((a) => (
+              <button
+                key={a.action}
+                title={a.title}
+                onClick={() => {
+                  setOpen(false);
+                  onRewrite(a.action);
+                }}
+                style={forkMenuItemStyle}
+              >
+                {a.label}
+              </button>
+            ))}
           <div style={{ height: 1, background: "var(--border)" }} />
           <div style={forkMenuHeaderStyle}>Continue in</div>
           {FORK_TARGETS.filter((t) => t.kind !== currentProvider).map((t) => (
@@ -445,38 +475,6 @@ function ForkButton({
               {t.label}
             </button>
           ))}
-          {(onRewrite || onRerun) && (
-            <>
-              <div style={{ height: 1, background: "var(--border)" }} />
-              <div style={forkMenuHeaderStyle}>This chat</div>
-              {onRerun && (
-                <button
-                  title={RERUN_TITLE}
-                  onClick={() => {
-                    setOpen(false);
-                    onRerun();
-                  }}
-                  style={forkMenuItemStyle}
-                >
-                  Rerun from here
-                </button>
-              )}
-              {onRewrite &&
-                REWRITE_ACTIONS.map((a) => (
-                  <button
-                    key={a.action}
-                    title={a.title}
-                    onClick={() => {
-                      setOpen(false);
-                      onRewrite(a.action);
-                    }}
-                    style={forkMenuItemStyle}
-                  >
-                    {a.label}
-                  </button>
-                ))}
-            </>
-          )}
         </div>
       )}
     </div>
@@ -491,6 +489,8 @@ const HOVER_ACTION_PITCH = 30;
 function slotRight(slot: number): number {
   return HOVER_ACTION_EDGE + slot * HOVER_ACTION_PITCH;
 }
+
+const FORK_HERE_TITLE = "Branch a new chat from this message beside this one; this chat is unchanged";
 
 const RERUN_TITLE = "Send this prompt again (for a reply, the prompt it answers) in a new chat that takes this one's place; the original is kept as its child";
 

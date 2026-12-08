@@ -1687,8 +1687,8 @@ export default function ApiSettings() {
               <span style={{ fontSize: 13, color: "var(--text)" }}>Disable prompt caching</span>
             </label>
             <div style={{ ...helpStyle, lineHeight: 1.5 }}>
-              Sets <code>DISABLE_PROMPT_CACHING=1</code> for Claude Code, with any credential, and turns caching off for pi chats too. For workspaces that
-              refuse <code>cache_control</code>, such as HIPAA-enabled ones. Without caching, requests cost more and may be slower.
+              Tick to turn prompt caching off, or leave it unticked to keep it on. Sets <code>DISABLE_PROMPT_CACHING=1</code> for Claude Code, with any
+              credential, and turns caching off for pi chats too.
             </div>
             {systemInfo?.promptCachingDisabledByEnv && !disablePromptCaching && (
               <div style={{ ...helpStyle, color: "var(--warning)" }}>
