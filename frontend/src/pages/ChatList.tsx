@@ -1181,7 +1181,12 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
    */
   // A search's hits are rows of their own, asides included (see ChatTreeList's `foldAsides`).
   const foldAsides = matchingChatIds === null;
-  const rows = useMemo(() => buildRows(filteredChats, activeChatId, foldAsides), [filteredChats, activeChatId, foldAsides]);
+  // Chats with live work — running, or blocked on the user. A live aside is
+  // not folded into its parent's count: it is a running chat in its parent's
+  // thread until it stops. Every `buildRows` call here and in ChatTreeList
+  // reads this one set, so they agree on which rows exist.
+  const liveChatIds = useMemo(() => new Set<string>([...activeSessions.keys(), ...awaitingChatIds]), [activeSessions, awaitingChatIds]);
+  const rows = useMemo(() => buildRows(filteredChats, activeChatId, foldAsides, liveChatIds), [filteredChats, activeChatId, foldAsides, liveChatIds]);
   const rowChats = useMemo(() => new Map(rows.map((row) => [row.chat.id, row.chat])), [rows]);
   /**
    * Row ids in the order they RENDER — sectioned (Pinned, folders, Recent) by
@@ -1295,8 +1300,8 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
   // ordinary, unfiltered render pays nothing for this.
   const unfilteredVisibleIds = useMemo(() => {
     if (filteredChats.length === chats.length) return null;
-    return new Set(rowsInRenderOrder(buildRows(chats, activeChatId), sectionExpansion.isExpanded).map((row) => row.chat.id));
-  }, [chats, filteredChats.length, sectionExpansion.isExpanded, activeChatId]);
+    return new Set(rowsInRenderOrder(buildRows(chats, activeChatId, true, liveChatIds), sectionExpansion.isExpanded).map((row) => row.chat.id));
+  }, [chats, filteredChats.length, sectionExpansion.isExpanded, activeChatId, liveChatIds]);
   const foldedSelectedKey = [...rawSelectedIds]
     .filter((id) => rowChats.has(id) && !visibleRowChats.has(id) && !(unfilteredVisibleIds?.has(id) ?? false))
     .sort()
@@ -1621,11 +1626,11 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
   const groupFrontIds = useMemo(
     () =>
       new Set(
-        buildRows(chats, activeChatId)
+        buildRows(chats, activeChatId, true, liveChatIds)
           .filter(frontsGroup)
           .map((row) => row.chat.id),
       ),
-    [chats, activeChatId],
+    [chats, activeChatId, liveChatIds],
   );
   const selectionFrontsAGroup = rows.some((row) => (frontsGroup(row) || groupFrontIds.has(row.chat.id)) && selectedIds.has(row.chat.id));
   const bulkDeleteMessage = [
@@ -1949,6 +1954,7 @@ export default function ChatList({ activeChatId, onRefresh, sidebarCollapsed, on
           onSetChildArchived={handleSetChildArchived}
           showArchivedChildren={showArchivedChildren}
           foldAsides={foldAsides}
+          liveChatIds={liveChatIds}
           cardMenuFor={cardMenuFor}
           sessionStatusFor={(chatId) => (activeSessions.has(chatId) ? { active: true, type: activeSessions.get(chatId)!.type } : undefined)}
           isAwaiting={(chatId) => awaitingChatIds.has(chatId)}

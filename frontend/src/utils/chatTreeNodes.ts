@@ -18,6 +18,12 @@ export interface TreeVisibility {
   activeChatId?: string;
   /** Asides fold into their parent's count (`Props.foldAsides`; off while searching). */
   foldAsides: boolean;
+  /**
+   * Chats with live work by the live registry: a session running, or blocked
+   * on the user. A live aside is not folded — it is a node of its own, with
+   * its own dot, until it finishes (see `isFoldedAside`).
+   */
+  isLive?: (chatId: string) => boolean;
 }
 
 /**
@@ -31,12 +37,21 @@ export function isHiddenArchivedChild(child: ChatTreeNode, opts: TreeVisibility)
 
 /**
  * An aside folded into its parent's row (see `Row.asideCount`), unless it has
- * children of its own to hang off it, or is the chat open. "Of its own" means
+ * children of its own to hang off it, is the chat open, or is live — running
+ * or waiting on the user, by the live registry or the fetched snapshot (the
+ * same either-or {@link nodeIsRunning} and {@link nodeIsWaiting} read). A
+ * live aside is a running chat like any other, so it gets a node and a dot of
+ * its own in its thread, and folds back once it stops. "Of its own" means
  * visible: an archived child the list is not showing does not count.
  */
 export function isFoldedAside(child: ChatTreeNode, opts: TreeVisibility): boolean {
   return (
-    opts.foldAsides && child.role === ASIDE_ROLE && !child.children.some((c) => opts.showArchived || !c.childArchived) && child.chatId !== opts.activeChatId
+    opts.foldAsides &&
+    child.role === ASIDE_ROLE &&
+    !child.children.some((c) => opts.showArchived || !c.childArchived) &&
+    child.chatId !== opts.activeChatId &&
+    child.status === "stopped" &&
+    !opts.isLive?.(child.chatId)
   );
 }
 

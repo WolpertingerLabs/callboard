@@ -160,6 +160,15 @@ interface Props {
    * to be seen — folded, it would vanish into its parent's count.
    */
   foldAsides?: boolean;
+  /**
+   * Chats with live work — a session running (`sessionStatusFor`) or blocked
+   * on the user (`isAwaiting`). A live aside is not folded: it is a member of
+   * its parent's thread, so the row's running dot and working count include
+   * it and the expanded tree shows it as a node, until it stops. Pass the set
+   * ChatList's own `buildRows` calls read, so the rows it selects over are the
+   * rows rendered here. Absent, every aside folds as before.
+   */
+  liveChatIds?: ReadonlySet<string>;
 }
 
 /** What one row is told about the selection it is part of. */
@@ -332,11 +341,13 @@ export interface Row {
    */
   sidebarFolder?: string;
   /**
-   * Asides of `chat`, which are not rows of their own: an aside is a side
+   * Folded asides of `chat`, which are not rows of their own: an aside is a side
    * question about this chat and opens in its side panel, so the row says how
    * many there are instead. They are not in `members` either — they make no
    * row a group, and pin, select and file nothing — though the server still
    * lists them in the chat's tree (`get_chat_tree`), card counts and archive.
+   * A live aside (`Props.liveChatIds`) is not folded and not counted here: it
+   * is a member while it runs, and returns to this count when it stops.
    */
   asideCount: number;
   /** Their ids, for the running dot on the count (see `sessionStatusFor`). */
@@ -353,15 +364,20 @@ export interface Row {
 
 /**
  * An aside folded into its parent's row: role `aside`, with its parent in the
- * same list, not the chat open, and with no loaded chats of its own. One
- * whose parent is not loaded (filtered out, or the chat was split off and the
- * role stayed) is listed like any chat — hiding it would leave no row to reach
- * it from.
+ * same list, not the chat open, not live, and with no loaded chats of its
+ * own. One whose parent is not loaded (filtered out, or the chat was split off
+ * and the role stayed) is listed like any chat — hiding it would leave no row
+ * to reach it from.
  */
-function isFoldedAside(chat: Chat, byId: Map<string, Chat>, parents: ReadonlySet<string>, activeChatId?: string): boolean {
+function isFoldedAside(chat: Chat, byId: Map<string, Chat>, parents: ReadonlySet<string>, activeChatId?: string, liveChatIds?: ReadonlySet<string>): boolean {
   // The chat being read keeps a place in the list: it is reached by its own
   // URL here (/chat/<aside>), not through its parent's panel.
   if (chat.id === activeChatId) return false;
+  // A live aside (running, or waiting on the user) is a running chat like any
+  // other: a member of its parent's thread, counted in the row's dot and
+  // working count and shown as a node of the expanded tree. It folds back
+  // into the count once it stops.
+  if (liveChatIds?.has(chat.id)) return false;
   // Nor one with chats of its own hanging off it (a fork of the aside): the
   // tree shows it, so the row's count must not claim it — the same rule
   // TreeNodeRow folds by.
@@ -450,7 +466,7 @@ function lineageOf(chat: Chat, byId: Map<string, Chat>): LineageInfo {
  * module is memoised on `chats`, and so is the one in ChatList — both from the
  * same `filteredChats` array.
  */
-export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = true): Row[] {
+export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = true, liveChatIds?: ReadonlySet<string>): Row[] {
   const byId = new Map<string, Chat>(chats.map((c) => [c.id, c]));
   // Chats some loaded chat names as its parent.
   const parents = new Set<string>();
@@ -474,7 +490,7 @@ export function buildRows(chats: Chat[], activeChatId?: string, foldAsides = tru
   for (const chat of chats) {
     const info = lineageOf(chat, byId);
     infoById.set(chat.id, info);
-    if (foldAsides && isFoldedAside(chat, byId, parents, activeChatId)) {
+    if (foldAsides && isFoldedAside(chat, byId, parents, activeChatId, liveChatIds)) {
       folded.add(chat.id);
       const meta = chatMeta(chat);
       const parentId = (meta.parentChatId || meta.forkedFrom)!;
@@ -862,7 +878,14 @@ function TreeNodeRow({
       }
     : {};
 
-  const visibility: TreeVisibility = { showArchived: !!childArchive?.showArchived, activeChatId, foldAsides };
+  const visibility: TreeVisibility = {
+    showArchived: !!childArchive?.showArchived,
+    activeChatId,
+    foldAsides,
+    // The live registry, as `Props.liveChatIds` is for the rows: a running or
+    // waiting aside is a node of its own (see `isFoldedAside`).
+    isLive: (chatId) => !!isRunning?.(chatId) || !!isAwaiting?.(chatId),
+  };
   // Hidden archived children (and their whole subtrees) never reach here:
   // the parent renders only `visibleChildren`, which drops them — except the
   // one holding the open chat (the dim makes the same exemption).
@@ -1262,6 +1285,7 @@ export default function ChatTreeList({
   onSetChildArchived,
   showArchivedChildren = false,
   foldAsides = true,
+  liveChatIds,
 }: Props) {
   const navigate = useNavigate();
   const [trees, setTrees] = useState<Record<string, ChatTreeResponse>>({});
@@ -1273,7 +1297,7 @@ export default function ChatTreeList({
   // Group loaded chats by lineage root, preserving the server's recency order:
   // each group appears at the position of its most recently updated member,
   // fronted by its root where that chat is loaded. See `buildRows`.
-  const rows = useMemo(() => buildRows(chats, activeChatId, foldAsides), [chats, activeChatId, foldAsides]);
+  const rows = useMemo(() => buildRows(chats, activeChatId, foldAsides, liveChatIds), [chats, activeChatId, foldAsides, liveChatIds]);
   // Each group is filed as one row — see `sectionRows`.
   const sections = useMemo(() => sectionRows(rows), [rows]);
 
