@@ -220,27 +220,63 @@ function runWithheld(run: JobRun | null, ctx: JobToolsContext): boolean {
   return !!ctx.admitRead({ provider, apiProfileId, contentOrigin });
 }
 
-/** A condensed run with its content (inputs, outputs, approval message, step details) withheld; structure and states stay. */
-function withholdRunContent(run: ReturnType<typeof condenseRun>) {
-  const { inputs: _inputs, outputs: _outputs, ...rest } = run as ReturnType<typeof condenseRun> & { outputs?: unknown };
-  void _inputs;
+/**
+ * The step chats of `run` whose content this caller may not read: a step that
+ * ran on a contained profile (or carries a contained origin) is governed by
+ * its own chat's lineage, whoever spawned the run (the UI, a Default chat, a
+ * job default naming the profile). Read from one snapshot (`lineageOf`).
+ */
+function withheldStepChats(run: JobRun, ctx: JobToolsContext, lineageOf: ((chatId: string) => ContentSource) | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!lineageOf || !ctx.admitRead) return out;
+  const chatIds = [
+    ...run.history.map((h) => h.chatId),
+    run.activeStep?.chatId,
+    ...Object.values(run.activeStep?.parallel?.branches ?? {}).map((b) => b.chatId),
+  ];
+  for (const chatId of chatIds) if (chatId && !out.has(chatId) && ctx.admitRead(lineageOf(chatId))) out.add(chatId);
+  return out;
+}
+
+const WITHHELD_SPAWNED =
+  "This run was spawned from a chat whose content is kept on an API profile this chat isn't on: its inputs, outputs and messages are withheld.";
+const WITHHELD_STEPS =
+  "Some of this run's steps ran on an API profile this chat isn't on: their outputs and details, the run's outputs and its title are withheld.";
+
+/**
+ * A condensed run with its content withheld; structure and states stay.
+ * `all`: everything (the spawning chat's content governs the run). Otherwise
+ * the outputs, details and approval message of the steps in `steps`, and the
+ * run-level outputs (which may carry theirs).
+ */
+function withholdRunContent(run: ReturnType<typeof condenseRun>, withheld: { all: boolean; steps: Set<string> }) {
+  const hide = (chatId: string | undefined) => withheld.all || (chatId !== undefined && withheld.steps.has(chatId));
+  const { inputs, outputs: _outputs, ...rest } = run as ReturnType<typeof condenseRun> & { outputs?: unknown };
   void _outputs;
   const activeStep = rest.activeStep && {
     ...rest.activeStep,
-    approvalMessage: undefined,
+    ...(hide(rest.activeStep.chatId) && { approvalMessage: undefined }),
     ...(rest.activeStep.parallel && {
       parallel: {
         ...rest.activeStep.parallel,
-        branches: Object.fromEntries(Object.entries(rest.activeStep.parallel.branches).map(([id, b]) => [id, { ...b, detail: undefined }])),
+        branches: Object.fromEntries(
+          Object.entries(rest.activeStep.parallel.branches).map(([id, b]) => [id, hide(b.chatId) ? { ...b, detail: undefined } : b]),
+        ),
       },
     }),
   };
   return {
     ...rest,
+    ...(!withheld.all && { inputs }),
     ...(activeStep && { activeStep }),
-    history: rest.history.map(({ outputs: _o, detail: _d, ...h }) => (void _o, void _d, h)),
-    contentWithheld:
-      "This run was spawned from a chat whose content is kept on an API profile this chat isn't on: its inputs, outputs and messages are withheld.",
+    history: rest.history.map((h) => {
+      if (!hide((h as { chatId?: string }).chatId)) return h;
+      const { outputs: _o, detail: _d, ...kept } = h as typeof h & { outputs?: unknown; detail?: unknown };
+      void _o;
+      void _d;
+      return kept;
+    }),
+    contentWithheld: withheld.all ? WITHHELD_SPAWNED : WITHHELD_STEPS,
   };
 }
 
@@ -440,7 +476,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
 
     defineTool(
       "list_job_runs",
-      "List job runs (newest first) with status and progress. Filter by jobId and/or status.",
+      "List job runs (newest first) with status and progress. Filter by jobId and/or status." +
+        " A run spawned from, or with steps on, a contained API profile this chat isn't on (or allowed by) has its title withheld (contentWithheld)." +
+        " Reading or listing a chat whose content is kept on a contained API profile (when this chat is allowed to) binds THIS chat to that profile's policy too (its contentOrigin): later hand-offs from here must satisfy it, and a chat bound elsewhere can't be read from here.",
       {
         jobId: z.string().optional().describe("Only runs of this job"),
         status: z
@@ -453,8 +491,14 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         try {
           const listed = listRuns({ jobId: args.jobId, status: args.status as JobRunStatus | undefined, limit: args.limit ?? 20 });
           // Nothing can be governed (no named profiles, no lineage): no per-run reads.
+          const lineageOf = readPolicyScope();
           const runs =
-            readPolicyScope() && ctx.admitRead ? listed.map((item) => (runWithheld(getRun(item.runId), ctx) ? withholdListItem(item) : item)) : listed;
+            lineageOf && ctx.admitRead
+              ? listed.map((item) => {
+                  const run = getRun(item.runId);
+                  return run && (runWithheld(run, ctx) || withheldStepChats(run, ctx, lineageOf).size > 0) ? withholdListItem(item) : item;
+                })
+              : listed;
           return { content: [{ type: "text" as const, text: JSON.stringify({ runs }) }] };
         } catch (err: any) {
           return jobError(err);
@@ -472,7 +516,10 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
         const run = getRun(args.runId);
         if (!run) return error(`Job run "${args.runId}" not found`);
         const condensed = condenseRun(run);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ run: runWithheld(run, ctx) ? withholdRunContent(condensed) : condensed }) }] };
+        const all = runWithheld(run, ctx);
+        const steps = all ? new Set<string>() : withheldStepChats(run, ctx, readPolicyScope());
+        const shown = all || steps.size > 0 ? withholdRunContent(condensed, { all, steps }) : condensed;
+        return { content: [{ type: "text" as const, text: JSON.stringify({ run: shown }) }] };
       },
     ),
 

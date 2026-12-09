@@ -245,6 +245,93 @@ describe("POST /:id/held/resume", () => {
     expect(handleChatIdle).toHaveBeenCalledWith(id);
   });
 
+  /** A chat on prof_new with three items held on prof_old: the first blocked at release, the next paused behind it, the last held on prof_new. */
+  function switchedChat(): { id: string; first: string; second: string; third: string } {
+    const id = runningChat(JSON.stringify({ apiProfileId: "prof_new" }));
+    const first = heldMessageService.add(id, { text: "first", apiProfileAtHold: "prof_old" }).id;
+    const second = heldMessageService.add(id, { text: "second", apiProfileAtHold: "prof_old" }).id;
+    const third = heldMessageService.add(id, { text: "third", apiProfileAtHold: "prof_new" }).id;
+    heldMessageService.claimNext(id);
+    heldMessageService.markFailed(id, first, "The chat was switched to another API profile after this was held, so it wasn't sent.", {
+      blockedReason: "api_profile_changed",
+      currentApiProfile: "prof_new",
+    });
+    return { id, first, second, third };
+  }
+  const byId = (body: { heldMessages: { id: string }[] }, id: string) => body.heldMessages.find((m) => m.id === id) as Record<string, unknown>;
+
+  it("a plain resume never re-queues a message held on another profile: it stays failed (and so does one behind it), the rest resume; no loop", async () => {
+    const { id, first, second, third } = switchedChat();
+    handleChatIdle.mockClear();
+    const state = await call(resume, { id });
+    expect(state.body).toMatchObject({ resumed: 1, blocked: 2 });
+    expect(byId(state.body, first)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed", currentApiProfile: "prof_new" });
+    // The one behind it, held on the old profile too, is blocked now rather than queued for the dispatcher to block on a later resume.
+    expect(byId(state.body, second)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed", currentApiProfile: "prof_new" });
+    expect(byId(state.body, third)).toMatchObject({ state: "queued" });
+    expect(byId(state.body, third)).not.toHaveProperty("blockedReason");
+    expect(handleChatIdle).toHaveBeenCalledTimes(1);
+    // Resuming again with nothing changed: nothing re-queued, the same two
+    // still blocked. The idle handler runs again only because "third" is
+    // still queued (the mock never delivers it); the blocked two stay failed.
+    handleChatIdle.mockClear();
+    const again = await call(resume, { id });
+    expect(again.body).toMatchObject({ resumed: 0, blocked: 2 });
+    expect(byId(again.body, first)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+    expect(byId(again.body, second)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+    expect(handleChatIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("with only blocked items, resume re-queues nothing and the item stays failed (no block cycle); idle handling still runs as on main", async () => {
+    const id = runningChat(JSON.stringify({ apiProfileId: "prof_new" }));
+    const only = heldMessageService.add(id, { text: "only", apiProfileAtHold: "prof_old" }).id;
+    heldMessageService.claimNext(id);
+    heldMessageService.markFailed(id, only, "profile changed", { blockedReason: "api_profile_changed", currentApiProfile: "prof_new" });
+    handleChatIdle.mockClear();
+    for (let i = 0; i < 2; i++) {
+      const state = await call(resume, { id });
+      expect(state.body).toMatchObject({ resumed: 0, blocked: 1 });
+      expect(byId(state.body, only)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+      expect(heldMessageService.hasQueued(id)).toBe(false);
+    }
+    // Called unconditionally (it also delivers completion callbacks); with
+    // nothing queued it has no held message to send.
+    expect(handleChatIdle).toHaveBeenCalledTimes(2);
+  });
+
+  it("kicks an idle chat that already has queued items, as before API profiles", async () => {
+    const id = runningChat();
+    heldMessageService.add(id, { text: "waiting" });
+    handleChatIdle.mockClear();
+    const state = await call(resume, { id });
+    expect(state.body).toMatchObject({ resumed: 0, blocked: 0 });
+    expect(handleChatIdle).toHaveBeenCalledWith(id);
+  });
+
+  it("acceptApiProfile on the chat's current profile re-stamps every item to it, clears the block, and resumes", async () => {
+    const { id, first, second } = switchedChat();
+    const state = await call(resume, { id }, { acceptApiProfile: "prof_new" });
+    expect(state.status).toBe(200);
+    expect(state.body).toMatchObject({ resumed: 3, blocked: 0 });
+    for (const item of state.body.heldMessages as Record<string, unknown>[]) {
+      expect(item).toMatchObject({ state: "queued", apiProfileAtHold: "prof_new" });
+      expect(item).not.toHaveProperty("blockedReason");
+      expect(item).not.toHaveProperty("currentApiProfile");
+    }
+    expect(byId(state.body, first)).toBeDefined();
+    expect(byId(state.body, second)).toBeDefined();
+  });
+
+  it("a stale acceptApiProfile is refused and changes nothing; a malformed one is a 400", async () => {
+    const { id, first } = switchedChat();
+    const before = heldMessageService.list(id);
+    const stale = await call(resume, { id }, { acceptApiProfile: "prof_old" });
+    expect(stale).toMatchObject({ status: 409, body: { code: "api_profile_changed", currentApiProfile: "prof_new" } });
+    expect(heldMessageService.list(id)).toEqual(before);
+    expect(byId({ heldMessages: heldMessageService.list(id) }, first)).toMatchObject({ blockedReason: "api_profile_changed" });
+    expect((await call(resume, { id }, { acceptApiProfile: "HIPAA" })).status).toBe(400);
+  });
+
   it("answers 500 rather than hanging when the held file cannot be read (#2)", async () => {
     const id = runningChat();
     const spy = vi.spyOn(heldMessageService, "resume").mockImplementationOnce(() => {

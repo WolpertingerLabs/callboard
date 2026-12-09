@@ -835,6 +835,40 @@ being switched *from*.
   - `POST /api/voice/transcribe` and `/speech` accept `expectedApiProfile`
     alongside `chatId`, with the same 409.
 
+### Round 5
+
+- **Held messages after a profile switch: Resume.**
+  - A plain `POST /api/chats/:id/held/resume` never re-queues a message held
+    on another profile than the chat is on now. An item already blocked
+    (`blockedReason: "api_profile_changed"`) stays `failed`. Any other paused
+    or failed item whose `apiProfileAtHold` differs from the chat's current
+    profile is blocked there and then, rather than queued for the dispatcher
+    to block one per resume.
+  - Everything else is re-queued. The response reports
+    `{ resumed, blocked, started }`. As before profiles, the idle handler runs
+    whenever anything is queued, so Resume still kicks an idle chat. Blocked
+    items stay `failed` and are never queued, so resuming again without a
+    change re-blocks nothing and repeats no block cycle.
+  - `acceptApiProfile: <id | "default">` is the UI's explicit "Resend on
+    <profile>". It must equal the chat's current stored profile (otherwise
+    409 `api_profile_changed` with `currentApiProfile`, and nothing changes).
+    It re-stamps every held item's `apiProfileAtHold` to that profile, clears
+    `blockedReason` / `currentApiProfile`, and resumes them all.
+  - Whenever an item leaves `failed`, its `blockedReason` and
+    `currentApiProfile` are cleared.
+- **Job runs, by where their steps ran.** Besides the spawning chat's
+  binding, a run's step is governed by its own step chat's lineage. That
+  covers a run spawned from the UI, or by a Default chat on a job whose
+  default names a contained profile. For a caller the read policy refuses:
+  - that step's outputs, detail and approval message are withheld;
+  - so are the run's outputs, which may carry them, and its title;
+  - the run's inputs (the spawner's) stay.
+- **Error codes.** The profile errors are lower case (`api_profile_missing`,
+  `api_profile_misconfigured`, `api_profile_handoff_refused`,
+  `api_profile_contained`, `api_profile_changed`). Shape errors follow the
+  voice routes' upper-case style (`INVALID_EXPECTED_API_PROFILE`,
+  `API_PROFILE_SCOPE_REQUIRED`). Clients match on both as given.
+
 ### Residuals
 
 - **What a contained policy can't stop.**
@@ -848,6 +882,18 @@ being switched *from*.
   - **Shared stores** (storage items, artifacts, canvases) record no owning
     chat. A contained chat's agent that saves content there makes it readable
     from any chat.
+  - **Job templating carries step outputs between profiles.** A job whose
+    step runs on a contained profile can pass that step's outputs into later
+    steps on other profiles: through `{{steps.X.outputs…}}`, approval
+    messages, or a `job` step's harvested sub-job outputs. Run containment
+    checks only the spawner, not where earlier steps ran.
+  - **Other files on disk.**
+    - Attachments under `<data>/images/` are passed to sessions by path.
+    - `sandbox-deliverables/` holds computer-use output.
+    - Files a contained chat's agent writes in a working folder are there for
+      any other chat using the same folder.
+
+    All of these are readable by a chat with file-read access.
 
   The policy guards against accidents and injection steering, not a
   determined agent.

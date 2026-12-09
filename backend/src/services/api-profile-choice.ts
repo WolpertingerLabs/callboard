@@ -189,12 +189,15 @@ export function makeReadAdmitter(
  * filed under a later session or with no record, scans the directory).
  */
 export function readPolicyScope(): ((chatId: string) => ContentSource) | undefined {
-  const chats = chatFileService.getAllChats();
-  if (!hasNamedHarnessProfiles() && !chats.some((c) => typeof c.metadata === "string" && c.metadata.includes('"contentOrigin"'))) return undefined;
+  // The settings read first: with a named profile the scope is on, and the
+  // records are only read if a row is actually looked up.
+  let chats = hasNamedHarnessProfiles() ? undefined : chatFileService.getAllChats();
+  if (chats && !chats.some((c) => typeof c.metadata === "string" && c.metadata.includes('"contentOrigin"'))) return undefined;
   let index: Map<string, string | null | undefined> | undefined;
   return (chatId) => {
     if (!index) {
       index = new Map();
+      chats ??= chatFileService.getAllChats();
       for (const c of chats) {
         index.set(c.id, c.metadata);
         if (c.session_id && !index.has(c.session_id)) index.set(c.session_id, c.metadata);
@@ -243,10 +246,12 @@ export function readRefusal(caller: { provider: string | undefined; apiProfileId
  * chat they inherit its profile, and spawned by the user it's the user's call.
  */
 export function jobDefinitionContainmentRefusal(
-  caller: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  caller: ContentSource | undefined,
   def: Pick<JobDefinitionPayload, "defaults" | "steps">,
 ): ApiProfileContainedError | undefined {
-  if (!caller || !isNamedApiProfile(caller.apiProfileId)) return undefined;
+  // A chat on Default can still carry a contained origin (its policy may allow
+  // Default): the origin's policy applies at save too, not only at step start.
+  if (!caller || (!isNamedApiProfile(caller.apiProfileId) && !caller.contentOrigin)) return undefined;
   const defaultProvider = def.defaults?.provider;
   const named: { provider: string | undefined; ref: string; where: string }[] = [];
   if (typeof def.defaults?.apiProfile === "string" && def.defaults.apiProfile.trim())
