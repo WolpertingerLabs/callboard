@@ -332,6 +332,34 @@ describe("PromptInput send variants", () => {
     }
   });
 
+  it("a disabled variant's own whenUnavailable overrides its spec: the menu opens, nothing is sent", () => {
+    const original = SEND_VARIANT_SPECS.aside.whenUnavailable;
+    SEND_VARIANT_SPECS.aside.whenUnavailable = "send";
+    try {
+      const reason = "A switch to the HIPAA API profile is staged for your next message.";
+      const { textarea, onSend, onSendVariant } = renderComposer({ sendVariants: { aside: { enabled: false, reason, whenUnavailable: "menu" } } });
+      type(textarea, "plain");
+      asideShortcut(textarea);
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onSendVariant).not.toHaveBeenCalled();
+      expect(screen.getByRole("menu").textContent).toContain(reason);
+    } finally {
+      SEND_VARIANT_SPECS.aside.whenUnavailable = original;
+    }
+  });
+
+  it("shows why Send is refused in a live region that stays mounted, swapping only its text", () => {
+    const { rerender } = renderComposer();
+    const region = screen.getByRole("status", { name: "Send status" });
+    expect(region.textContent).toBe("");
+    rerender({ sendBlockedReason: "This chat's API profile was deleted." });
+    expect(screen.getByRole("status", { name: "Send status" })).toBe(region);
+    expect(region.textContent).toBe("This chat's API profile was deleted.");
+    rerender({ composerNotice: "This chat was switched to HIPAA elsewhere." });
+    expect(screen.getByRole("status", { name: "Send status" })).toBe(region);
+    expect(region.textContent).toBe("This chat was switched to HIPAA elsewhere.");
+  });
+
   it("hands focus back to the textarea after a row is picked", async () => {
     const { chevron, textarea } = renderComposer({ sendVariants: ENABLED });
     type(textarea, "why?");

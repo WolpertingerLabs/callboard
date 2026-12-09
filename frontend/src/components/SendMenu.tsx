@@ -27,6 +27,13 @@ export type SendVariant = "enqueue" | "aside";
 export interface SendVariantState {
   enabled: boolean;
   reason?: string;
+  /**
+   * Overrides the spec's `whenUnavailable` while this state holds. A variant
+   * disabled because sending at all needs the user's attention first (a
+   * staged API profile switch) opens the menu, so its shortcut never quietly
+   * turns into a different kind of send.
+   */
+  whenUnavailable?: "menu" | "send";
 }
 
 /** The variants a chat offers. A variant left out is not offered at all (no row); none at all, and there is no menu. */

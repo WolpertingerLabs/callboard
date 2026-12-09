@@ -37,6 +37,7 @@ const FULL: AgentSettings = {
   piModel: "google/gemini",
   piApiKey: "sk-pi",
   piBaseUrl: "https://pi.example",
+  piDisablePromptCaching: true,
   codexAuthMode: "api-key",
   codexApiKey: "sk-codex",
   codexBaseUrl: "https://codex.example",
@@ -73,7 +74,7 @@ describe("formFromSettings / settingsFromForm", () => {
 
   it("sends every field on Save — a snapshot, with blanks as empty strings", () => {
     const body = settingsFromForm(EMPTY_API_SETTINGS_FORM);
-    expect(Object.keys(body)).toHaveLength(45);
+    expect(Object.keys(body)).toHaveLength(46);
     expect(body.apiKey).toBe("");
     expect(body.codexAuthMode).toBe("subscription");
     expect(body.openRouterUtilityCompletions).toBe(false);

@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef } from "react";
 import { Loader2, Volume2 } from "lucide-react";
-import { ReadAloudScope, useReadAloudStatus } from "../hooks/useReadAloud";
+import { ReadAloudChat, ReadAloudScope, useReadAloudStatus } from "../hooks/useReadAloud";
 import { getSpeaker, registerSpeaker, release, start, stop } from "../utils/readAloudPlayer";
 
 /**
@@ -43,6 +43,7 @@ export default function ReadAloudButton({
   right: number;
 }) {
   const scope = useContext(ReadAloudScope);
+  const voiceScope = useContext(ReadAloudChat);
   const owner = scope ? `${scope}|${ownerId}` : ownerId;
   const status = useReadAloudStatus(owner);
   const active = status !== "idle";
@@ -73,7 +74,7 @@ export default function ReadAloudButton({
         if (!available) return;
         // Synchronous, inside the click: the store unlocks iOS audio here.
         if (stoppable) stop();
-        else start(owner, markdown, scope);
+        else start(owner, markdown, scope, voiceScope);
       }}
       title={available ? label : reason}
       aria-label={label}

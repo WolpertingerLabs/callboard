@@ -149,7 +149,8 @@ describe("the speaker", () => {
     );
     const [first] = screen.getAllByRole("button", { name: "Read aloud" });
     fireEvent.click(first);
-    expect(synth.fn).toHaveBeenCalledWith("A reply worth hearing.", expect.any(AbortSignal));
+    // No chat around this bubble, so no chat id: the active profile's credential.
+    expect(synth.fn).toHaveBeenCalledWith("A reply worth hearing.", expect.any(AbortSignal), undefined);
     await flush();
 
     expect(getSnapshot().status).toBe("playing");

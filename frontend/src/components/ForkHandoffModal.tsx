@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import ModalOverlay from "./ModalOverlay";
 import ClaudeModelSelector from "./ClaudeModelSelector";
 import CodexModelSelector from "./CodexModelSelector";
 import PiModelSelector from "./PiModelSelector";
 import type { ForkProvider } from "../api";
+import type { ApiProfilesListing } from "shared/types/index.js";
+import ApiProfilePicker from "./ApiProfilePicker";
+import { chooseApiProfile } from "../utils/apiProfileChoice";
+import { getDefaultApiProfiles } from "../utils/localStorage";
 
 interface Props {
   /** Target harness, or null when the modal is closed. */
@@ -13,8 +17,17 @@ interface Props {
    * cannot be forked at all (a retired harness).
    */
   from: ForkProvider | null;
+  /** The API profiles, to pick the target engine's (null: none listed — an older daemon). */
+  profileListing?: ApiProfilesListing | null;
+  /**
+   * The name of the named API profile the source chat is on (or is switching
+   * to), if it is on one. Its content then never goes to another engine on a
+   * preselected profile: the confirm names the target profile, and one must be
+   * picked — even when the target engine has only Default.
+   */
+  sourceProfileName?: string;
   onCancel: () => void;
-  onConfirm: (opts: { model?: string }) => void;
+  onConfirm: (opts: { model?: string; apiProfile?: string }) => void;
 }
 
 const LABELS: Record<ForkProvider, string> = {
@@ -37,8 +50,20 @@ const LABELS: Record<ForkProvider, string> = {
  * on the target harness — a different target remounts it, so a slug typed for
  * one harness can't leak into a handoff to another where it means nothing.
  */
-export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: Props) {
+export default function ForkHandoffModal({ target, from, profileListing = null, sourceProfileName, onCancel, onConfirm }: Props) {
   const [model, setModel] = useState("");
+  const titleId = useId();
+  const noteId = useId();
+  // The target engine's profile: a hand-off is a new chat there, so it starts
+  // on that engine's remembered pick, else its active profile — shown, and
+  // always sent, never chosen implicitly by the server.
+  const [pickedProfile, setPickedProfile] = useState<string | null>(null);
+  const choice =
+    target && profileListing ? chooseApiProfile({ listing: profileListing, provider: target, remembered: getDefaultApiProfiles()[target] }) : undefined;
+  // From a named profile: nothing preselected, the user picks.
+  const mustPick = sourceProfileName !== undefined && profileListing !== null;
+  const apiProfile = mustPick ? (pickedProfile ?? "") : (pickedProfile ?? choice?.id);
+  const targetProfileName = apiProfile ? (profileListing?.profiles[target ?? "claude-code"]?.find((p) => p.id === apiProfile)?.name ?? apiProfile) : undefined;
 
   useEffect(() => {
     if (!target) return;
@@ -56,6 +81,10 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
   return (
     <ModalOverlay onClose={onCancel}>
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={mustPick ? noteId : undefined}
         style={{
           background: "var(--bg)",
           borderRadius: 8,
@@ -65,7 +94,9 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
           border: "1px solid var(--border)",
         }}
       >
-        <h2 style={{ margin: "0 0 12px 0", fontSize: 18 }}>Continue in {label}</h2>
+        <h2 id={titleId} style={{ margin: "0 0 12px 0", fontSize: 18 }}>
+          Continue in {label}
+        </h2>
 
         <p style={{ margin: "0 0 16px 0", fontSize: 14, color: "var(--text)", lineHeight: 1.5 }}>
           Forks this conversation into a new {label} chat, carrying the history up to the message you picked. {LABELS[from]} stays untouched.
@@ -82,6 +113,23 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
           {target === "codex" && <CodexModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
           {target === "pi" && <PiModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
         </div>
+        {mustPick && (
+          <p id={noteId} role="note" style={{ margin: "0 0 12px 0", fontSize: 13, color: "var(--warning)", lineHeight: 1.5 }}>
+            This chat runs on the {sourceProfileName} API profile. Choose which {label} profile its history goes to.
+          </p>
+        )}
+        {(mustPick || apiProfile) && (
+          <ApiProfilePicker
+            listing={profileListing}
+            provider={target}
+            value={apiProfile ?? ""}
+            onChange={setPickedProfile}
+            notice={!mustPick && pickedProfile === null ? choice?.notice : undefined}
+            hint={`The ${label} profile the new chat runs on.`}
+            label={`${label} API profile`}
+            requirePick={mustPick ? "Choose a profile…" : undefined}
+          />
+        )}
 
         <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
           <button
@@ -101,7 +149,9 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
           </button>
           <button
             type="button"
-            onClick={() => onConfirm({ ...(model.trim() && { model: model.trim() }) })}
+            disabled={mustPick && !apiProfile}
+            title={mustPick && !apiProfile ? `Choose a ${label} API profile first` : undefined}
+            onClick={() => onConfirm({ ...(model.trim() && { model: model.trim() }), ...(apiProfile && { apiProfile }) })}
             style={{
               padding: "8px 16px",
               borderRadius: 6,
@@ -109,10 +159,11 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
               background: "var(--accent)",
               color: "var(--text-on-accent)",
               border: "none",
-              cursor: "pointer",
+              cursor: mustPick && !apiProfile ? "not-allowed" : "pointer",
+              opacity: mustPick && !apiProfile ? 0.5 : 1,
             }}
           >
-            Continue in {label}
+            {targetProfileName && profileListing ? `Continue in ${label} on ${targetProfileName}` : `Continue in ${label}`}
           </button>
         </div>
       </div>

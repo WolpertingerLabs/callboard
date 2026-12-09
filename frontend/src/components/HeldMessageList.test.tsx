@@ -123,3 +123,59 @@ describe("heldSummary", () => {
     );
   });
 });
+
+describe("a held message the daemon held back because the chat's API profile changed", () => {
+  it("says so, naming the profile the chat is on now, and offers Resend there or Discard", () => {
+    const item: HeldMessage = { ...held("b", "failed"), blockedReason: "api_profile_changed", currentApiProfile: "prof_hipaa" };
+    const handlers = renderList([item], { profileNameOf: (id) => (id === "prof_hipaa" ? "HIPAA" : id) });
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to the HIPAA API profile after you held it");
+    fireEvent.click(within(card).getByRole("button", { name: "Resend on HIPAA" }));
+    expect(handlers.onSendNow).toHaveBeenCalledWith(item);
+    fireEvent.click(within(card).getByRole("button", { name: "Discard" }));
+    expect(handlers.onRemove).toHaveBeenCalledWith(item);
+    // Not re-queued: the queue would only hold it back again.
+    expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
+  });
+
+  it("the Resend label follows the chat's current profile; the line keeps the one at block time", () => {
+    const item: HeldMessage = { ...held("e", "failed"), blockedReason: "api_profile_changed", currentApiProfile: "default" };
+    renderList([item], { profileNameOf: (id) => (id === "default" ? "Regular" : id), currentProfileName: "HIPAA" });
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to the Regular API profile after you held it");
+    expect(within(card).getByRole("button", { name: "Resend on HIPAA" })).toBeTruthy();
+  });
+
+  it("without the profile named, still says why, and Resend goes on the chat's current one", () => {
+    renderList([{ ...held("c", "failed"), blockedReason: "api_profile_changed" }]);
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to another API profile after you held it");
+    expect(within(card).getByRole("button", { name: "Resend" })).toBeTruthy();
+  });
+
+  it("an item without the field (an older daemon) shows as before", () => {
+    renderList([held("d", "queued")]);
+    expect(within(cards()[0]).getByRole("button", { name: "Send now" })).toBeTruthy();
+  });
+});
+
+describe("Resend all on the current profile", () => {
+  const blocked = (id: string): HeldMessage => ({ ...held(id, "failed"), blockedReason: "api_profile_changed", currentApiProfile: "default" });
+  it("is offered when more than one message is held back for a profile change", () => {
+    const onResendAll = vi.fn();
+    renderList([blocked("a"), blocked("b")], { onResendAll, resendAllLabel: "Resend all on Regular" });
+    fireEvent.click(screen.getByRole("button", { name: "Resend all on Regular" }));
+    expect(onResendAll).toHaveBeenCalledTimes(1);
+  });
+  it("also when one is held back and another is paused behind it (the daemon pauses the rest of the queue)", () => {
+    renderList([blocked("a"), held("b", "paused", { reason: "An earlier held message couldn't be sent." })], {
+      onResendAll: vi.fn(),
+      resendAllLabel: "Resend all on Regular",
+    });
+    expect(screen.getByRole("button", { name: "Resend all on Regular" })).toBeTruthy();
+  });
+  it("not for a single one (its own Resend does it)", () => {
+    renderList([blocked("a"), held("b", "queued")], { onResendAll: vi.fn(), resendAllLabel: "Resend all on Regular" });
+    expect(screen.queryByRole("button", { name: "Resend all on Regular" })).toBeNull();
+  });
+});

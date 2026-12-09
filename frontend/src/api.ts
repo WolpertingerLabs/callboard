@@ -1,4 +1,5 @@
 import { ASIDE_ROLE, asideForkPoint, handshakeHeaders, type AsideQuote } from "shared/types/index.js";
+import type { ApiProfile, ApiProfileProvider, ApiProfilesListing } from "shared/types/index.js";
 import type {
   PermissionReviewSettings,
   ReasoningCapability,
@@ -51,6 +52,8 @@ import type {
   TriggerFilter,
   AgentSettings,
   AgentSettingsResponse,
+  ApiProfileContentPolicy,
+  ApiProfileRef,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -143,7 +146,12 @@ export type {
   FilterCondition,
   QuietHours,
   AgentSettings,
+  ApiProfile,
+  ApiProfileProvider,
+  ApiProfilesListing,
   AgentSettingsResponse,
+  ApiProfileContentPolicy,
+  ApiProfileRef,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -240,6 +248,66 @@ async function assertOk(res: Response, fallback: string): Promise<void> {
     const body = await res.json().catch(() => ({}));
     throw new Error(errorBodyMessage(body, fallback));
   }
+}
+
+/**
+ * A refusal whose body names a `code` (and, for `api_profile_changed`, the
+ * chat's `currentApiProfile`), so a caller can react to the specific case
+ * rather than show a generic failure.
+ */
+export class ApiCodedError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly currentApiProfile?: string,
+  ) {
+    super(message);
+    this.name = "ApiCodedError";
+  }
+  static async from(res: Response, fallback: string): Promise<ApiCodedError> {
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return new ApiCodedError(
+      errorBodyMessage(body, fallback),
+      res.status,
+      typeof body?.code === "string" ? body.code : undefined,
+      typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+    );
+  }
+}
+
+/**
+ * The API profile refusals a send can meet, by `code`:
+ * - `api_profile_changed`: the chat was switched (elsewhere) away from the
+ *   profile this tab showed — sent as `expectedApiProfile` — so nothing ran;
+ * - `api_profile_contained`: the chat's profile keeps its content on it, and
+ *   the target is not one it allows;
+ * - `api_profile_missing`: the profile no longer exists.
+ */
+export const API_PROFILE_CHANGED = "api_profile_changed";
+export const API_PROFILE_CONTAINED = "api_profile_contained";
+
+/**
+ * The guard every send to an existing chat carries once the daemon has
+ * profiles: `expectedApiProfile`, the profile this tab shows as the chat's
+ * current one (`"default"` when unstamped). The daemon refuses with 409
+ * `api_profile_changed` when the chat's stored profile differs, before
+ * anything runs, so a tab that missed a switch made elsewhere can never send
+ * on — or switch the chat back to — a profile the user isn't looking at.
+ * `apiProfile` itself is sent only for a switch the user staged.
+ */
+/** Fired on `window` when the daemon says a chat's profile changed under this tab (`detail.chatId`), so the page re-reads it. */
+export const API_PROFILE_CHANGED_EVENT = "callboard:api-profile-changed";
+export function notifyApiProfileChanged(chatId: string | undefined): void {
+  if (chatId && typeof window !== "undefined") window.dispatchEvent(new CustomEvent(API_PROFILE_CHANGED_EVENT, { detail: { chatId } }));
+}
+export const VOICE_PROFILE_CHANGED_MESSAGE =
+  "This chat was switched to another API profile elsewhere, so the recording wasn't transcribed. Check the profile, then record again.";
+export const READ_ALOUD_PROFILE_CHANGED_MESSAGE =
+  "This chat was switched to another API profile elsewhere, so it wasn't read aloud. Check the profile, then try again.";
+
+export function apiProfileGuard(expected: string | null | undefined): { expectedApiProfile?: string } {
+  return expected ? { expectedApiProfile: expected } : {};
 }
 
 /** One path segment, encoded — ids are opaque and never meant to add a `/`. */
@@ -705,17 +773,27 @@ export type ForkProvider = UiAgentProviderKind;
  * calls flattened to text summaries. Omitting it forks within the chat's own
  * harness, which preserves the session log verbatim.
  */
-export async function forkChat(id: string, timestamp: string, opts?: { provider?: ForkProvider; model?: string; effort?: string }): Promise<Chat> {
-  return request(`/chats/${seg(id)}/fork`, {
+export async function forkChat(
+  id: string,
+  timestamp: string,
+  opts?: { provider?: ForkProvider; model?: string; effort?: string; apiProfile?: string; expectedApiProfile?: string },
+): Promise<Chat> {
+  const res = await fetch(`${BASE}/chats/${seg(id)}/fork`, {
     method: "POST",
-    json: {
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
       timestamp,
       ...(opts?.provider && { provider: opts.provider }),
       ...(opts?.model && { model: opts.model }),
       ...(opts?.effort && { effort: opts.effort }),
-    },
-    error: "Failed to fork chat",
+      // A fork onto another engine names its profile there; same-engine forks keep the chat's.
+      ...(opts?.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
+      ...(opts?.expectedApiProfile && { expectedApiProfile: opts.expectedApiProfile }),
+    }),
   });
+  if (!res.ok) throw await ApiCodedError.from(res, "Failed to fork chat");
+  return res.json() as Promise<Chat>;
 }
 
 export interface CreateAsideOptions {
@@ -742,6 +820,10 @@ export interface CreateAsideOptions {
   provider?: ForkProvider;
   model?: string;
   effort?: string;
+  /** With `provider` (another engine): the API profile the aside runs on there. */
+  apiProfile?: string;
+  /** The profile this tab shows as the chat's current one; see {@link apiProfileGuard}. */
+  expectedApiProfile?: string;
   /** The originating browser chat view (`originatingChatView()`), as sent with a message. */
   chatView?: unknown;
   /** Active per-directory plugin ids for the first turn, as sent with a message. Only with `prompt` or `imageIds`. */
@@ -820,6 +902,8 @@ export class AsideRequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    /** With `code: "api_profile_changed"`: the profile the chat is on now. */
+    readonly currentApiProfile?: string,
   ) {
     super(message);
     this.name = "AsideRequestError";
@@ -866,6 +950,8 @@ export async function createAside(id: string, opts: CreateAsideOptions): Promise
       ...(opts.provider && { provider: opts.provider }),
       ...(opts.model && { model: opts.model }),
       ...(opts.effort && { effort: opts.effort }),
+      ...(opts.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
+      ...(opts.expectedApiProfile && { expectedApiProfile: opts.expectedApiProfile }),
       ...(opts.chatView !== undefined && { chatView: opts.chatView }),
       ...(startsTurn && opts.activePlugins?.length && { activePlugins: opts.activePlugins }),
       // So the quotes' origin lines show the asker's clock, not the daemon's.
@@ -877,7 +963,12 @@ export async function createAside(id: string, opts: CreateAsideOptions): Promise
     const message = errorBodyMessage(body, "Failed to create aside");
     // A daemon from before forkAtLatest asks for the timestamp it was not sent.
     const tooOld = !timestamp && res.status === 400 && message === "timestamp is required";
-    throw new AsideRequestError(tooOld ? ASIDE_DAEMON_TOO_OLD_UNQUOTED : message, res.status, typeof body?.code === "string" ? body.code : undefined);
+    throw new AsideRequestError(
+      tooOld ? ASIDE_DAEMON_TOO_OLD_UNQUOTED : message,
+      res.status,
+      typeof body?.code === "string" ? body.code : undefined,
+      typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+    );
   }
   const created = (await res.json()) as CreateAsideResponse;
   if (chatRoleOf(created) !== ASIDE_ROLE) throw new AsidesUnsupportedError(created);
@@ -1175,6 +1266,8 @@ export class HeldRequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    /** With `code: "api_profile_changed"`: the profile the chat is on now. */
+    readonly currentApiProfile?: string,
   ) {
     super(message);
     this.name = "HeldRequestError";
@@ -1183,7 +1276,12 @@ export class HeldRequestError extends Error {
 
 async function heldRequestError(res: Response, fallback: string): Promise<HeldRequestError> {
   const body = await res.json().catch(() => ({}));
-  return new HeldRequestError(errorBodyMessage(body, fallback), res.status, typeof body?.code === "string" ? body.code : undefined);
+  return new HeldRequestError(
+    errorBodyMessage(body, fallback),
+    res.status,
+    typeof body?.code === "string" ? body.code : undefined,
+    typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+  );
 }
 
 export interface HoldMessageBody {
@@ -1193,6 +1291,8 @@ export interface HoldMessageBody {
   model?: string;
   effort?: string;
   maxTurns?: number;
+  /** The profile this tab shows as the chat's current one; see {@link apiProfileGuard}. */
+  expectedApiProfile?: string;
 }
 
 /**
@@ -1226,7 +1326,12 @@ export async function holdMessage(id: string, body: HoldMessageBody): Promise<Ho
   // An old daemon has no such route: Express's own 404, which is not our JSON.
   // A new daemon's 404 is JSON with an `error` ("Chat not found").
   if (res.status === 404 && !(payload && typeof payload.error === "string")) throw new HeldUnsupportedError();
-  throw new HeldRequestError(errorBodyMessage(payload, "Failed to hold the message"), res.status, typeof payload?.code === "string" ? payload.code : undefined);
+  throw new HeldRequestError(
+    errorBodyMessage(payload, "Failed to hold the message"),
+    res.status,
+    typeof payload?.code === "string" ? payload.code : undefined,
+    typeof payload?.currentApiProfile === "string" ? payload.currentApiProfile : undefined,
+  );
 }
 
 /**
@@ -1251,8 +1356,40 @@ export async function deleteHeldMessage(id: string, heldId: string): Promise<Hel
  * Re-queue paused and failed held messages; if the chat is idle the first is
  * sent now (`started`).
  */
-export async function resumeHeldMessages(id: string): Promise<{ resumed: number; started: boolean; heldMessages: HeldMessage[] }> {
-  return request(`/chats/${seg(id)}/held/resume`, { method: "POST", error: "Failed to resume held messages" });
+export interface ResumeHeldResult {
+  resumed: number;
+  /**
+   * Items held on another API profile than the chat is on now: a plain resume
+   * leaves them failed (`blockedReason: "api_profile_changed"`). Absent from
+   * daemons that predate it — read as 0.
+   */
+  blocked: number;
+  started: boolean;
+  heldMessages: HeldMessage[];
+}
+
+/**
+ * Re-queue the paused and failed held messages. `acceptApiProfile` — the
+ * chat's current profile, as this tab shows it — also resends the ones held
+ * back for a profile change, on that profile (every item is re-stamped to it);
+ * a stale one is refused ({@link HeldRequestError} `api_profile_changed`, 409),
+ * a malformed one 400 `INVALID_EXPECTED_API_PROFILE`.
+ */
+export async function resumeHeldMessages(id: string, opts: { acceptApiProfile?: string } = {}): Promise<ResumeHeldResult> {
+  const res = await fetch(`${BASE}/chats/${seg(id)}/held/resume`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts.acceptApiProfile ? { acceptApiProfile: opts.acceptApiProfile } : {}),
+  });
+  if (!res.ok) throw await heldRequestError(res, "Failed to resume held messages");
+  const data = (await res.json()) as Partial<ResumeHeldResult>;
+  return {
+    resumed: typeof data.resumed === "number" ? data.resumed : 0,
+    blocked: typeof data.blocked === "number" ? data.blocked : 0,
+    started: !!data.started,
+    heldMessages: Array.isArray(data.heldMessages) ? data.heldMessages : [],
+  };
 }
 
 /**
@@ -1880,6 +2017,204 @@ export async function removeAgentSandboxProfile(name: string, scope: string): Pr
 }
 
 // Agent settings API functions
+
+/**
+ * Which chat a voice request is for. A chat that exists is named by id; a chat
+ * not created yet (the new-chat composer) by the engine and API profile it
+ * will run on. Omitted ⇒ the active profiles.
+ */
+export interface VoiceScope {
+  chatId?: string;
+  provider?: string;
+  apiProfile?: string;
+  /**
+   * With `chatId`: the profile this tab shows as the chat's current one. The
+   * daemon refuses (409 `api_profile_changed`) when the chat was switched
+   * elsewhere, so a recording or a read-aloud never goes to a credential the
+   * user isn't looking at. See {@link apiProfileGuard}.
+   */
+  expectedApiProfile?: string;
+}
+
+/** The fields a voice request names its chat by: `chatId` (with the guard), or `provider` and `apiProfile`. */
+export function voiceScopeFields(scope: VoiceScope | undefined): Record<string, string> {
+  if (scope?.chatId) return { chatId: scope.chatId, ...(scope.expectedApiProfile && { expectedApiProfile: scope.expectedApiProfile }) };
+  return { ...(scope?.provider && { provider: scope.provider }), ...(scope?.apiProfile && { apiProfile: scope.apiProfile }) };
+}
+
+// ── API configuration profiles ──────────────────────────────────────
+
+/** Every provider's profiles (Default first) and the active one — names and ids only, never a key. */
+export async function getApiProfiles(): Promise<ApiProfilesListing> {
+  const data = await request<unknown>("/agent-settings/profiles", { error: "Failed to load API profiles" });
+  // A daemon from before profiles (or anything else) answers some other shape:
+  // treat it as "no profiles", never read into it.
+  if (!isApiProfilesListing(data)) throw new Error("This Callboard does not list API profiles");
+  return data;
+}
+
+const LISTED_PROVIDERS = ["claude-code", "codex", "pi", "openrouter"] as const;
+
+/** Whether `data` is a profile listing with a list and an active id for every provider. */
+export function isApiProfilesListing(data: unknown): data is ApiProfilesListing {
+  if (!data || typeof data !== "object") return false;
+  const { profiles, active } = data as { profiles?: unknown; active?: unknown };
+  if (!profiles || typeof profiles !== "object" || !active || typeof active !== "object") return false;
+  return LISTED_PROVIDERS.every(
+    (p) =>
+      Array.isArray((profiles as Record<string, unknown>)[p]) &&
+      ((profiles as Record<string, unknown[]>)[p] as unknown[]).every((x) => !!x && typeof (x as { id?: unknown }).id === "string") &&
+      typeof (active as Record<string, unknown>)[p] === "string",
+  );
+}
+
+/** How long {@link fetchApiProfiles} waits before it calls the listing failed. */
+export const API_PROFILES_TIMEOUT_MS = 10_000;
+
+/**
+ * Thrown by {@link fetchApiProfiles} when the listing could not be had from a
+ * daemon that has profiles (or might): an error status, a network failure or a
+ * timeout. Not an older daemon — that is the `unsupported` answer.
+ */
+export class ApiProfilesUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiProfilesUnavailableError";
+  }
+}
+
+/**
+ * The profile listing, told apart from its absence:
+ * - `{ listing }`: the daemon has profiles;
+ * - `"unsupported"`: a daemon from before profiles — the route is unknown (404)
+ *   or answers something that is not a listing — so no profile UI and no
+ *   `apiProfile` on requests. Only once `/system-info` confirms a daemon is
+ *   answering (JSON), and doesn't report profile support: a proxy or tunnel
+ *   answering 404 or an HTML page is a failure, not an older daemon;
+ * - throws {@link ApiProfilesUnavailableError}: any other failure, or no answer
+ *   within {@link API_PROFILES_TIMEOUT_MS}. Never read as "no profiles": a new
+ *   chat must not start on the active profile while the UI can't say which.
+ */
+export async function fetchApiProfiles(opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ listing: ApiProfilesListing } | "unsupported"> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? API_PROFILES_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  opts.signal?.addEventListener("abort", onAbort);
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/agent-settings/profiles`, { credentials: "include", signal: controller.signal });
+    } catch {
+      throw new ApiProfilesUnavailableError(controller.signal.aborted ? "The daemon did not answer in time." : "The daemon could not be reached.");
+    }
+    if (res.status !== 404 && !res.ok) throw new ApiProfilesUnavailableError(`The daemon answered ${res.status}.`);
+    if (res.status !== 404) {
+      let data: unknown = undefined;
+      try {
+        data = await res.json();
+      } catch {
+        // An older daemon's catch-all (the app shell) is not JSON at all: checked below.
+      }
+      if (isApiProfilesListing(data)) return { listing: data };
+    }
+    return await confirmOlderDaemon(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * The listing route answered 404 or not a listing: an older daemon, or
+ * something in front of the daemon (a reverse proxy, a tunnel's error page)?
+ * Only a daemon answering `/system-info` with JSON — and not reporting
+ * `apiProfiles: true`, a capability a daemon with profiles may advertise —
+ * counts as older. Anything else is a failure.
+ */
+async function confirmOlderDaemon(signal: AbortSignal): Promise<"unsupported"> {
+  let info: unknown;
+  try {
+    const res = await fetch(`${BASE}/system-info`, { credentials: "include", signal });
+    if (!res.ok) throw new Error(String(res.status));
+    info = await res.json();
+  } catch {
+    throw new ApiProfilesUnavailableError(
+      signal.aborted ? "The daemon did not answer in time." : "The profile listing was not found, and the daemon could not be identified.",
+    );
+  }
+  if (!info || typeof info !== "object") throw new ApiProfilesUnavailableError("The profile listing was not found, and the daemon could not be identified.");
+  if ((info as { apiProfiles?: unknown }).apiProfiles === true) {
+    throw new ApiProfilesUnavailableError("The daemon has API profiles, but its profile listing was not found (a proxy in the way?).");
+  }
+  return "unsupported";
+}
+
+/** {@link getApiProfiles}, or `null` when the listing cannot be had — for UI that just hides itself then. */
+export function loadApiProfiles(): Promise<ApiProfilesListing | null> {
+  return Promise.resolve()
+    .then(() => getApiProfiles())
+    .catch(() => null);
+}
+
+/** Create a profile; `copyFrom` ("default" or a profile id) duplicates one, keys included, on the server. */
+export async function createApiProfile(provider: ApiProfileProvider, input: { name: string; copyFrom?: string }): Promise<ApiProfile> {
+  const created = await request<ApiProfile>(`/agent-settings/profiles/${provider}`, { method: "POST", json: input, error: "Failed to create the profile" });
+  markSystemInfoStale();
+  return created;
+}
+
+/**
+ * Edit a profile. `fields` replaces each key present ("" clears it); a key sent
+ * back as the exact mask this profile's GET returned keeps the stored value.
+ */
+export async function updateApiProfile(
+  provider: ApiProfileProvider,
+  id: string,
+  patch: {
+    name?: string;
+    fields?: Partial<AgentSettings>;
+    openRouterProfileId?: string;
+    contentPolicy?: ApiProfileContentPolicy;
+    allowedHandoffProfiles?: ApiProfileRef[];
+  },
+): Promise<ApiProfile> {
+  const updated = await request<ApiProfile>(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    json: patch,
+    error: "Failed to save the profile",
+  });
+  markSystemInfoStale();
+  return updated;
+}
+
+export async function setActiveApiProfile(provider: ApiProfileProvider, id: string): Promise<ApiProfilesListing> {
+  const listing = await request<ApiProfilesListing>(`/agent-settings/profiles/${provider}/active`, {
+    method: "PUT",
+    json: { id },
+    error: "Failed to change the active profile",
+  });
+  markSystemInfoStale();
+  return listing;
+}
+
+/** Rename a provider's Default profile; blank restores "Default". */
+export async function setDefaultApiProfileLabel(provider: ApiProfileProvider, label: string): Promise<ApiProfilesListing> {
+  return request(`/agent-settings/profiles/${provider}/default-label`, { method: "PUT", json: { label }, error: "Failed to rename the Default profile" });
+}
+
+/** How many chats run on a profile, and (OpenRouter) how many profiles link it. */
+export async function getApiProfileUsage(provider: ApiProfileProvider, id: string): Promise<{ chats: number; linkedProfiles: number }> {
+  return request(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}/usage`, { error: "Failed to check what uses the profile" });
+}
+
+export async function deleteApiProfile(provider: ApiProfileProvider, id: string): Promise<ApiProfilesListing & { wasActive: boolean }> {
+  const result = await request<ApiProfilesListing & { wasActive: boolean }>(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    error: "Failed to delete the profile",
+  });
+  markSystemInfoStale();
+  return result;
+}
 
 export async function getAgentSettings(): Promise<AgentSettingsResponse> {
   return request("/agent-settings", { error: "Failed to get agent settings" });
@@ -2615,10 +2950,23 @@ export async function getVoiceModels(): Promise<VoiceModelsResponse> {
  * the caller decides where it goes; nothing is sent. Throws with the server's
  * message (no key, too large, upstream failure, timeout).
  */
-export async function transcribeAudio(wav: Blob, signal?: AbortSignal): Promise<TranscribeResponse> {
+export async function transcribeAudio(wav: Blob, signal?: AbortSignal, scope?: VoiceScope): Promise<TranscribeResponse> {
   const form = new FormData();
   form.append("audio", wav, "dictation.wav");
-  return request("/voice/transcribe", { method: "POST", body: form, signal, error: "Transcription failed" });
+  // The recording is the chat's content, so it goes to the chat's OpenRouter
+  // credential (its API profile's) — or, for a chat not created yet, to the one
+  // the chat will have.
+  for (const [key, value] of Object.entries(voiceScopeFields(scope))) form.append(key, value);
+  const res = await fetch(`${BASE}/voice/transcribe`, { method: "POST", credentials: "include", body: form, ...(signal && { signal }) });
+  if (!res.ok) {
+    const refusal = await ApiCodedError.from(res, "Transcription failed");
+    if (refusal.code === API_PROFILE_CHANGED) {
+      notifyApiProfileChanged(scope?.chatId);
+      throw new ApiCodedError(VOICE_PROFILE_CHANGED_MESSAGE, refusal.status, refusal.code, refusal.currentApiProfile);
+    }
+    throw refusal;
+  }
+  return res.json() as Promise<TranscribeResponse>;
 }
 
 // Read aloud API
@@ -2684,17 +3032,24 @@ export class ReadAloudRequestError extends Error {
  * {@link ReadAloudRequestError} with the server's message (no key, too long,
  * unsupported model, upstream failure, timeout).
  */
-export async function synthesizeSpeech(text: string, signal?: AbortSignal): Promise<SynthesizedSpeech> {
+export async function synthesizeSpeech(text: string, signal?: AbortSignal, scope?: VoiceScope): Promise<SynthesizedSpeech> {
   const res = await fetch(`${BASE}/voice/speech`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    // A message is read with its chat's OpenRouter credential (its API
+    // profile's) — or, while a switch is staged, the one the chat switches to.
+    body: JSON.stringify({ text, ...voiceScopeFields(scope) }),
     ...(signal && { signal }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ReadAloudRequestError(errorBodyMessage(body, "Read aloud failed"), res.status, typeof body?.code === "string" ? body.code : undefined);
+    const code = typeof body?.code === "string" ? body.code : undefined;
+    if (code === API_PROFILE_CHANGED) {
+      notifyApiProfileChanged(scope?.chatId);
+      throw new ReadAloudRequestError(READ_ALOUD_PROFILE_CHANGED_MESSAGE, res.status, code);
+    }
+    throw new ReadAloudRequestError(errorBodyMessage(body, "Read aloud failed"), res.status, code);
   }
   const blob = await res.blob();
   const header = (name: string) => res.headers.get(name);

@@ -30,9 +30,25 @@ import {
   getEngines,
   refreshEngines,
   checkEngineBinary,
+  getApiProfiles,
+  loadApiProfiles,
+  updateApiProfile,
 } from "../../api";
+import ApiProfileBar from "./apiProfiles/ApiProfileBar";
+import {
+  DEFAULT_PROFILE_TARGETS,
+  baselineOf,
+  baselinesOf,
+  formForTargets,
+  loadTarget,
+  savedViewFor,
+  sliceChanged,
+  splitSave,
+  type ProfileTargets,
+  type SliceBaselines,
+} from "./apiProfiles/profileForm";
 import PiModelSelector from "../../components/PiModelSelector";
-import { EMPTY_API_SETTINGS_FORM, formFromSettings, settingsFromForm, type ApiSettingsForm } from "./apiSettingsForm";
+import { EMPTY_API_SETTINGS_FORM, formFromSettings, type ApiSettingsForm } from "./apiSettingsForm";
 import { selectMaskedSecret } from "./maskedSecret";
 import {
   readClaudeCredentialMode,
@@ -51,7 +67,7 @@ import ProtectedFoldersPanel from "./ProtectedFoldersPanel";
 import ChatRetentionSection from "./ChatRetentionSection";
 import TrustedFoldersList from "./TrustedFoldersList";
 import type { EngineRecheckOutcome } from "./EngineStatusCard";
-import type { AgentSettings, AgentSettingsResponse, OpenRouterModelInfo } from "shared/types/index.js";
+import type { AgentSettings, AgentSettingsResponse, ApiProfileProvider, ApiProfilesListing, OpenRouterModelInfo } from "shared/types/index.js";
 import { DEFAULT_VOICE_MODEL, type VoiceModelInfo } from "shared/types/voice.js";
 import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo } from "shared/types/readAloud.js";
 import type { SystemInfo, EngineStatus, EngineBinaryCheckResponse } from "../../api";
@@ -853,6 +869,18 @@ export default function ApiSettings() {
   const [activeProvider, setActiveProvider] = useState<SettingsTab>(() => getDefaultProvider());
 
   const [settings, setSettings] = useState<AgentSettingsResponse | null>(null);
+  // API profiles (plans/api-config-profiles.md): the listing, and which profile
+  // each provider tab is editing. The form holds one slice per provider, loaded
+  // from that tab's target; Save writes each slice to its own target.
+  const [profileListing, setProfileListing] = useState<ApiProfilesListing | null>(null);
+  const [profileTargets, setProfileTargets] = useState<ProfileTargets>(DEFAULT_PROFILE_TARGETS);
+  /**
+   * What each provider's slice held when it was last loaded from the server,
+   * and for which profile. Save writes a named profile only the fields changed
+   * against it, and "unsaved changes" is judged against it — never against a
+   * settings object that may be older than the form.
+   */
+  const baselinesRef = useRef<SliceBaselines>({});
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   // Per-engine runtime / version / credential status, from GET /api/engines.
   // Its own call rather than more fields on system-info: it reaches the npm
@@ -932,6 +960,7 @@ export default function ApiSettings() {
     piModel,
     piApiKey,
     piBaseUrl,
+    piDisablePromptCaching,
   } = form;
   // Catalog models, for the role-model placeholders on the routed-harness tabs.
   const [orModels, setOrModels] = useState<OpenRouterModelInfo[]>([]);
@@ -979,10 +1008,14 @@ export default function ApiSettings() {
       // at this route, including the arrival straight after a user changed one
       // of these settings somewhere else in the app, and its answer is what the
       // form fields are populated from.
-      const [s, sys] = await Promise.all([getAgentSettings(), getSystemInfo({ refresh: true }).catch(() => null)]);
+      const [s, sys, listing] = await Promise.all([getAgentSettings(), getSystemInfo({ refresh: true }).catch(() => null), loadApiProfiles()]);
       setSettings(s);
       setSystemInfo(sys);
-      setForm(formFromSettings(s));
+      setProfileListing(listing);
+      setProfileTargets(DEFAULT_PROFILE_TARGETS);
+      const loaded = formFromSettings(s);
+      baselinesRef.current = baselinesOf(loaded, DEFAULT_PROFILE_TARGETS);
+      setForm(loaded);
       // Catalog (for supportedParameters); best-effort — fields still work offline.
       getOpenRouterCatalog()
         .then(({ models }) => setOrModels(models))
@@ -1051,9 +1084,24 @@ export default function ApiSettings() {
       codexPathOverride.trim() !== (settings?.codexPathOverride ?? "").trim();
 
     try {
-      // Every field, every time — see `settingsFromForm`.
-      const updated = await updateAgentSettings(settingsFromForm(form));
+      // Every field, every time — see `settingsFromForm` — split by which
+      // profile each tab is editing: a named profile's slice goes to its own
+      // route (its masks resolve against that profile only) and is left out of
+      // the flat body, so it can never land in the Default fields. Profiles
+      // first: the flat PUT's answer then carries their saved (masked) state.
+      //
+      // A named profile is sent only the fields changed since its slice was
+      // loaded for it (splitSave), so nothing blank it never loaded is written.
+      const { flat, profiles } = splitSave(form, profileTargets, baselinesRef.current);
+      for (const p of profiles) await updateApiProfile(p.provider, p.id, { fields: p.fields });
+      const updated = await updateAgentSettings(flat);
       setSettings(updated);
+      // Reload every slice from what the server now holds: a key just typed
+      // comes back as its mask, and the form, the baselines and "unsaved
+      // changes" agree again.
+      const reloaded = formForTargets(updated, profileTargets);
+      baselinesRef.current = baselinesOf(reloaded, profileTargets);
+      setForm(reloaded);
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
       // Re-read so the status card names the binary that is now in effect
@@ -1150,7 +1198,22 @@ export default function ApiSettings() {
     setCredentialErrors((prev) => ({ ...prev, [control]: "" }));
     apply();
     try {
-      await updateAgentSettings(fields);
+      // To the profile the tab is editing: Default is the flat route, a named
+      // profile its own.
+      const provider: ApiProfileProvider = control === "claude" ? "claude-code" : "codex";
+      const target = profileTargets[provider];
+      if (target === "default") await updateAgentSettings(fields);
+      else {
+        await updateApiProfile(provider, target, { fields });
+        // Written: the baseline holds them now, so Save does not send them again.
+        const baseline = baselinesRef.current[provider];
+        if (baseline?.target === target) baselinesRef.current[provider] = { target, values: { ...baseline.values, ...fields } };
+        setSettings((prev) => {
+          if (!prev?.apiProfiles?.[provider]) return prev;
+          const list = prev.apiProfiles[provider]!.map((p) => (p.id === target ? { ...p, fields: { ...p.fields, ...fields } } : p));
+          return { ...prev, apiProfiles: { ...prev.apiProfiles, [provider]: list } };
+        });
+      }
       // Not awaited: this is the switch a user flips to compare two setups, and
       // holding every segment disabled through a full system-info probe is what
       // made the checkbox it replaces feel like a page-wide Save.
@@ -1241,6 +1304,57 @@ export default function ApiSettings() {
       () => setField(field, previous),
     );
   };
+
+  /** Switch `provider`'s tab to another profile, loading its fields into the form. */
+  const selectProfileTarget = (provider: ApiProfileProvider, id: string) => {
+    if (!settings || id === profileTargets[provider]) return;
+    if (!confirmDiscard(provider)) return;
+    const next = loadTarget(form, settings, provider, id);
+    baselinesRef.current[provider] = baselineOf(next, provider, id);
+    setProfileTargets((prev) => ({ ...prev, [provider]: id }));
+    setForm(next);
+  };
+
+  /** Whether `provider`'s slice has edits not saved yet. */
+  const providerDirty = (provider: ApiProfileProvider) => sliceChanged(form, provider, baselinesRef.current[provider]);
+
+  /** Before anything that reloads `provider`'s slice: true to go ahead (nothing unsaved, or the user agreed to discard it). */
+  const confirmDiscard = (provider: ApiProfileProvider) => !providerDirty(provider) || window.confirm("Discard the unsaved changes on this tab?");
+
+  /**
+   * A profile write landed (created, renamed, deleted, made active, relinked):
+   * reread the listing and the masked settings, and reload this provider's
+   * slice from its (possibly new) target. Other tabs keep their unsaved edits.
+   */
+  const handleProfilesChanged = async (provider: ApiProfileProvider, select?: string) => {
+    const [s, listing] = await Promise.all([getAgentSettings(), getApiProfiles()]);
+    setSettings(s);
+    setProfileListing(listing);
+    const still = (id: string) => id === "default" || listing.profiles[provider].some((p) => p.id === id);
+    const target = select ?? (still(profileTargets[provider]) ? profileTargets[provider] : "default");
+    // From `s`, this read — never from the `settings` this render closed over,
+    // which predates the write (a duplicate would load as blank).
+    setProfileTargets((prev) => ({ ...prev, [provider]: target }));
+    // On the latest form, so edits made on other tabs while the write was out survive.
+    setForm((prev) => {
+      const next = loadTarget(prev, s, provider, target);
+      baselinesRef.current[provider] = baselineOf(next, provider, target);
+      return next;
+    });
+  };
+
+  const profileBar = (provider: ApiProfileProvider) =>
+    profileListing ? (
+      <ApiProfileBar
+        provider={provider}
+        listing={profileListing}
+        target={profileTargets[provider]}
+        onTarget={(id) => selectProfileTarget(provider, id)}
+        onChanged={(select) => handleProfilesChanged(provider, select)}
+        confirmDiscard={() => confirmDiscard(provider)}
+        busy={credentialsBusy}
+      />
+    ) : null;
 
   const handleRefresh = async () => {
     try {
@@ -1354,8 +1468,12 @@ export default function ApiSettings() {
    * editable field: a key that has been typed but not saved is not a key the
    * daemon has.
    */
-  const claudeOpenRouterReady = claudeOpenRouterCredentialReady(settings ?? {}, Boolean(systemInfo?.claudeCodeOpenRouterDetected));
-  const codexOpenRouterReady = codexOpenRouterCredentialReady(settings ?? {}, Boolean(systemInfo?.codexOpenRouterDetected));
+  // What chats on each tab's profile run with (its fields, and the OpenRouter
+  // credential it links): every "in effect" note below judges that, not Default.
+  const claudeSaved = settings ? savedViewFor(settings, "claude-code", profileTargets["claude-code"]) : undefined;
+  const codexSaved = settings ? savedViewFor(settings, "codex", profileTargets.codex) : undefined;
+  const claudeOpenRouterReady = claudeOpenRouterCredentialReady(claudeSaved ?? {}, Boolean(systemInfo?.claudeCodeOpenRouterDetected));
+  const codexOpenRouterReady = codexOpenRouterCredentialReady(codexSaved ?? {}, Boolean(systemInfo?.codexOpenRouterDetected));
   const openRouterKeyHint = "Add an OpenRouter key below and Save first.";
   const claudeOpenRouterUnready = claudeOpenRouterReady ? undefined : openRouterKeyHint;
   const codexOpenRouterUnready = codexOpenRouterReady
@@ -1388,8 +1506,8 @@ export default function ApiSettings() {
    * segment when it could work, or when it is ticked — so a box whose key was
    * later removed can still be unticked.
    */
-  const claudeSubViaOrReady = claudeSubscriptionViaOpenRouterReady(settings ?? {});
-  const codexSubViaOrReady = codexSubscriptionViaOpenRouterReady(settings ?? {});
+  const claudeSubViaOrReady = claudeSubscriptionViaOpenRouterReady(claudeSaved ?? {});
+  const codexSubViaOrReady = codexSubscriptionViaOpenRouterReady(codexSaved ?? {});
   const claudeSubRoutingInEffect = claudeCredentialMode === "anthropic" && claudeCodeSubscriptionViaOpenRouter && claudeSubViaOrReady;
   const showClaudeSubViaOr = claudeCredentialMode === "anthropic" && (claudeSubViaOrReady || claudeCodeSubscriptionViaOpenRouter);
   const showCodexSubViaOr = codexCredentialMode === "subscription" && (codexSubViaOrReady || codexSubscriptionViaOpenRouter);
@@ -1398,13 +1516,15 @@ export default function ApiSettings() {
   const claudeSubViaOrBlockedByManualAuth =
     claudeCredentialMode === "anthropic" &&
     !showClaudeSubViaOr &&
-    Boolean(settings?.openRouterApiKey?.trim()) &&
-    Boolean(settings?.apiKey?.trim() || settings?.authToken?.trim());
+    Boolean(claudeSaved?.openRouterApiKey?.trim()) &&
+    Boolean(claudeSaved?.apiKey?.trim() || claudeSaved?.authToken?.trim());
   const subViaOrNoKey = "Not in effect — add an OpenRouter key on the OpenRouter tab and Save.";
   const claudeSubViaOrNotInEffect = claudeSubRoutingInEffect
     ? undefined
-    : !settings?.openRouterApiKey?.trim()
-      ? subViaOrNoKey
+    : !claudeSaved?.openRouterApiKey?.trim()
+      ? profileTargets["claude-code"] !== "default"
+        ? "Not in effect — this profile links no OpenRouter credential (see Profile above)."
+        : subViaOrNoKey
       : "Not in effect — an API key or auth token is set under Authentication below, so Claude Code isn't using your claude.ai login. Clear them to route your subscription.";
   const codexSubViaOrNotInEffect = codexSubViaOrReady ? undefined : subViaOrNoKey;
 
@@ -1439,7 +1559,7 @@ export default function ApiSettings() {
     ? undefined
     : !systemInfo?.claudeCodeOpenRouterDetected
       ? "Claude Code is on your Anthropic credentials"
-      : settings?.apiBaseUrl?.trim()
+      : claudeSaved?.apiBaseUrl?.trim()
         ? "Callboard is not routing this; the API Endpoint below overrides your environment's ANTHROPIC_BASE_URL"
         : "Callboard is not routing this; your environment's own ANTHROPIC_BASE_URL already does";
   const codexInactiveNote = codexRoutingInEffect
@@ -1454,7 +1574,9 @@ export default function ApiSettings() {
         : "Codex is on your ChatGPT login";
 
   return (
-    <>
+    // Nothing is editable while Save is in flight: the form reloads from the
+    // saved answer, which would silently overwrite anything typed meanwhile.
+    <fieldset disabled={saving} aria-busy={saving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       {settings?.settingsFile?.state === "unreadable" && <SettingsFileUnreadableBanner settingsFile={settings.settingsFile} />}
       {/* Integration toggle — Claude and OpenRouter as first-class providers */}
       <div
@@ -1525,6 +1647,7 @@ export default function ApiSettings() {
             onRecheck={handleRecheckEngines}
             onEnginesUpdated={handleEnginesUpdated}
           />
+          {profileBar("claude-code")}
 
           <CredentialModeSection
             harness="Claude Code"
@@ -1689,12 +1812,11 @@ export default function ApiSettings() {
             </label>
             <div style={{ ...helpStyle, lineHeight: 1.5 }}>
               Tick to turn prompt caching off, or leave it unticked to keep it on. Sets <code>DISABLE_PROMPT_CACHING=1</code> for Claude Code, with any
-              credential, and turns caching off for pi chats too.
+              credential. pi has its own switch on the pi tab.
             </div>
             {systemInfo?.promptCachingDisabledByEnv && !disablePromptCaching && (
               <div style={{ ...helpStyle, color: "var(--warning)" }}>
-                Callboard&rsquo;s environment already sets <code>DISABLE_PROMPT_CACHING</code>, so Claude Code runs without caching even with this off. pi chats
-                still use it.
+                Callboard&rsquo;s environment already sets <code>DISABLE_PROMPT_CACHING</code>, so Claude Code runs without caching even with this off.
               </div>
             )}
           </div>
@@ -1958,6 +2080,7 @@ export default function ApiSettings() {
 
       {activeProvider === "openrouter" && (
         <>
+          {profileBar("openrouter")}
           <ReferenceLinksSection provider="openrouter" />
 
           {/* OpenRouter — the credential itself */}
@@ -2159,6 +2282,7 @@ export default function ApiSettings() {
       {activeProvider === "codex" && (
         <>
           <EngineStatusCard engine={engineFor("codex")} loading={enginesLoading} onRecheck={handleRecheckEngines} onEnginesUpdated={handleEnginesUpdated} />
+          {profileBar("codex")}
 
           <CredentialModeSection
             harness="Codex"
@@ -2454,6 +2578,7 @@ export default function ApiSettings() {
       {activeProvider === "pi" && (
         <>
           <EngineStatusCard engine={engineFor("pi")} loading={enginesLoading} onRecheck={handleRecheckEngines} onEnginesUpdated={handleEnginesUpdated} />
+          {profileBar("pi")}
           <ReferenceLinksSection provider="pi" />
           <ChatRetentionSection engine="pi" />
 
@@ -2551,6 +2676,26 @@ export default function ApiSettings() {
               </div>
             </div>
           </div>
+
+          <div style={sectionStyle}>
+            <div style={headerStyle}>
+              <DatabaseZap size={16} style={{ color: "var(--accent-text)" }} />
+              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Prompt Caching</span>
+            </div>
+            <label htmlFor="piDisablePromptCaching" style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+              <input
+                id="piDisablePromptCaching"
+                type="checkbox"
+                checked={piDisablePromptCaching}
+                onChange={(e) => setField("piDisablePromptCaching", e.target.checked)}
+                style={{ flexShrink: 0 }}
+              />
+              <span style={{ fontSize: 13, color: "var(--text)" }}>Disable prompt caching</span>
+            </label>
+            <div style={{ ...helpStyle, lineHeight: 1.5 }}>
+              Sends pi&rsquo;s requests with no cache directives, for providers that refuse them. Separate from the Claude Code switch.
+            </div>
+          </div>
         </>
       )}
 
@@ -2604,7 +2749,7 @@ export default function ApiSettings() {
           <code style={{ fontSize: 11 }}>codex login</code> once); in API-key mode, leave a field empty to fall back to the ambient environment.
         </div>
       )}
-    </>
+    </fieldset>
   );
 }
 

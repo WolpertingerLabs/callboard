@@ -24,6 +24,8 @@ export interface CronJobForm {
   /** One staged model per provider, so toggling between them keeps each one's pick. */
   models: Partial<Record<AgentProviderKind, string>>;
   effort: EffortLevel | undefined;
+  /** One staged API profile per provider ("" = whichever is active when the job fires). */
+  apiProfiles: Partial<Record<AgentProviderKind, string>>;
 }
 
 export const EMPTY_CRON_JOB_FORM: CronJobForm = {
@@ -40,6 +42,7 @@ export const EMPTY_CRON_JOB_FORM: CronJobForm = {
   provider: "claude-code",
   models: {},
   effort: undefined,
+  apiProfiles: {},
 };
 
 /** Providers whose model the editor stages; any other provider is saved without one. */
@@ -79,6 +82,7 @@ export function cronJobFormFromJob(job: CronJob): CronJobForm {
     provider,
     models: !wasRetired && MODEL_PROVIDERS.includes(provider) ? { [provider]: job.action?.model ?? "" } : {},
     effort: job.action?.effort,
+    apiProfiles: !wasRetired && job.action?.apiProfile ? { [provider]: job.action.apiProfile } : {},
   };
 }
 
@@ -97,6 +101,8 @@ function ownedActionFields(form: CronJobForm): Partial<CronJob["action"]> {
     ...(form.provider !== "claude-code" && { provider: form.provider }),
     ...(model && { model }),
     ...(EFFORT_PROVIDERS.includes(form.provider) && form.effort && { effort: form.effort }),
+    // A profile belongs to one provider, like a model.
+    ...(form.apiProfiles[form.provider] && { apiProfile: form.apiProfiles[form.provider] }),
     ...(form.requireCompletion && { requireExplicitCompletion: true }),
   };
 }
@@ -132,6 +138,7 @@ export function cronJobUpdatePayload(form: CronJobForm, existingAction: CronJob[
   delete preservedAction.provider;
   delete preservedAction.model;
   delete preservedAction.effort;
+  delete preservedAction.apiProfile;
   delete preservedAction.prompt;
   delete preservedAction.requireExplicitCompletion;
   return {

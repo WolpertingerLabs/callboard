@@ -17,7 +17,7 @@
  */
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, waitFor, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
 import Chat from "./Chat";
 import SplitLayout from "../components/SplitLayout";
@@ -147,6 +147,19 @@ function fakeServer(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   // Compose screen.
   if (url.includes("/chats/new/info")) return Promise.resolve(jsonResponse({ folder: FOLDER, slash_commands: [], plugins: [] }));
   if (url.includes("/system-info")) return Promise.resolve(jsonResponse({}));
+  // Default only: the compose screen waits for this before it sends, then names "default" explicitly.
+  if (url.includes("/agent-settings/profiles"))
+    return Promise.resolve(
+      jsonResponse({
+        profiles: {
+          "claude-code": [{ id: "default", name: "Default" }],
+          codex: [{ id: "default", name: "Default" }],
+          pi: [{ id: "default", name: "Default" }],
+          openrouter: [{ id: "default", name: "Default" }],
+        },
+        active: { "claude-code": "default", codex: "default", pi: "default", openrouter: "default" },
+      }),
+    );
   if (url.includes("/keywords")) return Promise.resolve(jsonResponse({ keywords: [] }));
   if (url.includes("/mcp-tools")) return Promise.resolve(jsonResponse({ tools: [], servers: [] }));
 
@@ -205,6 +218,8 @@ function withTimeout<T>(promise: Promise<T>, what: string): Promise<T> {
 
 /** Send the first prompt and wait until the stream is actually open. */
 async function sendFirstPrompt() {
+  // The compose screen sends only once the API profile listing has settled.
+  await waitFor(() => expect((screen.getByText("send prompt") as HTMLButtonElement).disabled).toBe(false));
   await act(async () => {
     fireEvent.click(screen.getByText("send prompt"));
   });
@@ -317,6 +332,7 @@ describe("chat_created only redirects the user who is waiting for it", () => {
     slowImageUpload = true;
     const refresh = vi.fn();
     renderNewChat(refresh);
+    await waitFor(() => expect((screen.getByText("send prompt with image") as HTMLButtonElement).disabled).toBe(false));
 
     await act(async () => {
       fireEvent.click(screen.getByText("send prompt with image"));

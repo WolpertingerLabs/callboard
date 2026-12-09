@@ -21,19 +21,23 @@ import CodexModelSelector from "./CodexModelSelector";
 import PiModelSelector from "./PiModelSelector";
 import { getAgentSettings, type ForkProvider } from "../api";
 import { useIsMobile } from "../hooks/useIsMobile";
+import type { ApiProfilesListing } from "shared/types/index.js";
+import ApiProfilePicker from "./ApiProfilePicker";
+import { chooseApiProfile } from "../utils/apiProfileChoice";
 import {
   clearAsideRecentTarget,
   getAsideReadOnly,
   getAsideRecentTarget,
   saveAsideReadOnly,
   saveAsideRecentTarget,
+  getDefaultApiProfiles,
   type AsideTarget,
 } from "../utils/localStorage";
 
 export interface AskAsideOptions {
   readOnly: boolean;
-  /** null = same harness and model as the chat. */
-  target: AsideTarget | null;
+  /** null = same harness and model as the chat. `apiProfile`: the profile on another engine. */
+  target: (AsideTarget & { apiProfile?: string }) | null;
 }
 
 interface Props {
@@ -45,6 +49,26 @@ interface Props {
   error?: string | null;
   /** Why asking is not possible right now (a slash command in the composer); disables the button. */
   blockedReason?: string;
+  /**
+   * Why an aside on the chat's own engine is not possible right now (a staged
+   * API profile switch it could not carry). An aside on another engine is not
+   * affected: it names its own profile.
+   */
+  sameEngineBlockedReason?: string;
+  /** The API profiles, for an aside on another engine (null: none listed). */
+  profileListing?: ApiProfilesListing | null;
+  /**
+   * The named API profile the chat is on (or switching to), if any. An aside on
+   * another engine then preselects nothing: its profile is named and must be
+   * picked, even when that engine has only Default.
+   */
+  sourceProfileName?: string;
+  /**
+   * The harness the tray is set to (null: the chat's own), as it changes and
+   * null again on unmount — so the composer's aside shortcut can follow it
+   * rather than ask somewhere the tray doesn't show.
+   */
+  onTargetChange?: (target: AsideTarget | null) => void;
   onAsk: (options: AskAsideOptions) => Promise<AskAsideResult>;
 }
 
@@ -104,13 +128,49 @@ const chipStyle = {
   cursor: "pointer",
 } as const;
 
-export default function AskAsideControls({ chatProvider, busy, error, blockedReason, onAsk }: Props) {
+export default function AskAsideControls({
+  chatProvider,
+  busy,
+  error,
+  blockedReason: baseBlockedReason,
+  sameEngineBlockedReason,
+  profileListing = null,
+  sourceProfileName,
+  onTargetChange,
+  onAsk,
+}: Props) {
   const isMobile = useIsMobile();
   // 44px on touch layouts (WCAG 2.5.5), compact otherwise.
   const chip = { ...chipStyle, minHeight: isMobile ? 44 : chipStyle.minHeight, ...(isMobile && { padding: "2px 12px", fontSize: 13 }) };
   const [readOnly, setReadOnly] = useState(getAsideReadOnly);
   const [target, setTarget] = useState<AsideTarget | null>(null);
+  const onTargetChangeRef = useRef(onTargetChange);
+  onTargetChangeRef.current = onTargetChange;
+  useEffect(() => {
+    onTargetChangeRef.current?.(target);
+  }, [target]);
+  useEffect(() => () => onTargetChangeRef.current?.(null), []);
   const [recent, setRecent] = useState(getAsideRecentTarget);
+  // Another engine: its profile, starting on its remembered pick or active one, and shown.
+  const otherEngine = !!target && target.provider !== chatProvider;
+  const [pickedProfiles, setPickedProfiles] = useState<Partial<Record<string, string>>>({});
+  const profileChoice =
+    otherEngine && profileListing
+      ? chooseApiProfile({ listing: profileListing, provider: target!.provider, remembered: getDefaultApiProfiles()[target!.provider] })
+      : undefined;
+  const mustPick = otherEngine && sourceProfileName !== undefined && profileListing !== null;
+  const targetProfile = otherEngine
+    ? mustPick
+      ? (pickedProfiles[target!.provider] ?? "")
+      : (pickedProfiles[target!.provider] ?? profileChoice?.id)
+    : undefined;
+  const blockedReason =
+    baseBlockedReason ??
+    (otherEngine
+      ? mustPick && !targetProfile
+        ? `This chat runs on the ${sourceProfileName} API profile: choose the ${harnessLabel(target!.provider)} API profile for this aside.`
+        : undefined
+      : sameEngineBlockedReason);
   const modelId = useId();
   const blockedId = useId();
   // Two clicks in one tick both run before `busy` re-renders: guard locally too.
@@ -128,7 +188,7 @@ export default function AskAsideControls({ chatProvider, busy, error, blockedRea
     const chosen = target && { provider: target.provider, ...(target.model?.trim() && { model: target.model.trim() }) };
     let result: AskAsideResult = "skipped";
     try {
-      result = await onAsk({ readOnly, target: chosen });
+      result = await onAsk({ readOnly, target: chosen && { ...chosen, ...(targetProfile && { apiProfile: targetProfile }) } });
     } finally {
       askingRef.current = false;
     }
@@ -200,6 +260,19 @@ export default function AskAsideControls({ chatProvider, busy, error, blockedRea
           {target.provider === "claude-code" && <ClaudeModelSelector {...selectorProps} />}
           {target.provider === "codex" && <CodexModelSelector {...selectorProps} />}
           {target.provider === "pi" && <PiModelSelector {...selectorProps} providerId={piProviderId} />}
+        </div>
+      )}
+      {otherEngine && (mustPick || targetProfile) && (
+        <div style={{ flex: "1 1 160px", minWidth: 140, maxWidth: 280, fontSize: 12 }}>
+          <ApiProfilePicker
+            listing={profileListing}
+            provider={target!.provider}
+            value={targetProfile ?? ""}
+            onChange={(id) => setPickedProfiles((prev) => ({ ...prev, [target!.provider]: id }))}
+            notice={!mustPick && pickedProfiles[target!.provider] === undefined ? profileChoice?.notice : undefined}
+            label="Aside API profile"
+            requirePick={mustPick ? "Choose a profile…" : undefined}
+          />
         </div>
       )}
       {recent && !sameTarget(recent, target) && (

@@ -164,6 +164,8 @@ interface LocalStorageData {
    * providers restores each one's prior selection. Empty/absent means "use the
    * global default from Settings → API". */
   defaultCodexModel?: string;
+  /** Last-picked API profile id per provider, for the New Chat panel. */
+  defaultApiProfiles?: Record<string, string>;
   /** Whether tool call inputs/results render JSON pretty-printed (true) or
    * as the raw string (false). Superseded by {@link jsonViewMode}; kept so
    * existing stored preferences migrate ("false" → "raw"). */
@@ -547,6 +549,24 @@ export function saveDefaultCodexModel(model: string): void {
     } else {
       data.defaultCodexModel = trimmed;
     }
+  });
+}
+
+/**
+ * The API profile last picked on the New Chat panel for each provider — the
+ * same "remember the last choice" as the model and effort above. Ids only;
+ * whether one still exists is decided against the live list
+ * (utils/apiProfileChoice.ts), never here.
+ */
+export function getDefaultApiProfiles(): Record<string, string> {
+  const stored = getStorageData().defaultApiProfiles;
+  if (!stored || typeof stored !== "object") return {};
+  return Object.fromEntries(Object.entries(stored).filter(([, id]) => typeof id === "string" && id.length > 0 && id.length <= 128));
+}
+
+export function saveDefaultApiProfile(provider: string, id: string): void {
+  updateStorage((data) => {
+    data.defaultApiProfiles = { ...(data.defaultApiProfiles ?? {}), [provider]: id };
   });
 }
 

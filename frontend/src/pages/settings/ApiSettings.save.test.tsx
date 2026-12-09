@@ -94,6 +94,7 @@ describe("Settings → API Save payload", () => {
       piModel: "",
       piApiKey: "",
       piBaseUrl: "",
+      piDisablePromptCaching: false,
       codexAuthMode: "api-key",
       codexApiKey: "",
       codexBaseUrl: "",

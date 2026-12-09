@@ -52,6 +52,13 @@ export interface SpaceDefaults {
   provider?: UiAgentProviderKind;
   /** Model for the chosen provider, in that provider's vocabulary. */
   model?: string;
+  /**
+   * API profile for the chosen provider (an id from Settings → API), like
+   * `model` meaningful only with that provider. Not validated against the
+   * profile list: a deleted one makes the New Chat panel fall back to the
+   * provider's active profile, and say so.
+   */
+  apiProfileId?: string;
   effort?: EffortLevel;
   defaultPermissions?: DefaultPermissions;
   /**

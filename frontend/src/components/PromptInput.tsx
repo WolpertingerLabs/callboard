@@ -20,7 +20,7 @@ import {
   type KeywordDismissal,
   type KeywordMatches,
 } from "../utils/keywordTrigger";
-import type { Keyword } from "../api";
+import type { Keyword, VoiceScope } from "../api";
 import { getBusyHintDismissed, getComposerDraft, saveBusyHintDismissed, saveComposerDraft } from "../utils/localStorage";
 import { canAutoFocusTextInput, isEditingElsewhere } from "../utils/autoFocus";
 import { escapeIsInScope } from "../utils/escapeScope";
@@ -116,10 +116,9 @@ interface Props {
   disabled: boolean;
   /**
    * Why this composer cannot send right now, if it cannot. Set, Send greys out
-   * and Enter does nothing. The string is the reason, not the message: a
-   * disabled button carries no tooltip, so the caller is expected to be showing
-   * it somewhere the user is already looking — the branch box's own validation
-   * error, for the one caller that sets this.
+   * and Enter does nothing, and the reason is shown under the input — a
+   * disabled button carries no tooltip, and a send that silently does nothing
+   * reads as broken.
    *
    * Deliberately not `disabled`: that one turns off the textarea, the paperclip
    * and paste-to-attach as well, and the states this covers are ones the user
@@ -129,6 +128,10 @@ interface Props {
    * take the message with it.
    */
   sendBlockedReason?: string;
+  /** A button shown with {@link Props.sendBlockedReason} that fixes it (Retry, for a profile listing that failed). */
+  sendBlockedAction?: { label: string; onClick: () => void };
+  /** Something to know before sending again (a send the daemon refused), shown where a block reason would be. Doesn't block. */
+  composerNotice?: string;
   onSaveDraft?: (prompt: string, images?: File[], onSuccess?: () => void) => void;
   slashCommands?: string[];
   commandDescriptions?: Record<string, string>;
@@ -299,6 +302,8 @@ interface Props {
    * asked as an aside — and never replaces the selection.
    */
   voiceInput?: { available: boolean; reason?: string };
+  /** Which chat dictation is for (its API profile's OpenRouter credential). */
+  voiceScope?: VoiceScope;
 }
 
 /** How long typing has to pause before the draft is written to storage. */
@@ -308,6 +313,8 @@ export default function PromptInput({
   onSend,
   disabled,
   sendBlockedReason,
+  sendBlockedAction,
+  composerNotice,
   onSaveDraft,
   slashCommands = [],
   commandDescriptions,
@@ -334,6 +341,7 @@ export default function PromptInput({
   onSendVariant,
   sendInterrupts,
   voiceInput,
+  voiceScope,
 }: Props) {
   // The stored draft, read once for the first render. Later chats load theirs
   // in the `draftKey` effect below. Mounting paused shows nothing of it: the
@@ -858,7 +866,7 @@ export default function PromptInput({
     // alone matches none of them and stays a newline. An open menu still
     // owns Enter: this one dismisses it, as a plain Enter with nothing
     // highlighted does, and sends nothing. A variant offered but unusable
-    // right now does what its spec's `whenUnavailable` says: open the send
+    // right now does what its state's (else its spec's) `whenUnavailable` says: open the send
     // menu, where its row says why (focus on the menu, not on a row — see
     // SendMenu's `initialFocus`), or fall back to a plain Send.
     if (e.key === "Enter") {
@@ -868,7 +876,7 @@ export default function PromptInput({
         if (showAutocomplete) setAutocompleteDismissed(true);
         else if (keywordMenuOpen && activeKeywordToken) setKeywordDismissal({ start: activeKeywordToken.start, query: activeKeywordToken.query });
         else if (sendVariants?.[variant]?.enabled) void handleSendVariant(variant);
-        else if (SEND_VARIANT_SPECS[variant].whenUnavailable === "send") handleSend();
+        else if ((sendVariants?.[variant]?.whenUnavailable ?? SEND_VARIANT_SPECS[variant].whenUnavailable) === "send") handleSend();
         else if (canSend) setSendMenu({ openedByTouch: false, initialFocus: "menu" });
         return;
       }
@@ -1137,6 +1145,7 @@ export default function PromptInput({
     available: !!voiceInput?.available && !disabled,
     reason: voiceInput?.reason,
     resetKey: draftKey,
+    scope: voiceScope,
     onTranscript: insertTranscript,
   });
 
@@ -1326,14 +1335,7 @@ export default function PromptInput({
       }}
     >
       {/* Hidden file input */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        onChange={handleFileInput}
-        style={{ display: "none" }}
-        disabled={disabled}
-      />
+      <input ref={fileInputRef} type="file" multiple onChange={handleFileInput} style={{ display: "none" }} disabled={disabled} />
 
       {accessory}
 
@@ -1571,129 +1573,129 @@ export default function PromptInput({
             rendered: "Save as keyword" is unconditional, so the menu is never
             empty and there is nothing left for a visibility guard to decide. */}
         <div style={{ position: "relative", flexShrink: 0 }}>
-            {menuOpen && (
-              <>
-                {/* Click-away overlay */}
-                <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 50 }} />
-                <div
-                  style={{
-                    position: "absolute",
-                    bottom: "calc(100% + 8px)",
-                    right: 0,
-                    minWidth: 220,
-                    zIndex: 51,
-                    padding: 4,
-                    borderRadius: 10,
-                    background: "var(--surface)",
-                    border: "1px solid var(--border)",
-                    boxShadow: "var(--shadow-md)",
-                  }}
-                >
-                  {/* On a phone there is no chevron and a long press on Send
+          {menuOpen && (
+            <>
+              {/* Click-away overlay */}
+              <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 50 }} />
+              <div
+                style={{
+                  position: "absolute",
+                  bottom: "calc(100% + 8px)",
+                  right: 0,
+                  minWidth: 220,
+                  zIndex: 51,
+                  padding: 4,
+                  borderRadius: 10,
+                  background: "var(--surface)",
+                  border: "1px solid var(--border)",
+                  boxShadow: "var(--shadow-md)",
+                }}
+              >
+                {/* On a phone there is no chevron and a long press on Send
                       is invisible, so the send variants are here too. */}
-                  {isMobile &&
-                    offeredSendVariants(sendVariants).map((variant) => {
-                      const spec = SEND_VARIANT_SPECS[variant];
-                      const state = sendVariants![variant]!;
-                      return (
-                        <MenuRow
-                          key={`send-${variant}`}
-                          icon={spec.icon}
-                          label={spec.label}
-                          description={!state.enabled && state.reason ? state.reason : undefined}
-                          disabled={!state.enabled || !canSend}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            void handleSendVariant(variant);
-                          }}
-                        />
-                      );
-                    })}
-                  {/* Built-in save-draft entry, followed by caller-supplied
+                {isMobile &&
+                  offeredSendVariants(sendVariants).map((variant) => {
+                    const spec = SEND_VARIANT_SPECS[variant];
+                    const state = sendVariants![variant]!;
+                    return (
+                      <MenuRow
+                        key={`send-${variant}`}
+                        icon={spec.icon}
+                        label={spec.label}
+                        description={!state.enabled && state.reason ? state.reason : undefined}
+                        disabled={!state.enabled || !canSend}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          void handleSendVariant(variant);
+                        }}
+                      />
+                    );
+                  })}
+                {/* Built-in save-draft entry, followed by caller-supplied
                       entries (e.g. the per-chat model/effort picker). */}
-                  {onSaveDraft && (
-                    <MenuRow
-                      icon={<Edit size={16} />}
-                      label="Save as draft"
-                      title="Save as draft"
-                      disabled={(!value.trim() && !activeCommand) || disabled}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        handleSaveDraft();
-                      }}
-                    />
-                  )}
-                  {/* Turn what is in the composer into a reusable `$keyword`.
+                {onSaveDraft && (
+                  <MenuRow
+                    icon={<Edit size={16} />}
+                    label="Save as draft"
+                    title="Save as draft"
+                    disabled={(!value.trim() && !activeCommand) || disabled}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleSaveDraft();
+                    }}
+                  />
+                )}
+                {/* Turn what is in the composer into a reusable `$keyword`.
                       Seeded from the selection when there is one, otherwise
                       from the whole composer — read off the DOM here because
                       the selection is not mirrored into state. */}
-                  <MenuRow
-                    icon={<Braces size={16} />}
-                    label="Save as keyword"
-                    title="Save the composer's text as a reusable $keyword"
-                    disabled={!value.trim() || disabled}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      const el = textareaRef.current;
-                      const start = el?.selectionStart ?? 0;
-                      const end = el?.selectionEnd ?? 0;
-                      setSaveKeywordBody(end > start ? value.slice(start, end) : value);
-                    }}
-                  />
-                  {menuItems.map((item) => (
-                    <MenuRow
-                      key={item.key}
-                      icon={item.icon}
-                      label={item.label}
-                      title={item.title}
-                      disabled={item.disabled}
-                      active={item.active}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        item.onClick();
-                      }}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-            <button
-              onClick={() => setMenuOpen((v) => !v)}
-              title="More actions"
-              style={{
-                background: menuOpen ? "var(--border)" : "var(--bg-secondary)",
-                color: "var(--text)",
-                width: 40,
-                height: 40,
-                borderRadius: 10,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 16,
-                flexShrink: 0,
-                border: "1px solid var(--border)",
-                cursor: "pointer",
-                transition: "all 0.2s ease",
-                position: "relative",
-              }}
-            >
-              <Menu size={16} />
-              {/* Pending-change badge (e.g. model/effort change awaiting next message) */}
-              {menuHasActiveItem && (
-                <span
-                  style={{
-                    position: "absolute",
-                    top: -3,
-                    right: -3,
-                    width: 10,
-                    height: 10,
-                    borderRadius: "50%",
-                    background: "var(--accent)",
-                    border: "2px solid var(--bg)",
+                <MenuRow
+                  icon={<Braces size={16} />}
+                  label="Save as keyword"
+                  title="Save the composer's text as a reusable $keyword"
+                  disabled={!value.trim() || disabled}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    const el = textareaRef.current;
+                    const start = el?.selectionStart ?? 0;
+                    const end = el?.selectionEnd ?? 0;
+                    setSaveKeywordBody(end > start ? value.slice(start, end) : value);
                   }}
                 />
-              )}
-            </button>
+                {menuItems.map((item) => (
+                  <MenuRow
+                    key={item.key}
+                    icon={item.icon}
+                    label={item.label}
+                    title={item.title}
+                    disabled={item.disabled}
+                    active={item.active}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      item.onClick();
+                    }}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+          <button
+            onClick={() => setMenuOpen((v) => !v)}
+            title="More actions"
+            style={{
+              background: menuOpen ? "var(--border)" : "var(--bg-secondary)",
+              color: "var(--text)",
+              width: 40,
+              height: 40,
+              borderRadius: 10,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 16,
+              flexShrink: 0,
+              border: "1px solid var(--border)",
+              cursor: "pointer",
+              transition: "all 0.2s ease",
+              position: "relative",
+            }}
+          >
+            <Menu size={16} />
+            {/* Pending-change badge (e.g. model/effort change awaiting next message) */}
+            {menuHasActiveItem && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: -3,
+                  right: -3,
+                  width: 10,
+                  height: 10,
+                  borderRadius: "50%",
+                  background: "var(--accent)",
+                  border: "2px solid var(--bg)",
+                }}
+              />
+            )}
+          </button>
         </div>
 
         {/* Send — a split button when the chat offers other ways to send:
@@ -1776,6 +1778,42 @@ export default function PromptInput({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Why Send is greyed out (or what the last refused send ran into),
+          where the user is looking. The live region stays mounted and only its
+          content changes: a region inserted already filled is not announced by
+          some screen readers. */}
+      <div role="status" aria-label="Send status" style={{ display: "flex", justifyContent: "center", marginTop: sendBlockedReason || composerNotice ? 4 : 0 }}>
+        {sendBlockedReason ? (
+          <span
+            data-testid="send-blocked-reason"
+            style={{ display: "flex", alignItems: "center", justifyContent: "center", flexWrap: "wrap", gap: 8, fontSize: 12, color: "var(--warning)" }}
+          >
+            <span>{sendBlockedReason}</span>
+            {sendBlockedAction && (
+              <button
+                type="button"
+                onClick={sendBlockedAction.onClick}
+                style={{
+                  fontSize: 12,
+                  padding: "1px 8px",
+                  borderRadius: 4,
+                  border: "1px solid var(--border)",
+                  background: "var(--surface)",
+                  color: "var(--text)",
+                  cursor: "pointer",
+                }}
+              >
+                {sendBlockedAction.label}
+              </button>
+            )}
+          </span>
+        ) : composerNotice ? (
+          <span data-testid="composer-notice" style={{ fontSize: 12, color: "var(--warning)", textAlign: "center" }}>
+            {composerNotice}
+          </span>
+        ) : null}
       </div>
 
       {/* While a run is going, say what Enter does to it — and the way not to. */}
