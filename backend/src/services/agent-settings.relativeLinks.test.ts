@@ -62,7 +62,7 @@ describe("a settings file linked with a relative target, under a symlinked data 
   it("first save through a dangling `../` link creates the file the link points at", () => {
     symlinkSync("../store/agent-settings.json", SETTINGS);
 
-    updateAgentSettings({ codexModel: "first" });
+    updateAgentSettings({ codexModel: "first" }, { createThroughDanglingLink: true });
 
     expect(lstatSync(SETTINGS).isSymbolicLink()).toBe(true);
     expect(read(kernelTarget("store")).codexModel).toBe("first");
@@ -74,7 +74,7 @@ describe("a settings file linked with a relative target, under a symlinked data 
 
   it("a later save through the same link updates that file", () => {
     symlinkSync("../store/agent-settings.json", SETTINGS);
-    updateAgentSettings({ codexModel: "first" });
+    updateAgentSettings({ codexModel: "first" }, { createThroughDanglingLink: true });
 
     updateAgentSettings({ codexModel: "second" });
 
@@ -88,7 +88,7 @@ describe("a settings file linked with a relative target, under a symlinked data 
     symlinkSync("../final/agent-settings.json", join(root, "mid", "link"));
     symlinkSync("../mid/link", SETTINGS);
 
-    updateAgentSettings({ codexModel: "chained" });
+    updateAgentSettings({ codexModel: "chained" }, { createThroughDanglingLink: true });
 
     expect(lstatSync(SETTINGS).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(root, "mid", "link")).isSymbolicLink()).toBe(true);

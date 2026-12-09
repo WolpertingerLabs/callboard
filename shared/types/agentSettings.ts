@@ -929,3 +929,23 @@ export function apiProfileProviderForHarness(provider: string | undefined): Harn
 export function apiProfileSecretFields(provider: ApiProfileProvider): SecretSettingField[] {
   return (SECRET_SETTING_FIELDS as readonly SecretSettingField[]).filter((field) => (API_PROFILE_FIELDS[provider] as readonly string[]).includes(field));
 }
+
+/**
+ * `GET /api/agent-settings`: the stored settings (secrets masked), plus how the
+ * settings file read. Response-only: `settingsFile` is never stored, and
+ * `PUT` ignores it.
+ */
+export interface AgentSettingsResponse extends AgentSettings {
+  /**
+   * `unreadable`: the file exists but could not be read (unparseable,
+   * permission denied, a dangling symlink). The other fields are then defaults,
+   * not the stored values, and every save is refused (503 `SETTINGS_UNREADABLE`)
+   * until the file is fixed, since saving would replace it with defaults. The
+   * exception is a symlink whose target does not exist (`danglingLink`):
+   * nothing is stored yet, and a deliberate save from Settings → API (`PUT`)
+   * creates the target. Every other write (favorites, the default caller, the
+   * model-alias tool) refuses there too.
+   * Absent from daemons that predate it.
+   */
+  settingsFile?: { state: "absent" | "ok" | "unreadable"; error?: string; danglingLink?: boolean };
+}

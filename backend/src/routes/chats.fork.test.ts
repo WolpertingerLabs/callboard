@@ -11,6 +11,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const effortContexts = vi.hoisted(() => vi.fn());
 /** Which check the route ran for each call: "explicit" (fail-closed) or "stored". */
 const effortChecks = vi.hoisted(() => vi.fn());
@@ -140,7 +143,10 @@ vi.mock("../agents/factory.js", () => ({
 vi.mock("../services/claude.js", () => ({ hasPendingRequest: () => false }));
 vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { notifyMetadata: () => {} } }));
 
+// The fork resolves the source's API profile from the stored settings: a throwaway data dir, never the host's.
+process.env.CALLBOARD_DATA_DIR = mkdtempSync(join(tmpdir(), "callboard-fork-test-"));
 const { chatsRouter } = await import("./chats.js");
+const { createApiProfile } = await import("../services/api-profiles.js");
 
 const forkHandler = (chatsRouter as any).stack.find((layer: any) => layer.route?.path === "/:id/fork" && layer.route.methods.post).route.stack[0].handle as (
   req: Request,
@@ -222,6 +228,14 @@ describe("POST /api/chats/:id/fork metadata", () => {
     const res = await fork({ provider: "codex" });
     expect(res.code).toBe(201);
     expect(res.chat.workspaceId).toBe("ws-abc123");
+  });
+
+  it("a same-engine fork keeps the source's API profile", async () => {
+    const hipaa = createApiProfile("claude-code", { name: "Fork HIPAA" });
+    setParent({ apiProfileId: hipaa.id });
+    const res = await fork();
+    expect(res.code).toBe(201);
+    expect(res.meta.apiProfileId).toBe(hipaa.id);
   });
 
   it("stamps the fork point so the original thread can mark it", async () => {

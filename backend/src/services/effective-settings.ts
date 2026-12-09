@@ -71,7 +71,7 @@ import {
   type HarnessApiProfileProvider,
 } from "shared/types/index.js";
 import { assertNamedHarnessProfileUsable, getAgentSettings } from "./agent-settings.js";
-import { unreadableSettingsError } from "./settings-read-state.js";
+import { SettingsUnreadableError, unreadableSettingsError } from "./settings-read-state.js";
 import { ApiProfileMissingError, activeApiProfileId, apiProfileName, findApiProfile, resolveApiProfileRef } from "./api-profiles.js";
 import { createLogger } from "../utils/logger.js";
 import { recordProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
@@ -227,20 +227,7 @@ export function resolveEffectiveSettings(scope: SettingsScope, base: AgentSettin
   return resolveApiProfileSelection(scope, base).settings;
 }
 
-/**
- * The settings file exists but could not be read, so there is no telling which
- * endpoint and credentials this work should use. Thrown rather than run on the
- * ambient env; nothing has been sent when it is.
- */
-export class SettingsUnreadableError extends Error {
-  readonly code = "SETTINGS_UNREADABLE";
-  constructor(readonly readError: string) {
-    super(
-      `Callboard's settings file (agent-settings.json) could not be read (${readError}), so nothing was sent to a model provider. Fix or restore the file, then retry.`,
-    );
-    this.name = "SettingsUnreadableError";
-  }
-}
+export { SettingsUnreadableError };
 
 /**
  * Brand an already-built settings object without reading anything. For tests,

@@ -206,6 +206,12 @@ function newProfileId(): string {
  * blank. A harness profile's OpenRouter link starts at `"none"` unless copied
  * from a named profile that has one.
  */
+/** The OpenRouter profile a Default harness profile resolves to: the active one ("default" when it is Default or stale). */
+function defaultOpenRouterLink(settings: AgentSettings): OpenRouterProfileLink {
+  const active = activeApiProfileId(settings, "openrouter");
+  return active !== DEFAULT_API_PROFILE_ID && findApiProfile(settings, "openrouter", active) ? active : DEFAULT_API_PROFILE_ID;
+}
+
 export function createApiProfile<P extends ApiProfileProvider>(provider: P, input: { name: unknown; copyFrom?: unknown }): ApiProfile<P> {
   let created!: ApiProfile<P>;
   updateAgentSettingsWith((settings) => {
@@ -216,6 +222,11 @@ export function createApiProfile<P extends ApiProfileProvider>(provider: P, inpu
       if (typeof input.copyFrom !== "string") throw new ApiProfileWriteError("copyFrom must be a profile id.");
       if (input.copyFrom === DEFAULT_API_PROFILE_ID) {
         fields = defaultProfileFields(settings, provider);
+        // Default uses the active OpenRouter profile; the copy links the one
+        // that is active now, by id (not "active", so it can't drift later), so
+        // it resolves exactly as Default does: same subscription routing,
+        // utility completions, voice and read aloud.
+        if (provider !== "openrouter") link = defaultOpenRouterLink(settings);
       } else {
         const source = findApiProfile(settings, provider, input.copyFrom);
         if (!source) throw new ApiProfileWriteError(`There is no ${PROVIDER_LABELS[provider]} profile to copy with that id.`, 404);

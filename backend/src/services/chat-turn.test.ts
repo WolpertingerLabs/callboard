@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   sends: [] as any[],
   images: [] as unknown[],
   effortError: null as string | null,
+  /** Thrown from the effort probe instead of `effortError`. */
+  effortThrow: null as Error | null,
   controllable: true,
   /** Called from inside the reasoning-effort probe (the first await). */
   duringEffortCheck: null as null | (() => void),
@@ -40,6 +42,7 @@ vi.mock("./codex-native-agents.js", () => ({
 vi.mock("./reasoning-capabilities.js", () => ({
   assertReasoningEffort: async () => {
     state.duringEffortCheck?.();
+    if (state.effortThrow) throw state.effortThrow;
     if (state.effortError) throw new Error(state.effortError);
   },
 }));
@@ -66,6 +69,7 @@ beforeEach(() => {
   state.sends = [];
   state.images = [];
   state.effortError = null;
+  state.effortThrow = null;
   state.controllable = true;
   state.duringEffortCheck = null;
 });
@@ -88,6 +92,15 @@ describe("startChatTurn", () => {
     expect(startingDuringCheck).toBe(true);
     expect(sessionRegistry.isStarting("c1")).toBe(false);
     expect(abandoned).toEqual(["c1"]);
+  });
+
+  it("an unreadable settings file is a 503, not a bad request", async () => {
+    const { SettingsUnreadableError } = await import("./effective-settings.js");
+    setChat({ lastBranch: "main" });
+    state.effortThrow = new SettingsUnreadableError("Unexpected end of JSON input");
+    const refused = await startChatTurn({ chatId: "c1", prompt: "hi", effort: "max" });
+    expect(refused).toMatchObject({ ok: false, status: 503, body: { code: "SETTINGS_UNREADABLE" } });
+    expect(state.sends).toEqual([]);
   });
 
   it("marks the record's chat id even when called with its session id", async () => {

@@ -18,6 +18,7 @@ import {
 } from "shared/types/index.js";
 import { ApiProfileHandoffError, ApiProfileMissingError, apiProfileRefusal, resolveApiProfileSelection, type EffectiveSettings } from "./effective-settings.js";
 import { currentApiProfilesListing, resolveApiProfileRefNow } from "./api-profiles.js";
+import { assertReasoningEffort } from "./reasoning-capabilities.js";
 
 const engine = (provider: string | undefined) => provider || "claude-code";
 
@@ -140,6 +141,24 @@ export function resolveJobSessionApiProfile(
 // ── Saving definitions ──────────────────────────────────────────────
 
 /**
+ * The settings a saved definition's effort check runs under: the new chat the
+ * step or action will start, on its engine and profile. `undefined` when that
+ * profile does not exist or cannot run as configured: the check is skipped
+ * rather than failing the save, and the session start refuses it instead
+ * ("checked when the step starts"). Other errors (an unreadable settings
+ * file) still throw.
+ */
+export function effortCheckSettings(provider: string | undefined, apiProfile: unknown): EffectiveSettings | undefined {
+  const profile = typeof apiProfile === "string" && apiProfile.trim() ? apiProfile.trim() : undefined;
+  try {
+    return resolveApiProfileSelection({ kind: "new-chat", provider, ...(profile && { profile }) }).settings;
+  } catch (err) {
+    if (apiProfileRefusal(err)) return undefined;
+    throw err;
+  }
+}
+
+/**
  * The id `ref` names among `provider`'s profiles, for storing in a definition
  * (cron or trigger action, job step), so renaming a profile, or deleting one
  * and reusing its name, never re-targets an automation. Throws
@@ -149,6 +168,35 @@ export function resolveJobSessionApiProfile(
 export function pinApiProfileRef(provider: string | undefined, ref: string): string {
   const harness = apiProfileProviderForHarness(provider);
   return harness ? resolveApiProfileRefNow(harness, ref) : ref.trim();
+}
+
+/**
+ * A cron or trigger action as the REST routes save it: `apiProfile` must be a
+ * string, is stored as the profile's id (an unknown one is refused: there is
+ * no id to store), and the effort is checked under that profile
+ * ({@link effortCheckSettings}: a profile that cannot run skips the check).
+ */
+export async function prepareActionForSave(
+  action: CronAction,
+  cwd: string,
+): Promise<{ ok: true; action: CronAction } | { ok: false; error: string; code?: string }> {
+  if (action.apiProfile !== undefined && typeof action.apiProfile !== "string") return { ok: false, error: "action.apiProfile must be a string" };
+  let pinned: CronAction;
+  try {
+    pinned = pinActionApiProfile(action);
+  } catch (err) {
+    if (err instanceof ApiProfileMissingError) return { ok: false, error: err.message, code: err.code };
+    throw err;
+  }
+  const settings = effortCheckSettings(pinned.provider, pinned.apiProfile);
+  if (settings) {
+    try {
+      await assertReasoningEffort({ ...pinned, cwd, settings });
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  }
+  return { ok: true, action: pinned };
 }
 
 /** `action` with its `apiProfile` pinned to an id (see {@link pinApiProfileRef}). */

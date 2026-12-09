@@ -313,6 +313,12 @@ describe("a Claude Code chat on the HIPAA profile", () => {
     deleteApiProfile("claude-code", hipaaId);
     reset();
     await expect(turn({ prompt: "after delete", chatId })).rejects.toBeInstanceOf(ApiProfileMissingError);
+    // A send that also changes the model gets the same answer as a plain one.
+    expect(await startChatTurn({ chatId, prompt: "after delete", model: "opus" })).toMatchObject({
+      ok: false,
+      status: 409,
+      body: { code: "api_profile_missing" },
+    });
     expect([...hipaa.hits, ...regular.hits, ...leaks(openrouter.hits)]).toEqual([]);
   }, 60_000);
 });
@@ -360,8 +366,10 @@ describe("a chat on a named profile, with the daemon's own shell credentials exp
   }, 120_000);
 
   it("a profile that would have needed the ambient env refuses before sending anything", async () => {
-    const profile = createApiProfile("claude-code", { name: "Token only" });
-    updateApiProfile("claude-code", profile.id, { fields: { authToken: "gw-token-5555" } });
+    // OpenRouter routing with no stored key: the only credential would be an
+    // ambient one, and there is no default to fall back to.
+    const profile = createApiProfile("claude-code", { name: "Routed, no key" });
+    updateApiProfile("claude-code", profile.id, { fields: { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterBaseUrl: hipaa.url } });
     reset();
     const repo = join(root, "repo-ambient-refused");
     mkdirSync(repo, { recursive: true });

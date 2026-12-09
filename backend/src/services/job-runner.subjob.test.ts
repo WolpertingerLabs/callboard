@@ -33,6 +33,8 @@ let activeSessions: Set<string>;
 let stopCalls: string[];
 let chatCounter: number;
 let jobCounter: number;
+/** The options of every step session started, in order. */
+let sendCalls: Array<Record<string, unknown>>;
 
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
@@ -46,8 +48,10 @@ async function load(dir: string): Promise<void> {
   chatCounter = 0;
   jobCounter = 0;
 
+  sendCalls = [];
   runner.setJobRunnerDeps({
-    sendMessage: async () => {
+    sendMessage: async (opts: unknown) => {
+      sendCalls.push(opts as Record<string, unknown>);
       const chatId = `chat-${++chatCounter}`;
       activeSessions.add(chatId);
       const emitter = new EventEmitter();
@@ -684,5 +688,36 @@ describe("validation — job steps and run-level outputs", () => {
     expect(errors.some((e) => e.includes("outputs.a") && e.includes("steps.<id>.outputs.<key>"))).toBe(true);
     expect(errors.some((e) => e.includes("outputs.b") && e.includes("undeclared input"))).toBe(true);
     expect(errors.some((e) => e.includes("outputs.c") && e.includes("unknown reference"))).toBe(true);
+  });
+});
+
+// ── API profiles ────────────────────────────────────────────────────────
+
+describe("API profile of the spawning chat", () => {
+  it("reaches each step session, and a sub-job's steps through the child run", async () => {
+    const { createApiProfile } = await import("./api-profiles.js");
+    const hipaa = createApiProfile("claude-code", { name: "Runner HIPAA" });
+    const childId = makeChildJob();
+    const parentId = makeJob({
+      steps: [
+        { id: "first", type: "agent", prompt: "Before" },
+        { id: "sub", type: "job", jobId: childId, outputs: ["result"] },
+      ],
+    });
+    const spawnApiProfile = { provider: "claude-code", apiProfileId: hipaa.id };
+    const parentRunId = runner.spawnJobRun(parentId, {}, undefined, { spawnApiProfile }).runId;
+    await flush(() => !!store.getRun(parentRunId)?.activeStep?.chatId);
+    // The step session is started on the spawning chat's profile.
+    expect(sendCalls.at(-1)).toMatchObject({ apiProfile: hipaa.id, provider: "claude-code" });
+
+    endStep(parentRunId, "first", { summary: "done" });
+    await flush(() => {
+      const childRunId = store.getRun(parentRunId)?.activeStep?.childRunId;
+      return !!childRunId && !!store.getRun(childRunId)?.activeStep?.chatId;
+    });
+    const childRunId = store.getRun(parentRunId)!.activeStep!.childRunId!;
+    // The child run inherits the spawner's profile, and so does its step.
+    expect(store.getRun(childRunId)!.spawnApiProfile).toEqual(spawnApiProfile);
+    expect(sendCalls.at(-1)).toMatchObject({ apiProfile: hipaa.id });
   });
 });

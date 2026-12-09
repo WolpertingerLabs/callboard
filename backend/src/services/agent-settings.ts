@@ -31,7 +31,8 @@ import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGr
 import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
-import { markUnreadableSettings } from "./settings-read-state.js";
+import { describeSettingsReadError, markUnreadableSettings, SettingsUnreadableError } from "./settings-read-state.js";
+export { SettingsUnreadableError };
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { effectiveProvenance } from "./settings-provenance.js";
@@ -73,6 +74,13 @@ export interface AgentSettingsRead {
   state: AgentSettingsLoadState;
   /** Why the read failed, when `state` is `unreadable`. */
   error?: string;
+  /**
+   * `unreadable` because the path is a symlink whose target does not exist.
+   * Work refuses (the target may be a volume that is not mounted), but a save
+   * may go through: nothing is stored yet, and the first save creates the
+   * target (see {@link saveSettings}).
+   */
+  danglingLink?: boolean;
 }
 
 /**
@@ -129,7 +137,28 @@ export const RETIRED_SETTING_KEYS = [
  */
 export function readAgentSettings(): AgentSettingsRead {
   ensureDataDir();
-  if (!existsSync(SETTINGS_FILE)) return { settings: { proxyMode: "local" }, state: "absent" };
+  const unreadable = (error: string, danglingLink?: boolean): AgentSettingsRead => {
+    log.warn(`Failed to load agent settings: ${error}`);
+    // Marked, so resolveEffectiveSettings refuses it instead of running a
+    // chat's work on the ambient credentials (settings-read-state.ts).
+    return { settings: markUnreadableSettings({ proxyMode: "local" }, error), state: "unreadable", error, ...(danglingLink && { danglingLink }) };
+  };
+  // Only "no such path" is absent. `existsSync` would also say false for a
+  // dangling symlink (a synced volume that is not mounted) or EACCES on the
+  // data dir: "cannot tell" read as "fresh install", which fails open.
+  try {
+    if (lstatSync(SETTINGS_FILE).isSymbolicLink()) {
+      try {
+        statSync(SETTINGS_FILE);
+      } catch (err: any) {
+        if (err?.code === "ENOENT") return unreadable(`${SETTINGS_FILE} is a symlink whose target does not exist`, true);
+        return unreadable(describeSettingsReadError(err));
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { settings: { proxyMode: "local" }, state: "absent" };
+    return unreadable(describeSettingsReadError(err));
+  }
   try {
     const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"));
     // Fields of removed features (see RETIRED_SETTING_KEYS). Dropped on read so
@@ -149,16 +178,42 @@ export function readAgentSettings(): AgentSettingsRead {
     if (repaired !== migrated) persistRepairedSettings(repaired);
     return { settings: repaired, state: "ok" };
   } catch (err: any) {
-    log.warn(`Failed to load agent settings: ${err.message}`);
-    const error = err?.message ?? String(err);
-    // Marked, so resolveEffectiveSettings refuses it instead of running a
-    // chat's work on the ambient credentials (settings-read-state.ts).
-    return { settings: markUnreadableSettings({ proxyMode: "local" }, error), state: "unreadable", error };
+    return unreadable(describeSettingsReadError(err));
   }
 }
 
 function loadSettings(): AgentSettings {
   return readAgentSettings().settings;
+}
+
+/** Options for a settings write. */
+export interface SettingsWriteOptions {
+  /**
+   * Let this write go through a settings path that is a symlink whose target
+   * does not exist, creating the target. Nothing is stored there to overwrite,
+   * but the write flips the file from unreadable to readable, so chats stop
+   * refusing and run on whatever this write contains. If the link points into
+   * a volume that is not mounted, that is the ambient credentials until it is
+   * back. So only a deliberate settings save opts in (`PUT /api/agent-settings`),
+   * never an incidental one (a favorite star, the default caller, an agent's
+   * model-alias tool).
+   */
+  createThroughDanglingLink?: boolean;
+}
+
+/**
+ * The stored settings, for a read-modify-write. Throws
+ * {@link SettingsUnreadableError} when the file exists but cannot be read:
+ * merging into the fallback and saving would replace every stored key, alias
+ * and routing setting with defaults. A dangling symlink is let through only
+ * with `createThroughDanglingLink` (see {@link SettingsWriteOptions}).
+ */
+function loadSettingsForWrite(opts: SettingsWriteOptions = {}): AgentSettings {
+  const read = readAgentSettings();
+  if (read.state === "unreadable" && !(read.danglingLink && opts.createThroughDanglingLink)) {
+    throw new SettingsUnreadableError(read.error ?? "unknown error", "save");
+  }
+  return read.settings;
 }
 
 /**
@@ -536,9 +591,11 @@ function isolatedHarness(s: EffectiveSettings): HarnessApiProfileProvider | unde
  * daemon's environment, the Default profile, or a different route:
  * - a mode that needs a key (OpenRouter routing, Codex api-key, pi) has none;
  * - subscription via OpenRouter has no linked OpenRouter credential, so the
- *   login would go straight to Anthropic / OpenAI instead;
- * - a Claude Code auth token (a gateway credential) has no endpoint, so it
- *   would follow an ambient ANTHROPIC_BASE_URL or go to Anthropic.
+ *   login would go straight to Anthropic / OpenAI instead.
+ * A key or token with no base URL is not refused: there is a sane default (the
+ * vendor's own endpoint), which the env names outright (see isolatedProfileEnv),
+ * so it is still never taken from the daemon's environment. Refused only where
+ * no such default exists.
  */
 export function namedHarnessProfileProblem(s: EffectiveSettings, harness: HarnessApiProfileProvider): string | undefined {
   if (harness === "claude-code") {
@@ -548,7 +605,6 @@ export function namedHarnessProfileProblem(s: EffectiveSettings, harness: Harnes
     if (s.claudeCodeSubscriptionViaOpenRouter && !manual && subscriptionRoutingKey(s) === undefined) {
       return "sends the Claude subscription via OpenRouter but has no OpenRouter credential linked (its OpenRouter credential is None, or the linked one has no key)";
     }
-    if (s.authToken?.trim() && !s.apiBaseUrl?.trim()) return "has an auth token but no API base URL (set it, e.g. https://api.anthropic.com for Anthropic)";
     return undefined;
   }
   if (harness === "codex") {
@@ -1012,8 +1068,8 @@ export function updateAgentSettingsWith(change: (current: AgentSettings) => Agen
 }
 
 /** Merge updates into current settings and persist. */
-export function updateAgentSettings(updates: Partial<AgentSettings>): AgentSettings {
-  const current = loadSettings();
+export function updateAgentSettings(updates: Partial<AgentSettings>, opts: SettingsWriteOptions = {}): AgentSettings {
+  const current = loadSettingsForWrite(opts);
   const updated = { ...current, ...updates };
   saveSettings(updated);
   log.info(
@@ -1295,7 +1351,7 @@ export function resolveDefaultCaller(): string | undefined {
  * an enrolled caller in the target mode.
  */
 export function setDefaultCaller(alias: string | null, overrideMode?: "local" | "remote"): void {
-  const settings = loadSettings();
+  const settings = loadSettingsForWrite();
   const mode = overrideMode ?? (settings.proxyMode === "remote" ? "remote" : "local");
 
   const value = alias || ""; // null/empty ⇒ explicit no-default
@@ -1396,7 +1452,8 @@ export function deleteEnrolledCaller(alias: string, overrideMode?: "local" | "re
   rmSync(callerDir, { recursive: true, force: true });
 
   // If this caller was the explicit default for the mode, clear the stale
-  // reference so the setting doesn't point at a deleted caller.
+  // reference so the setting doesn't point at a deleted caller. An unreadable
+  // file is left alone (the fallback names no default, so nothing to clear).
   const settings = loadSettings();
   const defaultField = mode === "remote" ? settings.defaultCallerRemote : settings.defaultCallerLocal;
   if (defaultField === alias) {
@@ -1461,6 +1518,9 @@ export function stripCallerBinding<T extends Partial<AgentConfig>>(config: T): T
  * (avoids a redundant override that would break if defaults change again).
  */
 function migrateSettingsReferences(): void {
+  // An unreadable file is left exactly as it is: the fallback has nothing to
+  // migrate, and saving it would wipe the stored settings.
+  if (readAgentSettings().state === "unreadable") return;
   const settings = loadSettings();
   let changed = false;
 

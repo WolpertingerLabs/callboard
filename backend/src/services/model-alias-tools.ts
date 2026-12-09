@@ -25,7 +25,7 @@ import { defineTool, jsonError, jsonResult } from "../agents/ports/tools.js";
 import type { AnyToolDefinition } from "../agents/ports/tools.js";
 import { validateModelAliases, HARNESS_PROVIDERS } from "shared/types/index.js";
 import type { ModelAlias, HarnessProvider } from "shared/types/index.js";
-import { getAgentSettings, updateAgentSettings } from "./agent-settings.js";
+import { getAgentSettings, SettingsUnreadableError, updateAgentSettings } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("model-alias-tools");
@@ -39,10 +39,18 @@ function currentAliases(): ModelAlias[] {
 function saveAliases(candidate: ModelAlias[]) {
   const { value, errors } = validateModelAliases(candidate);
   if (errors.length > 0) return jsonError(`Invalid model aliases: ${errors.join("; ")}`);
-  const updated = updateAgentSettings({
-    modelAliases: value.length > 0 ? value : undefined,
-    openRouterModelAliases: undefined,
-  });
+  let updated;
+  try {
+    updated = updateAgentSettings({
+      modelAliases: value.length > 0 ? value : undefined,
+      openRouterModelAliases: undefined,
+    });
+  } catch (err) {
+    // An unreadable settings file: the registry above was read from defaults,
+    // and saving it would wipe every stored setting. Nothing was written.
+    if (err instanceof SettingsUnreadableError) return jsonError(err.message);
+    throw err;
+  }
   log.info(`Model aliases updated via tool — count=${updated.modelAliases?.length ?? 0}`);
   return jsonResult({ success: true, modelAliases: updated.modelAliases ?? [] });
 }

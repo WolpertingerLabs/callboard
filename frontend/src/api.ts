@@ -51,6 +51,7 @@ import type {
   Trigger,
   TriggerFilter,
   AgentSettings,
+  AgentSettingsResponse,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -146,6 +147,7 @@ export type {
   ApiProfile,
   ApiProfileProvider,
   ApiProfilesListing,
+  AgentSettingsResponse,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -1996,7 +1998,7 @@ export async function deleteApiProfile(provider: ApiProfileProvider, id: string)
   return result;
 }
 
-export async function getAgentSettings(): Promise<AgentSettings> {
+export async function getAgentSettings(): Promise<AgentSettingsResponse> {
   return request("/agent-settings", { error: "Failed to get agent settings" });
 }
 

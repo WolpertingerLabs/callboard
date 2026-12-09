@@ -365,9 +365,18 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
     });
   });
 
-  it("refuses an auth token with no endpoint, rather than follow an ambient ANTHROPIC_BASE_URL or go to Anthropic", () => {
-    expect(() => named(withProfiles([profile("tok", "Token only", { authToken: "t" })]), undefined, "tok")).toThrow(ApiProfileConfigError);
-    expect(() => named(withProfiles([profile("tok", "Token only", { authToken: "t" })]), undefined, "tok")).toThrow(/no API base URL/);
+  it("a key or token with no endpoint goes to the vendor's own, named outright, never an ambient ANTHROPIC_BASE_URL", () => {
+    const saved = process.env.ANTHROPIC_BASE_URL;
+    process.env.ANTHROPIC_BASE_URL = "https://ambient.example";
+    try {
+      const token = getApiEnvOverrides(named(withProfiles([profile("tok", "Token only", { authToken: "t" })]), undefined, "tok"));
+      expect(token).toMatchObject({ ANTHROPIC_BASE_URL: "https://api.anthropic.com", ANTHROPIC_AUTH_TOKEN: "t", ANTHROPIC_API_KEY: "" });
+      const key = getApiEnvOverrides(named(withProfiles([profile("key", "My Anthropic key", { apiKey: "sk-ant-mine" })]), undefined, "key"));
+      expect(key).toMatchObject({ ANTHROPIC_BASE_URL: "https://api.anthropic.com", ANTHROPIC_API_KEY: "sk-ant-mine", ANTHROPIC_AUTH_TOKEN: "" });
+    } finally {
+      if (saved === undefined) delete process.env.ANTHROPIC_BASE_URL;
+      else process.env.ANTHROPIC_BASE_URL = saved;
+    }
   });
 
   it("refuses OpenRouter routing with no stored key, even when the daemon's env routes through OpenRouter", () => {

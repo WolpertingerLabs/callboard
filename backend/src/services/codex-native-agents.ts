@@ -243,6 +243,29 @@ export function withNativeCodexChats(stored: Chat[]): Chat[] {
     if (parentId && bySession.has(parentId) && !existing.parentChatId && !existing.forkedFrom) metadata.parentChatId = bySession.get(parentId)!.id;
     discovered.push({ entry, chat, metadata });
   }
+  // A native child ran under its parent's API profile, so its record carries
+  // the parent's stamp: anything done later on its behalf (title, read aloud,
+  // summary) then resolves that profile, never Default. Followed up the native
+  // chain to the nearest ancestor with a stored stamp.
+  const metaById = new Map<string, Record<string, unknown>>();
+  for (const chat of stored) metaById.set(chat.id, parseMetadata(chat.metadata));
+  for (const { entry, chat, metadata } of discovered) metaById.set(chat?.id ?? entry.sessionId, metadata);
+  const inheritedProfile = (metadata: Record<string, unknown>): string | undefined => {
+    let current = metadata;
+    for (let depth = 0; depth < 32; depth++) {
+      if (typeof current.apiProfileId === "string" && current.apiProfileId) return current.apiProfileId;
+      const parent = typeof current.parentChatId === "string" ? current.parentChatId : undefined;
+      const next = parent ? (metaById.get(parent) ?? (bySession.has(parent) ? metaById.get(bySession.get(parent)!.id) : undefined)) : undefined;
+      if (!next || next === current) return undefined;
+      current = next;
+    }
+    return undefined;
+  };
+  for (const { metadata } of discovered) {
+    if (!metadata.nativeAgent || (typeof metadata.apiProfileId === "string" && metadata.apiProfileId)) continue;
+    const apiProfileId = inheritedProfile(metadata);
+    if (apiProfileId) metadata.apiProfileId = apiProfileId;
+  }
   for (const { entry, chat, metadata } of discovered) {
     if (!chat && !metadata.nativeAgent && !anchors.has(entry.sessionId)) continue;
     result.set(chat?.id ?? entry.sessionId, {

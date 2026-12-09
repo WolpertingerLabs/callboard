@@ -13,7 +13,7 @@
 import type { EventEmitter } from "events";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
-import { ApiProfileMissingError, apiProfileRefusal, resolveEffectiveSettings } from "./effective-settings.js";
+import { ApiProfileMissingError, SettingsUnreadableError, apiProfileRefusal, resolveEffectiveSettings } from "./effective-settings.js";
 import { resolveApiProfileRefNow } from "./api-profiles.js";
 import { DEFAULT_API_PROFILE_ID, apiProfileProviderForHarness } from "shared/types/index.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
@@ -148,8 +148,13 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
         settings: resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta: turnMeta }),
       });
     } catch (error) {
+      // An unreadable settings file is the daemon's state, not a bad request.
+      if (error instanceof SettingsUnreadableError) return { ok: false, status: 503, body: { error: error.message, code: error.code } };
+      // The chat's own (stamped) profile is gone or can't run: the same 409
+      // a plain send gets. A profile this request switches to is the
+      // request's problem: 400.
       const refusal = apiProfileRefusal(error);
-      if (refusal) return { ok: false, status: 400, body: { error: refusal.message, code: refusal.code } };
+      if (refusal) return { ok: false, status: switchedProfileId === undefined ? 409 : 400, body: { error: refusal.message, code: refusal.code } };
       return { ok: false, status: 400, body: { error: (error as Error).message } };
     }
   }

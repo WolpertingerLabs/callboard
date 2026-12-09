@@ -264,6 +264,13 @@ describe("POST /:id/rerun", () => {
     expect(metaOf(fresh.body.chat.id)).toMatchObject({ requireExplicitCompletion: true });
   });
 
+  it("carries the chat's API profile on both paths, so the continuation runs on the same profile", async () => {
+    const forked = await rerun(makeChat({ apiProfileId: "prof_hipaa" }).id, { timestamp: t(10) });
+    expect(metaOf(forked.body.chat.id)).toMatchObject({ apiProfileId: "prof_hipaa" });
+    await rerun(makeChat({ apiProfileId: "prof_hipaa" }).id, { timestamp: t(0) });
+    expect(calls.send.at(-1)).toMatchObject({ apiProfile: "prof_hipaa" });
+  });
+
   it("on an assistant message: reruns the user prompt it answers, not a tool result", async () => {
     const chat = makeChat({ provider: "codex", model: "gpt-5.5" });
     const res = await rerun(chat.id, { timestamp: t(13), role: "assistant" });

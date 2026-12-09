@@ -159,6 +159,14 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
   // linked credential does not do utility completions), the fallback below —
   // the Claude Code SDK on whatever Claude Code profile is active — would send
   // it somewhere the chat was moved off. So it runs on the chat's own harness.
+  //
+  // What this path drops, deliberately: the `model` tier ("haiku" / "sonnet"
+  // names Claude Code's roles, not a Codex or pi model), `effort` and `tools`
+  // (the harness's own run has neither knob in runChatModelCompletion). The
+  // completion runs on the chat's configured model at its default effort, under
+  // CHAT_HARNESS_UTILITY_TIMEOUT_MS; title and branch name fall back to their
+  // non-model defaults on a timeout, and the permission review escalates to
+  // the human. Pinned in quick-completion.api-profile.test.ts.
   const origin = effectiveProvenance(settings);
   if (origin?.harness && origin.harness !== "claude-code" && origin.profileId !== DEFAULT_API_PROFILE_ID) {
     log.debug(`quickCompletion — backend=${origin.harness} (the chat's own API profile), effort=${effort}`);
