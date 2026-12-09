@@ -6,13 +6,16 @@
 import type { SpawnSettingsContributor } from "./claude-spawn-options.js";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { namedProfileClaudeFlagEnv } from "./agent-settings.js";
-import { REPO_HELPER_KEYS } from "./repo-config-trust.js";
+import { REPO_HELPER_KEYS, settingsFileEnvNames } from "./repo-config-trust.js";
 
 /**
  * For a chat on a named Claude Code profile: flag-level (`--settings`) `env`
- * carrying every credential, endpoint and model variable of the profile
- * (blank ones as ""), and every credential helper ({@link REPO_HELPER_KEYS}:
- * `apiKeyHelper`, `awsCredentialExport`, `proxyAuthHelper`, …) set to "".
+ * carrying every credential, endpoint and model variable of the profile, ""
+ * for every other route variable present in the process env or a settings
+ * file, the telemetry pins and the daemon's own proxy settings (see
+ * `namedProfileClaudeFlagEnv`), and every credential helper
+ * ({@link REPO_HELPER_KEYS}: `apiKeyHelper`, `awsCredentialExport`,
+ * `proxyAuthHelper`, …) set to "".
  *
  * Why flag level: Claude Code applies the `env` and helpers of the user's
  * `settings.json` and of a trusted repo's `.claude/settings.json` over its own
@@ -27,8 +30,15 @@ export function apiProfileContributor(settings: () => EffectiveSettings): SpawnS
     name: "api-profile",
     contribute(ctx) {
       if (ctx.providerKind !== "claude-code") return undefined;
-      const env = namedProfileClaudeFlagEnv(settings());
+      // Every name the CLI could see: its process env and the settings files'
+      // env blocks, so a route variable set in any of them is blanked here.
+      const processEnv = ctx.env();
+      const env = namedProfileClaudeFlagEnv(settings(), [...Object.keys(processEnv), ...settingsFileEnvNames(ctx.cwd, processEnv)], processEnv);
       if (!env) return undefined;
+      // Every helper, otelHeadersHelper included, deliberately: none of a
+      // profile's chats runs a command from the user's settings to obtain a
+      // credential or a header, so a telemetry exporter that needs one loses it
+      // in these chats (its prompt content is pinned off anyway).
       const helpers = Object.fromEntries(REPO_HELPER_KEYS.map((key) => [key, ""]));
       return { authoritative: true, settings: { env, ...helpers } };
     },

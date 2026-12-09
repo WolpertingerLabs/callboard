@@ -49,8 +49,8 @@ import type { CronJob, Trigger, AgentConfig } from "shared";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
-import { childApiProfile, isNamedApiProfile } from "./api-profile-choice.js";
-import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
+import { childApiProfile, contentOriginFor, isNamedApiProfile } from "./api-profile-choice.js";
+import { DEFAULT_API_PROFILE_ID, type ApiProfileRef } from "shared/types/index.js";
 
 const log = createLogger("agent-tools");
 
@@ -140,6 +140,8 @@ export function buildAgentToolsSpec(
      * it is a named profile (see api-profile-choice.ts).
      */
     apiProfileId?: string;
+    /** The contained profile this chat's content came from (`metadata.contentOrigin`), if any. */
+    contentOrigin?: ApiProfileRef;
   },
 ): ToolServerSpec {
   // The calling chat's profile, when it is a named one. Its content (a
@@ -148,8 +150,16 @@ export function buildAgentToolsSpec(
   const namedCallerProfile =
     opts?.provider !== undefined && isNamedApiProfile(opts?.apiProfileId) ? { provider: opts.provider, apiProfileId: opts.apiProfileId! } : undefined;
   /** A saved cron/trigger action, stamped with the caller's named profile (and its engine). */
-  const stampAction = (action: CronJob["action"]): CronJob["action"] =>
-    namedCallerProfile ? { ...action, provider: namedCallerProfile.provider, apiProfile: namedCallerProfile.apiProfileId } : action;
+  /** The lineage a session or automation started here records (see contentOriginFor). */
+  const originHere =
+    opts?.provider !== undefined
+      ? contentOriginFor({ provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: opts.contentOrigin })
+      : undefined;
+  const stampAction = (action: CronJob["action"]): CronJob["action"] => ({
+    ...action,
+    ...(namedCallerProfile && { provider: namedCallerProfile.provider, apiProfile: namedCallerProfile.apiProfileId }),
+    ...(originHere && { contentOrigin: originHere }),
+  });
   const apiProfileArg = {
     apiProfile: z
       .string()
@@ -202,7 +212,7 @@ export function buildAgentToolsSpec(
               return textResult(`Error: ${providerModel.error}`);
             }
             const workspacePath = getAgentWorkspacePath(args.targetAlias);
-            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
+            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId, opts?.contentOrigin);
             if (!profile.ok) return jsonResult({ ok: false, error: profile.error, message: profile.message });
             await assertReasoningEffort({
               ...providerModel,
@@ -234,6 +244,7 @@ export function buildAgentToolsSpec(
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
               apiProfile: profile.id,
+              ...(originHere && { contentOrigin: originHere }),
               ...(getChatId?.() && { parentChatId: getChatId(), chatRole: "agent-consult" }),
             });
 
@@ -341,7 +352,7 @@ export function buildAgentToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
-            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
+            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId, opts?.contentOrigin);
             if (!profile.ok) return jsonResult({ ok: false, error: profile.error, message: profile.message });
             await assertReasoningEffort({
               ...providerModel,
@@ -362,6 +373,7 @@ export function buildAgentToolsSpec(
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
               apiProfile: profile.id,
+              ...(originHere && { contentOrigin: originHere }),
               ...(getChatId?.() && { parentChatId: getChatId(), chatRole: "agent-deploy" }),
             });
 
@@ -1096,7 +1108,13 @@ export function buildAgentToolsSpec(
         via: "agent",
         ...(getChatId && { getChatId }),
         // Recorded on a spawned run, so its steps stay on this chat's profile (api-profile-choice.ts).
-        ...(opts?.provider && { getApiProfile: () => ({ provider: opts.provider!, apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID }) }),
+        ...(opts?.provider && {
+          getApiProfile: () => ({
+            provider: opts.provider!,
+            apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID,
+            ...(opts.contentOrigin && { contentOrigin: opts.contentOrigin }),
+          }),
+        }),
         ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),
       }),
     ],

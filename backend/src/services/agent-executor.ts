@@ -12,7 +12,7 @@ import { compileSystemPrompt } from "./claude-compiler.js";
 import { appendActivity } from "./agent-activity.js";
 import { createLogger } from "../utils/logger.js";
 
-import type { ActivityEntry, EffortLevel, UiAgentProviderKind } from "shared";
+import type { ActivityEntry, ApiProfileRef, EffortLevel, UiAgentProviderKind } from "shared";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 
@@ -54,6 +54,8 @@ export interface ExecuteAgentOptions {
   effort?: EffortLevel;
   /** API profile name or id for the session; omitted ⇒ the provider's active profile. */
   apiProfile?: string;
+  /** The contained profile the session's content comes from (see SendMessageOptions.contentOrigin). */
+  contentOrigin?: ApiProfileRef;
   /**
    * Require the session to call objective_complete before it counts as done
    * — ends-without-calling gets nudged to continue. Default: false.
@@ -82,7 +84,7 @@ export interface ExecuteAgentResult {
  * Returns the chatId of the new session, or null if it failed.
  */
 export async function executeAgent(opts: ExecuteAgentOptions): Promise<ExecuteAgentResult | null> {
-  const { agentAlias, prompt, triggeredBy, metadata, maxTurns, provider, model, effort, apiProfile, requireExplicitCompletion } = opts;
+  const { agentAlias, prompt, triggeredBy, metadata, maxTurns, provider, model, effort, apiProfile, contentOrigin, requireExplicitCompletion } = opts;
 
   try {
     const config = getAgent(agentAlias);
@@ -121,6 +123,7 @@ export async function executeAgent(opts: ExecuteAgentOptions): Promise<ExecuteAg
       ...(model && { model }),
       ...(effort && { effort }),
       ...(apiProfile && { apiProfile }),
+      ...(contentOrigin && { contentOrigin }),
       ...(requireExplicitCompletion === true && { requireExplicitCompletion: true }),
       ...(opts.parentChatId && { parentChatId: opts.parentChatId, ...(opts.chatRole && { chatRole: opts.chatRole }) }),
     });

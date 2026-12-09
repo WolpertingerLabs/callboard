@@ -41,6 +41,8 @@ import type { PermissionRequestGate } from "./claude-session-options.js";
 import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
 import { apiProfileContributor } from "./api-profile-spawn.js";
+import type { ApiProfileRef } from "shared/types/index.js";
+import { chatContentOrigin } from "./api-profile-choice.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
@@ -1128,6 +1130,13 @@ export interface SendMessageOptions {
    */
   apiProfile?: string;
   /**
+   * New chats only: the contained API profile this chat's content comes from,
+   * when an agent started it from a chat bound by one (api-profile-choice.ts
+   * `contentOriginFor`). Stamped as `metadata.contentOrigin`; that profile's
+   * policy then applies to this chat's hand-offs and reads too.
+   */
+  contentOrigin?: ApiProfileRef;
+  /**
    * When true, the session is not considered done until it explicitly calls
    * a completion tool: objective_complete (injected for this run) for normal
    * sessions, or complete_job_step for job-step sessions. If the message
@@ -1487,6 +1496,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // changes. Default is not written: an unstamped chat runs on Default, so
       // a user with no profiles gets no new metadata at all.
       ...(newChatApiProfileId && newChatApiProfileId !== DEFAULT_API_PROFILE_ID && { apiProfileId: newChatApiProfileId }),
+      ...(opts.contentOrigin && { contentOrigin: opts.contentOrigin }),
     };
     // Link this chat into the parentage tree when spawned by another chat.
     // resolveParentage returns null when the parent has no stored record
@@ -2107,6 +2117,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           // This turn's API profile, so a child on the same engine inherits it
           // (a HIPAA chat's children stay on HIPAA) and job runs remember it.
           apiProfileId: effectiveProvenance(agentSettings)?.profileId ?? DEFAULT_API_PROFILE_ID,
+          // The contained profile this chat's content came from, if any: its policy binds the tools too.
+          contentOrigin: chatContentOrigin(initialMetadata),
           // The ceiling for start_chat_session / continue_chat: this session's
           // own effective policy, read live like every other permission check.
           // start_chat_session (without branch arguments) and continue_chat are
@@ -2226,6 +2238,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           // This turn's API profile: the agent tools keep a named profile's
           // content on it (see api-profile-choice.ts).
           apiProfileId: effectiveProvenance(agentSettings)?.profileId ?? DEFAULT_API_PROFILE_ID,
+          contentOrigin: chatContentOrigin(initialMetadata),
           // Same ceiling as callboard-tools: an agent chat a user started with
           // "ask" must not start or schedule allow-all runs.
           getPermissions: getDefaultPermissions,

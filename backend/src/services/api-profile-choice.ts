@@ -12,6 +12,7 @@ import {
   API_PROFILE_PROVIDERS,
   DEFAULT_API_PROFILE_ID,
   apiProfileProviderForHarness,
+  type ApiProfileRef,
   type CronAction,
   type JobDefinitionPayload,
   type JobRun,
@@ -24,7 +25,7 @@ import {
   resolveApiProfileSelection,
   type EffectiveSettings,
 } from "./effective-settings.js";
-import { currentApiProfilesListing, handoffAllowed, resolveApiProfileRefNow } from "./api-profiles.js";
+import { currentApiProfilesListing, handoffAllowed, isContainedProfile, resolveApiProfileRefNow } from "./api-profiles.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
 
 const engine = (provider: string | undefined) => provider || "claude-code";
@@ -59,16 +60,87 @@ export function implicitHandoffError(source: { provider: string | undefined; api
  * profiles, passes.
  */
 export function assertHandoffAllowed(
-  source: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  source: ContentSource | undefined,
   target: { provider: string | undefined; profileId: string },
   destination: string,
 ): void {
-  if (!source || !isNamedApiProfile(source.apiProfileId)) return;
-  const from = apiProfileProviderForHarness(engine(source.provider));
+  if (!source) return;
   const to = apiProfileProviderForHarness(engine(target.provider));
-  if (!from || !to) return;
-  if (handoffAllowed({ provider: from, id: source.apiProfileId! }, { provider: to, id: target.profileId })) return;
-  throw new ApiProfileContainedError(sourceProfileLabel(source.provider, source.apiProfileId!), destination);
+  if (!to) return;
+  const from = apiProfileProviderForHarness(engine(source.provider));
+  if (from && isNamedApiProfile(source.apiProfileId) && !handoffAllowed({ provider: from, id: source.apiProfileId! }, { provider: to, id: target.profileId })) {
+    throw new ApiProfileContainedError(sourceProfileLabel(source.provider, source.apiProfileId!), destination);
+  }
+  // Content that reached this chat from a contained profile stays bound by
+  // that profile's policy too, however many hops away: HIPAA → X (open) →
+  // Default is refused at the second hop.
+  const origin = source.contentOrigin;
+  if (origin && !handoffAllowed(origin, { provider: to, id: target.profileId })) {
+    throw new ApiProfileContainedError(sourceProfileLabel(origin.provider, origin.id), destination);
+  }
+}
+
+/** Where a chat's content may go on an agent's initiative: its engine, its profile, and the contained profile its content came from, if any. */
+export interface ContentSource {
+  provider: string | undefined;
+  apiProfileId: string | undefined;
+  contentOrigin?: ApiProfileRef;
+}
+
+/** A chat's recorded `contentOrigin`, when well formed. */
+export function chatContentOrigin(meta: Readonly<Record<string, unknown>> | undefined): ApiProfileRef | undefined {
+  const raw = meta?.contentOrigin as Partial<ApiProfileRef> | undefined;
+  if (!raw || typeof raw !== "object" || typeof raw.id !== "string") return undefined;
+  const provider = apiProfileProviderForHarness(raw.provider);
+  return provider ? { provider, id: raw.id } : undefined;
+}
+
+/**
+ * The `contentOrigin` a chat started from `source` on an agent's initiative
+ * records: the source's own origin if it has one, else the source's profile
+ * when that profile is contained, else none (content from an open profile or
+ * Default carries no lineage).
+ */
+export function contentOriginFor(source: ContentSource | undefined): ApiProfileRef | undefined {
+  if (!source) return undefined;
+  if (source.contentOrigin) return source.contentOrigin;
+  const provider = apiProfileProviderForHarness(engine(source.provider));
+  if (!provider || !isNamedApiProfile(source.apiProfileId)) return undefined;
+  return isContainedProfile(provider, source.apiProfileId!) ? { provider, id: source.apiProfileId! } : undefined;
+}
+
+/** The contained profiles a chat's content is bound by: its own (if contained) and its origin. */
+function governingProfiles(target: ContentSource): ApiProfileRef[] {
+  const out: ApiProfileRef[] = [];
+  const provider = apiProfileProviderForHarness(engine(target.provider));
+  if (provider && isNamedApiProfile(target.apiProfileId) && isContainedProfile(provider, target.apiProfileId!))
+    out.push({ provider, id: target.apiProfileId! });
+  if (target.contentOrigin && !out.some((r) => r.provider === target.contentOrigin!.provider && r.id === target.contentOrigin!.id))
+    out.push(target.contentOrigin);
+  return out;
+}
+
+/**
+ * Why a tool on `caller`'s chat may not read `target`'s content (its
+ * transcript, title, pending tool input), or `undefined`. The read side of
+ * `contentPolicy`: a chat on a contained profile, or carrying a contained
+ * `contentOrigin`, is readable only from a chat on that profile or one it
+ * allows. A caller whose profile is unknown counts as Default. User reads
+ * through the UI don't go through this.
+ */
+export function readRefusal(caller: { provider: string | undefined; apiProfileId: string | undefined } | undefined, target: ContentSource): string | undefined {
+  const governing = governingProfiles(target);
+  if (governing.length === 0) return undefined;
+  const callerProvider = apiProfileProviderForHarness(engine(caller?.provider));
+  const callerId = caller?.provider !== undefined && caller.apiProfileId ? caller.apiProfileId : DEFAULT_API_PROFILE_ID;
+  for (const g of governing) {
+    if (callerProvider && handoffAllowed(g, { provider: callerProvider, id: callerId })) continue;
+    return (
+      `That chat's content is kept on the API profile "${sourceProfileLabel(g.provider, g.id)}", and this chat is not on it or a profile it allows, ` +
+      "so it can't be read from here. Ask the user to open it."
+    );
+  }
+  return undefined;
 }
 
 /**
@@ -129,6 +201,7 @@ export function childApiProfile(
   childProvider: string | undefined,
   callerProvider: string | undefined,
   callerProfileId: string | undefined,
+  callerOrigin?: ApiProfileRef,
 ): ChildProfileChoice {
   const sameEngine = callerProvider !== undefined && engine(callerProvider) === engine(childProvider);
   const explicit = requested?.trim() ? requested.trim() : undefined;
@@ -141,7 +214,7 @@ export function childApiProfile(
     const selection = resolveApiProfileSelection({ kind: "new-chat", provider: childProvider, ...(profile && { profile }) });
     // A contained caller's content may only go to its own profile or one it allows.
     assertHandoffAllowed(
-      { provider: callerProvider, apiProfileId: callerProfileId },
+      { provider: callerProvider, apiProfileId: callerProfileId, contentOrigin: callerOrigin },
       { provider: childProvider, profileId: selection.profileId },
       `a session on ${engine(childProvider)}`,
     );
@@ -166,10 +239,15 @@ export function childApiProfile(
  * whenever either is on a named one. A caller whose profile is unknown may
  * only continue chats on Default.
  */
-export function continueAcrossProfilesRefusal(
-  caller: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
-  target: { provider: string | undefined; apiProfileId: string | undefined },
-): string | undefined {
+export function continueAcrossProfilesRefusal(caller: ContentSource | undefined, target: ContentSource): string | undefined {
+  // Lineage first: content bound by a contained origin stays among chats bound by the same one.
+  const key = (c: ContentSource | undefined) => {
+    const g = c ? (c.contentOrigin ?? governingProfiles(c)[0]) : undefined;
+    return g ? `${g.provider}:${g.id}` : "";
+  };
+  if ((caller?.contentOrigin || target.contentOrigin) && key(caller) !== key(target)) {
+    return "The two chats' content is bound to different API profiles (one of them came from a contained profile), so continuing across them from here is refused. Ask the user to continue it.";
+  }
   const callerNamed = caller !== undefined && isNamedApiProfile(caller.apiProfileId);
   const targetNamed = isNamedApiProfile(target.apiProfileId);
   if (!callerNamed && !targetNamed) return undefined;

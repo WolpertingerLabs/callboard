@@ -731,14 +731,79 @@ being switched *from*.
   on the stored one, so they have nothing to check.
 - Helper: `services/expected-api-profile.ts`.
 
-### Residuals (pre-existing, not changed here)
+### Security review round 3
 
-- **Reading another chat.** `read_session_messages`, `get_chat_view` and a
-  `continue_chat` result return a chat's content to whichever chat called the
-  tool, and that caller then sends it on its own profile. A chat on Default can
-  therefore read a HIPAA chat's transcript into Default's context. Scoping the
-  read tools by profile is a separate change; until then, a user mixing
-  profiles should treat any chat with callboard tools as able to read others.
+- **Route variables by pattern, not by list.** A named-profile chat blanks
+  (`""`) every variable that can choose where Claude Code sends a request or
+  with which credential (`isClaudeRouteVar`), unless the profile sets it:
+  - every `ANTHROPIC_*` except `ANTHROPIC_CONFIG_DIR`;
+  - every `CLAUDE_CODE_USE_*` provider switch (Bedrock, Vertex, Foundry,
+    Mantle, Anthropic on AWS or Google Cloud, Gateway, and any added later);
+  - `AWS_BEARER_TOKEN_*`;
+  - the `CLAUDE_*` base URLs, tokens and keys.
+
+  The claude.ai login's variables are left alone only in the login's own
+  modes. Blanking happens over every name present, in both places:
+  - In the process env: the known lists plus every matching name in the
+    daemon's env.
+  - At flag level: the same, plus the names in the user's `settings.json` env
+    and the project's `.claude/settings*.json` env (`settingsFileEnvNames`).
+
+  Codex works the same way (`isCodexRouteVar`: `OPENAI_*`, `AZURE_OPENAI_*`,
+  `OPENROUTER_*`, `CODEX_*` keys, tokens and base URLs). `claude-route-vars.test.ts`
+  pulls the provider switches and endpoint and credential names out of the
+  bundled CLI binary and fails on any the pattern doesn't cover, so an SDK bump
+  that adds one fails CI.
+- **pi** only reads credentials or endpoints from the environment for
+  providers whose design needs it (Bedrock, Vertex, Azure). Those are refused
+  for named pi profiles, and every other pi provider needs the profile's key.
+- **Telemetry.** Every named profile pins `OTEL_LOG_USER_PROMPTS=0`,
+  `OTEL_LOG_TOOL_DETAILS=0` and `OTEL_LOG_TOOL_CONTENT=0`, in the process env
+  and at flag level. Named Codex profiles get `-c otel.log_user_prompt=false`.
+  A contained profile also sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  **By design, users lose prompt and tool-content telemetry in named-profile
+  chats**, while usage metrics still flow. The user's `otelHeadersHelper` is
+  switched off along with every other credential helper, so an exporter that
+  needs it gets no auth headers in these chats.
+- **Proxies.** `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase
+  forms are pinned at flag level to the daemon's own values (blank if unset).
+  The machine's proxy still applies, but a settings-file proxy can't be
+  swapped in.
+- **Content lineage (`contentOrigin`).** A chat started by an agent-initiated
+  hand-off from a chat bound to a contained profile records
+  `metadata.contentOrigin: { provider, id }`: the source's own origin if it has
+  one, else the source's profile. Every later agent-initiated hand-off from it
+  must satisfy the origin's policy as well as its own profile's, so
+  HIPAA → X (open, allowed by HIPAA) → Default is refused at the second hop.
+  - Lineage travels through `start_chat_session`, `deploy_agent` /
+    `talk_to_agent`, job runs (`spawnApiProfile.contentOrigin`, inherited by
+    sub-jobs and stamped on step chats), and agent-saved cron and trigger
+    actions (`action.contentOrigin`).
+  - Same-engine forks, asides and continuations keep it. A user's hand-off to
+    another engine starts none.
+  - `continue_chat` stays within one lineage.
+- **Reads.** The read side of the same policy (`readRefusal`): an MCP tool
+  returns another chat's content only when that chat is not bound to a
+  contained profile (its own, or its `contentOrigin`) or the caller is on that
+  profile or one it allows.
+  - `read_session_messages` refuses (`api_profile_contained`).
+  - `search_chats` leaves such rows out (`withheld`).
+  - `get_chat_tree` keeps the node but drops its title, quotes and status
+    text (`contentWithheld`).
+  - `list_pending_requests` leaves out such a child's pending tool input.
+  - Reads in the UI are not affected.
+
+### Residuals
+
+- **Shared stores.** Storage items, artifacts and canvases record no owning
+  chat, so the read rules can't scope them: a contained chat's agent that
+  saves content there makes it readable from any chat.
+- **What a contained policy can't stop.** An agent with Bash can still `curl`
+  content anywhere. Drawlatch proxy tools, `notify_user` and third-party MCP
+  servers are outside the policy too. It guards against accidents and
+  injection steering, not a determined agent.
+- **Managed (enterprise policy) Claude Code settings** outrank flag-level
+  settings, so a managed `env` would still apply.
 - **pi's own tools** run in the daemon's process and inherit its environment,
   which callboard's env isolation does not reach (pi takes no subprocess env).
 - **One login per install.** A Claude Code or Codex chat's tools can still run

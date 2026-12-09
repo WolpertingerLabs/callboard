@@ -285,6 +285,7 @@ function considerTrigger(agent: AgentConfig, trigger: Trigger, event: StoredEven
     ...(trigger.action.model && { model: trigger.action.model }),
     ...(trigger.action.effort && { effort: trigger.action.effort }),
     ...(trigger.action.apiProfile && { apiProfile: trigger.action.apiProfile }),
+    ...(trigger.action.contentOrigin && { contentOrigin: trigger.action.contentOrigin }),
     ...(trigger.action.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   }).catch((err) => {
     log.error(`Trigger dispatch failed for ${agent.alias}/${trigger.id}: ${err.message}`);

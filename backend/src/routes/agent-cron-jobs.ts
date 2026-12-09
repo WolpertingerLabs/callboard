@@ -164,6 +164,7 @@ agentCronJobsRouter.post("/:jobId/run", async (req: Request, res: Response): Pro
     ...(job.action?.model && { model: job.action.model }),
     ...(job.action?.effort && { effort: job.action.effort }),
     ...(job.action?.apiProfile && { apiProfile: job.action.apiProfile }),
+    ...(job.action?.contentOrigin && { contentOrigin: job.action.contentOrigin }),
     ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   }).catch((err) => {
     log.error(`Manual cron run failed for job ${jobId}: ${err}`);

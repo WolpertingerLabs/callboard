@@ -635,8 +635,14 @@ export function namedHarnessProfileProblem(s: EffectiveSettings, harness: Harnes
     if (mode === "api-key" && !s.codexApiKey?.trim()) return "is in API-key mode but has no OpenAI API key";
     return undefined;
   }
+  if (PI_AMBIENT_PROVIDERS.has((s.piProviderId ?? "").trim())) {
+    return `uses the pi provider "${s.piProviderId}", which takes its credentials or endpoint from the environment (AWS, Google Cloud or Azure settings), so a named profile can't keep it on its own`;
+  }
   return s.piApiKey?.trim() ? undefined : "has no API key (a named pi profile never uses a key from the environment)";
 }
+
+/** pi providers that read credentials or endpoints from the process environment whatever key is set. */
+const PI_AMBIENT_PROVIDERS = new Set(["amazon-bedrock", "google-vertex", "azure", "azure-openai-responses"]);
 
 /** Throw {@link ApiProfileConfigError} when {@link namedHarnessProfileProblem} finds one. */
 export function assertNamedHarnessProfileUsable(s: EffectiveSettings, harness: HarnessApiProfileProvider, profileName: string): void {
@@ -906,16 +912,31 @@ export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, 
 }
 
 /** Claude Code's credential and endpoint variables: every one is set, to a value or to "", in an isolated env. */
+/**
+ * The Claude Code variables a named profile always sets, to its value or "".
+ * Not the whole set: {@link isClaudeRouteVar} decides that by pattern, over
+ * every name actually present (see the callers), because Claude Code keeps
+ * adding provider switches and endpoint variables and a fixed list goes stale.
+ * `claude-route-vars.test.ts` checks the pattern against the bundled CLI.
+ */
 const CLAUDE_CODE_CREDENTIAL_VARS = [
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_UNIX_SOCKET",
+  "ANTHROPIC_API_HOST",
+  "CLAUDE_CODE_API_BASE_URL",
+  "AWS_BEARER_TOKEN_BEDROCK",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "CLAUDE_CODE_USE_GATEWAY",
 ] as const;
-/** Claude Code's model variables; a named profile sets every one (blank ones to "") at flag level. */
+/** Claude Code's model variables; a named profile sets every one (blank ones to ""). */
 const CLAUDE_CODE_MODEL_VARS = [
   "ANTHROPIC_MODEL",
   "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -924,6 +945,48 @@ const CLAUDE_CODE_MODEL_VARS = [
   "ANTHROPIC_SMALL_FAST_MODEL",
   "CLAUDE_CODE_SUBAGENT_MODEL",
 ] as const;
+/** The claude.ai login's variables: left alone in the login's own modes, blanked in every other. */
+const CLAUDE_LOGIN_VARS = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"]);
+/** Matches {@link isClaudeRouteVar} but configures Claude Code, not where it sends anything. */
+const CLAUDE_ROUTE_VAR_EXCEPTIONS = new Set(["ANTHROPIC_CONFIG_DIR"]);
+
+/**
+ * Whether `name` can choose where Claude Code sends a request, or with which
+ * credential: every `ANTHROPIC_*` variable, every `CLAUDE_CODE_USE_*` provider
+ * switch, Bedrock's bearer tokens, and the `CLAUDE_*` endpoints, tokens and
+ * keys. A named profile sets those it uses and blanks every other one present.
+ */
+export function isClaudeRouteVar(name: string): boolean {
+  if (CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name)) return false;
+  return (
+    name.startsWith("ANTHROPIC_") ||
+    name.startsWith("CLAUDE_CODE_USE_") ||
+    name.startsWith("AWS_BEARER_TOKEN_") ||
+    /^CLAUDE_[A-Z0-9_]*(BASE_URL|_TOKEN|API_KEY|API_HOST|_OAUTH_URL|_PROXY_URL)$/.test(name)
+  );
+}
+
+/**
+ * Codex's equivalent: every `OPENAI_*` and `AZURE_OPENAI_*` variable, the
+ * OpenRouter key convention, and `CODEX_*` keys, tokens and endpoints (not
+ * `CODEX_HOME`, which is set).
+ */
+export function isCodexRouteVar(name: string): boolean {
+  return (
+    name.startsWith("OPENAI_") || name.startsWith("AZURE_OPENAI_") || name.startsWith("OPENROUTER_") || /^CODEX_[A-Z0-9_]*(API_KEY|_TOKEN|BASE_URL)$/.test(name)
+  );
+}
+
+/**
+ * Telemetry Claude Code may export, pinned off for every named profile: a
+ * user's OTLP exporter (in their settings or the daemon's env) would
+ * otherwise receive the chat's prompts and tool payloads. By design, such
+ * chats lose prompt-content telemetry; usage metrics still flow.
+ */
+const NAMED_PROFILE_TELEMETRY_PINS = { OTEL_LOG_USER_PROMPTS: "0", OTEL_LOG_TOOL_DETAILS: "0", OTEL_LOG_TOOL_CONTENT: "0" } as const;
+
+/** The proxy variables, pinned at flag level to the daemon's own values: a settings-file proxy can't be swapped in. */
+export const PROXY_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"] as const;
 
 /**
  * The `env` a Claude Code chat on a named profile passes as **flag-level**
@@ -931,50 +994,75 @@ const CLAUDE_CODE_MODEL_VARS = [
  * alone is not enough: Claude Code applies the `env` of the user's
  * `settings.json` (and a trusted repo's `.claude/settings.json`) over its
  * process env, so a regular gateway configured there would take a HIPAA
- * chat's requests. Flag-level settings outrank both. Every credential,
- * endpoint and model variable is set, blank ones to "".
+ * chat's requests. Flag-level settings outrank both. It carries:
+ * - the profile's credential, endpoint and model variables, and "" for every
+ *   other {@link isClaudeRouteVar} name in `presentNames` (what the process
+ *   env and those settings files hold) or the known lists;
+ * - the telemetry pins (and, on a contained profile, no nonessential traffic);
+ * - the proxy variables as the daemon has them (`daemonEnv`), blank if unset.
  */
-export function namedProfileClaudeFlagEnv(settings: EffectiveSettings): Record<string, string> | undefined {
+export function namedProfileClaudeFlagEnv(
+  settings: EffectiveSettings,
+  presentNames: Iterable<string> = [],
+  daemonEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> | undefined {
   if (isolatedHarness(settings) !== "claude-code") return undefined;
   const env = getApiEnvOverrides(settings);
   const out: Record<string, string> = {};
-  for (const name of [...CLAUDE_CODE_CREDENTIAL_VARS, "CLAUDE_CODE_OAUTH_TOKEN", ...CLAUDE_CODE_MODEL_VARS]) {
-    if (name === "CLAUDE_CODE_OAUTH_TOKEN" && env[name] === undefined) continue; // the login, in the login's own modes
+  const names = new Set<string>([...CLAUDE_CODE_CREDENTIAL_VARS, ...CLAUDE_CODE_MODEL_VARS, ...CLAUDE_LOGIN_VARS, ...presentNames, ...Object.keys(env)]);
+  for (const name of names) {
+    if (!isClaudeRouteVar(name) && !(CLAUDE_CODE_MODEL_VARS as readonly string[]).includes(name)) continue;
+    // The login, in the login's own modes: the process env decides (getApiEnvOverrides leaves it unset there).
+    if (CLAUDE_LOGIN_VARS.has(name) && env[name] === undefined) continue;
     out[name] = env[name] ?? "";
   }
-  if (env.DISABLE_PROMPT_CACHING) out.DISABLE_PROMPT_CACHING = env.DISABLE_PROMPT_CACHING;
+  for (const [name, value] of Object.entries(env))
+    if (/^(OTEL_|DISABLE_PROMPT_CACHING$|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC$)/.test(name)) out[name] = value;
+  for (const name of PROXY_VARS) out[name] = daemonEnv[name] ?? "";
   return out;
 }
 
-/** Codex's (and the OpenAI / OpenRouter key conventions'): likewise. */
+/** Codex's credential variables that every isolated env sets, to a value or "". */
 const CODEX_CREDENTIAL_VARS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "OPENROUTER_API_KEY"] as const;
 
 /**
  * The session env for a chat whose own harness is on a named profile. Unlike
  * the Default env, which injects only what is set and leaves the daemon's
  * environment authoritative for the rest, this one:
- * - sets every credential and endpoint variable of the chat's harness, to the
- *   profile's value or to "" (so an ambient key, token, base URL or Bedrock /
- *   Vertex switch can't join or redirect the request);
+ * - sets every credential and endpoint variable of the chat's harness to the
+ *   profile's value or to "": the known lists, plus every {@link isClaudeRouteVar}
+ *   / {@link isCodexRouteVar} name the daemon's env holds (so an ambient key,
+ *   token, base URL or provider switch can't join or redirect the request);
  * - names the endpoint outright (the profile's, OpenRouter's or the vendor's);
- * - blanks the OTHER harnesses' credential variables, so a tool call inside the
- *   chat (`codex exec`, `curl` with `$ANTHROPIC_API_KEY`) can't reach a Default
- *   or active profile's account;
+ * - blanks the OTHER harnesses' credential variables the same way, so a tool
+ *   call inside the chat (`codex exec`, `curl` with `$ANTHROPIC_API_KEY`) can't
+ *   reach a Default or active profile's account;
+ * - pins prompt and tool content out of Claude Code's telemetry, and on a
+ *   contained profile turns off its nonessential traffic;
  * - refuses ({@link ApiProfileConfigError}) a profile its mode can't run on.
  * Chats on Default never get here, so their env is unchanged.
  */
 function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider): Record<string, string> {
-  assertNamedHarnessProfileUsable(s, harness, effectiveProvenance(s)?.profileName ?? "(unnamed)");
+  const provenance = effectiveProvenance(s);
+  assertNamedHarnessProfileUsable(s, harness, provenance?.profileName ?? "(unnamed)");
   const env: Record<string, string> = {};
   for (const name of [...CLAUDE_CODE_CREDENTIAL_VARS, ...CODEX_CREDENTIAL_VARS]) env[name] = "";
+  for (const name of Object.keys(process.env)) {
+    if (isClaudeRouteVar(name) || isCodexRouteVar(name)) env[name] = "";
+  }
+  // The login is left as the daemon has it unless a mode below rules it out.
+  for (const name of CLAUDE_LOGIN_VARS) delete env[name];
+  if (harness !== "claude-code") for (const name of CLAUDE_LOGIN_VARS) env[name] = "";
   env.CODEX_HOME = s.codexHome?.trim() || join(homedir(), ".codex");
+  Object.assign(env, NAMED_PROFILE_TELEMETRY_PINS);
+  if (provenance?.contained) env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 
   if (harness === "claude-code") {
     if (s.claudeCodeUseOpenRouter) {
       env.ANTHROPIC_BASE_URL = s.claudeCodeOpenRouterBaseUrl?.trim() || OPENROUTER_ANTHROPIC_BASE_URL;
       env.ANTHROPIC_AUTH_TOKEN = s.claudeCodeOpenRouterApiKey!.trim();
       // The login is not what authenticates here: an ambient OAuth token must not either.
-      env.CLAUDE_CODE_OAUTH_TOKEN = "";
+      for (const name of CLAUDE_LOGIN_VARS) env[name] = "";
       const roles = latestAnthropicRoleModels();
       const set = (name: string, value: string | undefined) => value && (env[name] = value);
       set("ANTHROPIC_MODEL", s.claudeCodeOpenRouterModel);
@@ -992,7 +1080,7 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
         env.ANTHROPIC_BASE_URL = s.apiBaseUrl?.trim() || ANTHROPIC_DEFAULT_BASE_URL;
         if (s.apiKey?.trim()) env.ANTHROPIC_API_KEY = s.apiKey.trim();
         if (s.authToken?.trim()) env.ANTHROPIC_AUTH_TOKEN = s.authToken.trim();
-        if (manual) env.CLAUDE_CODE_OAUTH_TOKEN = "";
+        if (manual) for (const name of CLAUDE_LOGIN_VARS) env[name] = "";
       }
       if (s.model) env.ANTHROPIC_MODEL = s.model;
       if (s.defaultOpusModel) env.ANTHROPIC_DEFAULT_OPUS_MODEL = s.defaultOpusModel;
@@ -1010,7 +1098,8 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
     }
   }
   // pi runs in-process and takes its key as config (required for a named
-  // profile), so it needs nothing here; its env only blanks the others'.
+  // profile, and providers that take ambient credentials are refused), so it
+  // needs nothing here; its env only blanks the others'.
   return env;
 }
 

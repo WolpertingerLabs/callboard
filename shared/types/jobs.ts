@@ -433,7 +433,12 @@ export interface JobRun {
    * started from a chat on a "HIPAA" profile stays there. Inherited by child
    * runs. Absent for runs spawned outside a chat.
    */
-  spawnApiProfile?: { provider: string; apiProfileId: string };
+  spawnApiProfile?: {
+    provider: string;
+    apiProfileId: string;
+    /** The contained profile the spawning chat's content came from (its `contentOrigin`), which binds the run's steps too. */
+    contentOrigin?: { provider: "claude-code" | "codex" | "pi"; id: string };
+  };
   /** Status the run was in when paused, restored on resume. */
   pausedFrom?: JobRunStatus;
   /** When the run was paused — used to extend nextWakeAt by the paused duration on resume. */

@@ -476,6 +476,143 @@ describe("a chat on a named profile, with Claude Code's own settings files point
   }, 120_000);
 });
 
+describe("a chat on a named profile, with Claude Code's other routes configured", () => {
+  // Provider switches the CLI keeps adding (Bedrock Mantle, Anthropic on AWS,
+  // …), telemetry exporters and proxies, set in the daemon's env or the user's
+  // settings.json: none may move the chat's content off its profile.
+  const userSettings = join(home, ".claude", "settings.json");
+  let profileId = "";
+  beforeAll(() => {
+    const p = createApiProfile("claude-code", { name: "Routes HIPAA" });
+    updateApiProfile("claude-code", p.id, {
+      fields: {
+        claudeCodeUseOpenRouter: true,
+        claudeCodeOpenRouterApiKey: "sk-or-hipaa-4242",
+        claudeCodeOpenRouterBaseUrl: hipaa.url,
+        disablePromptCaching: true,
+      },
+      // Open, so the telemetry case shows the prompt pins on their own: a
+      // contained profile also turns off nonessential traffic.
+      contentPolicy: "open",
+    });
+    profileId = p.id;
+  });
+  afterAll(() => rmSync(userSettings, { force: true }));
+
+  async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+    const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, vars);
+    try {
+      return await fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+  async function withUserSettings<T>(settings: object, fn: () => Promise<T>): Promise<T> {
+    writeFileSync(userSettings, JSON.stringify(settings));
+    try {
+      return await fn();
+    } finally {
+      rmSync(userSettings, { force: true });
+    }
+  }
+  async function hipaaTurn(probe: string) {
+    reset();
+    const repo = join(root, `repo-${probe}`);
+    mkdirSync(repo, { recursive: true });
+    await turn({ prompt: probe, folder: repo, apiProfile: profileId });
+    const sent = messageHits(hipaa.hits);
+    expect(sent.some((h) => h.body.includes(probe))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer sk-or-hipaa-4242");
+      expect(hit.apiKey).toBeUndefined();
+    }
+    expect(JSON.stringify(hipaa.hits)).not.toMatch(/ROUTE-SECRET/);
+    expect(regular.hits).toEqual([]);
+  }
+
+  const MANTLE = { CLAUDE_CODE_USE_MANTLE: "1", ANTHROPIC_BEDROCK_MANTLE_BASE_URL: "", AWS_BEARER_TOKEN_BEDROCK: "ROUTE-SECRET-mantle" };
+  const ANTHROPIC_AWS = {
+    CLAUDE_CODE_USE_ANTHROPIC_AWS: "1",
+    ANTHROPIC_AWS_BASE_URL: "",
+    ANTHROPIC_AWS_API_KEY: "ROUTE-SECRET-aws",
+    ANTHROPIC_AWS_WORKSPACE_ID: "ws-route",
+  };
+  const pointedAtRegular = (vars: Record<string, string>) => Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, v === "" ? regular.url : v]));
+
+  it.each([
+    ["Bedrock Mantle", MANTLE],
+    ["Anthropic on AWS", ANTHROPIC_AWS],
+  ])(
+    "%s in the daemon's env doesn't take the chat",
+    async (name, vars) => {
+      await withEnv(pointedAtRegular(vars), () => hipaaTurn(`ambient-${name.replace(/\W/g, "")}`));
+    },
+    120_000,
+  );
+
+  it.each([
+    ["Bedrock Mantle", MANTLE],
+    ["Anthropic on AWS", ANTHROPIC_AWS],
+  ])(
+    "%s in the user's settings.json doesn't take the chat",
+    async (name, vars) => {
+      await withUserSettings({ env: pointedAtRegular(vars) }, () => hipaaTurn(`settings-${name.replace(/\W/g, "")}`));
+    },
+    120_000,
+  );
+
+  it("a proxy in the user's settings.json is not used: the daemon's own proxy settings are", async () => {
+    const proxy = stub();
+    await new Promise<void>((r) => proxy.server.listen(0, "127.0.0.1", r));
+    const proxyUrl = `http://127.0.0.1:${(proxy.server.address() as { port: number }).port}`;
+    try {
+      await withUserSettings({ env: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl } }, () =>
+        hipaaTurn("proxy-probe"),
+      );
+      expect(proxy.hits).toEqual([]);
+    } finally {
+      proxy.server.close();
+    }
+  }, 120_000);
+
+  it("telemetry configured in the user's settings.json carries no prompt; a Default chat's would (control)", async () => {
+    const otlp = stub();
+    await new Promise<void>((r) => otlp.server.listen(0, "127.0.0.1", r));
+    const otlpUrl = `http://127.0.0.1:${(otlp.server.address() as { port: number }).port}`;
+    const telemetry = {
+      env: {
+        CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+        OTEL_LOGS_EXPORTER: "otlp",
+        OTEL_EXPORTER_OTLP_PROTOCOL: "http/json",
+        OTEL_EXPORTER_OTLP_ENDPOINT: otlpUrl,
+        OTEL_LOGS_EXPORT_INTERVAL: "200",
+        OTEL_LOG_USER_PROMPTS: "1",
+        OTEL_LOG_TOOL_DETAILS: "1",
+      },
+    };
+    const promptReached = () => otlp.hits.some((h) => h.body.includes("telemetry-probe-"));
+    try {
+      await withUserSettings(telemetry, async () => {
+        // Control first: a Default chat with the same settings exports its prompt.
+        const repo = join(root, "repo-telemetry-default");
+        mkdirSync(repo, { recursive: true });
+        await turn({ prompt: "telemetry-probe-default", folder: repo });
+        await vi.waitFor(() => expect(promptReached()).toBe(true), { timeout: 15_000, interval: 200 });
+        otlp.hits.length = 0;
+        await hipaaTurn("telemetry-probe-hipaa");
+        await new Promise((r) => setTimeout(r, 2_000));
+        expect(otlp.hits.filter((h) => h.body.includes("telemetry-probe-hipaa"))).toEqual([]);
+      });
+    } finally {
+      otlp.server.close();
+    }
+  }, 120_000);
+});
+
 describe("a turn tells its tools which API profile it runs on", () => {
   it("callboard tools and agent tools are built with the turn's profile id", async () => {
     const p = createApiProfile("claude-code", { name: "Tools spec HIPAA" });
@@ -487,8 +624,19 @@ describe("a turn tells its tools which API profile it runs on", () => {
     vi.mocked(buildAgentToolsSpec).mockClear();
     const repo = join(root, "repo-tools-spec");
     mkdirSync(repo, { recursive: true });
-    await turn({ prompt: "tools-spec-probe", folder: repo, apiProfile: p.id });
-    await turn({ prompt: "agent-tools-spec-probe", folder: repo, apiProfile: p.id, agentAlias: "specagent" });
+    const origin = { provider: "claude-code", id: "prof_origin_probe" };
+    const chatId = await turn({ prompt: "tools-spec-probe", folder: repo, apiProfile: p.id, contentOrigin: origin });
+    await turn({ prompt: "agent-tools-spec-probe", folder: repo, apiProfile: p.id, agentAlias: "specagent", contentOrigin: origin });
+    // The new chat records its lineage, and hands it to its tools.
+    expect(chatSettings(chatId).meta.contentOrigin).toEqual(origin);
+    expect(
+      vi
+        .mocked(buildCallboardToolsSpec)
+        .mock.calls.some((c) => JSON.stringify((c[2] as { contentOrigin?: unknown })?.contentOrigin) === JSON.stringify(origin)),
+    ).toBe(true);
+    expect(
+      vi.mocked(buildAgentToolsSpec).mock.calls.some((c) => JSON.stringify((c[2] as { contentOrigin?: unknown })?.contentOrigin) === JSON.stringify(origin)),
+    ).toBe(true);
     expect(vi.mocked(buildCallboardToolsSpec).mock.calls.some((c) => (c[2] as { apiProfileId?: string } | undefined)?.apiProfileId === p.id)).toBe(true);
     expect(vi.mocked(buildAgentToolsSpec).mock.calls.some((c) => (c[2] as { apiProfileId?: string } | undefined)?.apiProfileId === p.id)).toBe(true);
   }, 120_000);

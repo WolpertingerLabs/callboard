@@ -229,6 +229,12 @@ const isHarnessProvider = (value: unknown): value is HarnessApiProfileProvider =
  * allow nothing). A profile that no longer exists is treated as contained
  * with no list: its chats can't run anyway.
  */
+/** Whether `provider`'s named profile `id` is contained (absent policy ⇒ contained; a deleted profile counts as contained). Default never is. */
+export function isContainedProfile(provider: HarnessApiProfileProvider, id: string): boolean {
+  if (id === DEFAULT_API_PROFILE_ID) return false;
+  return findApiProfile(getAgentSettings(), provider, id)?.contentPolicy !== "open";
+}
+
 export function handoffAllowed(
   source: { provider: HarnessApiProfileProvider; id: string },
   target: { provider: HarnessApiProfileProvider; id: string },

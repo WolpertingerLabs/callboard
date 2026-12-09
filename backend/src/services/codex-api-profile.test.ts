@@ -117,6 +117,9 @@ describe("a Codex chat on a named profile", () => {
       openai_base_url: "https://chatgpt.com/backend-api/codex",
       chatgpt_base_url: "https://chatgpt.com/backend-api/",
     });
+    // Every named profile keeps prompts out of a config.toml telemetry exporter.
+    expect(login).toMatchObject({ otel: { log_user_prompt: false } });
+    expect((await sdkOptionsFor("cx_hipaa")).codexOpts.config).toMatchObject({ otel: { log_user_prompt: false } });
     const key = await sdkOptionsFor("cx_key");
     expect(key.codexOpts.config).toMatchObject({ model_provider: "openai", openai_base_url: "https://api.openai.com/v1" });
     expect(key.codexOpts.baseUrl).toBe("https://api.openai.com/v1");
@@ -129,6 +132,6 @@ describe("a Codex chat on a named profile", () => {
     expect(model).toBe("gpt-regular");
     expect(codexOpts.config?.model_providers).toBeUndefined();
     // Default leaves the user's config.toml in charge, as before profiles.
-    for (const key of ["model_provider", "openai_base_url", "chatgpt_base_url"]) expect(codexOpts.config).not.toHaveProperty(key);
+    for (const key of ["model_provider", "openai_base_url", "chatgpt_base_url", "otel"]) expect(codexOpts.config).not.toHaveProperty(key);
   });
 });
