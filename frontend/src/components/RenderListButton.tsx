@@ -64,7 +64,10 @@ export default function RenderListButton({
                 tabIndex={-1}
                 className="fork-point-menu-item"
                 onClick={() => {
-                  close();
+                  // Focus back to the button: the row goes with the menu, and
+                  // nothing at the scroll target takes it (unlike an aside,
+                  // whose panel does), so it would otherwise fall to <body>.
+                  close(true);
                   onSelect(render.index);
                 }}
                 title={`${render.label} — ${render.detail}`}

@@ -654,3 +654,19 @@ it("the main header lists the chat's artifacts and opens its gallery; the aside 
   fireEvent.click(gallery);
   expect(screen.getByRole("dialog", { name: "Media viewer" })).toBeTruthy();
 });
+
+it("the header's gallery count and artifacts list follow a chat switch", async () => {
+  session.renders = true;
+  render(page("/chat/original"));
+  await screen.findByRole("button", { name: "Open the gallery: 1 image or video in this chat" });
+  await screen.findByRole("button", { name: "1 artifact in this chat" });
+
+  // One Chat instance across /chat/:id: the gallery and the list must not carry the old chat's media.
+  fireEvent.click(screen.getByRole("button", { name: "sidebar: other chat" }));
+  await screen.findByText("because of reasons");
+  await waitFor(() => expect(screen.queryByRole("button", { name: /Open the gallery/ })).toBeNull());
+  expect(screen.queryByRole("button", { name: /artifacts? in this chat/ })).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "sidebar: this chat" }));
+  expect(await screen.findByRole("button", { name: "Open the gallery: 1 image or video in this chat" })).toBeTruthy();
+});

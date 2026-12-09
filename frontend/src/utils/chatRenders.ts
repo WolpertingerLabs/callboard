@@ -55,7 +55,12 @@ export function collectChatRenders(items: readonly DisplayItem[]): ChatRender[] 
     if (data.type === "render_artifact") {
       out.push({ index, kind: "artifact", label: data.name, detail: `${CONTENT_TYPE_LABEL[data.content_type] ?? data.content_type} · v${data.version}` });
     } else if (data.type === "render_canvas") {
-      out.push({ index, kind: "canvas", label: data.name, detail: `Canvas · ${CONTENT_TYPE_LABEL[data.content_type] ?? data.content_type}` });
+      out.push({
+        index,
+        kind: "canvas",
+        label: data.name,
+        detail: `Canvas · ${CONTENT_TYPE_LABEL[data.content_type] ?? data.content_type} · v${data.version}`,
+      });
     } else if (data.media_type !== "image" && data.media_type !== "video") {
       out.push({ index, kind: "file", label: fileLabel(data.file_path, data.url), detail: MEDIA_TYPE_LABEL[data.media_type] ?? data.media_type });
     }

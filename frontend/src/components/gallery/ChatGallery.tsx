@@ -186,7 +186,13 @@ export function ChatGalleryProvider({ children, resetKey }: { children: ReactNod
         listeners.current.add(listener);
         return () => listeners.current.delete(listener);
       },
-      count: () => entries.current.size,
+      // Connected entries only, as openLatest takes them: an image removed in
+      // this commit stays registered until its passive cleanup runs.
+      count: () => {
+        let n = 0;
+        entries.current.forEach(({ el }) => el.isConnected && n++);
+        return n;
+      },
     };
   }, [pauseInlineVideos]);
 

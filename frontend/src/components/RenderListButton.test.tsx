@@ -33,6 +33,19 @@ it("lists the renders newest first, and scrolls to the one picked", () => {
   expect(screen.queryByRole("menu")).toBeNull();
 });
 
+it("choosing a row with the keyboard returns focus to the button, not <body>", () => {
+  const { onSelect, button } = setup();
+  fireEvent.click(button);
+  const items = within(screen.getByRole("menu")).getAllByRole("menuitem");
+  fireEvent.keyDown(items[0], { key: "ArrowDown" });
+  expect(document.activeElement).toBe(items[1]);
+  // Enter/Space on a <button> activates it as a click.
+  fireEvent.click(items[1]);
+  expect(onSelect).toHaveBeenCalledWith(5);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement).toBe(button);
+});
+
 it("is portalled out of the header, so a sideways-scrolling action bar cannot clip it", () => {
   const { button } = setup();
   fireEvent.click(button);

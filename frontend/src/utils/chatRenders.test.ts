@@ -45,7 +45,7 @@ describe("collectChatRenders", () => {
     ];
     expect(collectChatRenders(groupToolMessages(messages))).toEqual([
       { index: 1, kind: "artifact", label: "Deck", detail: "HTML · v3" },
-      { index: 3, kind: "canvas", label: "Board", detail: "Canvas · HTML" },
+      { index: 3, kind: "canvas", label: "Board", detail: "Canvas · HTML · v1" },
       { index: 5, kind: "file", label: "report.pdf", detail: "PDF" },
       { index: 7, kind: "file", label: "voice.mp3", detail: "Audio" },
       { index: 9, kind: "file", label: "data.bin", detail: "File" },
