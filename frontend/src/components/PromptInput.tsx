@@ -116,10 +116,9 @@ interface Props {
   disabled: boolean;
   /**
    * Why this composer cannot send right now, if it cannot. Set, Send greys out
-   * and Enter does nothing. The string is the reason, not the message: a
-   * disabled button carries no tooltip, so the caller is expected to be showing
-   * it somewhere the user is already looking — the branch box's own validation
-   * error, for the one caller that sets this.
+   * and Enter does nothing, and the reason is shown under the input — a
+   * disabled button carries no tooltip, and a send that silently does nothing
+   * reads as broken.
    *
    * Deliberately not `disabled`: that one turns off the textarea, the paperclip
    * and paste-to-attach as well, and the states this covers are ones the user
@@ -129,6 +128,8 @@ interface Props {
    * take the message with it.
    */
   sendBlockedReason?: string;
+  /** A button shown with {@link Props.sendBlockedReason} that fixes it (Retry, for a profile listing that failed). */
+  sendBlockedAction?: { label: string; onClick: () => void };
   onSaveDraft?: (prompt: string, images?: File[], onSuccess?: () => void) => void;
   slashCommands?: string[];
   commandDescriptions?: Record<string, string>;
@@ -310,6 +311,7 @@ export default function PromptInput({
   onSend,
   disabled,
   sendBlockedReason,
+  sendBlockedAction,
   onSaveDraft,
   slashCommands = [],
   commandDescriptions,
@@ -1774,6 +1776,43 @@ export default function PromptInput({
           )}
         </div>
       </div>
+
+      {/* Why Send is greyed out, where the user is looking. */}
+      {sendBlockedReason && (
+        <div
+          role="status"
+          data-testid="send-blocked-reason"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            fontSize: 12,
+            color: "var(--warning)",
+            marginTop: 4,
+          }}
+        >
+          <span>{sendBlockedReason}</span>
+          {sendBlockedAction && (
+            <button
+              type="button"
+              onClick={sendBlockedAction.onClick}
+              style={{
+                fontSize: 12,
+                padding: "1px 8px",
+                borderRadius: 4,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "var(--text)",
+                cursor: "pointer",
+              }}
+            >
+              {sendBlockedAction.label}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* While a run is going, say what Enter does to it — and the way not to. */}
       {showBusyHint && (

@@ -173,6 +173,19 @@ describe("Settings → API: editing a named profile", () => {
     await waitFor(() => expect(baseUrl.value).toBe("https://regular.example"));
   });
 
+  it("nothing is editable while Save is in flight (the form reloads from the saved answer)", async () => {
+    await editHipaa();
+    const baseUrl = (await screen.findByLabelText(/^Base URL/)) as HTMLInputElement;
+    await waitFor(() => expect(baseUrl.value).toBe("https://hipaa.example"));
+    let finish: (value: Record<string, unknown>) => void = () => {};
+    h.updateAgentSettings.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(baseUrl.closest("fieldset")?.disabled).toBe(true);
+    finish(h.settings);
+    await waitFor(() => expect(baseUrl.closest("fieldset")?.disabled).toBe(false));
+  });
+
   it("Delete says how many chats run on the profile before deleting it", async () => {
     const bar = await editHipaa();
     fireEvent.click(within(bar).getByRole("button", { name: "Delete" }));

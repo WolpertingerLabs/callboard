@@ -1937,6 +1937,59 @@ export function isApiProfilesListing(data: unknown): data is ApiProfilesListing 
   );
 }
 
+/** How long {@link fetchApiProfiles} waits before it calls the listing failed. */
+export const API_PROFILES_TIMEOUT_MS = 10_000;
+
+/**
+ * Thrown by {@link fetchApiProfiles} when the listing could not be had from a
+ * daemon that has profiles (or might): an error status, a network failure or a
+ * timeout. Not an older daemon — that is the `unsupported` answer.
+ */
+export class ApiProfilesUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiProfilesUnavailableError";
+  }
+}
+
+/**
+ * The profile listing, told apart from its absence:
+ * - `{ listing }`: the daemon has profiles;
+ * - `"unsupported"`: a daemon from before profiles — the route is unknown (404)
+ *   or answers something that is not a listing — so no profile UI and no
+ *   `apiProfile` on requests;
+ * - throws {@link ApiProfilesUnavailableError}: any other failure, or no answer
+ *   within {@link API_PROFILES_TIMEOUT_MS}. Never read as "no profiles": a new
+ *   chat must not start on the active profile while the UI can't say which.
+ */
+export async function fetchApiProfiles(opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ listing: ApiProfilesListing } | "unsupported"> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? API_PROFILES_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  opts.signal?.addEventListener("abort", onAbort);
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/agent-settings/profiles`, { credentials: "include", signal: controller.signal });
+    } catch {
+      throw new ApiProfilesUnavailableError(controller.signal.aborted ? "The daemon did not answer in time." : "The daemon could not be reached.");
+    }
+    if (res.status === 404) return "unsupported";
+    if (!res.ok) throw new ApiProfilesUnavailableError(`The daemon answered ${res.status}.`);
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      // An older daemon's catch-all (the app shell) is not JSON at all.
+      return "unsupported";
+    }
+    return isApiProfilesListing(data) ? { listing: data } : "unsupported";
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 /** {@link getApiProfiles}, or `null` when the listing cannot be had — for UI that just hides itself then. */
 export function loadApiProfiles(): Promise<ApiProfilesListing | null> {
   return Promise.resolve()

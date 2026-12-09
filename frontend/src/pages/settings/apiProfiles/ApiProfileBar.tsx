@@ -261,7 +261,9 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
       <div style={{ ...helpStyle, marginTop: 10 }}>
         New chats that name no profile, and background work, use the active profile; existing chats keep the profile they started on. The fields below edit{" "}
         <strong>{current?.name ?? "Default"}</strong>;{" "}
-        {isDefault ? "Save writes them as before." : "Save writes them to this profile only, and a field left empty stays empty for its chats."}{" "}
+        {isDefault
+          ? "Save writes them as before."
+          : "Save writes only the fields you changed, to this profile only, and a field left empty stays empty for its chats. A field you set back to the value this page loaded counts as unchanged, so a change made elsewhere in the meantime stays (the page shows it after Save)."}{" "}
         {SHARED_FIELDS_NOTE[provider] ?? ""}
       </div>
 

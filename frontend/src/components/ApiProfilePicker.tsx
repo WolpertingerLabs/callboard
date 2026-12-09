@@ -27,6 +27,13 @@ export interface ApiProfilePickerProps {
    * is active when it fires — labelled with this text.
    */
   followActiveLabel?: string;
+  /**
+   * The user must choose: the select is always shown (even for an engine with
+   * only Default), `value` may be `""` (nothing picked yet, shown as this
+   * placeholder), and no profile is preselected. For content leaving a chat on
+   * a named profile for another engine.
+   */
+  requirePick?: string;
 }
 
 export default function ApiProfilePicker({
@@ -39,6 +46,7 @@ export default function ApiProfilePicker({
   disabled,
   label = "API profile",
   followActiveLabel,
+  requirePick,
 }: ApiProfilePickerProps) {
   const id = useId();
   const noticeId = useId();
@@ -46,9 +54,10 @@ export default function ApiProfilePicker({
   const key = apiProfileProviderOf(provider);
   const profiles = listing.profiles[key] ?? [];
   const active = listing.active[key];
-  const known = (followActiveLabel !== undefined && value === "") || profiles.some((p) => p.id === value);
+  const unpicked = requirePick !== undefined && value === "";
+  const known = unpicked || (followActiveLabel !== undefined && value === "") || profiles.some((p) => p.id === value);
   // A deleted current profile always gets the select: it is how the chat is switched back to a live one.
-  const showSelect = hasProfileChoice(listing, provider) || !known;
+  const showSelect = requirePick !== undefined || hasProfileChoice(listing, provider) || !known;
   if (!showSelect && !notice) return null;
   return (
     <div style={{ marginBottom: 12 }} data-testid="api-profile-picker">
@@ -77,6 +86,11 @@ export default function ApiProfilePicker({
           {!known && (
             <option value="" disabled>
               (deleted profile)
+            </option>
+          )}
+          {unpicked && (
+            <option value="" disabled>
+              {requirePick}
             </option>
           )}
           {followActiveLabel !== undefined && <option value="">{followActiveLabel}</option>}

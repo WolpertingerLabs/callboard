@@ -175,10 +175,11 @@ function fakeServer(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (url.includes("/git/branches")) {
     const folder = folderOf(url);
     const branches = FOLDER_BRANCHES[folder] ?? [];
-    return Promise.resolve(
-      jsonResponse({ branches, checkedOut: [{ branch: branches[0], path: folder, isMainWorktree: true }] }),
-    );
+    return Promise.resolve(jsonResponse({ branches, checkedOut: [{ branch: branches[0], path: folder, isMainWorktree: true }] }));
   }
+  // A daemon from before API profiles: no listing route (a failure would refuse the send).
+  if (url.includes("/agent-settings/profiles"))
+    return Promise.resolve({ ok: false, status: 404, json: async () => ({ error: "Not found" }) } as unknown as Response);
   if (url.includes("/system-info")) return Promise.resolve(jsonResponse({}));
   if (url.includes("/keywords")) return Promise.resolve(jsonResponse({ keywords: [] }));
   if (url.includes("/mcp-tools")) return Promise.resolve(jsonResponse({ tools: [], servers: [] }));

@@ -57,6 +57,12 @@ interface Props {
   sameEngineBlockedReason?: string;
   /** The API profiles, for an aside on another engine (null: none listed). */
   profileListing?: ApiProfilesListing | null;
+  /**
+   * The named API profile the chat is on (or switching to), if any. An aside on
+   * another engine then preselects nothing: its profile is named and must be
+   * picked, even when that engine has only Default.
+   */
+  sourceProfileName?: string;
   onAsk: (options: AskAsideOptions) => Promise<AskAsideResult>;
 }
 
@@ -123,6 +129,7 @@ export default function AskAsideControls({
   blockedReason: baseBlockedReason,
   sameEngineBlockedReason,
   profileListing = null,
+  sourceProfileName,
   onAsk,
 }: Props) {
   const isMobile = useIsMobile();
@@ -138,8 +145,19 @@ export default function AskAsideControls({
     otherEngine && profileListing
       ? chooseApiProfile({ listing: profileListing, provider: target!.provider, remembered: getDefaultApiProfiles()[target!.provider] })
       : undefined;
-  const targetProfile = otherEngine ? (pickedProfiles[target!.provider] ?? profileChoice?.id) : undefined;
-  const blockedReason = baseBlockedReason ?? (otherEngine ? undefined : sameEngineBlockedReason);
+  const mustPick = otherEngine && sourceProfileName !== undefined && profileListing !== null;
+  const targetProfile = otherEngine
+    ? mustPick
+      ? (pickedProfiles[target!.provider] ?? "")
+      : (pickedProfiles[target!.provider] ?? profileChoice?.id)
+    : undefined;
+  const blockedReason =
+    baseBlockedReason ??
+    (otherEngine
+      ? mustPick && !targetProfile
+        ? `This chat runs on the ${sourceProfileName} API profile: choose the ${harnessLabel(target!.provider)} API profile for this aside.`
+        : undefined
+      : sameEngineBlockedReason);
   const modelId = useId();
   const blockedId = useId();
   // Two clicks in one tick both run before `busy` re-renders: guard locally too.
@@ -231,15 +249,16 @@ export default function AskAsideControls({
           {target.provider === "pi" && <PiModelSelector {...selectorProps} providerId={piProviderId} />}
         </div>
       )}
-      {otherEngine && targetProfile && (
+      {otherEngine && (mustPick || targetProfile) && (
         <div style={{ flex: "1 1 160px", minWidth: 140, maxWidth: 280, fontSize: 12 }}>
           <ApiProfilePicker
             listing={profileListing}
             provider={target!.provider}
-            value={targetProfile}
+            value={targetProfile ?? ""}
             onChange={(id) => setPickedProfiles((prev) => ({ ...prev, [target!.provider]: id }))}
-            notice={pickedProfiles[target!.provider] === undefined ? profileChoice?.notice : undefined}
+            notice={!mustPick && pickedProfiles[target!.provider] === undefined ? profileChoice?.notice : undefined}
             label="Aside API profile"
+            requirePick={mustPick ? "Choose a profile…" : undefined}
           />
         </div>
       )}

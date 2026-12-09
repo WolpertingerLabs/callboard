@@ -136,4 +136,33 @@ describe("New Chat: API profile", () => {
     await screen.findByText("navigated to new chat");
     expect(routeState().apiProfile).toBe("default");
   });
+
+  it("a listing that fails (500) is not 'no profiles': Create stays refused, saying so, until Retry loads it", async () => {
+    saveDefaultApiProfile("claude-code", "prof_hipaa");
+    let failing = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (String(url).includes("/agent-settings/profiles"))
+          return Promise.resolve(
+            failing ? { ok: false, status: 500, json: async () => ({ error: "boom" }) } : { ok: true, status: 200, json: async () => listing },
+          );
+        if (String(url).includes("/system-info")) return Promise.resolve({ ok: true, json: async () => ({ version: "1.0.0", codexConfigured: true }) });
+        return Promise.resolve({ ok: true, json: async () => ({}) });
+      }),
+    );
+    render(app());
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Couldn't load API profiles/);
+    const recent = screen.getByTitle("/tmp/recent-project") as HTMLButtonElement;
+    expect(recent.disabled).toBe(true);
+    fireEvent.click(recent);
+    expect(screen.queryByText("navigated to new chat")).toBeNull();
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(async () => expect((await picker()).value).toBe("prof_hipaa"));
+    fireEvent.click(screen.getByTitle("/tmp/recent-project"));
+    await screen.findByText("navigated to new chat");
+    expect(routeState().apiProfile).toBe("prof_hipaa");
+  });
 });

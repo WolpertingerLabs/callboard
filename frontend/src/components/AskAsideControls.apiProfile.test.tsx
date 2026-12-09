@@ -48,4 +48,23 @@ describe("AskAsideControls and API profiles", () => {
     fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "codex" } });
     expect((screen.getByRole("button", { name: /Ask as aside/ }) as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it("from a chat on a named profile, an aside on another engine names its profile and needs a pick — even an engine with only Default", async () => {
+    const onAsk = vi.fn(async (_options: unknown) => "started" as const);
+    render(<AskAsideControls chatProvider="claude-code" busy={false} profileListing={listing} sourceProfileName="HIPAA" onAsk={onAsk} />);
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "pi" } });
+    const picker = (await screen.findByLabelText("Aside API profile")) as HTMLSelectElement;
+    // Nothing preselected.
+    expect(picker.value).toBe("");
+    expect(picker.selectedOptions[0]?.textContent).toBe("Choose a profile…");
+    const ask = screen.getByRole("button", { name: /Ask as aside/ }) as HTMLButtonElement;
+    expect(ask.disabled).toBe(true);
+    expect(ask.title).toMatch(/runs on the HIPAA API profile: choose the pi API profile/);
+    fireEvent.click(ask);
+    expect(onAsk).not.toHaveBeenCalled();
+    fireEvent.change(picker, { target: { value: "default" } });
+    fireEvent.click(screen.getByRole("button", { name: /Ask as aside/ }));
+    await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(1));
+    expect(onAsk.mock.calls[0][0]).toMatchObject({ target: { provider: "pi", apiProfile: "default" } });
+  });
 });

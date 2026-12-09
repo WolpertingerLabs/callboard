@@ -227,7 +227,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
   // engine's active profile (utils/apiProfileChoice.ts). One choice per engine,
   // so switching engines shows that engine's own. `null` listing: not loaded,
   // or unreachable — then nothing is sent and the server uses the active one.
-  const { listing: profileListing, settled: profilesSettled } = useApiProfilesState();
+  const { listing: profileListing, settled: profilesSettled, status: profilesStatus, retry: retryProfiles } = useApiProfilesState();
   const [profileChoices, setProfileChoices] = useState<Partial<Record<AgentProviderKind, ApiProfileChoice>>>({});
   /** Engines whose profile the user picked here; a space change does not re-seed those. */
   const profileTouchedRef = useRef(new Set<AgentProviderKind>());
@@ -387,20 +387,40 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     profileTouchedRef.current.add(provider);
     setProfileChoices((prev) => ({ ...prev, [provider]: { id } }));
   };
-  const profilePicker = !profilesSettled ? (
-    <div role="status" style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
-      Loading API profiles…
-    </div>
-  ) : (
-    <ApiProfilePicker
-      listing={profileListing}
-      provider={provider}
-      value={profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default"}
-      onChange={userSetApiProfile}
-      notice={profileChoices[provider]?.notice}
-      hint="Which Settings → API profile this chat runs on: its endpoint, key and prompt caching. Kept for every later message."
-    />
-  );
+  const profilePicker =
+    profilesStatus === "failed" ? (
+      <div role="alert" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--warning)", marginBottom: 12 }}>
+        <span>{"Couldn't load API profiles, so a chat can't be created on the one you picked."}</span>
+        <button
+          type="button"
+          onClick={retryProfiles}
+          style={{
+            fontSize: 12,
+            padding: "2px 8px",
+            borderRadius: 4,
+            border: "1px solid var(--border)",
+            background: "var(--surface)",
+            color: "var(--text)",
+            cursor: "pointer",
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    ) : !profilesSettled ? (
+      <div role="status" style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
+        Loading API profiles…
+      </div>
+    ) : (
+      <ApiProfilePicker
+        listing={profileListing}
+        provider={provider}
+        value={profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default"}
+        onChange={userSetApiProfile}
+        notice={profileChoices[provider]?.notice}
+        hint="Which Settings → API profile this chat runs on: its endpoint, key and prompt caching. Kept for every later message."
+      />
+    );
 
   // Each provider carries its own model selection; forward the matching one.
   const modelForProvider = (p: AgentProviderKind): string => (p === "codex" ? codexModel : p === "pi" ? piModel : claudeModel);

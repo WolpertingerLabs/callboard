@@ -1574,7 +1574,9 @@ export default function ApiSettings() {
         : "Codex is on your ChatGPT login";
 
   return (
-    <>
+    // Nothing is editable while Save is in flight: the form reloads from the
+    // saved answer, which would silently overwrite anything typed meanwhile.
+    <fieldset disabled={saving} aria-busy={saving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       {settings?.settingsFile?.state === "unreadable" && <SettingsFileUnreadableBanner settingsFile={settings.settingsFile} />}
       {/* Integration toggle — Claude and OpenRouter as first-class providers */}
       <div
@@ -2747,7 +2749,7 @@ export default function ApiSettings() {
           <code style={{ fontSize: 11 }}>codex login</code> once); in API-key mode, leave a field empty to fall back to the ambient environment.
         </div>
       )}
-    </>
+    </fieldset>
   );
 }
 

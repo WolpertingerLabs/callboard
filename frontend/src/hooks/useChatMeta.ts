@@ -89,6 +89,25 @@ export function providerKindOf(provider: string | null): UiAgentProviderKind {
   return "claude-code";
 }
 
+/**
+ * `chat` with its stored API profile set to `profileId`, as the daemon stores it:
+ * Default is the absence of `apiProfileId`. For showing an accepted switch
+ * before the refetched record arrives. Unparseable metadata is left alone.
+ */
+export function withApiProfileId<T extends { metadata?: string | null }>(chat: T, profileId: string): T {
+  let meta: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(chat.metadata || "{}");
+    if (!parsed || typeof parsed !== "object") return chat;
+    meta = { ...(parsed as Record<string, unknown>) };
+  } catch {
+    return chat;
+  }
+  if (profileId === "default") delete meta.apiProfileId;
+  else meta.apiProfileId = profileId;
+  return { ...chat, metadata: JSON.stringify(meta) };
+}
+
 /** {@link parseChatMeta}, memoized on the metadata string. */
 export function useChatMeta(metadata: string | null | undefined): ChatMeta {
   return useMemo(() => parseChatMeta(metadata), [metadata]);

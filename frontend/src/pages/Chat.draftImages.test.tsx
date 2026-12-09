@@ -132,7 +132,12 @@ function fakeServer(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return Promise.resolve({ ok: true, status: 200, blob: async () => blob } as unknown as Response);
   }
   if (method === "GET" && url === `/api/images/${MISSING_ID}`) {
-    return Promise.resolve({ ok: false, status: 404, json: async () => ({ error: "Image not found" }), text: async () => "Image not found" } as unknown as Response);
+    return Promise.resolve({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: "Image not found" }),
+      text: async () => "Image not found",
+    } as unknown as Response);
   }
   if ((method === "POST" && url.endsWith("/queue")) || (method === "PUT" && url.includes("/queue/"))) {
     if (failingDraftWrites > 0) {
@@ -152,6 +157,9 @@ function fakeServer(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (method === "PUT" && url.includes("/queue/")) return Promise.resolve(jsonResponse({ id: "draft-1", ...(body as object) }));
 
   if (url.includes("/chats/new/info")) return Promise.resolve(jsonResponse({ folder: FOLDER, slash_commands: [], plugins: [] }));
+  // A daemon from before API profiles: no listing route (a failure would refuse the send).
+  if (url.includes("/agent-settings/profiles"))
+    return Promise.resolve({ ok: false, status: 404, json: async () => ({ error: "Not found" }) } as unknown as Response);
   if (url.includes("/system-info")) return Promise.resolve(jsonResponse({}));
   if (url.includes("/keywords")) return Promise.resolve(jsonResponse({ keywords: [] }));
   if (url.includes("/mcp-tools")) return Promise.resolve(jsonResponse({ tools: [], servers: [] }));

@@ -4,7 +4,15 @@
  * other shape — an older daemon — reads as "no profiles", never as data.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isApiProfilesListing, loadApiProfiles, synthesizeSpeech, transcribeAudio } from "./api";
+import {
+  API_PROFILES_TIMEOUT_MS,
+  ApiProfilesUnavailableError,
+  fetchApiProfiles,
+  isApiProfilesListing,
+  loadApiProfiles,
+  synthesizeSpeech,
+  transcribeAudio,
+} from "./api";
 
 type Call = [string, RequestInit];
 
@@ -68,5 +76,49 @@ describe("the profile listing", () => {
     await expect(loadApiProfiles()).resolves.toBeNull();
     stubFetch(good);
     await expect(loadApiProfiles()).resolves.toEqual(good);
+  });
+
+  it("fetchApiProfiles tells an older daemon (404, or not a listing) from a failure", async () => {
+    stubFetch(good);
+    await expect(fetchApiProfiles()).resolves.toEqual({ listing: good });
+    stubFetch({ error: "Not found" }, { ok: false, status: 404 });
+    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    stubFetch({ something: "else" });
+    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    // An older daemon's app-shell catch-all: not JSON at all.
+    stubFetch(null, { json: async () => JSON.parse("<!doctype html>") });
+    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    stubFetch({ error: "boom" }, { ok: false, status: 500 });
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
+  });
+
+  it("fetchApiProfiles gives up after API_PROFILES_TIMEOUT_MS (10 s) with no answer: a failure, not 'no profiles'", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          (_url: string, init: RequestInit) =>
+            new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))),
+        ),
+      );
+      expect(API_PROFILES_TIMEOUT_MS).toBe(10_000);
+      const answer = fetchApiProfiles();
+      const settled = vi.fn();
+      answer.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(answer).rejects.toThrow(/did not answer in time/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
