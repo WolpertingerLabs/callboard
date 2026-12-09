@@ -49,6 +49,8 @@ import type { CronJob, Trigger, AgentConfig } from "shared";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
+import { childApiProfile, isNamedApiProfile } from "./api-profile-choice.js";
+import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 
 const log = createLogger("agent-tools");
 
@@ -132,8 +134,31 @@ export function buildAgentToolsSpec(
      * Absent fails closed.
      */
     getPermissions?: () => DefaultPermissions | null;
+    /**
+     * The API profile this turn runs on (`"default"` for Default). A session
+     * these tools start, and a cron job or trigger they save, stays on it when
+     * it is a named profile (see api-profile-choice.ts).
+     */
+    apiProfileId?: string;
   },
 ): ToolServerSpec {
+  // The calling chat's profile, when it is a named one. Its content (a
+  // message to another agent, a scheduled prompt, a theme description) never
+  // lands on a profile nobody chose for it.
+  const namedCallerProfile =
+    opts?.provider !== undefined && isNamedApiProfile(opts?.apiProfileId) ? { provider: opts.provider, apiProfileId: opts.apiProfileId! } : undefined;
+  /** A saved cron/trigger action, stamped with the caller's named profile (and its engine). */
+  const stampAction = (action: CronJob["action"]): CronJob["action"] =>
+    namedCallerProfile ? { ...action, provider: namedCallerProfile.provider, apiProfile: namedCallerProfile.apiProfileId } : action;
+  const apiProfileArg = {
+    apiProfile: z
+      .string()
+      .optional()
+      .describe(
+        "API profile for the session (a profile name or id of its engine; list_api_profiles names them). Omit to inherit this chat's profile on the same engine, " +
+          "else the engine's active profile — but a chat on a named profile must name one for a session on another engine (omitting it is refused).",
+      ),
+  };
   const agentConfig = getAgent(agentAlias);
   const agentTimezone = agentConfig?.userTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -151,6 +176,7 @@ export function buildAgentToolsSpec(
           message: z.string().describe("The message to send to the target agent"),
           maxTurns: z.number().optional().describe("Maximum agentic turns for the target agent (default: 50)"),
           ...providerModelSchema,
+          ...apiProfileArg,
         },
         async (args) => {
           try {
@@ -176,11 +202,13 @@ export function buildAgentToolsSpec(
               return textResult(`Error: ${providerModel.error}`);
             }
             const workspacePath = getAgentWorkspacePath(args.targetAlias);
+            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
+            if (!profile.ok) return jsonResult({ ok: false, error: profile.error, message: profile.message });
             await assertReasoningEffort({
               ...providerModel,
               effort: args.effort,
               cwd: workspacePath,
-              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+              settings: profile.settings,
             });
 
             // 3. Compile target agent's identity and workspace context
@@ -205,6 +233,7 @@ export function buildAgentToolsSpec(
               provider: providerModel.provider,
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
+              apiProfile: profile.id,
               ...(getChatId?.() && { parentChatId: getChatId(), chatRole: "agent-consult" }),
             });
 
@@ -292,6 +321,7 @@ export function buildAgentToolsSpec(
           prompt: z.string().describe("The task or message to give the agent"),
           maxTurns: z.number().optional().describe("Maximum agentic turns (default: 200)"),
           ...providerModelSchema,
+          ...apiProfileArg,
         },
         async (args) => {
           try {
@@ -311,11 +341,13 @@ export function buildAgentToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
+            const profile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
+            if (!profile.ok) return jsonResult({ ok: false, error: profile.error, message: profile.message });
             await assertReasoningEffort({
               ...providerModel,
               effort: args.effort,
               cwd: getAgentWorkspacePath(args.targetAlias),
-              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+              settings: profile.settings,
             });
 
             // 2. Execute the agent using the shared helper (linked into the
@@ -329,6 +361,7 @@ export function buildAgentToolsSpec(
               provider: providerModel.provider,
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
+              apiProfile: profile.id,
               ...(getChatId?.() && { parentChatId: getChatId(), chatRole: "agent-deploy" }),
             });
 
@@ -393,10 +426,10 @@ export function buildAgentToolsSpec(
               type: args.type || "recurring",
               status: "active",
               description: args.description || "",
-              action: {
+              action: stampAction({
                 type: "start_session",
                 prompt: args.prompt,
-              },
+              }),
               ...(args.skipIfRunning !== undefined && { skipIfRunning: args.skipIfRunning }),
             } as Omit<CronJob, "id">);
 
@@ -440,7 +473,7 @@ export function buildAgentToolsSpec(
             if (args.type !== undefined) updates.type = args.type;
             if (args.skipIfRunning !== undefined) updates.skipIfRunning = args.skipIfRunning;
             if (args.prompt !== undefined) {
-              updates.action = { type: "start_session", prompt: args.prompt };
+              updates.action = stampAction({ type: "start_session", prompt: args.prompt });
             }
 
             const updated = updateCronJob(agentAlias, args.jobId, updates);
@@ -536,7 +569,7 @@ export function buildAgentToolsSpec(
               description: args.description || "",
               status: "active",
               filter,
-              action: { type: "start_session", prompt: args.prompt },
+              action: stampAction({ type: "start_session", prompt: args.prompt }),
               triggerCount: 0,
             });
 
@@ -597,7 +630,7 @@ export function buildAgentToolsSpec(
             }
 
             if (args.prompt !== undefined) {
-              updates.action = { type: "start_session", prompt: args.prompt };
+              updates.action = stampAction({ type: "start_session", prompt: args.prompt });
             }
 
             // Resuming or changing the filter clears an automatic pause.
@@ -930,7 +963,14 @@ export function buildAgentToolsSpec(
             if (existing) {
               return textResult(`Theme "${args.name}" already exists. Use a different name or delete it first.`);
             }
-            const result = await generateThemeCSS(args.name, args.description, resolveEffectiveSettings({ kind: "background" }));
+            // Theme generation runs on the active profiles, for no chat: a
+            // description written in a named-profile chat would leave it.
+            if (namedCallerProfile) {
+              return textResult(
+                "Error: this chat runs on a named API profile, and theme generation runs on the active profile, so the description was not sent. Ask the user to generate the theme in Settings.",
+              );
+            }
+            const result = await generateThemeCSS(args.name, args.description, resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }));
             if (!result.ok) {
               // The pairings, not a pointer to a log this caller cannot open.
               // You are a model reading a tool result; "see the server log" is
@@ -1055,6 +1095,8 @@ export function buildAgentToolsSpec(
         getPrincipal: () => ({ agentAlias }),
         via: "agent",
         ...(getChatId && { getChatId }),
+        // Recorded on a spawned run, so its steps stay on this chat's profile (api-profile-choice.ts).
+        ...(opts?.provider && { getApiProfile: () => ({ provider: opts.provider!, apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID }) }),
         ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),
       }),
     ],

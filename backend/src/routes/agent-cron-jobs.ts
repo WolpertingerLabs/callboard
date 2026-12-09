@@ -1,4 +1,5 @@
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
+import { apiProfileNamesById } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { getAgentWorkspacePath } from "../services/agent-file-service.js";
@@ -31,7 +32,7 @@ agentCronJobsRouter.get("/", (req: Request, res: Response): void => {
   const alias = req.params.alias as string;
 
   const jobs = listCronJobs(alias);
-  res.json({ jobs });
+  res.json({ jobs, apiProfileNames: apiProfileNamesById() });
 });
 
 /** GET /api/agents/:alias/cron-jobs/:jobId — get a single cron job */
@@ -45,7 +46,7 @@ agentCronJobsRouter.get("/:jobId", (req: Request, res: Response): void => {
     return;
   }
 
-  res.json({ job });
+  res.json({ job, apiProfileNames: apiProfileNamesById() });
 });
 
 /** POST /api/agents/:alias/cron-jobs — create a new cron job */

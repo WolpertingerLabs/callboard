@@ -294,6 +294,20 @@ describe("POST /api/chats/:id/fork cross-harness handoff", () => {
     expect(res.meta.chatRole).toBe("fork");
   });
 
+  it("from a chat on a named API profile, refuses a handoff that names no profile for the target", async () => {
+    setParent({ apiProfileId: "prof_hipaa" });
+    const refused = await fork({ provider: "codex" });
+    expect(refused.code).toBe(400);
+    expect(refused.meta.code).toBe("api_profile_handoff_refused");
+    expect(refused.meta.error).toMatch(/Pass `apiProfile`/);
+    expect(calls.seedSession).toEqual([]);
+    // Naming one is a choice: the fork goes ahead on it.
+    const chosen = await fork({ provider: "codex", apiProfile: "default" });
+    expect(chosen.code).toBe(201);
+    expect(chosen.meta.provider).toBe("codex");
+    expect(chosen.meta.apiProfileId).toBeUndefined();
+  });
+
   it("rejects an unknown target harness", async () => {
     setParent({});
     const res = await fork({ provider: "gpt-at-home" });

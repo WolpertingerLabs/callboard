@@ -50,6 +50,15 @@
  * With no profiles defined, steps 1–4 change nothing: every scope resolves to
  * the stored settings (plus the resolved pi switch). `settings-access.test.ts`
  * keeps new files from reading the global settings around this door.
+ *
+ * ## Unreadable settings
+ *
+ * A settings file that exists but cannot be read fails closed: the store's
+ * fallback is "no endpoint, no key", which would run the work on the ambient
+ * env or the subscription login. `chat` and `new-chat` always throw
+ * {@link SettingsUnreadableError}; `background` throws too unless its caller
+ * says `ifUnreadable: "defaults"`, which only work that sends no content to a
+ * provider may say (status cards, catalog listings).
  */
 import {
   API_PROFILE_FIELDS,
@@ -61,12 +70,29 @@ import {
   type ApiProfileProvider,
   type HarnessApiProfileProvider,
 } from "shared/types/index.js";
-import { getAgentSettings } from "./agent-settings.js";
+import { assertNamedHarnessProfileUsable, getAgentSettings } from "./agent-settings.js";
+import { unreadableSettingsError } from "./settings-read-state.js";
 import { ApiProfileMissingError, activeApiProfileId, apiProfileName, findApiProfile, resolveApiProfileRef } from "./api-profiles.js";
 import { createLogger } from "../utils/logger.js";
 import { recordProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
 
 export { ApiProfileMissingError } from "./api-profiles.js";
+export { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
+import { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
+
+/**
+ * A refusal to run work on an API profile: the profile is missing
+ * ({@link ApiProfileMissingError}), misconfigured ({@link ApiProfileConfigError}),
+ * or nobody chose one for content leaving a named-profile chat
+ * ({@link ApiProfileHandoffError}). Each is a client-correctable condition with
+ * a message safe to show (it never carries a credential) and a stable `code`.
+ */
+export function apiProfileRefusal(error: unknown): { message: string; code: string } | undefined {
+  if (error instanceof ApiProfileMissingError || error instanceof ApiProfileConfigError || error instanceof ApiProfileHandoffError) {
+    return { message: error.message, code: error.code };
+  }
+  return undefined;
+}
 export { effectiveProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
 
 const log = createLogger("effective-settings");
@@ -84,8 +110,13 @@ export type EffectiveSettings = AgentSettings & { readonly [EFFECTIVE_SETTINGS]:
 export type ChatSettingsMeta = Readonly<Record<string, unknown>>;
 
 export type SettingsScope =
-  /** Work done for no particular chat: status cards, catalogs, theme generation. */
-  | { kind: "background" }
+  /**
+   * Work done for no particular chat: status cards, catalogs, theme generation.
+   * `ifUnreadable` (default `"refuse"`): `"defaults"` lets work that sends no
+   * content to a provider (a status card, a model listing) run on the store's
+   * defaults when the settings file cannot be read, instead of throwing.
+   */
+  | { kind: "background"; ifUnreadable?: "refuse" | "defaults" }
   /**
    * A chat about to be created on `provider` (undefined ⇒ claude-code), or an
    * automation definition (cron action, trigger, job step) that will create one.
@@ -121,6 +152,8 @@ const warnedStaleActive = new Set<string>();
  * that does not exist (a stamped one, a requested one, or a stale active one).
  */
 export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSettings = getAgentSettings()): ApiProfileSelection {
+  const unreadable = unreadableSettingsError(base);
+  if (unreadable !== undefined && !(scope.kind === "background" && scope.ifUnreadable === "defaults")) throw new SettingsUnreadableError(unreadable);
   const out: Record<string, unknown> = { ...base };
   if (base.piDisablePromptCaching === undefined && base.disablePromptCaching !== undefined) out.piDisablePromptCaching = base.disablePromptCaching;
 
@@ -176,9 +209,13 @@ export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSett
   }
 
   const settings = out as AgentSettings as EffectiveSettings;
-  const resolved: ApiProfileProvenance = { harness, profileId, openRouterProfileId, namedProviders };
+  const profileName = (harness && apiProfileName(base, harness, profileId)) || "Default";
+  const resolved: ApiProfileProvenance = { harness, profileId, profileName, openRouterProfileId, namedProviders };
   recordProvenance(settings, resolved);
-  return { settings, ...resolved, profileName: (harness && apiProfileName(base, harness, profileId)) || "Default" };
+  // A named profile that cannot run as configured refuses here, before any
+  // route or tool acts on it, rather than at spawn after a switch was saved.
+  if (harness && profileId !== DEFAULT_API_PROFILE_ID) assertNamedHarnessProfileUsable(settings, harness, profileName);
+  return { settings, ...resolved };
 }
 
 /**
@@ -188,6 +225,21 @@ export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSett
  */
 export function resolveEffectiveSettings(scope: SettingsScope, base: AgentSettings = getAgentSettings()): EffectiveSettings {
   return resolveApiProfileSelection(scope, base).settings;
+}
+
+/**
+ * The settings file exists but could not be read, so there is no telling which
+ * endpoint and credentials this work should use. Thrown rather than run on the
+ * ambient env; nothing has been sent when it is.
+ */
+export class SettingsUnreadableError extends Error {
+  readonly code = "SETTINGS_UNREADABLE";
+  constructor(readonly readError: string) {
+    super(
+      `Callboard's settings file (agent-settings.json) could not be read (${readError}), so nothing was sent to a model provider. Fix or restore the file, then retry.`,
+    );
+    this.name = "SettingsUnreadableError";
+  }
 }
 
 /**

@@ -121,6 +121,13 @@ export interface CodexOptionsExtras {
    * native catalog then reads until its next refresh.
    */
   subscriptionViaOpenRouter?: boolean;
+  /**
+   * The chat is on a named API profile in a native mode (ChatGPT login or
+   * api-key): pin the built-in `openai` provider, so a `model_provider` in the
+   * user's global config.toml can't send this chat somewhere its profile never
+   * named.
+   */
+  pinNativeProvider?: boolean;
   /** Default model, e.g. "gpt-6.2-sol". Overrides a top-level `options.model`. */
   model?: string;
   /**
@@ -803,6 +810,9 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   } else if (authMode === "api-key") {
     if (extras.apiKey) codexOpts.apiKey = extras.apiKey;
     if (extras.baseUrl) codexOpts.baseUrl = extras.baseUrl;
+  }
+  if (extras.pinNativeProvider && !extras.useOpenRouter && !extras.subscriptionViaOpenRouter) {
+    codexOpts.config = { ...codexOpts.config, model_provider: "openai" };
   }
 
   // ── system prompt → temp model_instructions_file ─────────────────

@@ -11,6 +11,8 @@ export interface ApiProfileProvenance {
   harness: HarnessApiProfileProvider | undefined;
   /** The harness's profile id; `"default"` for Default (and for no harness). */
   profileId: string;
+  /** The harness profile's display name ("Default", or Default's label, for Default). */
+  profileName: string;
   /** Where the OpenRouter fields came from: an OpenRouter profile id, `"default"`, or `"none"` (cleared). */
   openRouterProfileId: string;
   /** The providers whose fields came from a named profile (or, for OpenRouter, were cleared) rather than the top-level settings. */

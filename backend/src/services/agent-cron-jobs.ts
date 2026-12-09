@@ -1,4 +1,5 @@
 import { writeFileSync, existsSync, mkdirSync } from "fs";
+import { pinActionApiProfile } from "./api-profile-choice.js";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
@@ -47,6 +48,8 @@ export function getCronJob(alias: string, jobId: string): CronJob | undefined {
 }
 
 export function createCronJob(alias: string, job: Omit<CronJob, "id">): CronJob {
+  // The profile is stored by id, so a rename can't re-target it (api-profile-choice.ts).
+  if (job.action) job = { ...job, action: pinActionApiProfile(job.action) };
   const { raw } = loadJobsForWrite(alias);
   const newJob: CronJob = {
     ...job,
@@ -64,6 +67,7 @@ export function updateCronJob(alias: string, jobId: string, updates: Partial<Cro
 
   // Don't allow changing the id
   const { id: _id, ...safeUpdates } = updates;
+  if (safeUpdates.action) safeUpdates.action = pinActionApiProfile(safeUpdates.action);
   const updated: CronJob = { ...existing, ...safeUpdates };
   raw[raw.indexOf(existing)] = updated;
   writeJobs(alias, raw);

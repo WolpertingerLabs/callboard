@@ -12,6 +12,7 @@
  * routes, and the runner so every entry point rejects the same things with
  * the same messages.
  */
+import { pinJobDefinitionApiProfiles } from "./api-profile-choice.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { readFileSync, readdirSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -184,11 +185,14 @@ export function definitionHasOperatorGateRoutes(def: Pick<JobDefinition, "gateRo
   return !def.principal && def.createdBy?.kind === "ui";
 }
 
-export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+export function createJob(rawInput: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+  // API profiles are stored by id, so renaming one can't re-target the job.
+  const { input, errors: profileErrors } = pinJobDefinitionApiProfiles(rawInput);
   const id = input.id?.trim() || slugifyJobId(input.name);
   const principal = opts?.principal ?? undefined;
   const errors = [
     ...validateJobDefinition({ ...input, id }, opts),
+    ...profileErrors,
     ...principalViolations(input, principal),
     ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
   ];
@@ -217,12 +221,14 @@ export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): Jo
   return job;
 }
 
-export function updateJob(id: string, input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+export function updateJob(id: string, rawInput: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+  const { input, errors: profileErrors } = pinJobDefinitionApiProfiles(rawInput);
   const existing = getJob(id);
   if (!existing) throw new JobNotFoundError(`Job "${id}" not found`);
   const principal = opts && "principal" in opts ? (opts.principal ?? undefined) : existing.principal;
   const errors = [
     ...validateJobDefinition({ ...input, id }, opts),
+    ...profileErrors,
     ...principalViolations(input, principal),
     ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
   ];

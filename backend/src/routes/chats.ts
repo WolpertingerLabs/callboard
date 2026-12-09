@@ -28,7 +28,8 @@ import { getCommandsAndPluginsForDirectory, getAllCommandsForDirectory, resolveS
 import { getAllAppPluginsData } from "../services/app-plugins.js";
 import { getGitInfo, resolveWorktreeToMainRepoCached, type GitInfo } from "../utils/git.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
-import { ApiProfileMissingError, resolveApiProfileSelection, resolveEffectiveSettings } from "../services/effective-settings.js";
+import { apiProfileRefusal, resolveApiProfileSelection, resolveEffectiveSettings } from "../services/effective-settings.js";
+import { implicitHandoffError, isNamedApiProfile } from "../services/api-profile-choice.js";
 import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 import { SessionRoutingError } from "../agents/ports/SessionProvider.js";
 import { readChatSessionMessages, withSessionProvider, withSessionProviderMeta, findChat } from "../utils/chat-lookup.js";
@@ -1598,6 +1599,14 @@ chatsRouter.post("/:id/fork", async (req, res) => {
       .status(400)
       .json({ error: "apiProfile applies to a fork onto another engine; a same-engine fork keeps the chat's own profile.", code: FORK_TARGET_INVALID });
   }
+  // A fork onto another engine takes the source's content with it. From a chat
+  // on a named profile it must say which profile it lands on: the target
+  // engine's active one was chosen by nobody for this content.
+  const sourceProfileId = typeof meta.apiProfileId === "string" ? meta.apiProfileId : undefined;
+  if (isHandoff && !requestedProfile && isNamedApiProfile(sourceProfileId)) {
+    const refusal = implicitHandoffError({ provider: providerKind, apiProfileId: sourceProfileId! }, `a fork onto ${providerLabel(targetKind)}`);
+    return res.status(400).json({ error: refusal.message, code: refusal.code });
+  }
   let forkProfileId = DEFAULT_API_PROFILE_ID;
 
   try {
@@ -1617,7 +1626,8 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     if (req.body.effort !== undefined) await assertReasoningEffort({ provider: targetKind, model, effort: req.body.effort, cwd: chat.folder, settings });
     else await assertStoredReasoningEffort({ provider: targetKind, model, effort, cwd: chat.folder, settings });
   } catch (error) {
-    if (error instanceof ApiProfileMissingError) return res.status(isHandoff ? 400 : 409).json({ error: error.message, code: error.code });
+    const refusal = apiProfileRefusal(error);
+    if (refusal) return res.status(isHandoff ? 400 : 409).json({ error: refusal.message, code: refusal.code });
     return res.status(400).json({ error: (error as Error).message, code: FORK_TARGET_INVALID });
   }
 

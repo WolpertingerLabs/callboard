@@ -105,7 +105,7 @@ describe("a Codex chat on a named profile", () => {
   });
 
   it("a profile in api-key mode without a key refuses to start rather than borrow Default's key", async () => {
-    await expect(sdkOptionsFor("cx_keyless")).rejects.toThrow(/OPENAI_API_KEY is not configured/);
+    await expect(sdkOptionsFor("cx_keyless")).rejects.toThrow(/is in API-key mode but has no OpenAI API key/);
   });
 
   it("control: a Default chat runs api-key mode on Default's key and endpoint", async () => {

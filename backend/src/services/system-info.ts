@@ -207,7 +207,7 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
   let readAloudAvailable = false;
   let codexSubscriptionViaOpenRouter = false;
   try {
-    const s = resolveEffectiveSettings({ kind: "background" });
+    const s = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
     claudeCodeUseOpenRouter = isClaudeCodeRoutedThroughOpenRouter(s);
     codexUseOpenRouter = isCodexRoutedThroughOpenRouter(s);
     codexSubscriptionViaOpenRouter = isCodexSubscriptionRoutedThroughOpenRouter(s);
@@ -225,7 +225,7 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
   let codexConfigured = false;
   let codexAuthSource: CodexAuthSource = null;
   try {
-    codexAuthSource = getCodexAuthSource(resolveEffectiveSettings({ kind: "background" }));
+    codexAuthSource = getCodexAuthSource(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
     codexConfigured = codexAuthSource !== null;
   } catch {
     // Treat any failure as unconfigured.

@@ -1,7 +1,7 @@
 import { bindChatView, ChatViewError } from "../services/chat-view.js";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
-import { ApiProfileMissingError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
+import { apiProfileRefusal, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
 import { assertNativeAgentStoppable } from "../services/codex-native-agents.js";
 import { Router } from "express";
 import { NOTHING_TO_SEND, startChatTurn } from "../services/chat-turn.js";
@@ -221,7 +221,8 @@ streamRouter.post("/new/message", async (req, res) => {
       ...(requestedProfile && { profile: requestedProfile }),
     });
   } catch (error) {
-    if (error instanceof ApiProfileMissingError) return res.status(400).json({ error: error.message, code: error.code });
+    const refusal = apiProfileRefusal(error);
+    if (refusal) return res.status(400).json({ error: refusal.message, code: refusal.code });
     throw error;
   }
   try {
@@ -539,7 +540,8 @@ streamRouter.post("/:id/message", async (req, res) => {
     if (err instanceof ChatContextChangedError) return res.status(409).json({ error: err.message, code: "chat_context_changed" });
     // The chat's profile was deleted: never run it on another one. The client
     // can switch the chat (apiProfile) and send again.
-    if (err instanceof ApiProfileMissingError) return res.status(409).json({ error: err.message, code: err.code });
+    const refusal = apiProfileRefusal(err);
+    if (refusal) return res.status(409).json({ error: refusal.message, code: refusal.code });
     // A chat pinned to a removed harness is a client-state condition, not a
     // server fault — see sendRetiredProviderError. Logged at warn for the same
     // reason: nothing here needs fixing.

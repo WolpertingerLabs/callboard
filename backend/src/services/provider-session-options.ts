@@ -26,7 +26,7 @@ import {
   type CodexSandboxWorkspaceWrite,
 } from "./codex-execution-route.js";
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
-import { getCodexExecutablePath } from "./agent-settings.js";
+import { OPENAI_DEFAULT_BASE_URL, fieldsFromNamedProfile, getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
 import {
@@ -116,10 +116,12 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
   // says "codex"), only the provider block differs. Never alongside the full
   // OpenRouter mode above, which wins.
   const subscriptionViaOpenRouter = !useOpenRouter && codexRoute.subscriptionViaOpenRouter === true;
+  // A chat on a named Codex profile names its endpoint outright (see getApiEnvOverrides).
+  const namedProfile = fieldsFromNamedProfile(agentSettings, "codex");
   // Routing requested with no credentials anywhere — no stored key and no
   // ambient OpenRouter setup — is a misconfiguration rather than a silent
   // fallback onto codexAuthMode.
-  if (agentSettings.codexUseOpenRouter && !useOpenRouter && !detectCodexOpenRouterEnv()) {
+  if (agentSettings.codexUseOpenRouter && !useOpenRouter && (namedProfile || !detectCodexOpenRouterEnv())) {
     const message = "Codex chat selected with OpenRouter routing, but no OpenRouter API key is configured in Settings → API.";
     log.error(message);
     throw new Error(message);
@@ -185,7 +187,12 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
     ...(useOpenRouter && agentSettings.codexOpenRouterBaseUrl?.trim() && { openRouterBaseUrl: agentSettings.codexOpenRouterBaseUrl.trim() }),
     ...(subscriptionViaOpenRouter && { subscriptionViaOpenRouter: true }),
     ...(!useOpenRouter && authMode === "api-key" && agentSettings.codexApiKey?.trim() && { apiKey: agentSettings.codexApiKey.trim() }),
-    ...(!useOpenRouter && authMode === "api-key" && agentSettings.codexBaseUrl?.trim() && { baseUrl: agentSettings.codexBaseUrl.trim() }),
+    ...(!useOpenRouter &&
+      authMode === "api-key" &&
+      (agentSettings.codexBaseUrl?.trim() || (namedProfile && OPENAI_DEFAULT_BASE_URL)) && {
+        baseUrl: agentSettings.codexBaseUrl?.trim() || OPENAI_DEFAULT_BASE_URL,
+      }),
+    ...(namedProfile && !useOpenRouter && !subscriptionViaOpenRouter && { pinNativeProvider: true }),
     ...(requestedModel && { model: requestedModel }),
     ...(agentSettings.codexSandboxMode && { sandboxMode: agentSettings.codexSandboxMode }),
     ...(chatEffort && { reasoningEffort: chatEffort }),

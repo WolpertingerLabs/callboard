@@ -45,10 +45,10 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { resolveEffectiveSettings, ApiProfileMissingError } from "./effective-settings.js";
-import { childApiProfile } from "./api-profile-choice.js";
-import { currentApiProfilesListing, resolveApiProfileRefNow } from "./api-profiles.js";
-import { DEFAULT_API_PROFILE_ID, apiProfileProviderForHarness } from "shared/types/index.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+import { childApiProfile, continueAcrossProfilesRefusal } from "./api-profile-choice.js";
+import { currentApiProfilesListing } from "./api-profiles.js";
+import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 
 const log = createLogger("callboard-tools");
 
@@ -680,7 +680,7 @@ export function buildCallboardToolsSpec(
             .optional()
             .describe(
               'API profile for the new session — a profile name or id of its engine\'s profiles (Settings → API; list_api_profiles names them), or "default". ' +
-                "Omit to inherit THIS chat's profile when the child runs on the same engine, else that engine's active profile. A profile that does not exist is an error, never a fallback.",
+                "Omit to inherit THIS chat's profile when the child runs on the same engine, else that engine's active profile — except that a chat on a named profile must name the profile for a child on another engine (omitting it is refused). A profile that does not exist is an error, never a fallback.",
             ),
         },
         async (args) => {
@@ -714,7 +714,7 @@ export function buildCallboardToolsSpec(
             // HIPAA), else the engine's active one. Resolved now, so a profile
             // that does not exist is refused before a worktree is made.
             const childProfile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId);
-            if (!childProfile.ok) return jsonResult({ ok: false, error: "api_profile_missing", message: childProfile.message });
+            if (!childProfile.ok) return jsonResult({ ok: false, error: childProfile.error, message: childProfile.message });
             // Before any worktree is made: a folder inside Callboard's
             // control files can't be a session's folder (protected-paths.ts).
             const refusedFolder = protectedFolderRefusal([args.folder]);
@@ -916,7 +916,7 @@ export function buildCallboardToolsSpec(
 
       defineTool(
         "list_api_profiles",
-        "List the API configuration profiles of each engine (Settings → API): names and ids only, never a credential. Pass a name or id as `apiProfile` to start_chat_session, continue_chat, a job step or a cron/trigger action to run that session on it. `active` is what a session naming no profile uses.",
+        "List the API configuration profiles of each engine (Settings → API): names and ids only, never a credential. Pass a name or id as `apiProfile` to start_chat_session, talk_to_agent / deploy_agent, a job step or a cron/trigger action to run that session on it. `active` is what a session naming no profile uses.",
         {},
         async () => {
           try {
@@ -1139,7 +1139,7 @@ export function buildCallboardToolsSpec(
             .string()
             .optional()
             .describe(
-              "Switch the chat to this API profile (a profile name or id of its engine's profiles, or \"default\") from this message on. Omit to keep the chat's own profile. A profile that does not exist is an error.",
+              "Not accepted: a tool cannot change a chat's API profile (only the user can, from the chat's model menu). Passing it is an error. The chat always continues on its own profile.",
             ),
         },
         async (args) => {
@@ -1210,21 +1210,28 @@ export function buildCallboardToolsSpec(
               });
             }
 
-            // An API profile switch is validated and stored before the send, so
-            // the continuation (and every later turn) runs on it.
+            // API profiles. A tool never changes a chat's profile: that is the
+            // user's call, made in the chat's model menu. And continuing moves
+            // content both ways (this chat's message in, the reply back out), so
+            // the two chats must share a profile whenever either is on a named one.
             if (args.apiProfile !== undefined) {
-              const harness = apiProfileProviderForHarness(typeof targetMeta.provider === "string" ? targetMeta.provider : undefined);
-              if (!harness)
-                return jsonResult({ ok: false, error: "api_profile_unsupported", message: `Chat "${args.chatId}" runs on an engine without API profiles.` });
-              let profileId: string;
-              try {
-                profileId = resolveApiProfileRefNow(harness, args.apiProfile);
-              } catch (err) {
-                if (err instanceof ApiProfileMissingError) return jsonResult({ ok: false, error: "api_profile_missing", message: err.message });
-                throw err;
-              }
-              chatFileService.updateChatMetadata(args.chatId, { apiProfileId: profileId === DEFAULT_API_PROFILE_ID ? undefined : profileId });
+              return jsonResult({
+                ok: false,
+                error: "api_profile_switch_refused",
+                chatId: args.chatId,
+                message:
+                  "continue_chat cannot change a chat's API profile; only the user can, from the chat's model menu. " +
+                  "Call continue_chat without apiProfile to continue the chat on its own profile.",
+              });
             }
+            const profileRefusal = continueAcrossProfilesRefusal(
+              opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId } : undefined,
+              {
+                provider: typeof targetMeta.provider === "string" ? targetMeta.provider : undefined,
+                apiProfileId: typeof targetMeta.apiProfileId === "string" ? targetMeta.apiProfileId : undefined,
+              },
+            );
+            if (profileRefusal) return jsonResult({ ok: false, error: "api_profile_handoff_refused", chatId: args.chatId, message: profileRefusal });
 
             const sendMessage = getSendMessage();
 
