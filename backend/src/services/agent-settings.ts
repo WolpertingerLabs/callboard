@@ -31,7 +31,8 @@ import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGr
 import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
-import { markUnreadableSettings } from "./settings-read-state.js";
+import { markUnreadableSettings, SettingsUnreadableError } from "./settings-read-state.js";
+export { SettingsUnreadableError };
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 
@@ -66,6 +67,13 @@ export interface AgentSettingsRead {
   state: AgentSettingsLoadState;
   /** Why the read failed, when `state` is `unreadable`. */
   error?: string;
+  /**
+   * `unreadable` because the path is a symlink whose target does not exist.
+   * Work refuses (the target may be a volume that is not mounted), but a save
+   * may go through: nothing is stored yet, and the first save creates the
+   * target (see {@link saveSettings}).
+   */
+  danglingLink?: boolean;
 }
 
 /**
@@ -122,7 +130,28 @@ export const RETIRED_SETTING_KEYS = [
  */
 export function readAgentSettings(): AgentSettingsRead {
   ensureDataDir();
-  if (!existsSync(SETTINGS_FILE)) return { settings: { proxyMode: "local" }, state: "absent" };
+  const unreadable = (error: string, danglingLink?: boolean): AgentSettingsRead => {
+    log.warn(`Failed to load agent settings: ${error}`);
+    // Marked, so resolveEffectiveSettings refuses it instead of running a
+    // chat's work on the ambient credentials (settings-read-state.ts).
+    return { settings: markUnreadableSettings({ proxyMode: "local" }, error), state: "unreadable", error, ...(danglingLink && { danglingLink }) };
+  };
+  // Only "no such path" is absent. `existsSync` would also say false for a
+  // dangling symlink (a synced volume that is not mounted) or EACCES on the
+  // data dir: "cannot tell" read as "fresh install", which fails open.
+  try {
+    if (lstatSync(SETTINGS_FILE).isSymbolicLink()) {
+      try {
+        statSync(SETTINGS_FILE);
+      } catch (err: any) {
+        if (err?.code === "ENOENT") return unreadable(`${SETTINGS_FILE} is a symlink whose target does not exist`, true);
+        return unreadable(err?.message ?? String(err));
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { settings: { proxyMode: "local" }, state: "absent" };
+    return unreadable(err?.message ?? String(err));
+  }
   try {
     const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"));
     // Fields of removed features (see RETIRED_SETTING_KEYS). Dropped on read so
@@ -142,16 +171,25 @@ export function readAgentSettings(): AgentSettingsRead {
     if (repaired !== migrated) persistRepairedSettings(repaired);
     return { settings: repaired, state: "ok" };
   } catch (err: any) {
-    log.warn(`Failed to load agent settings: ${err.message}`);
-    const error = err?.message ?? String(err);
-    // Marked, so resolveEffectiveSettings refuses it instead of running a
-    // chat's work on the ambient credentials (settings-read-state.ts).
-    return { settings: markUnreadableSettings({ proxyMode: "local" }, error), state: "unreadable", error };
+    return unreadable(err?.message ?? String(err));
   }
 }
 
 function loadSettings(): AgentSettings {
   return readAgentSettings().settings;
+}
+
+/**
+ * The stored settings, for a read-modify-write. Throws
+ * {@link SettingsUnreadableError} when the file exists but cannot be read:
+ * merging into the fallback and saving would replace every stored key, alias
+ * and routing setting with defaults. A dangling symlink is let through:
+ * nothing is stored yet, and the save creates the link's target.
+ */
+function loadSettingsForWrite(): AgentSettings {
+  const read = readAgentSettings();
+  if (read.state === "unreadable" && !read.danglingLink) throw new SettingsUnreadableError(read.error ?? "unknown error", "save");
+  return read.settings;
 }
 
 /**
@@ -850,7 +888,7 @@ export function getActiveMcpConfigDir(): string {
 
 /** Merge updates into current settings and persist. */
 export function updateAgentSettings(updates: Partial<AgentSettings>): AgentSettings {
-  const current = loadSettings();
+  const current = loadSettingsForWrite();
   const updated = { ...current, ...updates };
   saveSettings(updated);
   log.info(
@@ -1132,7 +1170,7 @@ export function resolveDefaultCaller(): string | undefined {
  * an enrolled caller in the target mode.
  */
 export function setDefaultCaller(alias: string | null, overrideMode?: "local" | "remote"): void {
-  const settings = loadSettings();
+  const settings = loadSettingsForWrite();
   const mode = overrideMode ?? (settings.proxyMode === "remote" ? "remote" : "local");
 
   const value = alias || ""; // null/empty ⇒ explicit no-default
@@ -1233,7 +1271,8 @@ export function deleteEnrolledCaller(alias: string, overrideMode?: "local" | "re
   rmSync(callerDir, { recursive: true, force: true });
 
   // If this caller was the explicit default for the mode, clear the stale
-  // reference so the setting doesn't point at a deleted caller.
+  // reference so the setting doesn't point at a deleted caller. An unreadable
+  // file is left alone (the fallback names no default, so nothing to clear).
   const settings = loadSettings();
   const defaultField = mode === "remote" ? settings.defaultCallerRemote : settings.defaultCallerLocal;
   if (defaultField === alias) {
@@ -1298,6 +1337,9 @@ export function stripCallerBinding<T extends Partial<AgentConfig>>(config: T): T
  * (avoids a redundant override that would break if defaults change again).
  */
 function migrateSettingsReferences(): void {
+  // An unreadable file is left exactly as it is: the fallback has nothing to
+  // migrate, and saving it would wipe the stored settings.
+  if (readAgentSettings().state === "unreadable") return;
   const settings = loadSettings();
   let changed = false;
 

@@ -53,7 +53,7 @@ afterAll(() => {
 });
 
 const handlerFor = (method: Method) =>
-  (agentSettingsRouter as any).stack.find((layer: any) => layer.route?.path === "/favorites" && layer.route.methods[method]).route.stack[0].handle as (
+  (agentSettingsRouter as any).stack.find((layer: any) => layer.route?.path === "/favorites" && layer.route.methods[method]).route.stack.at(-1).handle as (
     req: Request,
     res: Response,
   ) => void;

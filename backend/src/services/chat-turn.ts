@@ -13,7 +13,7 @@
 import type { EventEmitter } from "events";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import { resolveEffectiveSettings, SettingsUnreadableError } from "./effective-settings.js";
 import { assertNativeAgentControllable } from "./codex-native-agents.js";
 import { sendMessage, type SendMessageOptions } from "./claude.js";
 import { loadImageBuffers } from "./image-storage.js";
@@ -126,6 +126,8 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
         settings: resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta }),
       });
     } catch (error) {
+      // An unreadable settings file is the daemon's state, not a bad request.
+      if (error instanceof SettingsUnreadableError) return { ok: false, status: 503, body: { error: error.message, code: error.code } };
       return { ok: false, status: 400, body: { error: (error as Error).message } };
     }
   }

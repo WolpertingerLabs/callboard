@@ -696,11 +696,16 @@ export function buildCallboardToolsSpec(
             // control files can't be a session's folder (protected-paths.ts).
             const refusedFolder = protectedFolderRefusal([args.folder]);
             if (refusedFolder) return jsonResult({ ok: false, error: "protected_folder", message: refusedFolder });
+            // Resolved once, before anything starts: the effort check and the
+            // catalog warning after the child is running both use it, so the
+            // tool cannot fail (on a settings file gone unreadable meanwhile)
+            // after the child exists, and tempt a caller into a duplicate.
+            const newChatSettings = resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider });
             await assertReasoningEffort({
               ...providerModel,
               effort: args.effort,
               cwd: args.folder,
-              settings: resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider }),
+              settings: newChatSettings,
             });
 
             // Never looser than the caller (permission-ceiling.ts). An
@@ -819,10 +824,7 @@ export function buildCallboardToolsSpec(
               onComplete = { registered, ...(note && { note }) };
             }
 
-            const catalogWarning =
-              providerModel.provider === "codex"
-                ? cachedCodexCatalogWarning(providerModel.model, resolveEffectiveSettings({ kind: "new-chat", provider: "codex" }))
-                : null;
+            const catalogWarning = providerModel.provider === "codex" ? cachedCodexCatalogWarning(providerModel.model, newChatSettings) : null;
             return jsonResult({
               chatId,
               status: "started",

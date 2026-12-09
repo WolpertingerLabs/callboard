@@ -721,3 +721,21 @@ export interface EnrolledCaller {
    */
   isDefault: boolean;
 }
+
+/**
+ * `GET /api/agent-settings`: the stored settings (secrets masked), plus how the
+ * settings file read. Response-only: `settingsFile` is never stored, and
+ * `PUT` ignores it.
+ */
+export interface AgentSettingsResponse extends AgentSettings {
+  /**
+   * `unreadable`: the file exists but could not be read (unparseable,
+   * permission denied, a dangling symlink). The other fields are then defaults,
+   * not the stored values, and every save is refused (503 `SETTINGS_UNREADABLE`)
+   * until the file is fixed, since saving would replace it with defaults. The
+   * exception is a symlink whose target does not exist (`danglingLink`):
+   * nothing is stored yet, and the first save creates the target.
+   * Absent from daemons that predate it.
+   */
+  settingsFile?: { state: "absent" | "ok" | "unreadable"; error?: string; danglingLink?: boolean };
+}

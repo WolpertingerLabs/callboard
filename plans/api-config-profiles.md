@@ -198,7 +198,12 @@ throws `SettingsUnreadableError` on that fallback (recognised by identity,
 `ifUnreadable: "defaults"`. Only content-free work says that: status cards
 (`system-info`, `engine-status`) and catalog/model listings
 (`openrouter-models`, `openrouter-listing-cache`, `sdk-info`, `codex-models`).
-Voice, read aloud and theme generation send content and refuse. PR 2's
+Voice, read aloud and theme generation send content and refuse. Only a missing path is "absent": a dangling symlink (an unmounted synced
+folder) or an EACCES on the data dir is unreadable. Writes refuse too
+(`loadSettingsForWrite`; the routes answer 503 `SETTINGS_UNREADABLE`), except
+through a dangling symlink, where nothing is stored yet and the first save
+creates the target. `GET /api/agent-settings` carries `settingsFile` so
+Settings → API shows a banner instead of blank fields. PR 2's
 profile store must keep the same property: a profiles file that cannot be read
 refuses, never resolves to Default.
 

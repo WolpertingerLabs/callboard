@@ -38,7 +38,7 @@
  */
 import type { AgentSettings } from "shared/types/index.js";
 import { getAgentSettings } from "./agent-settings.js";
-import { unreadableSettingsError } from "./settings-read-state.js";
+import { SettingsUnreadableError, unreadableSettingsError } from "./settings-read-state.js";
 
 declare const EFFECTIVE_SETTINGS: unique symbol;
 
@@ -79,20 +79,7 @@ export function resolveEffectiveSettings(scope: SettingsScope, base: AgentSettin
   return base as EffectiveSettings;
 }
 
-/**
- * The settings file exists but could not be read, so there is no telling which
- * endpoint and credentials this work should use. Thrown rather than run on the
- * ambient env; nothing has been sent when it is.
- */
-export class SettingsUnreadableError extends Error {
-  readonly code = "SETTINGS_UNREADABLE";
-  constructor(readonly readError: string) {
-    super(
-      `Callboard's settings file (agent-settings.json) could not be read (${readError}), so nothing was sent to a model provider. Fix or restore the file, then retry.`,
-    );
-    this.name = "SettingsUnreadableError";
-  }
-}
+export { SettingsUnreadableError };
 
 /**
  * Brand an already-built settings object without reading anything. For tests,

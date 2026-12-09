@@ -252,7 +252,7 @@ export type {
   QuietHours,
 } from "./agentFeatures.js";
 
-export type { AgentSettings, KeyAliasInfo, EnrolledCaller, EnrolledCallerAgent, SecretSettingField } from "./agentSettings.js";
+export type { AgentSettings, AgentSettingsResponse, KeyAliasInfo, EnrolledCaller, EnrolledCallerAgent, SecretSettingField } from "./agentSettings.js";
 export { SECRET_SETTING_FIELDS, SECRET_MASK_PREFIX, maskSecret, isMaskedSecret, DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS } from "./agentSettings.js";
 
 export type {

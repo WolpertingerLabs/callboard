@@ -24,3 +24,24 @@ export function markUnreadableSettings<T extends object>(settings: T, error: str
 export function unreadableSettingsError(settings: object): string | undefined {
   return unreadable.get(settings);
 }
+
+/**
+ * The settings file exists but could not be read, so there is no telling which
+ * endpoint and credentials this work should use, or what a save would
+ * overwrite. Thrown rather than run on the ambient env, or saved over the
+ * stored settings; nothing has been sent or written when it is.
+ */
+export class SettingsUnreadableError extends Error {
+  readonly code = "SETTINGS_UNREADABLE";
+  constructor(
+    readonly readError: string,
+    action: "send" | "save" = "send",
+  ) {
+    super(
+      action === "save"
+        ? `Callboard's settings file (agent-settings.json) could not be read (${readError}), so nothing was saved: saving now would replace every stored setting with defaults. Fix or restore the file, then retry.`
+        : `Callboard's settings file (agent-settings.json) could not be read (${readError}), so nothing was sent to a model provider. Fix or restore the file, then retry.`,
+    );
+    this.name = "SettingsUnreadableError";
+  }
+}

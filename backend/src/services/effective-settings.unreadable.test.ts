@@ -7,7 +7,7 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DefaultPermissions } from "shared/types/index.js";
@@ -18,7 +18,7 @@ process.env.CALLBOARD_DATA_DIR = DATA;
 const SETTINGS = join(DATA, "agent-settings.json");
 
 const { resolveEffectiveSettings, SettingsUnreadableError } = await import("./effective-settings.js");
-const { getAgentSettings } = await import("./agent-settings.js");
+const { getAgentSettings, readAgentSettings } = await import("./agent-settings.js");
 const { buildCanUseTool, generateTitleInBackground, getPendingRequest, liveApiSettingsResolver, respondToPermission, sendMessage } =
   await import("./claude.js");
 const { ToolPermissionPolicy } = await import("../agents/permissions/ToolPermissionPolicy.js");
@@ -84,6 +84,39 @@ describe("resolveEffectiveSettings — unreadable settings file", () => {
     if (!canMakeUnreadable()) return ctx.skip();
     chmodSync(SETTINGS, 0o000);
     expect(() => resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: {} })).toThrow(SettingsUnreadableError);
+  });
+});
+
+describe("readAgentSettings — what counts as absent", () => {
+  it("only a missing path is absent (defaults, not refused)", () => {
+    rmSync(SETTINGS);
+    expect(readAgentSettings().state).toBe("absent");
+    expect(() => resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: {} })).not.toThrow();
+  });
+
+  it("a symlink whose target is missing (an unmounted synced folder) is unreadable, and refused", () => {
+    rmSync(SETTINGS);
+    symlinkSync(join(root, "not-mounted", "agent-settings.json"), SETTINGS);
+    try {
+      expect(readAgentSettings()).toMatchObject({ state: "unreadable", danglingLink: true });
+      expect(() => resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: {} })).toThrow(SettingsUnreadableError);
+      expect(() => resolveEffectiveSettings({ kind: "new-chat", provider: undefined })).toThrow(SettingsUnreadableError);
+    } finally {
+      rmSync(SETTINGS);
+    }
+  });
+
+  it("a data dir that cannot be searched is unreadable, not absent (when the test user can be locked out)", (ctx) => {
+    if (process.getuid?.() === 0) return ctx.skip();
+    chmodSync(DATA, 0o600);
+    try {
+      const read = readAgentSettings();
+      expect(read.state).toBe("unreadable");
+      expect(read.error).toMatch(/EACCES|permission/i);
+      expect(() => resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: {} })).toThrow(SettingsUnreadableError);
+    } finally {
+      chmodSync(DATA, 0o700);
+    }
   });
 });
 

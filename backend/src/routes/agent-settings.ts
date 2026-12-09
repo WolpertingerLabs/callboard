@@ -19,10 +19,12 @@
  */
 import { Router } from "express";
 import type { Request, Response } from "express";
-import type { AgentSettings, ModelAlias } from "shared/types/index.js";
+import type { AgentSettings, AgentSettingsResponse, ModelAlias } from "shared/types/index.js";
 import { validateModelAliases, SECRET_SETTING_FIELDS, isMaskedSecret, maskSecret, applyStarredSidebarFolderDelta } from "shared/types/index.js";
 import {
   getAgentSettings,
+  readAgentSettings,
+  SettingsUnreadableError,
   updateAgentSettings,
   discoverKeyAliases,
   listEnrolledCallers,
@@ -160,10 +162,39 @@ function redactSecrets(settings: AgentSettings): AgentSettings {
   return out;
 }
 
-/** GET /api/agent-settings — get current agent settings, credentials masked */
+/**
+ * Refuse a settings write while the file exists but cannot be read: the store
+ * would merge the change into its defaults fallback and save that, replacing
+ * every stored key, alias and routing setting. 503 rather than 4xx: the
+ * request is fine, the daemon's state is not. A dangling symlink is let
+ * through (nothing stored yet; the first save creates the target).
+ */
+function refuseWhileUnreadable(_req: Request, res: Response, next: () => void): void {
+  const read = readAgentSettings();
+  if (read.state === "unreadable" && !read.danglingLink) {
+    sendSettingsUnreadable(res, new SettingsUnreadableError(read.error ?? "unknown error", "save"));
+    return;
+  }
+  next();
+}
+
+function sendSettingsUnreadable(res: Response, err: SettingsUnreadableError): void {
+  res.status(503).json({ error: err.message, code: err.code });
+}
+
+/**
+ * GET /api/agent-settings — get current agent settings, credentials masked,
+ * plus `settingsFile` (how the file read), so the page can say the file is
+ * unreadable instead of showing defaults as if they were the stored values.
+ */
 agentSettingsRouter.get("/", (_req: Request, res: Response): void => {
   try {
-    res.json(redactSecrets(getAgentSettings()));
+    const read = readAgentSettings();
+    const body: AgentSettingsResponse = {
+      ...redactSecrets(read.settings),
+      settingsFile: { state: read.state, ...(read.error !== undefined && { error: read.error }), ...(read.danglingLink && { danglingLink: true }) },
+    };
+    res.json(body);
   } catch (err: any) {
     log.error(`Error getting agent settings: ${err.message}`);
     res.status(500).json({ error: "Failed to get agent settings" });
@@ -182,7 +213,7 @@ agentSettingsRouter.get("/", (_req: Request, res: Response): void => {
  * way a new field is session-only until someone decides otherwise. Favorites
  * keep their own ungated route below.
  */
-agentSettingsRouter.put("/", requireSessionAuth, async (req: Request, res: Response): Promise<void> => {
+agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable, async (req: Request, res: Response): Promise<void> => {
   // The exact mask of the stored secret, sent back, is the Settings page saving
   // a form it never edited that field of: keep what is stored. Any other value
   // with a bullet in it — a mask backspaced into, typed onto, padded with a
@@ -662,6 +693,7 @@ agentSettingsRouter.put("/", requireSessionAuth, async (req: Request, res: Respo
     }
     res.json(redactSecrets(updated));
   } catch (err: any) {
+    if (err instanceof SettingsUnreadableError) return void sendSettingsUnreadable(res, err);
     log.error(`Error updating agent settings: ${err.message}`);
     res.status(500).json({ error: "Failed to update agent settings" });
   }
@@ -729,7 +761,7 @@ agentSettingsRouter.get("/favorites", (_req: Request, res: Response): void => {
   }
 });
 
-agentSettingsRouter.put("/favorites", (req: Request, res: Response): void => {
+agentSettingsRouter.put("/favorites", refuseWhileUnreadable, (req: Request, res: Response): void => {
   const { favoriteSkills, favoriteJobs } = req.body ?? {};
   try {
     const updated = updateAgentSettings({
@@ -739,12 +771,13 @@ agentSettingsRouter.put("/favorites", (req: Request, res: Response): void => {
     });
     res.json(favoritesOf(updated));
   } catch (err: any) {
+    if (err instanceof SettingsUnreadableError) return void sendSettingsUnreadable(res, err);
     log.error(`Error updating favorites: ${err.message}`);
     res.status(500).json({ error: "Failed to update favorites" });
   }
 });
 
-agentSettingsRouter.patch("/favorites", (req: Request, res: Response): void => {
+agentSettingsRouter.patch("/favorites", refuseWhileUnreadable, (req: Request, res: Response): void => {
   const { skills, jobs, folders } = req.body ?? {};
   const skillsDelta = normalizeDelta(skills);
   const jobsDelta = normalizeDelta(jobs);
@@ -761,6 +794,7 @@ agentSettingsRouter.patch("/favorites", (req: Request, res: Response): void => {
     });
     res.json(favoritesOf(updated));
   } catch (err: any) {
+    if (err instanceof SettingsUnreadableError) return void sendSettingsUnreadable(res, err);
     log.error(`Error patching favorites: ${err.message}`);
     res.status(500).json({ error: "Failed to update favorites" });
   }
@@ -930,7 +964,7 @@ agentSettingsRouter.delete("/callers/:alias", requireSessionAuth, (req: Request<
  * defaults to the active one; pass ?proxyMode=remote to target a key store.
  * Rejects (404) when a non-empty alias is not an enrolled caller.
  */
-agentSettingsRouter.put("/default-caller", requireSessionAuth, (req: Request, res: Response): void => {
+agentSettingsRouter.put("/default-caller", requireSessionAuth, refuseWhileUnreadable, (req: Request, res: Response): void => {
   const { alias } = req.body ?? {};
   if (alias !== null && alias !== undefined && typeof alias !== "string") {
     res.status(400).json({ error: "alias must be a string or null" });
@@ -946,6 +980,7 @@ agentSettingsRouter.put("/default-caller", requireSessionAuth, (req: Request, re
     setDefaultCaller(alias ?? null, proxyMode);
     res.json({ status: "ok", alias: alias || null });
   } catch (err: any) {
+    if (err instanceof SettingsUnreadableError) return void sendSettingsUnreadable(res, err);
     // setDefaultCaller throws when the alias isn't an enrolled caller.
     res.status(404).json({ error: err.message || "Failed to set default caller" });
   }
