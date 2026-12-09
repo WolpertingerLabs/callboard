@@ -24,7 +24,7 @@
  * (`vitest.setup.node.ts`), because "persisted" is a claim about that file.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSettings } from "shared";
@@ -426,10 +426,19 @@ describe("saving a linked settings file", () => {
   it("creates the target of a symlink that points at nothing yet, and keeps the link", () => {
     symlinkSync(real(), SETTINGS_FILE);
 
-    updateAgentSettings({ codexModel: "first" });
+    updateAgentSettings({ codexModel: "first" }, { createThroughDanglingLink: true });
 
     expect(lstatSync(SETTINGS_FILE).isSymbolicLink()).toBe(true);
     expect(readReal().codexModel).toBe("first");
+  });
+
+  it("refuses to create that target without the explicit opt-in (an incidental write)", () => {
+    symlinkSync(real(), SETTINGS_FILE);
+
+    expect(() => updateAgentSettings({ codexModel: "first" })).toThrow(/could not be read.*nothing was saved/);
+
+    expect(lstatSync(SETTINGS_FILE).isSymbolicLink()).toBe(true);
+    expect(existsSync(real())).toBe(false);
   });
 
   it("keeps a hard-linked file linked: both names see the new value", () => {

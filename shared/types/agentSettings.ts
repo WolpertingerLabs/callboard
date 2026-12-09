@@ -734,7 +734,9 @@ export interface AgentSettingsResponse extends AgentSettings {
    * not the stored values, and every save is refused (503 `SETTINGS_UNREADABLE`)
    * until the file is fixed, since saving would replace it with defaults. The
    * exception is a symlink whose target does not exist (`danglingLink`):
-   * nothing is stored yet, and the first save creates the target.
+   * nothing is stored yet, and a deliberate save from Settings → API (`PUT`)
+   * creates the target. Every other write (favorites, the default caller, the
+   * model-alias tool) refuses there too.
    * Absent from daemons that predate it.
    */
   settingsFile?: { state: "absent" | "ok" | "unreadable"; error?: string; danglingLink?: boolean };

@@ -45,3 +45,24 @@ export class SettingsUnreadableError extends Error {
     this.name = "SettingsUnreadableError";
   }
 }
+
+/**
+ * Why the settings file could not be read, safe to store, log and show. V8's
+ * `JSON.parse` errors can quote the input: `Unexpected token '}', ..."6789","x":}"
+ * is not valid JSON` carries the tail of whatever precedes the bad token (a
+ * key, typically), and the token itself is an input character. That message
+ * goes to the Settings page, 503 bodies and an agent's MCP tool result (which
+ * is sent to a provider), so a parse error keeps only its structure: where, and
+ * a fixed description. Never a character of the file. Other errors (EACCES, a
+ * dangling link) describe the path, not the contents, and pass through.
+ */
+export function describeSettingsReadError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  if (!(err instanceof SyntaxError)) return message;
+  if (/^Unexpected end of JSON input/.test(message)) return "Invalid JSON: unexpected end of input";
+  // The quoted-excerpt form names no position; its excerpt is the leak.
+  if (/is not valid JSON$/.test(message)) return "Invalid JSON: unexpected token";
+  const at = /\bat position (\d+)(?: \(line (\d+) column (\d+)\))?$/.exec(message);
+  if (at) return `Invalid JSON at position ${at[1]}${at[2] ? ` (line ${at[2]} column ${at[3]})` : ""}`;
+  return "Invalid JSON";
+}

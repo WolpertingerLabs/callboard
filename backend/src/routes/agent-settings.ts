@@ -167,15 +167,18 @@ function redactSecrets(settings: AgentSettings): AgentSettings {
  * would merge the change into its defaults fallback and save that, replacing
  * every stored key, alias and routing setting. 503 rather than 4xx: the
  * request is fine, the daemon's state is not. A dangling symlink is let
- * through (nothing stored yet; the first save creates the target).
+ * through only for the deliberate settings save (`allowDanglingLink`, PUT /):
+ * see SettingsWriteOptions in the store.
  */
-function refuseWhileUnreadable(_req: Request, res: Response, next: () => void): void {
-  const read = readAgentSettings();
-  if (read.state === "unreadable" && !read.danglingLink) {
-    sendSettingsUnreadable(res, new SettingsUnreadableError(read.error ?? "unknown error", "save"));
-    return;
-  }
-  next();
+function refuseWhileUnreadable(opts: { allowDanglingLink?: boolean } = {}) {
+  return function refuseWhileUnreadable(_req: Request, res: Response, next: () => void): void {
+    const read = readAgentSettings();
+    if (read.state === "unreadable" && !(read.danglingLink && opts.allowDanglingLink)) {
+      sendSettingsUnreadable(res, new SettingsUnreadableError(read.error ?? "unknown error", "save"));
+      return;
+    }
+    next();
+  };
 }
 
 function sendSettingsUnreadable(res: Response, err: SettingsUnreadableError): void {
@@ -213,7 +216,7 @@ agentSettingsRouter.get("/", (_req: Request, res: Response): void => {
  * way a new field is session-only until someone decides otherwise. Favorites
  * keep their own ungated route below.
  */
-agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable, async (req: Request, res: Response): Promise<void> => {
+agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDanglingLink: true }), async (req: Request, res: Response): Promise<void> => {
   // The exact mask of the stored secret, sent back, is the Settings page saving
   // a form it never edited that field of: keep what is stored. Any other value
   // with a bullet in it — a mask backspaced into, typed onto, padded with a
@@ -546,110 +549,115 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable, async (r
 
   try {
     const before = getAgentSettings();
-    const updated = updateAgentSettings({
-      // These three MUST stay behind the `!== undefined` guard like every other
-      // field: updateAgentSettings merges with a spread, so an explicit
-      // `undefined` overwrites the stored value and JSON.stringify then drops
-      // the key entirely. Passing them unconditionally meant every save from an
-      // unrelated settings tab (API keys, model aliases, remote access…) erased
-      // the drawlatch endpoint and silently reverted the daemon to local mode.
-      ...(proxyMode !== undefined && { proxyMode: normalizeProxyMode(proxyMode) }),
-      ...(remoteServerUrl !== undefined && { remoteServerUrl: normalize(remoteServerUrl) }),
-      ...(tunnelEnabled !== undefined && { tunnelEnabled: normalizeBool(tunnelEnabled) }),
-      ...(remoteAccessIpAllowlist !== undefined && { remoteAccessIpAllowlist: normalizedAllowlist }),
-      // NOT `normalizeBool`, and the difference is the direction it fails in.
-      // `normalizeBool` returns `undefined` for a non-boolean, and an explicit
-      // `undefined` in this spread *clears* the stored field — so
-      // `{"allowEngineInstalls": "false"}` from a typo, a form serialiser or a
-      // shell script would delete an operator's "off" and revert the capability
-      // to its permissive default. For a security switch the only safe
-      // interpretation of an unparseable value is "change nothing".
-      ...(typeof allowEngineInstalls === "boolean" && { allowEngineInstalls }),
-      ...(apiBaseUrl !== undefined && { apiBaseUrl: normalize(apiBaseUrl) }),
-      ...(apiKey !== undefined && { apiKey: normalize(apiKey) }),
-      ...(authToken !== undefined && { authToken: normalize(authToken) }),
-      ...(model !== undefined && { model: normalize(model) }),
-      ...(defaultOpusModel !== undefined && { defaultOpusModel: normalize(defaultOpusModel) }),
-      ...(defaultSonnetModel !== undefined && { defaultSonnetModel: normalize(defaultSonnetModel) }),
-      ...(defaultHaikuModel !== undefined && { defaultHaikuModel: normalize(defaultHaikuModel) }),
-      ...(subagentModel !== undefined && { subagentModel: normalize(subagentModel) }),
-      // Binary overrides. `normalize` trims and turns "" into undefined, which is
-      // what clearing the field must do — an empty string here would be a
-      // configured path of zero length, and the resolvers would report it as a
-      // missing binary forever.
-      ...(pathToClaudeCodeExecutable !== undefined && { pathToClaudeCodeExecutable: normalize(pathToClaudeCodeExecutable) }),
-      ...(claudeCodeUseOpenRouter !== undefined && { claudeCodeUseOpenRouter: normalizeBool(claudeCodeUseOpenRouter) }),
-      ...(claudeCodeOpenRouterApiKey !== undefined && { claudeCodeOpenRouterApiKey: normalize(claudeCodeOpenRouterApiKey) }),
-      ...(claudeCodeOpenRouterBaseUrl !== undefined && { claudeCodeOpenRouterBaseUrl: normalize(claudeCodeOpenRouterBaseUrl) }),
-      ...(claudeCodeOpenRouterModel !== undefined && { claudeCodeOpenRouterModel: normalize(claudeCodeOpenRouterModel) }),
-      ...(claudeCodeOpenRouterOpusModel !== undefined && { claudeCodeOpenRouterOpusModel: normalize(claudeCodeOpenRouterOpusModel) }),
-      ...(claudeCodeOpenRouterSonnetModel !== undefined && { claudeCodeOpenRouterSonnetModel: normalize(claudeCodeOpenRouterSonnetModel) }),
-      ...(claudeCodeOpenRouterHaikuModel !== undefined && { claudeCodeOpenRouterHaikuModel: normalize(claudeCodeOpenRouterHaikuModel) }),
-      ...(claudeCodeOpenRouterSubagentModel !== undefined && { claudeCodeOpenRouterSubagentModel: normalize(claudeCodeOpenRouterSubagentModel) }),
-      ...(claudeCodeSubscriptionViaOpenRouter !== undefined && { claudeCodeSubscriptionViaOpenRouter: normalizeBool(claudeCodeSubscriptionViaOpenRouter) }),
-      ...(disablePromptCaching !== undefined && { disablePromptCaching: normalizeBool(disablePromptCaching) }),
-      ...(openRouterApiKey !== undefined && { openRouterApiKey: normalize(openRouterApiKey) }),
-      ...(openRouterBaseUrl !== undefined && { openRouterBaseUrl: normalize(openRouterBaseUrl) }),
-      ...(openRouterUtilityCompletions !== undefined && { openRouterUtilityCompletions: normalizeBool(openRouterUtilityCompletions) }),
-      ...(openRouterUtilityHaikuModel !== undefined && { openRouterUtilityHaikuModel: normalize(openRouterUtilityHaikuModel) }),
-      ...(openRouterUtilitySonnetModel !== undefined && { openRouterUtilitySonnetModel: normalize(openRouterUtilitySonnetModel) }),
-      ...(openRouterUtilityOpusModel !== undefined && { openRouterUtilityOpusModel: normalize(openRouterUtilityOpusModel) }),
-      ...(openRouterVoiceModel !== undefined && { openRouterVoiceModel: normalize(openRouterVoiceModel) }),
-      ...(openRouterTtsModel !== undefined && { openRouterTtsModel: normalizeId(openRouterTtsModel) }),
-      ...(openRouterTtsVoice !== undefined && { openRouterTtsVoice: normalizeId(openRouterTtsVoice) }),
-      ...(openRouterModelAliases !== undefined && { openRouterModelAliases: normalizedAliases }),
-      // Writing the unified registry retires the deprecated OR-only map (its
-      // entries are already folded into the openrouter targets on load). Skip
-      // the retire if the same request also explicitly set the legacy map.
-      ...(modelAliases !== undefined && {
-        modelAliases: normalizedModelAliases,
-        ...(openRouterModelAliases === undefined && { openRouterModelAliases: undefined }),
-      }),
-      ...(codexAuthMode !== undefined && { codexAuthMode: normalizeCodexAuthMode(codexAuthMode) }),
-      ...(codexApiKey !== undefined && { codexApiKey: normalize(codexApiKey) }),
-      ...(codexBaseUrl !== undefined && { codexBaseUrl: normalize(codexBaseUrl) }),
-      ...(codexModel !== undefined && { codexModel: normalize(codexModel) }),
-      ...(codexHome !== undefined && { codexHome: normalize(codexHome) }),
-      ...(codexPathOverride !== undefined && { codexPathOverride: normalize(codexPathOverride) }),
-      ...(codexSandboxMode !== undefined && { codexSandboxMode: normalizeCodexSandboxMode(codexSandboxMode) }),
-      // When a folder's own Claude hooks/helpers/.mcp.json may run (H-02,
-      // repo-config-trust.ts). "trusted" is the default, so it is stored as
-      // absent, and an unknown value clears to it: never widens.
-      ...(claudeProjectHooks !== undefined && {
-        claudeProjectHooks: claudeProjectHooks === "always" || claudeProjectHooks === "never" ? claudeProjectHooks : undefined,
-      }),
-      ...(codexUseOpenRouter !== undefined && { codexUseOpenRouter: normalizeBool(codexUseOpenRouter) }),
-      ...(codexOpenRouterApiKey !== undefined && { codexOpenRouterApiKey: normalize(codexOpenRouterApiKey) }),
-      ...(codexOpenRouterBaseUrl !== undefined && { codexOpenRouterBaseUrl: normalize(codexOpenRouterBaseUrl) }),
-      ...(codexOpenRouterModel !== undefined && { codexOpenRouterModel: normalize(codexOpenRouterModel) }),
-      ...(codexSubscriptionViaOpenRouter !== undefined && { codexSubscriptionViaOpenRouter: normalizeBool(codexSubscriptionViaOpenRouter) }),
-      // pi's credentials live here and nowhere else. Omitting these silently
-      // drops the key the Settings form sent, and the pi block in claude.ts
-      // then starts a session with no `apiKey` — pi falls through to its own
-      // auth.json / $OPENROUTER_API_KEY lookup and ends the turn with
-      // "No API key found for openrouter" before a single token streams.
-      ...(piProviderId !== undefined && { piProviderId: normalize(piProviderId) }),
-      ...(piModel !== undefined && { piModel: normalize(piModel) }),
-      ...(piApiKey !== undefined && { piApiKey: normalize(piApiKey) }),
-      ...(piBaseUrl !== undefined && { piBaseUrl: normalize(piBaseUrl) }),
-      // Guarded on `typeof === "boolean"`, not `normalizeBool`, for the reason
-      // `allowEngineInstalls` above is: this setting defaults to ON when
-      // absent, so an unparseable value passed through `normalizeBool` would
-      // clear a stored `false` and silently switch the behaviour back on.
-      // "Change nothing" is the only safe reading of a value that isn't a
-      // boolean.
-      ...(typeof unpinChatsOnArchive === "boolean" && { unpinChatsOnArchive }),
-      // `Array.isArray`, not `!== undefined` — see `normalizeIdList`.
-      ...(Array.isArray(favoriteSkills) && { favoriteSkills: normalizeIdList(favoriteSkills) }),
-      ...(Array.isArray(favoriteJobs) && { favoriteJobs: normalizeIdList(favoriteJobs) }),
-      ...(maxCallbackChainDepth !== undefined && { maxCallbackChainDepth: normalizeCount(maxCallbackChainDepth) }),
-      ...(maxPendingCallbacks !== undefined && { maxPendingCallbacks: normalizeCount(maxPendingCallbacks) }),
-      // Off when absent, so "change nothing" for anything but a boolean — a
-      // stray value must never switch automatic resumes on.
-      ...(typeof autoContinueInterruptedChats === "boolean" && { autoContinueInterruptedChats }),
-      // Hours, clamped at 0 (= never); empty or non-finite clears it back to the default.
-      ...(autoContinueInterruptedMaxAgeHours !== undefined && { autoContinueInterruptedMaxAgeHours: normalizeNumber(autoContinueInterruptedMaxAgeHours) }),
-    });
+    const updated = updateAgentSettings(
+      {
+        // These three MUST stay behind the `!== undefined` guard like every other
+        // field: updateAgentSettings merges with a spread, so an explicit
+        // `undefined` overwrites the stored value and JSON.stringify then drops
+        // the key entirely. Passing them unconditionally meant every save from an
+        // unrelated settings tab (API keys, model aliases, remote access…) erased
+        // the drawlatch endpoint and silently reverted the daemon to local mode.
+        ...(proxyMode !== undefined && { proxyMode: normalizeProxyMode(proxyMode) }),
+        ...(remoteServerUrl !== undefined && { remoteServerUrl: normalize(remoteServerUrl) }),
+        ...(tunnelEnabled !== undefined && { tunnelEnabled: normalizeBool(tunnelEnabled) }),
+        ...(remoteAccessIpAllowlist !== undefined && { remoteAccessIpAllowlist: normalizedAllowlist }),
+        // NOT `normalizeBool`, and the difference is the direction it fails in.
+        // `normalizeBool` returns `undefined` for a non-boolean, and an explicit
+        // `undefined` in this spread *clears* the stored field — so
+        // `{"allowEngineInstalls": "false"}` from a typo, a form serialiser or a
+        // shell script would delete an operator's "off" and revert the capability
+        // to its permissive default. For a security switch the only safe
+        // interpretation of an unparseable value is "change nothing".
+        ...(typeof allowEngineInstalls === "boolean" && { allowEngineInstalls }),
+        ...(apiBaseUrl !== undefined && { apiBaseUrl: normalize(apiBaseUrl) }),
+        ...(apiKey !== undefined && { apiKey: normalize(apiKey) }),
+        ...(authToken !== undefined && { authToken: normalize(authToken) }),
+        ...(model !== undefined && { model: normalize(model) }),
+        ...(defaultOpusModel !== undefined && { defaultOpusModel: normalize(defaultOpusModel) }),
+        ...(defaultSonnetModel !== undefined && { defaultSonnetModel: normalize(defaultSonnetModel) }),
+        ...(defaultHaikuModel !== undefined && { defaultHaikuModel: normalize(defaultHaikuModel) }),
+        ...(subagentModel !== undefined && { subagentModel: normalize(subagentModel) }),
+        // Binary overrides. `normalize` trims and turns "" into undefined, which is
+        // what clearing the field must do — an empty string here would be a
+        // configured path of zero length, and the resolvers would report it as a
+        // missing binary forever.
+        ...(pathToClaudeCodeExecutable !== undefined && { pathToClaudeCodeExecutable: normalize(pathToClaudeCodeExecutable) }),
+        ...(claudeCodeUseOpenRouter !== undefined && { claudeCodeUseOpenRouter: normalizeBool(claudeCodeUseOpenRouter) }),
+        ...(claudeCodeOpenRouterApiKey !== undefined && { claudeCodeOpenRouterApiKey: normalize(claudeCodeOpenRouterApiKey) }),
+        ...(claudeCodeOpenRouterBaseUrl !== undefined && { claudeCodeOpenRouterBaseUrl: normalize(claudeCodeOpenRouterBaseUrl) }),
+        ...(claudeCodeOpenRouterModel !== undefined && { claudeCodeOpenRouterModel: normalize(claudeCodeOpenRouterModel) }),
+        ...(claudeCodeOpenRouterOpusModel !== undefined && { claudeCodeOpenRouterOpusModel: normalize(claudeCodeOpenRouterOpusModel) }),
+        ...(claudeCodeOpenRouterSonnetModel !== undefined && { claudeCodeOpenRouterSonnetModel: normalize(claudeCodeOpenRouterSonnetModel) }),
+        ...(claudeCodeOpenRouterHaikuModel !== undefined && { claudeCodeOpenRouterHaikuModel: normalize(claudeCodeOpenRouterHaikuModel) }),
+        ...(claudeCodeOpenRouterSubagentModel !== undefined && { claudeCodeOpenRouterSubagentModel: normalize(claudeCodeOpenRouterSubagentModel) }),
+        ...(claudeCodeSubscriptionViaOpenRouter !== undefined && { claudeCodeSubscriptionViaOpenRouter: normalizeBool(claudeCodeSubscriptionViaOpenRouter) }),
+        ...(disablePromptCaching !== undefined && { disablePromptCaching: normalizeBool(disablePromptCaching) }),
+        ...(openRouterApiKey !== undefined && { openRouterApiKey: normalize(openRouterApiKey) }),
+        ...(openRouterBaseUrl !== undefined && { openRouterBaseUrl: normalize(openRouterBaseUrl) }),
+        ...(openRouterUtilityCompletions !== undefined && { openRouterUtilityCompletions: normalizeBool(openRouterUtilityCompletions) }),
+        ...(openRouterUtilityHaikuModel !== undefined && { openRouterUtilityHaikuModel: normalize(openRouterUtilityHaikuModel) }),
+        ...(openRouterUtilitySonnetModel !== undefined && { openRouterUtilitySonnetModel: normalize(openRouterUtilitySonnetModel) }),
+        ...(openRouterUtilityOpusModel !== undefined && { openRouterUtilityOpusModel: normalize(openRouterUtilityOpusModel) }),
+        ...(openRouterVoiceModel !== undefined && { openRouterVoiceModel: normalize(openRouterVoiceModel) }),
+        ...(openRouterTtsModel !== undefined && { openRouterTtsModel: normalizeId(openRouterTtsModel) }),
+        ...(openRouterTtsVoice !== undefined && { openRouterTtsVoice: normalizeId(openRouterTtsVoice) }),
+        ...(openRouterModelAliases !== undefined && { openRouterModelAliases: normalizedAliases }),
+        // Writing the unified registry retires the deprecated OR-only map (its
+        // entries are already folded into the openrouter targets on load). Skip
+        // the retire if the same request also explicitly set the legacy map.
+        ...(modelAliases !== undefined && {
+          modelAliases: normalizedModelAliases,
+          ...(openRouterModelAliases === undefined && { openRouterModelAliases: undefined }),
+        }),
+        ...(codexAuthMode !== undefined && { codexAuthMode: normalizeCodexAuthMode(codexAuthMode) }),
+        ...(codexApiKey !== undefined && { codexApiKey: normalize(codexApiKey) }),
+        ...(codexBaseUrl !== undefined && { codexBaseUrl: normalize(codexBaseUrl) }),
+        ...(codexModel !== undefined && { codexModel: normalize(codexModel) }),
+        ...(codexHome !== undefined && { codexHome: normalize(codexHome) }),
+        ...(codexPathOverride !== undefined && { codexPathOverride: normalize(codexPathOverride) }),
+        ...(codexSandboxMode !== undefined && { codexSandboxMode: normalizeCodexSandboxMode(codexSandboxMode) }),
+        // When a folder's own Claude hooks/helpers/.mcp.json may run (H-02,
+        // repo-config-trust.ts). "trusted" is the default, so it is stored as
+        // absent, and an unknown value clears to it: never widens.
+        ...(claudeProjectHooks !== undefined && {
+          claudeProjectHooks: claudeProjectHooks === "always" || claudeProjectHooks === "never" ? claudeProjectHooks : undefined,
+        }),
+        ...(codexUseOpenRouter !== undefined && { codexUseOpenRouter: normalizeBool(codexUseOpenRouter) }),
+        ...(codexOpenRouterApiKey !== undefined && { codexOpenRouterApiKey: normalize(codexOpenRouterApiKey) }),
+        ...(codexOpenRouterBaseUrl !== undefined && { codexOpenRouterBaseUrl: normalize(codexOpenRouterBaseUrl) }),
+        ...(codexOpenRouterModel !== undefined && { codexOpenRouterModel: normalize(codexOpenRouterModel) }),
+        ...(codexSubscriptionViaOpenRouter !== undefined && { codexSubscriptionViaOpenRouter: normalizeBool(codexSubscriptionViaOpenRouter) }),
+        // pi's credentials live here and nowhere else. Omitting these silently
+        // drops the key the Settings form sent, and the pi block in claude.ts
+        // then starts a session with no `apiKey` — pi falls through to its own
+        // auth.json / $OPENROUTER_API_KEY lookup and ends the turn with
+        // "No API key found for openrouter" before a single token streams.
+        ...(piProviderId !== undefined && { piProviderId: normalize(piProviderId) }),
+        ...(piModel !== undefined && { piModel: normalize(piModel) }),
+        ...(piApiKey !== undefined && { piApiKey: normalize(piApiKey) }),
+        ...(piBaseUrl !== undefined && { piBaseUrl: normalize(piBaseUrl) }),
+        // Guarded on `typeof === "boolean"`, not `normalizeBool`, for the reason
+        // `allowEngineInstalls` above is: this setting defaults to ON when
+        // absent, so an unparseable value passed through `normalizeBool` would
+        // clear a stored `false` and silently switch the behaviour back on.
+        // "Change nothing" is the only safe reading of a value that isn't a
+        // boolean.
+        ...(typeof unpinChatsOnArchive === "boolean" && { unpinChatsOnArchive }),
+        // `Array.isArray`, not `!== undefined` — see `normalizeIdList`.
+        ...(Array.isArray(favoriteSkills) && { favoriteSkills: normalizeIdList(favoriteSkills) }),
+        ...(Array.isArray(favoriteJobs) && { favoriteJobs: normalizeIdList(favoriteJobs) }),
+        ...(maxCallbackChainDepth !== undefined && { maxCallbackChainDepth: normalizeCount(maxCallbackChainDepth) }),
+        ...(maxPendingCallbacks !== undefined && { maxPendingCallbacks: normalizeCount(maxPendingCallbacks) }),
+        // Off when absent, so "change nothing" for anything but a boolean — a
+        // stray value must never switch automatic resumes on.
+        ...(typeof autoContinueInterruptedChats === "boolean" && { autoContinueInterruptedChats }),
+        // Hours, clamped at 0 (= never); empty or non-finite clears it back to the default.
+        ...(autoContinueInterruptedMaxAgeHours !== undefined && { autoContinueInterruptedMaxAgeHours: normalizeNumber(autoContinueInterruptedMaxAgeHours) }),
+      },
+      // The one deliberate save: it may create the target of a dangling settings
+      // link (see SettingsWriteOptions). Every other writer refuses there.
+      { createThroughDanglingLink: true },
+    );
     // Handle proxy mode switching — starts/stops the managed local daemon as
     // needed and resets cached ProxyClient instances. Only when the endpoint actually
     // moved: an unrelated settings save should never bounce the daemon or drop
@@ -761,7 +769,7 @@ agentSettingsRouter.get("/favorites", (_req: Request, res: Response): void => {
   }
 });
 
-agentSettingsRouter.put("/favorites", refuseWhileUnreadable, (req: Request, res: Response): void => {
+agentSettingsRouter.put("/favorites", refuseWhileUnreadable(), (req: Request, res: Response): void => {
   const { favoriteSkills, favoriteJobs } = req.body ?? {};
   try {
     const updated = updateAgentSettings({
@@ -777,7 +785,7 @@ agentSettingsRouter.put("/favorites", refuseWhileUnreadable, (req: Request, res:
   }
 });
 
-agentSettingsRouter.patch("/favorites", refuseWhileUnreadable, (req: Request, res: Response): void => {
+agentSettingsRouter.patch("/favorites", refuseWhileUnreadable(), (req: Request, res: Response): void => {
   const { skills, jobs, folders } = req.body ?? {};
   const skillsDelta = normalizeDelta(skills);
   const jobsDelta = normalizeDelta(jobs);
@@ -964,7 +972,7 @@ agentSettingsRouter.delete("/callers/:alias", requireSessionAuth, (req: Request<
  * defaults to the active one; pass ?proxyMode=remote to target a key store.
  * Rejects (404) when a non-empty alias is not an enrolled caller.
  */
-agentSettingsRouter.put("/default-caller", requireSessionAuth, refuseWhileUnreadable, (req: Request, res: Response): void => {
+agentSettingsRouter.put("/default-caller", requireSessionAuth, refuseWhileUnreadable(), (req: Request, res: Response): void => {
   const { alias } = req.body ?? {};
   if (alias !== null && alias !== undefined && typeof alias !== "string") {
     res.status(400).json({ error: "alias must be a string or null" });

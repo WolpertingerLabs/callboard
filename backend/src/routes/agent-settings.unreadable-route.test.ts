@@ -11,11 +11,14 @@
  * show the store refuses even when the route-level check is bypassed (a file
  * going bad between the check and the save).
  */
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Request, Response } from "express";
+import { Writable } from "node:stream";
+import winston from "winston";
+import getLogger from "../utils/logger.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-agent-settings-unreadable-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
@@ -126,17 +129,100 @@ describe("settings writes while the file is unreadable", () => {
     expect(JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"))).toMatchObject({ apiKey: "sk-ant-stored", favoriteSkills: ["a"] });
   });
 
-  it("a dangling symlink reads as unreadable but may be saved through (nothing stored yet)", async () => {
-    rmSync(SETTINGS_FILE);
-    mkdirSync(join(tmpRoot, "synced"), { recursive: true });
+  describe("a dangling settings symlink (e.g. into a volume that is not mounted)", () => {
     const target = join(tmpRoot, "synced", "agent-settings.json");
-    rmSync(target, { force: true });
-    symlinkSync(target, SETTINGS_FILE);
-    expect((await call("get", "/", undefined)).body.settingsFile).toMatchObject({ state: "unreadable", danglingLink: true });
-    // The first save creates the file the link points at.
-    expect((await call("put", "/favorites", { favoriteSkills: ["a"] })).code).toBe(200);
-    expect(JSON.parse(readFileSync(target, "utf-8"))).toMatchObject({ favoriteSkills: ["a"] });
-    expect((await call("get", "/", undefined)).body.settingsFile).toEqual({ state: "ok" });
-    rmSync(SETTINGS_FILE);
+    beforeEach(() => {
+      rmSync(SETTINGS_FILE, { force: true });
+      mkdirSync(join(tmpRoot, "synced"), { recursive: true });
+      rmSync(target, { force: true });
+      symlinkSync(target, SETTINGS_FILE);
+    });
+
+    it("reads as unreadable", async () => {
+      expect((await call("get", "/", undefined)).body.settingsFile).toMatchObject({ state: "unreadable", danglingLink: true });
+    });
+
+    // An incidental write must not flip the file to readable (and chats back
+    // onto whatever it contains) while the real file is out of reach.
+    it.each(WRITES.filter(([, path]) => path !== "/"))("%s %s refuses and creates nothing", async (method, path, body) => {
+      const res = await call(method, path, body);
+      expect(res.code).toBe(503);
+      expect(res.body.code).toBe("SETTINGS_UNREADABLE");
+      expect(existsSync(target)).toBe(false);
+    });
+
+    it.each(WRITES.filter(([, path]) => path === "/favorites"))("%s %s refuses past the route check too", async (method, path, body) => {
+      expect((await call(method, path, body, { onlyLast: true })).code).toBe(503);
+      expect(existsSync(target)).toBe(false);
+    });
+
+    it("the store's default writes and the model-alias MCP tool refuse and create nothing", async () => {
+      expect(() => updateAgentSettings({ apiKey: "sk-ant-new" })).toThrow(SettingsUnreadableError);
+      expect(() => setDefaultCaller(null)).toThrow(SettingsUnreadableError);
+      const tool = buildModelAliasTools().find((t) => t.name === "set_model_alias")!;
+      const result = (await (tool.handler as (a: unknown) => Promise<unknown>)({ name: "fast", codex: "gpt-5.5" })) as { content: { text: string }[] };
+      expect(JSON.parse(result.content[0].text).error).toMatch(/could not be read.*nothing was saved/);
+      expect(existsSync(target)).toBe(false);
+    });
+
+    it("the deliberate save (PUT /) creates the link's target, and the file reads ok after", async () => {
+      expect((await call("put", "/", { model: "claude-opus-4-8" })).code).toBe(200);
+      expect(JSON.parse(readFileSync(target, "utf-8"))).toMatchObject({ model: "claude-opus-4-8" });
+      expect((await call("get", "/", undefined)).body.settingsFile).toEqual({ state: "ok" });
+    });
+
+    afterEach(() => rmSync(SETTINGS_FILE, { force: true }));
+  });
+});
+
+describe("the read error never carries file contents", () => {
+  // V8 quotes ~10 characters before a bad token, and the token itself: a key
+  // followed by a broken token, or an unquoted key, would surface in the error.
+  const SECRET = "sk-ant-SECRETabcdefghij0123456789";
+  // Every 4-character slice of the secret, so a partial echo is caught too.
+  const fragments = Array.from({ length: SECRET.length - 3 }, (_, i) => SECRET.slice(i, i + 4));
+  const leaks = (text: string) => fragments.filter((f) => text.includes(f));
+
+  it.each([
+    ["a key followed by a broken token", `{"apiKey":"${SECRET}","x":}`],
+    ["an unquoted key", `{"apiKey": ${SECRET}}`],
+    ["a key then trailing garbage", `{"apiKey":"${SECRET}"}${SECRET}`],
+    ["a truncated key", `{"apiKey":"${SECRET}`],
+    ["a control character after a key", `{"apiKey":"${SECRET}\u0001"}`],
+  ])("%s: GET, every 503, the MCP tool and the log stay clean", async (_label, contents) => {
+    writeFileSync(SETTINGS_FILE, contents);
+    const logged: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, done) {
+        logged.push(String(chunk));
+        done();
+      },
+    });
+    const transport = new winston.transports.Stream({ stream: sink });
+    getLogger().add(transport);
+    try {
+      const outputs: string[] = [];
+      const get = await call("get", "/", undefined);
+      expect(get.body.settingsFile.state).toBe("unreadable");
+      expect(get.body.settingsFile.error).toMatch(/^Invalid JSON/);
+      outputs.push(JSON.stringify(get.body));
+      for (const [method, path, body] of WRITES) outputs.push(JSON.stringify((await call(method, path, body)).body));
+      for (const [method, path, body] of WRITES.filter(([, p]) => p !== "/default-caller")) {
+        outputs.push(JSON.stringify((await call(method, path, body, { onlyLast: true })).body));
+      }
+      const tool = buildModelAliasTools().find((t) => t.name === "set_model_alias")!;
+      outputs.push(JSON.stringify(await (tool.handler as (a: unknown) => Promise<unknown>)({ name: "fast", codex: "gpt-5.5" })));
+      try {
+        updateAgentSettings({ model: "x" });
+      } catch (err) {
+        outputs.push((err as Error).message);
+      }
+      expect(outputs.join("\n")).toMatch(/could not be read/);
+      expect(logged.join("")).toMatch(/Failed to load agent settings: Invalid JSON/);
+      expect(leaks(outputs.join("\n"))).toEqual([]);
+      expect(leaks(logged.join(""))).toEqual([]);
+    } finally {
+      getLogger().remove(transport);
+    }
   });
 });

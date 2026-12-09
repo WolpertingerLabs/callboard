@@ -31,7 +31,7 @@ import { callerGrantStoreVerifies, getCallerGrant, initCallerGrants, pinCallerGr
 import { writeSecretFileInPlaceSync, writeSecretFileSync } from "../utils/secret-file.js";
 import { callerKeysDir, InvalidCallerAliasError } from "./caller-paths.js";
 import { latestAnthropicRoleModels } from "./anthropic-role-models.js";
-import { markUnreadableSettings, SettingsUnreadableError } from "./settings-read-state.js";
+import { describeSettingsReadError, markUnreadableSettings, SettingsUnreadableError } from "./settings-read-state.js";
 export { SettingsUnreadableError };
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
@@ -145,12 +145,12 @@ export function readAgentSettings(): AgentSettingsRead {
         statSync(SETTINGS_FILE);
       } catch (err: any) {
         if (err?.code === "ENOENT") return unreadable(`${SETTINGS_FILE} is a symlink whose target does not exist`, true);
-        return unreadable(err?.message ?? String(err));
+        return unreadable(describeSettingsReadError(err));
       }
     }
   } catch (err: any) {
     if (err?.code === "ENOENT") return { settings: { proxyMode: "local" }, state: "absent" };
-    return unreadable(err?.message ?? String(err));
+    return unreadable(describeSettingsReadError(err));
   }
   try {
     const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"));
@@ -171,7 +171,7 @@ export function readAgentSettings(): AgentSettingsRead {
     if (repaired !== migrated) persistRepairedSettings(repaired);
     return { settings: repaired, state: "ok" };
   } catch (err: any) {
-    return unreadable(err?.message ?? String(err));
+    return unreadable(describeSettingsReadError(err));
   }
 }
 
@@ -179,16 +179,33 @@ function loadSettings(): AgentSettings {
   return readAgentSettings().settings;
 }
 
+/** Options for a settings write. */
+export interface SettingsWriteOptions {
+  /**
+   * Let this write go through a settings path that is a symlink whose target
+   * does not exist, creating the target. Nothing is stored there to overwrite,
+   * but the write flips the file from unreadable to readable, so chats stop
+   * refusing and run on whatever this write contains. If the link points into
+   * a volume that is not mounted, that is the ambient credentials until it is
+   * back. So only a deliberate settings save opts in (`PUT /api/agent-settings`),
+   * never an incidental one (a favorite star, the default caller, an agent's
+   * model-alias tool).
+   */
+  createThroughDanglingLink?: boolean;
+}
+
 /**
  * The stored settings, for a read-modify-write. Throws
  * {@link SettingsUnreadableError} when the file exists but cannot be read:
  * merging into the fallback and saving would replace every stored key, alias
- * and routing setting with defaults. A dangling symlink is let through:
- * nothing is stored yet, and the save creates the link's target.
+ * and routing setting with defaults. A dangling symlink is let through only
+ * with `createThroughDanglingLink` (see {@link SettingsWriteOptions}).
  */
-function loadSettingsForWrite(): AgentSettings {
+function loadSettingsForWrite(opts: SettingsWriteOptions = {}): AgentSettings {
   const read = readAgentSettings();
-  if (read.state === "unreadable" && !read.danglingLink) throw new SettingsUnreadableError(read.error ?? "unknown error", "save");
+  if (read.state === "unreadable" && !(read.danglingLink && opts.createThroughDanglingLink)) {
+    throw new SettingsUnreadableError(read.error ?? "unknown error", "save");
+  }
   return read.settings;
 }
 
@@ -887,8 +904,8 @@ export function getActiveMcpConfigDir(): string {
 }
 
 /** Merge updates into current settings and persist. */
-export function updateAgentSettings(updates: Partial<AgentSettings>): AgentSettings {
-  const current = loadSettingsForWrite();
+export function updateAgentSettings(updates: Partial<AgentSettings>, opts: SettingsWriteOptions = {}): AgentSettings {
+  const current = loadSettingsForWrite(opts);
   const updated = { ...current, ...updates };
   saveSettings(updated);
   log.info(
