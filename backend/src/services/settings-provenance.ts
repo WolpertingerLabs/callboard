@@ -13,6 +13,8 @@ export interface ApiProfileProvenance {
   profileId: string;
   /** The harness profile's display name ("Default", or Default's label, for Default). */
   profileName: string;
+  /** Whether the harness profile is a named one with `contentPolicy: "contained"` (absent ⇒ contained). Default never is. */
+  contained: boolean;
   /** Where the OpenRouter fields came from: an OpenRouter profile id, `"default"`, or `"none"` (cleared). */
   openRouterProfileId: string;
   /** The providers whose fields came from a named profile (or, for OpenRouter, were cleared) rather than the top-level settings. */

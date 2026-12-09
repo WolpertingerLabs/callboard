@@ -336,6 +336,13 @@ describe("POST /api/chats/:id/fork cross-harness handoff", () => {
       expect(calls.seedSession).toEqual([]);
     }
     expect((await fork({ expectedApiProfile: "prof_x/../y" })).code).toBe(400);
+    // A switch landing while the route awaits its effort check is caught by the re-check after it.
+    setParent({});
+    effortChecks.mockImplementationOnce(() => setParent({ apiProfileId: "prof_switched" }));
+    const raced = await fork({ expectedApiProfile: "default" });
+    expect(raced.code).toBe(409);
+    expect(raced.meta).toMatchObject({ code: "api_profile_changed", currentApiProfile: "prof_switched" });
+    expect(calls.forkSession).toEqual([]);
     // Omitted, or matching: forks as before.
     setParent({});
     expect((await fork({ expectedApiProfile: "default" })).code).toBe(201);

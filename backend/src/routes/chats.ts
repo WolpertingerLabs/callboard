@@ -1640,6 +1640,13 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     return res.status(400).json({ error: (error as Error).message, code: FORK_TARGET_INVALID });
   }
 
+  // The effort checks above awaited: re-check the expectation against the
+  // chat as it is now, as POST /:id/message does, before anything is written.
+  if (expectedProfile.value !== undefined) {
+    const changedSince = apiProfileChanged(expectedProfile.value, parseChatMetadata(findChat(req.params.id, false)?.metadata));
+    if (changedSince) return res.status(409).json(changedSince);
+  }
+
   const newSessionId = randomUUID();
   let forked: { logPath: string } | null = null;
   try {
@@ -1713,6 +1720,9 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     ...(model && { model }),
     ...inheritedChatFields(meta),
     ...(forkProfileId !== DEFAULT_API_PROFILE_ID && { apiProfileId: forkProfileId }),
+    // Same engine, same conversation: the same content lineage. A hand-off to
+    // another engine is the user's explicit move and starts none.
+    ...(!isHandoff && meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
     ...(asideSpec && {
       // None for an aside at the latest message: `forkedAt` alone places its marker.
       ...(asideSpec.quotes.length > 0 && { asideQuotes: asideSpec.quotes }),
@@ -1931,6 +1941,7 @@ function continuationMeta(source: ForkSource): Record<string, unknown> {
     ...(meta.effort && { effort: meta.effort }),
     // Same harness, same conversation: the same API profile.
     ...(typeof meta.apiProfileId === "string" && meta.apiProfileId && { apiProfileId: meta.apiProfileId }),
+    ...(meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
     ...inheritedChatFields(meta),
     // Unlike a fork — a child of C, whose parent C is not an answerer the user
     // chose — N sits in C's own slot under C's parent, so the parent C was
@@ -1960,6 +1971,7 @@ function continuationSendOptions(source: ForkSource): Partial<SendMessageOptions
     ...(carried.model && { model: carried.model }),
     ...(carried.effort && { effort: carried.effort }),
     ...(typeof carried.apiProfileId === "string" && carried.apiProfileId && { apiProfile: carried.apiProfileId }),
+    ...(carried.contentOrigin && { contentOrigin: carried.contentOrigin }),
     ...(carried.defaultPermissions && { defaultPermissions: carried.defaultPermissions }),
     ...(carried.modelReview === true && { modelReview: true }),
     ...(carried.agentAlias && { agentAlias: carried.agentAlias }),

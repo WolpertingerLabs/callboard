@@ -486,6 +486,18 @@ function userConfigDir(env: Record<string, string | undefined>): string {
 }
 
 /**
+ * The names in the `env` blocks of every settings file a CLI started in `cwd`
+ * with `env` would apply: the user's `settings.json` and the project's
+ * `.claude/settings*.json`. Names only, never values. A named API profile
+ * blanks the credential and endpoint ones at flag level (api-profile-spawn.ts).
+ */
+export function settingsFileEnvNames(cwd: string, env: Record<string, string | undefined> = process.env): string[] {
+  const user = readJsonObject(join(userConfigDir(env), "settings.json"));
+  const userEnv = user && isPlainObject(user.env) ? Object.keys(user.env) : [];
+  return [...new Set([...userEnv, ...repoEnvKeys(cwd).keys])];
+}
+
+/**
  * The operator's own user-tier hooks and status line, which a locked-down
  * session also turns off (`disableAllHooks` covers every tier). For display only.
  */

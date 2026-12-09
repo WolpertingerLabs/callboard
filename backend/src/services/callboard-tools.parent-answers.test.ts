@@ -219,6 +219,21 @@ describe("list_pending_requests", () => {
     all.mockRestore();
   });
 
+  it("a child on a contained API profile this chat isn't on: its pending prompt (its tool input) is not listed", async () => {
+    const { createApiProfile, deleteApiProfile } = await import("./api-profiles.js");
+    const hipaa = createApiProfile("claude-code", { name: "Pending HIPAA" });
+    try {
+      park("child");
+      pendingRequests.set("child-hipaa", { ...pendingRequests.get("child")!, requestId: "r-hipaa" });
+      writeChat("child-hipaa", { title: "hipaa child", parentChatId: "parent", parentAnswers: true, defaultPermissions: ASK_EXEC, apiProfileId: hipaa.id });
+      const listed = payload(await tool("list_pending_requests", "parent").handler({}));
+      expect(listed.requests.map((r: { chatId: string }) => r.chatId)).toEqual(["child"]);
+    } finally {
+      pendingRequests.delete("child-hipaa");
+      deleteApiProfile("claude-code", hipaa.id);
+    }
+  });
+
   it("several rows cost one snapshot, not one lookup each", async () => {
     park("child");
     pendingRequests.set("child-2", { ...pendingRequests.get("child")!, requestId: "r2" });

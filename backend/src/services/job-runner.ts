@@ -3,7 +3,7 @@ import { runLandingSpace } from "./job-space-scope.js";
 import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
 import { effectiveProvenance, resolveEffectiveSettings } from "./effective-settings.js";
-import { assertHandoffAllowed, resolveJobSessionApiProfile } from "./api-profile-choice.js";
+import { assertHandoffAllowed, contentOriginFor, resolveJobSessionApiProfile } from "./api-profile-choice.js";
 /**
  * Job runner — the deterministic state machine behind job runs.
  *
@@ -1289,6 +1289,8 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
     ...(model && { model }),
     ...(sessionFields?.effort && { effort: sessionFields.effort }),
     ...(apiProfile && { apiProfile }),
+    // A run spawned from a chat bound to a contained profile binds its step chats too.
+    ...(contentOriginFor(run.spawnApiProfile) && { contentOrigin: contentOriginFor(run.spawnApiProfile) }),
     // Only consulted when the run has no root to inherit a space from — see
     // sendMessage's space resolution. Then the space this step would land in,
     // unless a folder known only now would take a plugin of the job's own

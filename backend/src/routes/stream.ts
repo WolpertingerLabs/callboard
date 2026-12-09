@@ -483,7 +483,7 @@ streamRouter.post("/:id/message", async (req, res) => {
             model: { type: "string", description: "Model to persist for this chat. Claude Code chats: an Anthropic model alias (opus, sonnet, haiku, opusplan) or full model ID. Other harnesses: whatever model identifier that harness accepts. Empty string clears the per-chat override and reverts to the global default." },
             effort: { type: "string", enum: ["persistent", "ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", ""], description: "Reasoning-effort level to persist for this chat. Only honored for harnesses that take one (codex, pi); ignored otherwise. Omit to leave the existing effort untouched; pass empty string to clear the per-chat override." },
             requireExplicitCompletion: { type: "boolean", description: "Override the explicit-completion requirement for this message only. Omit to inherit the persisted setting of the chat." },
-            apiProfile: { type: "string", description: "Switch the chat to this API profile (id or name of its provider's profiles, or \"default\") from this message on; persisted. Omit to keep the chat's profile. Unknown profile: 400 (code api_profile_missing)." ,
+            apiProfile: { type: "string", description: "Switch the chat to this API profile (id or name of its provider's profiles, or \"default\") from this message on; persisted. Omit to keep the chat's profile. Unknown profile: 400 (code api_profile_missing)." },
             expectedApiProfile: { type: "string", description: "The profile id (or \"default\") the client believes the chat is on; with apiProfile, the profile being switched from. A mismatch is refused before anything happens: 409 { code: \"api_profile_changed\", currentApiProfile }. Omit for no check." }
           }
         }
@@ -508,6 +508,10 @@ streamRouter.post("/:id/message", async (req, res) => {
   }
   // The profile the client believes this chat is on: a stale tab is refused
   // here, before startChatTurn marks the chat starting or writes anything.
+  // A switch landing between this check and startChatTurn's own read is not
+  // caught here; it is no worse than without the check, and startChatTurn's
+  // context fingerprint (which includes apiProfileId) still catches a switch
+  // during its preflight awaits.
   const expected = parseExpectedApiProfile(req.body.expectedApiProfile);
   if ("error" in expected) return res.status(400).json({ error: expected.error, code: "INVALID_EXPECTED_API_PROFILE" });
   if (expected.value !== undefined) {

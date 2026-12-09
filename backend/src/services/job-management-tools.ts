@@ -37,7 +37,7 @@ export interface JobToolsContext {
   /** Calling chat's id — lets spawn_job put the run on the chat's lineage root's card. */
   getChatId?: () => string;
   /** The calling chat's engine and API profile — recorded on a spawned run for its same-engine steps. */
-  getApiProfile?: () => { provider: string; apiProfileId: string } | undefined;
+  getApiProfile?: () => JobRun["spawnApiProfile"] | undefined;
   /**
    * Live read of the calling session's effective permissions. Job steps run
    * allow-all, so the tools in {@link JOB_UNATTENDED_TOOLS} are refused unless

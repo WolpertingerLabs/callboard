@@ -137,6 +137,8 @@ describe("which profile a scope runs on", () => {
       harness: "claude-code",
       profileId: "cc_hipaa",
       profileName: "HIPAA",
+      // No stored policy on a named profile reads as contained.
+      contained: true,
       openRouterProfileId: "none",
       namedProviders: ["claude-code", "openrouter"],
     });
@@ -406,6 +408,70 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
       const s = named(withProfiles([profile("kt", "Key or token", fields)]), undefined, "kt");
       expect(getApiEnvOverrides(s).CLAUDE_CODE_OAUTH_TOKEN).toBe("");
       expect(namedProfileClaudeFlagEnv(s)!.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+    }
+  });
+
+  it("blanks every route variable present, by pattern, not just a fixed list; keeps the login in the login's own modes", () => {
+    const present = [
+      "CLAUDE_CODE_USE_SOMETHING_NEW",
+      "ANTHROPIC_NEWCLOUD_BASE_URL",
+      "AWS_BEARER_TOKEN_NEWTHING",
+      "CLAUDE_CODE_NEW_TOKEN",
+      "OPENAI_ORG_ID",
+      "CODEX_NEW_API_KEY",
+      "HOME",
+    ];
+    const saved = Object.fromEntries(present.map((k) => [k, process.env[k]]));
+    for (const k of present) if (k !== "HOME") process.env[k] = "ambient";
+    try {
+      const routed = chat(undefined, "cc_hipaa");
+      const env = getApiEnvOverrides(routed);
+      for (const k of present.filter((k) => k !== "HOME")) expect([k, env[k]]).toEqual([k, ""]);
+      expect(env.HOME).toBeUndefined();
+      const flag = namedProfileClaudeFlagEnv(routed, ["ANTHROPIC_SETTINGS_ONLY_API_KEY", "CLAUDE_CODE_USE_FROM_SETTINGS", "SOMETHING_ELSE"], {})!;
+      expect(flag).toMatchObject({ ANTHROPIC_SETTINGS_ONLY_API_KEY: "", CLAUDE_CODE_USE_FROM_SETTINGS: "", CLAUDE_CODE_OAUTH_TOKEN: "" });
+      expect(flag).not.toHaveProperty("SOMETHING_ELSE");
+      // The claude.ai login is what authenticates a no-key profile: left as the daemon has it.
+      const login = named(withProfiles([profile("login", "Login", {})]), undefined, "login");
+      expect(getApiEnvOverrides(login)).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(namedProfileClaudeFlagEnv(login, ["CLAUDE_CODE_OAUTH_TOKEN"], {})).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("pins telemetry content off for every named profile, nonessential traffic off for contained ones, and the daemon's proxies", () => {
+    const contained = chat(undefined, "cc_hipaa"); // no stored policy: contained
+    expect(getApiEnvOverrides(contained)).toMatchObject({
+      OTEL_LOG_USER_PROMPTS: "0",
+      OTEL_LOG_TOOL_DETAILS: "0",
+      OTEL_LOG_TOOL_CONTENT: "0",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    });
+    const open = named(withProfiles([{ ...profile("open", "Open", { apiKey: "k" }), contentPolicy: "open" } as ApiProfile]), undefined, "open");
+    const openEnv = getApiEnvOverrides(open);
+    expect(openEnv).toMatchObject({ OTEL_LOG_USER_PROMPTS: "0", OTEL_LOG_TOOL_CONTENT: "0" });
+    expect(openEnv).not.toHaveProperty("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    const flag = namedProfileClaudeFlagEnv(contained, [], { HTTPS_PROXY: "http://corp:3128" })!;
+    expect(flag).toMatchObject({
+      HTTPS_PROXY: "http://corp:3128",
+      HTTP_PROXY: "",
+      no_proxy: "",
+      OTEL_LOG_USER_PROMPTS: "0",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    });
+    // Default chats: none of it.
+    expect(getApiEnvOverrides(chat(undefined))).not.toHaveProperty("OTEL_LOG_USER_PROMPTS");
+  });
+
+  it("refuses a pi provider that takes its credentials from the environment", () => {
+    for (const provider of ["amazon-bedrock", "google-vertex", "azure"]) {
+      expect(() => named(withProfiles([], [], [profile("pi_amb", "pi ambient", { piProviderId: provider, piApiKey: "k" })]), "pi", "pi_amb")).toThrow(
+        /takes its credentials or endpoint from the environment/,
+      );
     }
   });
 

@@ -192,6 +192,7 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       (agentSettings.codexBaseUrl?.trim() || (namedProfile && OPENAI_DEFAULT_BASE_URL)) && {
         baseUrl: agentSettings.codexBaseUrl?.trim() || OPENAI_DEFAULT_BASE_URL,
       }),
+    ...(namedProfile && { redactTelemetry: true }),
     ...(namedProfile &&
       !useOpenRouter &&
       !subscriptionViaOpenRouter && {

@@ -215,7 +215,8 @@ export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSett
 
   const settings = out as AgentSettings as EffectiveSettings;
   const profileName = (harness && apiProfileName(base, harness, profileId)) || "Default";
-  const resolved: ApiProfileProvenance = { harness, profileId, profileName, openRouterProfileId, namedProviders };
+  const contained = Boolean(harness && profileId !== DEFAULT_API_PROFILE_ID && findApiProfile(base, harness, profileId)?.contentPolicy !== "open");
+  const resolved: ApiProfileProvenance = { harness, profileId, profileName, contained, openRouterProfileId, namedProviders };
   recordProvenance(settings, resolved);
   // A named profile that cannot run as configured refuses here, before any
   // route or tool acts on it, rather than at spawn after a switch was saved.

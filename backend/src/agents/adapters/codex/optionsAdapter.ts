@@ -137,6 +137,12 @@ export interface CodexOptionsExtras {
    */
   nativeBaseUrl?: string;
   chatgptBaseUrl?: string;
+  /**
+   * The chat is on a named API profile: `-c otel.log_user_prompt=false`, so a
+   * telemetry exporter in the user's config.toml never receives its prompts
+   * (the same pin Claude Code's named-profile chats get).
+   */
+  redactTelemetry?: boolean;
   /** Default model, e.g. "gpt-6.2-sol". Overrides a top-level `options.model`. */
   model?: string;
   /**
@@ -819,6 +825,10 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   } else if (authMode === "api-key") {
     if (extras.apiKey) codexOpts.apiKey = extras.apiKey;
     if (extras.baseUrl) codexOpts.baseUrl = extras.baseUrl;
+  }
+  if (extras.redactTelemetry) {
+    const otel = (codexOpts.config?.otel as Record<string, unknown> | undefined) ?? {};
+    codexOpts.config = { ...codexOpts.config, otel: { ...otel, log_user_prompt: false } };
   }
   if (extras.pinNativeProvider && !extras.useOpenRouter && !extras.subscriptionViaOpenRouter) {
     codexOpts.config = {

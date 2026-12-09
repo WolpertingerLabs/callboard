@@ -118,6 +118,11 @@ describe("buildSystemInfo", () => {
     expect(typeof info.claudeCliVersion).toBe("string");
   });
 
+  it("reports that this daemon serves API profiles, so a client can tell it from an older one", async () => {
+    const info = await buildSystemInfo({ pkgRoot: PKG_ROOT });
+    expect(info.apiProfiles).toBe(true);
+  });
+
   it("still answers when the data directory cannot be created", async () => {
     // The whole point. `ensureDataDir` throws from inside `resolveClaudeBinary`,
     // and this must resolve rather than reject — a rejection here is a hung
