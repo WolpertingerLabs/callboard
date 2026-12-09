@@ -4,6 +4,8 @@ import { useIsMobile } from "../../../hooks/useIsMobile";
 import { useSystemInfo } from "../../../hooks/useSystemInfo";
 import ConfirmModal from "../../../components/ConfirmModal";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
+import ApiProfilePicker from "../../../components/ApiProfilePicker";
+import { useApiProfiles } from "../../../hooks/useApiProfiles";
 import { getAgentCronJobs, createAgentCronJob, updateAgentCronJob, deleteAgentCronJob, runAgentCronJob } from "../../../api";
 import type { CronJob, AgentConfig } from "../../../api";
 import type { AgentProviderKind } from "../../../utils/localStorage";
@@ -214,6 +216,7 @@ function CronJobFormFields({
   picker: CronPickerContext;
 }) {
   const set = (patch: Partial<CronJobForm>) => setForm((prev) => ({ ...prev, ...patch }));
+  const profileListing = useApiProfiles();
   const setModel = (provider: AgentProviderKind, model: string) => setForm((prev) => ({ ...prev, models: { ...prev.models, [provider]: model } }));
   return (
     <>
@@ -259,6 +262,13 @@ function CronJobFormFields({
           onOpenApiSettings={() => {
             window.location.href = "/settings/api";
           }}
+        />
+        <ApiProfilePicker
+          listing={profileListing}
+          provider={form.provider}
+          value={form.apiProfiles[form.provider] ?? ""}
+          onChange={(id) => setForm((prev) => ({ ...prev, apiProfiles: { ...prev.apiProfiles, [form.provider]: id } }))}
+          followActiveLabel="Whichever is active when it runs"
         />
       </div>
       <QuietHoursFields

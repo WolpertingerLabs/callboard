@@ -58,6 +58,9 @@ export interface ApiSettingsForm {
   piModel: string;
   piApiKey: string;
   piBaseUrl: string;
+  // pi's own prompt-cache switch. Unset in settings ⇒ shown as the old shared
+  // `disablePromptCaching`, which pi's Default still follows until this is saved.
+  piDisablePromptCaching: boolean;
   // Codex (alternative provider, subscription-auth) overrides.
   codexAuthMode: "subscription" | "api-key";
   codexApiKey: string;
@@ -128,6 +131,7 @@ export function formFromSettings(s: AgentSettings): ApiSettingsForm {
     piModel: s.piModel ?? "",
     piApiKey: s.piApiKey ?? "",
     piBaseUrl: s.piBaseUrl ?? "",
+    piDisablePromptCaching: s.piDisablePromptCaching ?? Boolean(s.disablePromptCaching),
     codexAuthMode: s.codexAuthMode ?? "subscription",
     codexApiKey: s.codexApiKey ?? "",
     codexBaseUrl: s.codexBaseUrl ?? "",
@@ -186,6 +190,7 @@ export function settingsFromForm(form: ApiSettingsForm): Partial<AgentSettings> 
     piModel: form.piModel,
     piApiKey: form.piApiKey,
     piBaseUrl: form.piBaseUrl,
+    piDisablePromptCaching: form.piDisablePromptCaching,
     // Codex provider settings. Auth mode + sandbox mode are enums with a
     // defined default, so they're always sent; the key/url/model/home are
     // free-text overrides that fall back to the ambient env when empty.

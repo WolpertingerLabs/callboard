@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react";
 // useOutletContext removed — agent is now passed as a prop
 import { Plus, Zap, Play, Pause, Trash2, X, Search, ChevronDown, ChevronRight, Info, Pencil, Timer, AlertTriangle } from "lucide-react";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
+import ApiProfilePicker from "../../../components/ApiProfilePicker";
+import { useApiProfiles } from "../../../hooks/useApiProfiles";
 import type { AgentProviderKind, EffortLevel } from "../../../utils/localStorage";
 import ModalOverlay from "../../../components/ModalOverlay";
 import { useIsMobile } from "../../../hooks/useIsMobile";
@@ -52,6 +54,9 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
   const [formProvider, setFormProvider] = useState<AgentProviderKind>("claude-code");
   const [formModels, setFormModels] = useState<Partial<Record<AgentProviderKind, string>>>({});
   const [formEffort, setFormEffort] = useState<EffortLevel | undefined>();
+  // One API profile per provider, like the model ("" = whichever is active when it fires).
+  const [formApiProfiles, setFormApiProfiles] = useState<Partial<Record<AgentProviderKind, string>>>({});
+  const profileListing = useApiProfiles();
   const [originalAction, setOriginalAction] = useState<Trigger["action"] | null>(null);
   const { info: systemInfo } = useSystemInfo({ refresh: true });
 
@@ -68,6 +73,9 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
     else delete action.model;
     if (["codex", "pi"].includes(formProvider) && formEffort) action.effort = formEffort;
     else delete action.effort; // Replacement action deliberately clears a saved override.
+    const apiProfile = formApiProfiles[formProvider];
+    if (apiProfile) action.apiProfile = apiProfile;
+    else delete action.apiProfile;
     return action;
   };
 
@@ -177,6 +185,7 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
     setFormProvider("claude-code");
     setFormModels({});
     setFormEffort(undefined);
+    setFormApiProfiles({});
     setFormName("");
     setFormDescription("");
     setFormSource("");
@@ -245,6 +254,7 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
     setFormProvider(provider);
     setFormModels(wasRetired ? {} : { [provider]: trigger.action.model ?? "" });
     setFormEffort(trigger.action.effort);
+    setFormApiProfiles(!wasRetired && trigger.action.apiProfile ? { [provider]: trigger.action.apiProfile } : {});
     setEditingTriggerId(trigger.id);
     setFormName(trigger.name);
     setFormDescription(trigger.description);
@@ -559,6 +569,13 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
             onOpenApiSettings={() => {
               window.location.href = "/settings/api";
             }}
+          />
+          <ApiProfilePicker
+            listing={profileListing}
+            provider={formProvider}
+            value={formApiProfiles[formProvider] ?? ""}
+            onChange={(id) => setFormApiProfiles((prev) => ({ ...prev, [formProvider]: id }))}
+            followActiveLabel="Whichever is active when it runs"
           />
 
           {/* Require explicit completion */}

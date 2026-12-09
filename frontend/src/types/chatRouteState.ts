@@ -34,6 +34,8 @@ export interface ChatRouteState {
   effort?: EffortLevel;
   /** The harness's own model id. */
   model?: string;
+  /** API profile id (Settings → API) for a new chat; omitted ⇒ the engine's active profile. */
+  apiProfile?: string;
   requireExplicitCompletion?: boolean;
   /** Model safety review for a new chat (shared/types/permissions.ts). */
   modelReview?: boolean;

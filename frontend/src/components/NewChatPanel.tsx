@@ -2,6 +2,9 @@ import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { X, ChevronDown, ChevronRight, Bot } from "lucide-react";
 import { listAgents, getAgentIdentityPrompt, cachedSystemInfo, updateSpace, type DefaultPermissions, type AgentConfig } from "../api";
+import { useApiProfiles } from "../hooks/useApiProfiles";
+import ApiProfilePicker from "./ApiProfilePicker";
+import { apiProfileProviderOf, chooseApiProfile, type ApiProfileChoice } from "../utils/apiProfileChoice";
 import { useSpaces } from "../contexts/SpaceContext";
 import { ALL_SPACES, DEFAULT_SPACE_ID } from "shared/types/space.js";
 import { normalizePermissions } from "shared/types/permissions.js";
@@ -32,6 +35,8 @@ import {
   saveDefaultCodexModel,
   getDefaultPiModel,
   saveDefaultPiModel,
+  getDefaultApiProfiles,
+  saveDefaultApiProfile,
   type AgentProviderKind,
   type EffortLevel,
 } from "../utils/localStorage";
@@ -213,7 +218,20 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
       codex: getDefaultCodexModel(),
       pi: getDefaultPiModel(),
     } as Record<AgentProviderKind, string>,
+    apiProfiles: getDefaultApiProfiles(),
   }));
+
+  // ── API profile ──────────────────────────────────────────────────
+  // Which Settings → API profile the chat runs on, chosen per engine like the
+  // model: the space's default, else this browser's last pick, else the
+  // engine's active profile (utils/apiProfileChoice.ts). One choice per engine,
+  // so switching engines shows that engine's own. `null` listing: not loaded,
+  // or unreachable — then nothing is sent and the server uses the active one.
+  const profileListing = useApiProfiles();
+  const [profileChoices, setProfileChoices] = useState<Partial<Record<AgentProviderKind, ApiProfileChoice>>>({});
+  /** Engines whose profile the user picked here; a space change does not re-seed those. */
+  const profileTouchedRef = useRef(new Set<AgentProviderKind>());
+
   /**
    * Fields the user changed since the panel was last seeded. Only these are
    * written back to the space — a value merely displayed (seeded from the
@@ -255,7 +273,32 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
       setCodexModel(model("codex"));
       setPiModel(model("pi"));
     }
+    seedProfilesRef.current = { spaceDefault: d.apiProfileId, spaceProvider: d.provider };
+    seedProfiles();
   }, [targetSpace, globals]);
+
+  /** The space whose default the profile choices were last seeded from. */
+  const seedProfilesRef = useRef<{ spaceDefault?: string; spaceProvider?: string }>({});
+  const seedProfiles = () => {
+    if (!profileListing) return;
+    const { spaceDefault, spaceProvider } = seedProfilesRef.current;
+    setProfileChoices((prev) => {
+      const next = { ...prev };
+      for (const kind of UI_AGENT_PROVIDER_KINDS as readonly AgentProviderKind[]) {
+        if (profileTouchedRef.current.has(kind)) continue;
+        next[kind] = chooseApiProfile({
+          listing: profileListing,
+          provider: kind,
+          // A space's profile, like its model, belongs to the space's engine.
+          spaceDefault: spaceDefault && (spaceProvider ?? "claude-code") === kind ? spaceDefault : undefined,
+          remembered: globals.apiProfiles[kind],
+        });
+      }
+      return next;
+    });
+  };
+  // The list arrives after the space effect has run once.
+  useEffect(seedProfiles, [profileListing]);
 
   /**
    * Persist this chat's choices — see writesBrowserFallback for where they go.
@@ -277,6 +320,8 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
       saveDefaultClaudeModel(claudeModel);
       saveDefaultCodexModel(codexModel);
       saveDefaultPiModel(piModel);
+      const choice = profileChoices[provider];
+      if (profileListing && choice) saveDefaultApiProfile(provider, choice.id);
     }
     const touched = touchedRef.current;
     if (!spacesEnabled || !targetSpace || touched.size === 0) return;
@@ -292,6 +337,11 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
         ...(touched.has("effort") && { effort: effort ?? null }),
         ...(touched.has("defaultPermissions") && { defaultPermissions: normalizePermissions(defaultPermissions) }),
         ...(touched.has("modelReview") && { modelReview }),
+        // Paired with the engine like the model: a changed engine writes the
+        // profile it now pairs with too.
+        ...((profileTouchedRef.current.has(provider) || touched.has("provider")) &&
+          profileListing &&
+          profileChoices[provider] && { apiProfileId: profileChoices[provider]!.id }),
       },
     })
       .then(() => refreshSpaces())
@@ -324,6 +374,29 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     if (p === "codex" && codexConfigured === false) return "claude-code";
     return p;
   };
+
+  /**
+   * The chosen profile, sent explicitly (Default included) once the list has
+   * loaded, so a pick of Default holds even while another profile is active.
+   */
+  const apiProfileFor = (p: AgentProviderKind): { apiProfile?: string } => {
+    const choice = profileChoices[p];
+    return profileListing && choice ? { apiProfile: choice.id } : {};
+  };
+  const userSetApiProfile = (id: string) => {
+    profileTouchedRef.current.add(provider);
+    setProfileChoices((prev) => ({ ...prev, [provider]: { id } }));
+  };
+  const profilePicker = (
+    <ApiProfilePicker
+      listing={profileListing}
+      provider={provider}
+      value={profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default"}
+      onChange={userSetApiProfile}
+      notice={profileChoices[provider]?.notice}
+      hint="Which Settings → API profile this chat runs on: its endpoint, key and prompt caching. Kept for every later message."
+    />
+  );
 
   // Each provider carries its own model selection; forward the matching one.
   const modelForProvider = (p: AgentProviderKind): string => (p === "codex" ? codexModel : p === "pi" ? piModel : claudeModel);
@@ -365,6 +438,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
         provider: effectiveProvider,
         ...(["codex", "pi"].includes(effectiveProvider) && effort && { effort }),
         ...(trimmedModel && { model: trimmedModel }),
+        ...apiProfileFor(effectiveProvider),
         ...(requireCompletion && { requireExplicitCompletion: true }),
       } satisfies ChatRouteState,
     });
@@ -411,6 +485,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
         provider: effectiveProvider,
         ...(["codex", "pi"].includes(effectiveProvider) && effort && { effort }),
         ...(trimmedModel && { model: trimmedModel }),
+        ...apiProfileFor(effectiveProvider),
         ...(requireCompletion && { requireExplicitCompletion: true }),
       } satisfies ChatRouteState,
     });
@@ -591,6 +666,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexUseOpenRouter={codexUseOpenRouter}
               onOpenApiSettings={openApiSettings}
             />
+            {profilePicker}
 
             {/* Permissions Section — collapsible, default closed */}
             <div style={{ marginBottom: 8 }}>
@@ -816,6 +892,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexUseOpenRouter={codexUseOpenRouter}
               onOpenApiSettings={openApiSettings}
             />
+            {profilePicker}
 
             {/* Behavior Section — collapsible, default closed; the checkbox
                 inside is forwarded by handleAgentCreate */}

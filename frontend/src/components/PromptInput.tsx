@@ -20,7 +20,7 @@ import {
   type KeywordDismissal,
   type KeywordMatches,
 } from "../utils/keywordTrigger";
-import type { Keyword } from "../api";
+import type { Keyword, VoiceScope } from "../api";
 import { getBusyHintDismissed, getComposerDraft, saveBusyHintDismissed, saveComposerDraft } from "../utils/localStorage";
 import { canAutoFocusTextInput, isEditingElsewhere } from "../utils/autoFocus";
 import { escapeIsInScope } from "../utils/escapeScope";
@@ -299,6 +299,8 @@ interface Props {
    * asked as an aside — and never replaces the selection.
    */
   voiceInput?: { available: boolean; reason?: string };
+  /** Which chat dictation is for (its API profile's OpenRouter credential). */
+  voiceScope?: VoiceScope;
 }
 
 /** How long typing has to pause before the draft is written to storage. */
@@ -334,6 +336,7 @@ export default function PromptInput({
   onSendVariant,
   sendInterrupts,
   voiceInput,
+  voiceScope,
 }: Props) {
   // The stored draft, read once for the first render. Later chats load theirs
   // in the `draftKey` effect below. Mounting paused shows nothing of it: the
@@ -1137,6 +1140,7 @@ export default function PromptInput({
     available: !!voiceInput?.available && !disabled,
     reason: voiceInput?.reason,
     resetKey: draftKey,
+    scope: voiceScope,
     onTranscript: insertTranscript,
   });
 
@@ -1326,14 +1330,7 @@ export default function PromptInput({
       }}
     >
       {/* Hidden file input */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        onChange={handleFileInput}
-        style={{ display: "none" }}
-        disabled={disabled}
-      />
+      <input ref={fileInputRef} type="file" multiple onChange={handleFileInput} style={{ display: "none" }} disabled={disabled} />
 
       {accessory}
 
@@ -1571,129 +1568,129 @@ export default function PromptInput({
             rendered: "Save as keyword" is unconditional, so the menu is never
             empty and there is nothing left for a visibility guard to decide. */}
         <div style={{ position: "relative", flexShrink: 0 }}>
-            {menuOpen && (
-              <>
-                {/* Click-away overlay */}
-                <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 50 }} />
-                <div
-                  style={{
-                    position: "absolute",
-                    bottom: "calc(100% + 8px)",
-                    right: 0,
-                    minWidth: 220,
-                    zIndex: 51,
-                    padding: 4,
-                    borderRadius: 10,
-                    background: "var(--surface)",
-                    border: "1px solid var(--border)",
-                    boxShadow: "var(--shadow-md)",
-                  }}
-                >
-                  {/* On a phone there is no chevron and a long press on Send
+          {menuOpen && (
+            <>
+              {/* Click-away overlay */}
+              <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 50 }} />
+              <div
+                style={{
+                  position: "absolute",
+                  bottom: "calc(100% + 8px)",
+                  right: 0,
+                  minWidth: 220,
+                  zIndex: 51,
+                  padding: 4,
+                  borderRadius: 10,
+                  background: "var(--surface)",
+                  border: "1px solid var(--border)",
+                  boxShadow: "var(--shadow-md)",
+                }}
+              >
+                {/* On a phone there is no chevron and a long press on Send
                       is invisible, so the send variants are here too. */}
-                  {isMobile &&
-                    offeredSendVariants(sendVariants).map((variant) => {
-                      const spec = SEND_VARIANT_SPECS[variant];
-                      const state = sendVariants![variant]!;
-                      return (
-                        <MenuRow
-                          key={`send-${variant}`}
-                          icon={spec.icon}
-                          label={spec.label}
-                          description={!state.enabled && state.reason ? state.reason : undefined}
-                          disabled={!state.enabled || !canSend}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            void handleSendVariant(variant);
-                          }}
-                        />
-                      );
-                    })}
-                  {/* Built-in save-draft entry, followed by caller-supplied
+                {isMobile &&
+                  offeredSendVariants(sendVariants).map((variant) => {
+                    const spec = SEND_VARIANT_SPECS[variant];
+                    const state = sendVariants![variant]!;
+                    return (
+                      <MenuRow
+                        key={`send-${variant}`}
+                        icon={spec.icon}
+                        label={spec.label}
+                        description={!state.enabled && state.reason ? state.reason : undefined}
+                        disabled={!state.enabled || !canSend}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          void handleSendVariant(variant);
+                        }}
+                      />
+                    );
+                  })}
+                {/* Built-in save-draft entry, followed by caller-supplied
                       entries (e.g. the per-chat model/effort picker). */}
-                  {onSaveDraft && (
-                    <MenuRow
-                      icon={<Edit size={16} />}
-                      label="Save as draft"
-                      title="Save as draft"
-                      disabled={(!value.trim() && !activeCommand) || disabled}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        handleSaveDraft();
-                      }}
-                    />
-                  )}
-                  {/* Turn what is in the composer into a reusable `$keyword`.
+                {onSaveDraft && (
+                  <MenuRow
+                    icon={<Edit size={16} />}
+                    label="Save as draft"
+                    title="Save as draft"
+                    disabled={(!value.trim() && !activeCommand) || disabled}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleSaveDraft();
+                    }}
+                  />
+                )}
+                {/* Turn what is in the composer into a reusable `$keyword`.
                       Seeded from the selection when there is one, otherwise
                       from the whole composer — read off the DOM here because
                       the selection is not mirrored into state. */}
-                  <MenuRow
-                    icon={<Braces size={16} />}
-                    label="Save as keyword"
-                    title="Save the composer's text as a reusable $keyword"
-                    disabled={!value.trim() || disabled}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      const el = textareaRef.current;
-                      const start = el?.selectionStart ?? 0;
-                      const end = el?.selectionEnd ?? 0;
-                      setSaveKeywordBody(end > start ? value.slice(start, end) : value);
-                    }}
-                  />
-                  {menuItems.map((item) => (
-                    <MenuRow
-                      key={item.key}
-                      icon={item.icon}
-                      label={item.label}
-                      title={item.title}
-                      disabled={item.disabled}
-                      active={item.active}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        item.onClick();
-                      }}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-            <button
-              onClick={() => setMenuOpen((v) => !v)}
-              title="More actions"
-              style={{
-                background: menuOpen ? "var(--border)" : "var(--bg-secondary)",
-                color: "var(--text)",
-                width: 40,
-                height: 40,
-                borderRadius: 10,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 16,
-                flexShrink: 0,
-                border: "1px solid var(--border)",
-                cursor: "pointer",
-                transition: "all 0.2s ease",
-                position: "relative",
-              }}
-            >
-              <Menu size={16} />
-              {/* Pending-change badge (e.g. model/effort change awaiting next message) */}
-              {menuHasActiveItem && (
-                <span
-                  style={{
-                    position: "absolute",
-                    top: -3,
-                    right: -3,
-                    width: 10,
-                    height: 10,
-                    borderRadius: "50%",
-                    background: "var(--accent)",
-                    border: "2px solid var(--bg)",
+                <MenuRow
+                  icon={<Braces size={16} />}
+                  label="Save as keyword"
+                  title="Save the composer's text as a reusable $keyword"
+                  disabled={!value.trim() || disabled}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    const el = textareaRef.current;
+                    const start = el?.selectionStart ?? 0;
+                    const end = el?.selectionEnd ?? 0;
+                    setSaveKeywordBody(end > start ? value.slice(start, end) : value);
                   }}
                 />
-              )}
-            </button>
+                {menuItems.map((item) => (
+                  <MenuRow
+                    key={item.key}
+                    icon={item.icon}
+                    label={item.label}
+                    title={item.title}
+                    disabled={item.disabled}
+                    active={item.active}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      item.onClick();
+                    }}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+          <button
+            onClick={() => setMenuOpen((v) => !v)}
+            title="More actions"
+            style={{
+              background: menuOpen ? "var(--border)" : "var(--bg-secondary)",
+              color: "var(--text)",
+              width: 40,
+              height: 40,
+              borderRadius: 10,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 16,
+              flexShrink: 0,
+              border: "1px solid var(--border)",
+              cursor: "pointer",
+              transition: "all 0.2s ease",
+              position: "relative",
+            }}
+          >
+            <Menu size={16} />
+            {/* Pending-change badge (e.g. model/effort change awaiting next message) */}
+            {menuHasActiveItem && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: -3,
+                  right: -3,
+                  width: 10,
+                  height: 10,
+                  borderRadius: "50%",
+                  background: "var(--accent)",
+                  border: "2px solid var(--bg)",
+                }}
+              />
+            )}
+          </button>
         </div>
 
         {/* Send — a split button when the chat offers other ways to send:

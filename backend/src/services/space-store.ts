@@ -240,6 +240,12 @@ function applyDefaults(current: SpaceDefaults | undefined, patch: NonNullable<Sp
         if (value.trim()) next.model = value.trim();
         else delete next.model;
         break;
+      case "apiProfileId":
+        // Checked for shape only: a profile can be deleted later, and the New
+        // Chat panel then falls back to the active profile, visibly.
+        if (typeof value !== "string" || !value.trim() || value.length > 128) throw new SpaceValidationError("defaults.apiProfileId must be a profile id");
+        next.apiProfileId = value.trim();
+        break;
       case "effort":
         if (typeof value !== "string" || !EFFORTS.has(value)) throw new SpaceValidationError("defaults.effort is not a known effort level");
         next.effort = value;

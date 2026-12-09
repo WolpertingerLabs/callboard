@@ -1,4 +1,5 @@
 import { ASIDE_ROLE, asideForkPoint, handshakeHeaders, type AsideQuote } from "shared/types/index.js";
+import type { ApiProfile, ApiProfileProvider, ApiProfilesListing } from "shared/types/index.js";
 import type {
   PermissionReviewSettings,
   ReasoningCapability,
@@ -142,6 +143,9 @@ export type {
   FilterCondition,
   QuietHours,
   AgentSettings,
+  ApiProfile,
+  ApiProfileProvider,
+  ApiProfilesListing,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -1879,6 +1883,104 @@ export async function removeAgentSandboxProfile(name: string, scope: string): Pr
 
 // Agent settings API functions
 
+/**
+ * Which chat a voice request is for. A chat that exists is named by id; a chat
+ * not created yet (the new-chat composer) by the engine and API profile it
+ * will run on. Omitted ⇒ the active profiles.
+ */
+export interface VoiceScope {
+  chatId?: string;
+  provider?: string;
+  apiProfile?: string;
+}
+
+// ── API configuration profiles ──────────────────────────────────────
+
+/** Every provider's profiles (Default first) and the active one — names and ids only, never a key. */
+export async function getApiProfiles(): Promise<ApiProfilesListing> {
+  const data = await request<unknown>("/agent-settings/profiles", { error: "Failed to load API profiles" });
+  // A daemon from before profiles (or anything else) answers some other shape:
+  // treat it as "no profiles", never read into it.
+  if (!isApiProfilesListing(data)) throw new Error("This Callboard does not list API profiles");
+  return data;
+}
+
+const LISTED_PROVIDERS = ["claude-code", "codex", "pi", "openrouter"] as const;
+
+/** Whether `data` is a profile listing with a list and an active id for every provider. */
+export function isApiProfilesListing(data: unknown): data is ApiProfilesListing {
+  if (!data || typeof data !== "object") return false;
+  const { profiles, active } = data as { profiles?: unknown; active?: unknown };
+  if (!profiles || typeof profiles !== "object" || !active || typeof active !== "object") return false;
+  return LISTED_PROVIDERS.every(
+    (p) =>
+      Array.isArray((profiles as Record<string, unknown>)[p]) &&
+      ((profiles as Record<string, unknown[]>)[p] as unknown[]).every((x) => !!x && typeof (x as { id?: unknown }).id === "string") &&
+      typeof (active as Record<string, unknown>)[p] === "string",
+  );
+}
+
+/** {@link getApiProfiles}, or `null` when the listing cannot be had — for UI that just hides itself then. */
+export function loadApiProfiles(): Promise<ApiProfilesListing | null> {
+  return Promise.resolve()
+    .then(() => getApiProfiles())
+    .catch(() => null);
+}
+
+/** Create a profile; `copyFrom` ("default" or a profile id) duplicates one, keys included, on the server. */
+export async function createApiProfile(provider: ApiProfileProvider, input: { name: string; copyFrom?: string }): Promise<ApiProfile> {
+  const created = await request<ApiProfile>(`/agent-settings/profiles/${provider}`, { method: "POST", json: input, error: "Failed to create the profile" });
+  markSystemInfoStale();
+  return created;
+}
+
+/**
+ * Edit a profile. `fields` replaces each key present ("" clears it); a key sent
+ * back as the exact mask this profile's GET returned keeps the stored value.
+ */
+export async function updateApiProfile(
+  provider: ApiProfileProvider,
+  id: string,
+  patch: { name?: string; fields?: Partial<AgentSettings>; openRouterProfileId?: string },
+): Promise<ApiProfile> {
+  const updated = await request<ApiProfile>(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    json: patch,
+    error: "Failed to save the profile",
+  });
+  markSystemInfoStale();
+  return updated;
+}
+
+export async function setActiveApiProfile(provider: ApiProfileProvider, id: string): Promise<ApiProfilesListing> {
+  const listing = await request<ApiProfilesListing>(`/agent-settings/profiles/${provider}/active`, {
+    method: "PUT",
+    json: { id },
+    error: "Failed to change the active profile",
+  });
+  markSystemInfoStale();
+  return listing;
+}
+
+/** Rename a provider's Default profile; blank restores "Default". */
+export async function setDefaultApiProfileLabel(provider: ApiProfileProvider, label: string): Promise<ApiProfilesListing> {
+  return request(`/agent-settings/profiles/${provider}/default-label`, { method: "PUT", json: { label }, error: "Failed to rename the Default profile" });
+}
+
+/** How many chats run on a profile, and (OpenRouter) how many profiles link it. */
+export async function getApiProfileUsage(provider: ApiProfileProvider, id: string): Promise<{ chats: number; linkedProfiles: number }> {
+  return request(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}/usage`, { error: "Failed to check what uses the profile" });
+}
+
+export async function deleteApiProfile(provider: ApiProfileProvider, id: string): Promise<ApiProfilesListing & { wasActive: boolean }> {
+  const result = await request<ApiProfilesListing & { wasActive: boolean }>(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    error: "Failed to delete the profile",
+  });
+  markSystemInfoStale();
+  return result;
+}
+
 export async function getAgentSettings(): Promise<AgentSettings> {
   return request("/agent-settings", { error: "Failed to get agent settings" });
 }
@@ -2606,9 +2708,17 @@ export async function getVoiceModels(): Promise<VoiceModelsResponse> {
  * the caller decides where it goes; nothing is sent. Throws with the server's
  * message (no key, too large, upstream failure, timeout).
  */
-export async function transcribeAudio(wav: Blob, signal?: AbortSignal): Promise<TranscribeResponse> {
+export async function transcribeAudio(wav: Blob, signal?: AbortSignal, scope?: VoiceScope): Promise<TranscribeResponse> {
   const form = new FormData();
   form.append("audio", wav, "dictation.wav");
+  // The recording is the chat's content, so it goes to the chat's OpenRouter
+  // credential (its API profile's) — or, for a chat not created yet, to the one
+  // the chat will have.
+  if (scope?.chatId) form.append("chatId", scope.chatId);
+  else {
+    if (scope?.provider) form.append("provider", scope.provider);
+    if (scope?.apiProfile) form.append("apiProfile", scope.apiProfile);
+  }
   return request("/voice/transcribe", { method: "POST", body: form, signal, error: "Transcription failed" });
 }
 
@@ -2675,12 +2785,13 @@ export class ReadAloudRequestError extends Error {
  * {@link ReadAloudRequestError} with the server's message (no key, too long,
  * unsupported model, upstream failure, timeout).
  */
-export async function synthesizeSpeech(text: string, signal?: AbortSignal): Promise<SynthesizedSpeech> {
+export async function synthesizeSpeech(text: string, signal?: AbortSignal, chatId?: string): Promise<SynthesizedSpeech> {
   const res = await fetch(`${BASE}/voice/speech`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    // A message is read with its chat's OpenRouter credential (its API profile's).
+    body: JSON.stringify({ text, ...(chatId && { chatId }) }),
     ...(signal && { signal }),
   });
   if (!res.ok) {

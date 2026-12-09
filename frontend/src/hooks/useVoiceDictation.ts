@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MAX_VOICE_RECORDING_MS, VOICE_SERVER_BUDGET_MS } from "shared/types/voice.js";
-import { transcribeAudio } from "../api";
+import { transcribeAudio, type VoiceScope } from "../api";
 import { canConvertAudio, isSilentRecording, MIN_RECORDING_MS, pickRecorderMimeType, toWav16kMono } from "../utils/audioWav";
 
 /** Shown wherever the browser itself rules the mic out — almost always plain HTTP on a LAN/tailnet address. */
@@ -42,6 +42,11 @@ export interface UseVoiceDictationOptions {
    * whatever is in flight, so a transcript can never land in another chat.
    */
   resetKey?: string;
+  /**
+   * Which chat the recording is for, so it goes to that chat's OpenRouter
+   * credential (its API profile's). Read when a recording is sent.
+   */
+  scope?: VoiceScope;
   /** Receives a non-empty, trimmed transcript. Never called after a cancel. */
   onTranscript: (text: string) => void;
 }
@@ -95,7 +100,9 @@ function microphoneErrorMessage(err: unknown): string {
  * drops its result on the floor. That is what keeps a slow transcript for
  * chat A from arriving after the user has moved to chat B.
  */
-export function useVoiceDictation({ available, reason, resetKey, onTranscript }: UseVoiceDictationOptions): VoiceDictation {
+export function useVoiceDictation({ available, reason, resetKey, scope, onTranscript }: UseVoiceDictationOptions): VoiceDictation {
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const [supported] = useState(browserSupportsDictation);
   const [state, setState] = useState<VoiceDictationState>({ status: "idle" });
   const stateRef = useRef(state);
@@ -196,7 +203,7 @@ export function useVoiceDictation({ available, reason, resetKey, onTranscript }:
       const timeout = setTimeout(() => ctrl.abort(new DOMException("Transcription timed out", "TimeoutError")), TRANSCRIBE_TIMEOUT_MS);
       let text: string;
       try {
-        const res = await transcribeAudio(converted.wav, ctrl.signal);
+        const res = await transcribeAudio(converted.wav, ctrl.signal, scopeRef.current);
         text = typeof res?.text === "string" ? res.text.trim() : "";
       } catch (err) {
         if (genRef.current !== gen) return;

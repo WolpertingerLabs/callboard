@@ -24,6 +24,8 @@ export interface ChatMeta {
   treeParentChatId?: string;
   model?: string;
   effort?: EffortLevel;
+  /** The chat's API profile id; absent ⇒ the provider's Default profile. */
+  apiProfileId?: string;
   /** Present when truthy; still to be run through `normalizePermissions`. */
   defaultPermissions?: DefaultPermissions;
   /** Who besides the human may answer a permission ask. Absent when both are off. */
@@ -62,9 +64,13 @@ export function parseChatMeta(metadata: string | null | undefined): ChatMeta {
     parentChatId: nonEmpty(meta.parentChatId),
     treeParentChatId: nonEmpty(meta.parentChatId) ?? nonEmpty(meta.forkedFrom),
     model: str(meta.model),
+    apiProfileId: nonEmpty(meta.apiProfileId),
     effort: str(meta.effort) as EffortLevel | undefined,
     defaultPermissions: (meta.defaultPermissions || undefined) as DefaultPermissions | undefined,
-    review: meta.modelReview === true || meta.parentAnswers === true ? { modelReview: meta.modelReview === true, parentAnswers: meta.parentAnswers === true } : undefined,
+    review:
+      meta.modelReview === true || meta.parentAnswers === true
+        ? { modelReview: meta.modelReview === true, parentAnswers: meta.parentAnswers === true }
+        : undefined,
     agentAlias: nonEmpty(meta.agentAlias),
     spaceId: nonEmpty(meta.spaceId),
     starredMessagesRev: Number.isInteger(meta.starredMessagesRev) ? (meta.starredMessagesRev as number) : undefined,

@@ -135,13 +135,16 @@ import { isStreamErrorPersisted } from "../utils/providerErrors";
 import MessageBubble, { TEAM_COLORS } from "../components/MessageBubble";
 import InFlightBubbles from "../components/InFlightBubbles";
 import ProviderBadge from "../components/ProviderBadge";
+import ApiProfileChip from "../components/ApiProfileChip";
+import ApiProfilePicker from "../components/ApiProfilePicker";
+import { useApiProfiles } from "../hooks/useApiProfiles";
 import ToolCallBubble from "../components/ToolCallBubble";
 import { ChatGalleryProvider } from "../components/gallery/ChatGallery";
 import SandboxDeliveries from "../components/SandboxDeliveries";
 import { ServeChatContext } from "../contexts/ServeChatContext";
 import PromptInput, { parseLeadingCommand, type ComposerValueUpdate } from "../components/PromptInput";
 import ReadAloudPlayer from "../components/ReadAloudPlayer";
-import { ReadAloudScope } from "../hooks/useReadAloud";
+import { ReadAloudChat, ReadAloudScope } from "../hooks/useReadAloud";
 import { releaseScope } from "../utils/readAloudPlayer";
 import FeedbackPanel, { type PendingAction } from "../components/FeedbackPanel";
 import ConfirmModal from "../components/ConfirmModal";
@@ -419,6 +422,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   // Model for NEW chats, set by NewChatPanel — the harness's own model id. Like
   // the provider/effort, only honored on creation and persisted into metadata.
   const newChatModel = routeState.model;
+  // API profile for NEW chats, set by NewChatPanel. Persisted by the server.
+  const newChatApiProfile = routeState.apiProfile;
   // Explicit-completion requirement for NEW chats, set by NewChatPanel. Only
   // honored on creation — persisted into chat metadata, so follow-up messages
   // inherit it server-side without re-threading.
@@ -1315,6 +1320,18 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   // "" for model / `undefined` for effort) is attached to the next existing-
   // chat send and persisted to metadata server-side, then cleared on success.
   const [pendingModel, setPendingModel] = useState<string | null>(null);
+  // A pending API profile switch (Settings → API profile id), sent with the
+  // next message and persisted server-side; `null` = no change.
+  const [pendingApiProfile, setPendingApiProfile] = useState<string | null>(null);
+  const profileListing = useApiProfiles();
+  // The profile the chat runs on now: its stamp, or for a new chat the panel's pick, else Default/active.
+  const currentApiProfile =
+    (id ? chatMeta.apiProfileId : newChatApiProfile) ??
+    (id ? "default" : (profileListing?.active[chatProvider === "codex" || chatProvider === "pi" ? chatProvider : "claude-code"] ?? "default"));
+  const currentApiProfileDeleted =
+    profileListing !== null &&
+    currentApiProfile !== "default" &&
+    !(profileListing.profiles[chatProvider === "codex" || chatProvider === "pi" ? chatProvider : "claude-code"] ?? []).some((p) => p.id === currentApiProfile);
   // Whether the pinned native harness is routed through OpenRouter — flips the
   // composer's model picker to OpenRouter's catalog. Sourced from /system-info.
   const claudeCodeUseOpenRouter = Boolean(systemInfo?.claudeCodeUseOpenRouter);
@@ -1334,6 +1351,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   useEffect(() => {
     setPendingModel(null);
     setPendingEffort(null);
+    setPendingApiProfile(null);
     setModelPopoverOpen(false);
   }, [viewKey]);
 
@@ -1684,6 +1702,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 // currentModel/currentEffort, so drop the staged values.
                 setPendingModel(null);
                 setPendingEffort(null);
+                setPendingApiProfile(null);
                 // A new chat's run can end (stopped, or failed) before
                 // chat_created ever arrived — there's no chat id to refetch,
                 // and nothing persisted to show.
@@ -3008,6 +3027,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           if (newChatSelectedModel) {
             requestBody.model = newChatSelectedModel;
           }
+          const newChatSelectedProfile = pendingApiProfile ?? newChatApiProfile;
+          if (newChatSelectedProfile) {
+            requestBody.apiProfile = newChatSelectedProfile;
+          }
           if (newChatRequireCompletion === true) {
             requestBody.requireExplicitCompletion = true;
           }
@@ -3085,6 +3108,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           // default); only `null` means "no change."
           if (pendingModel !== null) {
             body.model = pendingModel;
+          }
+          // An API profile switch, persisted for every later message.
+          if (pendingApiProfile !== null) {
+            body.apiProfile = pendingApiProfile;
           }
           // Per-chat reasoning effort. Same tri-state semantics as model:
           // `null` skips the field; `undefined` sends "" (clear override);
@@ -3198,6 +3225,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       newChatProvider,
       newChatEffort,
       newChatModel,
+      newChatApiProfile,
       newChatRequireCompletion,
       newChatModelReview,
       newChatParentAnswers,
@@ -3205,6 +3233,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       liveSpaceCount,
       pendingModel,
       pendingEffort,
+      pendingApiProfile,
       chatProvider,
       readSSE,
       resetReconnectBackoff,
@@ -4736,6 +4765,13 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 the composer's hamburger menu (see PromptInput's `menuItems`
                 prop below). */}
               <ProviderBadge provider={rawChatProvider ?? chatProvider} />
+              <ApiProfileChip
+                listing={profileListing}
+                provider={chatProvider}
+                profileId={id ? chatMeta.apiProfileId : newChatApiProfile}
+                pendingId={pendingApiProfile}
+                compact={isMobile}
+              />
             </div>
             <div
               title={!id ? folder : chat?.folder}
@@ -5501,6 +5537,20 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 codexUseOpenRouter={codexUseOpenRouter}
                 onOpenApiSettings={() => navigate("/settings/api")}
               />
+              <div style={{ marginTop: 12 }}>
+                <ApiProfilePicker
+                  listing={profileListing}
+                  provider={composerProvider}
+                  value={pendingApiProfile ?? currentApiProfile}
+                  onChange={(v) => setPendingApiProfile(v === currentApiProfile ? null : v)}
+                  notice={
+                    currentApiProfileDeleted && pendingApiProfile === null
+                      ? "This chat's API profile was deleted, so it will not run. Pick a profile to send your next message."
+                      : undefined
+                  }
+                  hint={id ? "Kept for every later message once you send." : undefined}
+                />
+              </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>Applies on your next message.</div>
             </div>
           </>
@@ -5602,6 +5652,13 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           // rendered disabled (with the reason) without an OpenRouter key, not
           // hidden. The same composer serves /chat/new and /chat/:id.
           voiceInput={voiceInput}
+          // A recording is the chat's content: its profile's OpenRouter credential,
+          // or for a chat not created yet, the engine and profile it will have.
+          voiceScope={
+            id
+              ? { chatId: id }
+              : { provider: chatProvider, ...((pendingApiProfile ?? newChatApiProfile) && { apiProfile: (pendingApiProfile ?? newChatApiProfile)! }) }
+          }
           onFocusRequest={setFocusComposer}
           onSnapshotRequest={registerComposerSnapshot}
           isCommandPrompt={isCommandPrompt}
@@ -5675,9 +5732,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     icon: <SlidersHorizontal size={16} />,
                     label: composerProvider === "claude-code" ? "Model" : "Model & reasoning effort",
                     onClick: () => setModelPopoverOpen(true),
-                    active: pendingModel !== null || pendingEffort !== null,
+                    active: pendingModel !== null || pendingEffort !== null || pendingApiProfile !== null,
                     title:
-                      pendingModel !== null || pendingEffort !== null
+                      pendingModel !== null || pendingEffort !== null || pendingApiProfile !== null
                         ? "Model change pending — applies on next message"
                         : composerProvider === "codex"
                           ? "Change the Codex model / reasoning effort for this chat"
@@ -5849,7 +5906,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   if (embedded)
     return (
       <AsideContext.Provider value={null}>
-        <ReadAloudScope.Provider value={readAloudScope}>{page}</ReadAloudScope.Provider>
+        <ReadAloudScope.Provider value={readAloudScope}>
+          <ReadAloudChat.Provider value={id}>{page}</ReadAloudChat.Provider>
+        </ReadAloudScope.Provider>
       </AsideContext.Provider>
     );
 
@@ -5859,7 +5918,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   return (
     <AsideContext.Provider value={id ? asideActions : null}>
       <div className="chat-page" style={{ height: "100%", display: "flex", minWidth: 0 }}>
-        <ReadAloudScope.Provider value={readAloudScope}>{page}</ReadAloudScope.Provider>
+        <ReadAloudScope.Provider value={readAloudScope}>
+          <ReadAloudChat.Provider value={id}>{page}</ReadAloudChat.Provider>
+        </ReadAloudScope.Provider>
         {asideId && id && !asideInvalid && embeddedOptions && (
           <AsidePanel
             label={openAsideEntry?.title ?? "Aside"}

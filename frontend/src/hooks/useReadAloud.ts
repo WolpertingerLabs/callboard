@@ -10,6 +10,13 @@ import { getSnapshot, subscribe, type ReadAloudState, type ReadAloudStatus } fro
  */
 export const ReadAloudScope = createContext<string | undefined>(undefined);
 
+/**
+ * The chat whose messages a bubble shows. Read aloud sends it, so a message is
+ * read with its own chat's OpenRouter credential (its API profile's).
+ * Undefined for a chat not created yet, or a bubble rendered on its own.
+ */
+export const ReadAloudChat = createContext<string | undefined>(undefined);
+
 /** What a bar outside the playing scope sees. Frozen and shared, so it never changes for them. */
 const IDLE: ReadAloudState = Object.freeze({ ownerId: null, status: "idle", currentTime: 0, duration: 0, rate: 1, truncated: false });
 

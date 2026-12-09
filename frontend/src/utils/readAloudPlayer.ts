@@ -86,7 +86,7 @@ let abort: AbortController | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 /** Bumped by every start/stop, so a late answer for an old request is dropped. */
 let generation = 0;
-let last: { ownerId: string; markdown: string; scope?: string } | null = null;
+let last: { ownerId: string; markdown: string; scope?: string; chatId?: string } | null = null;
 /** Each bubble's speaker button, for the bar to return focus to. */
 const speakers = new Map<string, HTMLElement>();
 
@@ -186,9 +186,9 @@ function teardown(): void {
  * from the click handler itself: the iOS unlock must run inside the gesture.
  * `scope` is the chat view the bubble is in (see `ReadAloudState.scope`).
  */
-export function start(ownerId: string, markdown: string, scope?: string): void {
+export function start(ownerId: string, markdown: string, scope?: string, chatId?: string): void {
   teardown();
-  last = { ownerId, markdown, scope };
+  last = { ownerId, markdown, scope, chatId };
   const prepared = markdownToSpeechText(markdown);
   if (!prepared) {
     replace({ ...idleState(state.rate), ownerId, scope, status: "error", error: READ_ALOUD_EMPTY_MESSAGE, retryable: false });
@@ -213,7 +213,7 @@ export function start(ownerId: string, markdown: string, scope?: string): void {
   const text = clampRequestText(prepared);
   const clamped = text.length < prepared.length;
 
-  synthesizeSpeech(text, ctrl.signal).then(
+  synthesizeSpeech(text, ctrl.signal, chatId).then(
     (speech) => {
       if (gen !== generation) return;
       finishRequest();
@@ -316,7 +316,7 @@ export function releaseScope(scope: string): void {
 
 /** Start the last request again (the error's Retry). */
 export function retry(): void {
-  if (last) start(last.ownerId, last.markdown, last.scope);
+  if (last) start(last.ownerId, last.markdown, last.scope, last.chatId);
 }
 
 /**
