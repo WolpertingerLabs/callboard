@@ -25,7 +25,9 @@ import {
   resolveApiProfileSelection,
   type EffectiveSettings,
 } from "./effective-settings.js";
-import { currentApiProfilesListing, handoffAllowed, isContainedProfile, resolveApiProfileRefNow } from "./api-profiles.js";
+import { currentApiProfilesListing, handoffAllowed, hasNamedHarnessProfiles, isContainedProfile, resolveApiProfileRefNow } from "./api-profiles.js";
+import { chatFileService } from "./chat-file-service.js";
+import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
 
 const engine = (provider: string | undefined) => provider || "claude-code";
@@ -118,6 +120,97 @@ function governingProfiles(target: ContentSource): ApiProfileRef[] {
   if (target.contentOrigin && !out.some((r) => r.provider === target.contentOrigin!.provider && r.id === target.contentOrigin!.id))
     out.push(target.contentOrigin);
   return out;
+}
+
+/**
+ * The `contentOrigin` a chat currently carries, read live from its record
+ * (a read earlier in the same turn may have just set it), else `fallback`
+ * (what the turn started with).
+ */
+export function liveContentOrigin(chatId: string | undefined, fallback?: ApiProfileRef): ApiProfileRef | undefined {
+  const stored = chatId ? chatContentOrigin(parseChatMetadata(chatFileService.getChat(chatId)?.metadata)) : undefined;
+  return stored ?? fallback;
+}
+
+/**
+ * Reading taints the reader. When an agent in `readerChatId` reads a chat whose
+ * content is bound to a contained profile, from a chat that is not on that
+ * profile itself, the reader takes that binding as its own `contentOrigin`
+ * (persisted), so the content can't leave by a later hand-off from the reader
+ * either. One chat carries one origin: a reader already bound to a different
+ * one is refused. Call only after `readRefusal` allowed the read. Returns the
+ * refusal message, or `undefined` when the read may go ahead.
+ */
+export function taintReaderOnRead(readerChatId: string | undefined, reader: ContentSource | undefined, target: ContentSource): string | undefined {
+  const binding = contentOriginFor(target);
+  if (!binding) return undefined;
+  const readerProvider = apiProfileProviderForHarness(engine(reader?.provider));
+  if (readerProvider === binding.provider && reader?.apiProfileId === binding.id) return undefined; // on the binding profile itself
+  const current = liveContentOrigin(readerChatId, reader?.contentOrigin);
+  if (current) {
+    if (current.provider === binding.provider && current.id === binding.id) return undefined;
+    return (
+      `That chat's content is bound to the API profile "${sourceProfileLabel(binding.provider, binding.id)}", and this chat already carries content bound to ` +
+      `"${sourceProfileLabel(current.provider, current.id)}", so it can't read it too. Ask the user to open it.`
+    );
+  }
+  if (!readerChatId || !chatFileService.updateChatMetadata(readerChatId, { contentOrigin: binding })) {
+    return "This chat has no stored record yet to carry the read content's API-profile binding, so it can't read that chat. Try again once it has started.";
+  }
+  return undefined;
+}
+
+/**
+ * Whether the agent in a chat may read some content, or why not: the read
+ * side of contentPolicy (`readRefusal`), then the taint a permitted read
+ * leaves on the reader (`taintReaderOnRead`). For the tool specs, which know
+ * their chat's engine, profile and id.
+ */
+export function makeReadAdmitter(
+  caller: () => { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  chatId: () => string | undefined,
+  fallbackOrigin?: ApiProfileRef,
+): (target: ContentSource) => string | undefined {
+  return (target) => {
+    const c = caller();
+    // taintReaderOnRead reads the caller's live origin itself, and only for a
+    // governed target: nothing is looked up per row for ungoverned ones.
+    return readRefusal(c, target) ?? taintReaderOnRead(chatId(), c && { ...c, contentOrigin: fallbackOrigin }, target);
+  };
+}
+
+/**
+ * The read-side policy for one tool call over many chats (search rows, tree
+ * nodes): `undefined` when no chat can be governed at all (no named harness
+ * profile exists, and no chat carries a `contentOrigin`; an origin naming a
+ * deleted profile still governs), so callers skip the filter entirely.
+ * Otherwise a lookup of each chat's lineage from ONE snapshot of the stored
+ * records, built on first use, never a per-row `getChat` (which, for a chat
+ * filed under a later session or with no record, scans the directory).
+ */
+export function readPolicyScope(): ((chatId: string) => ContentSource) | undefined {
+  const chats = chatFileService.getAllChats();
+  if (!hasNamedHarnessProfiles() && !chats.some((c) => typeof c.metadata === "string" && c.metadata.includes('"contentOrigin"'))) return undefined;
+  let index: Map<string, string | null | undefined> | undefined;
+  return (chatId) => {
+    if (!index) {
+      index = new Map();
+      for (const c of chats) {
+        index.set(c.id, c.metadata);
+        if (c.session_id && !index.has(c.session_id)) index.set(c.session_id, c.metadata);
+      }
+    }
+    return contentSourceOfMeta(parseChatMetadata(index.get(chatId)));
+  };
+}
+
+/** A chat's content lineage, from its metadata: engine, profile and contentOrigin. */
+export function contentSourceOfMeta(meta: Readonly<Record<string, unknown>>): ContentSource {
+  return {
+    provider: typeof meta.provider === "string" ? meta.provider : undefined,
+    apiProfileId: typeof meta.apiProfileId === "string" ? meta.apiProfileId : undefined,
+    contentOrigin: chatContentOrigin(meta),
+  };
 }
 
 /**

@@ -238,6 +238,13 @@ describe("POST /api/chats/:id/fork metadata", () => {
     expect(res.meta.apiProfileId).toBe(hipaa.id);
   });
 
+  it("keeps the source's contentOrigin on a same-engine fork and on a fork onto another engine", async () => {
+    const origin = { provider: "claude-code", id: "prof_origin" };
+    setParent({ contentOrigin: origin });
+    expect((await fork()).meta.contentOrigin).toEqual(origin);
+    expect((await fork({ provider: "codex", apiProfile: "default" })).meta.contentOrigin).toEqual(origin);
+  });
+
   it("stamps the fork point so the original thread can mark it", async () => {
     setParent({});
     const same = await fork({ timestamp: "2026-02-03T04:05:06.000Z" });

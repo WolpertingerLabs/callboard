@@ -535,3 +535,24 @@ describe("once a named API profile exists, a request must say whose content it c
     expect((await speak({ text: "Hello there.", provider: "codex", apiProfile: "No such profile" })).status).toBe(409);
   });
 });
+
+describe("expectedApiProfile with a chatId", () => {
+  const speakTo = (body: unknown) =>
+    fetch(server.origin + "/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  it("a stale tab is refused with the chat's current profile; a match proceeds; a malformed one is a 400", async () => {
+    // VOICE_CHAT_ID is unstamped: on Default.
+    const stale = await speakTo({ text: "Hello there.", chatId: VOICE_CHAT_ID, expectedApiProfile: "prof_old" });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: "api_profile_changed", currentApiProfile: "default" });
+    const dictated = await transcribe(formWith(wav(), "audio/wav", { chatId: VOICE_CHAT_ID, expectedApiProfile: "prof_old" }));
+    expect(dictated.status).toBe(409);
+    expect(dictated.body).toMatchObject({ code: "api_profile_changed", currentApiProfile: "default" });
+    expect(mockSynthesize).not.toHaveBeenCalled();
+    expect(mockTranscribe).not.toHaveBeenCalled();
+
+    expect((await speakTo({ text: "Hello there.", chatId: VOICE_CHAT_ID, expectedApiProfile: "default" })).status).toBe(200);
+    expect((await transcribe(formWith(wav(), "audio/wav", { chatId: VOICE_CHAT_ID, expectedApiProfile: "default" }))).status).toBe(200);
+    expect((await speakTo({ text: "Hello there.", chatId: VOICE_CHAT_ID, expectedApiProfile: "HIPAA" })).status).toBe(400);
+  });
+});

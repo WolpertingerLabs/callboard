@@ -10,6 +10,7 @@
  * Mounted on `/api/chats` with the full `/:id/held…` paths spelled out, like
  * the other chat-scoped routers, so swagger-autogen sees the real paths.
  */
+import { apiProfileChanged, parseExpectedApiProfile, storedApiProfile } from "../services/expected-api-profile.js";
 import { Router } from "express";
 import type { HeldMessage } from "shared/types/index.js";
 import { heldMessageService, isValidHeldChatId, isValidHeldId, type HeldMessageInput } from "../services/held-message-service.js";
@@ -126,7 +127,8 @@ heldRouter.post("/:id/held", (req, res) => {
             activePlugins: { type: "array", items: { type: "string" }, description: "Active plugin IDs for the turn, as on POST /chats/:id/message" },
             model: { type: "string", description: "Model to persist when the message is sent, as on POST /chats/:id/message" },
             effort: { type: "string", description: "Reasoning effort to persist when the message is sent, as on POST /chats/:id/message" },
-            maxTurns: { type: "number", description: "Maximum agentic turns for the turn" }
+            maxTurns: { type: "number", description: "Maximum agentic turns for the turn" },
+            expectedApiProfile: { type: "string", description: "The profile id (or \"default\") the client believes the chat is on. A mismatch is 409 { code: \"api_profile_changed\", currentApiProfile }. The chat's profile is recorded on the item (apiProfileAtHold); if the chat is on another profile when the turn comes, the item is not sent and is handed back failed with blockedReason \"api_profile_changed\" and currentApiProfile." }
           }
         }
       }
@@ -148,7 +150,8 @@ heldRouter.post("/:id/held", (req, res) => {
   }
   const chat = chatFileService.getChat(chatId) ?? findChatForStatus(chatId);
   if (!chat) return res.status(404).json({ error: "Chat not found" });
-  const provider = parseChatMetadata(chat.metadata).provider;
+  const chatMeta = parseChatMetadata(chat.metadata);
+  const provider = chatMeta.provider;
   if (isRetiredProvider(provider)) {
     return res.status(410).json({
       error: `This chat ran on ${RETIRED_PROVIDER_LABELS[provider]}, which has been removed. It cannot be resumed.`,
@@ -161,10 +164,17 @@ heldRouter.post("/:id/held", (req, res) => {
   // stop that never comes. With no await here, the stop is handled either
   // before this check (→ not_running, the client sends normally) or after the
   // write (→ the dispatcher delivers it).
+  // The profile the client believes the chat is on: a stale tab is refused
+  // now, and the profile is recorded so the release can refuse a later switch.
+  const expected = parseExpectedApiProfile(req.body?.expectedApiProfile);
+  if ("error" in expected) return res.status(400).json({ error: expected.error, code: "INVALID_EXPECTED_API_PROFILE" });
+  const changed = apiProfileChanged(expected.value, chatMeta);
+  if (changed) return res.status(409).json(changed);
+
   if (!isRunningOrStarting(chatId)) {
     return res.status(409).json({ error: "The chat is not running; send the message normally.", code: "not_running" });
   }
-  const heldMessage = heldMessageService.add(chatId, parsed.input);
+  const heldMessage = heldMessageService.add(chatId, { ...parsed.input, apiProfileAtHold: storedApiProfile(chatMeta) });
   log.info(`Held message ${heldMessage.id} on ${chatId} until its turn ends`);
   res.status(201).json({ heldMessage, heldMessages: heldMessageService.list(chatId) });
 });

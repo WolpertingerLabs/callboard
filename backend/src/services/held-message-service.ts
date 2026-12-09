@@ -43,7 +43,7 @@ export function isValidHeldId(id: string): boolean {
 }
 
 /** What a caller supplies; the store assigns identity, time and state. */
-export type HeldMessageInput = Pick<HeldMessage, "text" | "images" | "activePlugins" | "model" | "effort" | "maxTurns">;
+export type HeldMessageInput = Pick<HeldMessage, "text" | "images" | "activePlugins" | "model" | "effort" | "maxTurns" | "apiProfileAtHold">;
 
 export type TakeResult = { ok: true; item: HeldMessage } | { ok: false; reason: "not_found" | "delivering" };
 
@@ -164,6 +164,7 @@ export class HeldMessageService {
       ...(input.model !== undefined && { model: input.model }),
       ...(input.effort !== undefined && { effort: input.effort }),
       ...(input.maxTurns !== undefined && { maxTurns: input.maxTurns }),
+      ...(input.apiProfileAtHold !== undefined && { apiProfileAtHold: input.apiProfileAtHold }),
     };
     items.push(item);
     write(chatId, items);
@@ -251,12 +252,13 @@ export class HeldMessageService {
    * `failed`, and everything still queued behind it is paused — the next one
    * would otherwise sit "queued" on an idle chat with nothing to wake it.
    */
-  markFailed(chatId: string, id: string, reason: string): void {
+  markFailed(chatId: string, id: string, reason: string, blocked?: Pick<HeldMessage, "blockedReason" | "currentApiProfile">): void {
     const items = read(chatId, true);
     const item = items.find((m) => m.id === id);
     if (!item) return;
     item.state = "failed";
     item.reason = reason;
+    if (blocked) Object.assign(item, blocked);
     for (const other of items) {
       if (other.state !== "queued") continue;
       other.state = "paused";

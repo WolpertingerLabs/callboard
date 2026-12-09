@@ -39,4 +39,21 @@ export interface HeldMessage {
   model?: string;
   effort?: string;
   maxTurns?: number;
+  /**
+   * The chat's API profile id (or "default") when the message was held. If
+   * the chat is on another profile when its turn comes, the message is not
+   * sent: it is handed back as `failed` with `blockedReason`. Absent on items
+   * held by older daemons, which are not checked.
+   */
+  apiProfileAtHold?: string;
+  /**
+   * Why a `failed` item was not sent, when the daemon refused it rather than
+   * the turn failing to start. `"api_profile_changed"`: the chat was switched
+   * to another API profile after this was held (`currentApiProfile` says
+   * which); the client offers Resend (on the current profile) or Discard.
+   * Append-only; an unknown value reads as a plain failure.
+   */
+  blockedReason?: "api_profile_changed";
+  /** With `blockedReason: "api_profile_changed"`: the chat's profile id (or "default") at release time. */
+  currentApiProfile?: string;
 }

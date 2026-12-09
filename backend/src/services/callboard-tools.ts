@@ -45,7 +45,16 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { chatContentOrigin, childApiProfile, contentOriginFor, continueAcrossProfilesRefusal, readRefusal, type ContentSource } from "./api-profile-choice.js";
+import {
+  chatContentOrigin,
+  childApiProfile,
+  contentOriginFor,
+  continueAcrossProfilesRefusal,
+  liveContentOrigin,
+  makeReadAdmitter,
+  readPolicyScope,
+  type ContentSource,
+} from "./api-profile-choice.js";
 import { currentApiProfilesListing } from "./api-profiles.js";
 import { DEFAULT_API_PROFILE_ID, type ApiProfileRef, type ChatTreeNode } from "shared/types/index.js";
 
@@ -87,16 +96,19 @@ function contentSourceOf(meta: Readonly<Record<string, unknown>>): ContentSource
 }
 
 /**
- * `tree` with the content of every node this caller may not read
- * (`readRefusal`) withheld: no title, quotes or status text. The structure,
+ * `tree` with the content of every node this caller may not read (the read
+ * policy, and the taint a shown node leaves on the caller) withheld: no title, quotes or status text. The structure,
  * ids and states stay, so the caller can still see that work exists.
  */
 function withholdTreeContent<T extends { tree: ChatTreeNode; ancestors: { chatId: string; title: string | null }[] }>(
   tree: T,
-  caller: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  admitRead: (target: ContentSource) => string | undefined,
 ): T & { contentWithheld?: string[] } {
   const withheld: string[] = [];
-  const blocked = (chatId: string) => !!readRefusal(caller, contentSourceOf(parseChatMetadata(chatFileService.getChat(chatId)?.metadata)));
+  // One snapshot per call, and none at all when nothing can be governed.
+  const lineageOf = readPolicyScope();
+  if (!lineageOf) return tree;
+  const blocked = (chatId: string) => !!admitRead(lineageOf(chatId));
   const walk = (node: ChatTreeNode): ChatTreeNode => {
     const children = (node.children ?? []).map(walk);
     if (!blocked(node.chatId)) return { ...node, children };
@@ -287,10 +299,16 @@ export function buildCallboardToolsSpec(
   /** This chat's engine and API profile, for the read side of contentPolicy (unknown ⇒ treated as Default). */
   const callerRef = () => (opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId } : undefined);
   /** The `contentOrigin` a chat this one starts on an agent's initiative records (see contentOriginFor). */
+  /** This chat's current `contentOrigin`: live, since a read this turn may have just bound it (taintReaderOnRead). */
+  const currentOrigin = () => liveContentOrigin(getChatId?.(), opts?.contentOrigin);
   const callerContentOrigin = () =>
-    opts?.provider !== undefined
-      ? contentOriginFor({ provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: opts.contentOrigin })
-      : undefined;
+    opts?.provider !== undefined ? contentOriginFor({ provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: currentOrigin() }) : undefined;
+  /**
+   * Whether this chat's agent may read `target`'s content, or why not: the
+   * read side of contentPolicy, then the taint a permitted read leaves on
+   * this chat (its contentOrigin), so the content can't leave through it.
+   */
+  const admitRead = makeReadAdmitter(callerRef, () => getChatId?.(), opts?.contentOrigin);
   const callerIdentity = (): SessionIdentity => {
     const agentAlias = getAgentAlias?.();
     const proxyCaller = opts?.getProxyCaller?.();
@@ -756,7 +774,7 @@ export function buildCallboardToolsSpec(
             // child runs on the same engine (a HIPAA chat's children stay on
             // HIPAA), else the engine's active one. Resolved now, so a profile
             // that does not exist is refused before a worktree is made.
-            const childProfile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId, opts?.contentOrigin);
+            const childProfile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId, currentOrigin());
             if (!childProfile.ok) return jsonResult({ ok: false, error: childProfile.error, message: childProfile.message });
             // Before any worktree is made: a folder inside Callboard's
             // control files can't be a session's folder (protected-paths.ts).
@@ -1131,7 +1149,7 @@ export function buildCallboardToolsSpec(
             // Get all session IDs for this chat
             const meta = parseChatMetadata(chat.metadata);
             // The read side of contentPolicy: a contained profile's content is read only from that profile or one it allows.
-            const readBlocked = readRefusal(callerRef(), contentSourceOf(meta));
+            const readBlocked = admitRead(contentSourceOf(meta));
             if (readBlocked) return jsonResult({ ok: false, error: "api_profile_contained", chatId: args.chatId, message: readBlocked });
             const sessionIds: string[] = meta.session_ids || [];
             if (!sessionIds.includes(chat.session_id)) sessionIds.push(chat.session_id);
@@ -1275,7 +1293,7 @@ export function buildCallboardToolsSpec(
               });
             }
             const profileRefusal = continueAcrossProfilesRefusal(
-              opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: opts.contentOrigin } : undefined,
+              opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: currentOrigin() } : undefined,
               contentSourceOf(targetMeta),
             );
             if (profileRefusal) return jsonResult({ ok: false, error: "api_profile_handoff_refused", chatId: args.chatId, message: profileRefusal });
@@ -1358,7 +1376,7 @@ export function buildCallboardToolsSpec(
               return error(`Chat "${requestedId}" not found or has no stored record`);
             }
             // Titles and quotes of chats whose content this chat may not read are withheld.
-            const result = withholdTreeContent(built, callerRef());
+            const result = withholdTreeContent(built, admitRead);
             const scope = scopeFor(args.space);
             if (scope !== "all" && result.spaceId && result.spaceId !== scope) {
               return error(
@@ -1386,7 +1404,7 @@ export function buildCallboardToolsSpec(
           const callerChatId = getChatId?.();
           if (!callerChatId) return error("Chat context not available");
           // A child whose content this chat may not read: its pending prompt (tool input) isn't shown either.
-          const requests = listAnswerableRequests(callerChatId, opts?.getPermissions?.() ?? null, (meta) => !readRefusal(callerRef(), contentSourceOf(meta)));
+          const requests = listAnswerableRequests(callerChatId, opts?.getPermissions?.() ?? null, (meta) => !admitRead(contentSourceOf(meta)));
           return jsonResult({
             count: requests.length,
             requests,
@@ -1669,11 +1687,12 @@ export function buildCallboardToolsSpec(
             getPrincipal: () => jobPrincipalFor(callerIdentity()),
             via: "chat",
             ...(getChatId && { getChatId }),
+            admitRead,
             ...(opts?.provider && {
               getApiProfile: () => ({
                 provider: opts.provider!,
                 apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID,
-                ...(opts.contentOrigin && { contentOrigin: opts.contentOrigin }),
+                ...(currentOrigin() && { contentOrigin: currentOrigin() }),
               }),
             }),
             ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),
@@ -1695,7 +1714,7 @@ export function buildCallboardToolsSpec(
       // the name, is not a third way in: it writes local records only and
       // refuses a worktree directory outright.
       ...buildWorkspaceTools(),
-      ...buildChatQueryTools(opts?.chatView, opts?.getSpace, callerRef),
+      ...buildChatQueryTools(opts?.chatView, opts?.getSpace, admitRead),
 
       // ── Storage + artifacts: the key catalogue and reusable apps ────
       // Global. Storage keys are named buckets the user also browses in

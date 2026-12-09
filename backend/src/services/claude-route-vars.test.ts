@@ -7,12 +7,17 @@
  * binary itself and fails on any the pattern doesn't cover, so an SDK bump
  * that adds a provider (or an endpoint variable outside the known prefixes)
  * fails the build until someone decides about it.
+ *
+ * The scan only finds names matching its patterns: a future switch named
+ * outside them (say `CLAUDE_CODE_ENABLE_X_PROVIDER`) wouldn't be caught here.
+ * The prefix rule (`isClaudeRouteVar`) blanks every `ANTHROPIC_*` and
+ * `CLAUDE_CODE_USE_*` name by default, which covers most such additions.
  */
 import { describe, expect, it } from "vitest";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { isClaudeRouteVar } from "./agent-settings.js";
+import { CLAUDE_ROUTE_VAR_EXCEPTIONS, isClaudeRouteVar } from "./agent-settings.js";
 
 /** Names that match the scan but don't route model traffic, each with the reason it was judged so. */
 const REVIEWED_NOT_ROUTES: Record<string, string> = {
@@ -72,7 +77,9 @@ describe("Claude Code route variables", () => {
       const names = scan(cli!);
       // The scan works: known names are in it.
       for (const known of ["CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK"]) expect(names).toContain(known);
-      const uncovered = [...names].filter((name) => !isClaudeRouteVar(name) && !(name in REVIEWED_NOT_ROUTES)).sort();
+      // A name in CLAUDE_ROUTE_VAR_EXCEPTIONS is a reviewed non-route toggle: it must still be one the CLI reads.
+      for (const name of CLAUDE_ROUTE_VAR_EXCEPTIONS) if (name !== "ANTHROPIC_CONFIG_DIR") expect(names).toContain(name);
+      const uncovered = [...names].filter((name) => !isClaudeRouteVar(name) && !CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name) && !(name in REVIEWED_NOT_ROUTES)).sort();
       expect(uncovered, "add these to isClaudeRouteVar (agent-settings.ts), or to REVIEWED_NOT_ROUTES with the reason").toEqual([]);
     },
     60_000,
