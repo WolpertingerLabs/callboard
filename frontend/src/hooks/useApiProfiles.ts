@@ -4,19 +4,25 @@ import { loadApiProfiles } from "../api";
 
 /**
  * The API profile listing (names and ids, no keys), fetched once per mount.
- * `null` until it loads, or when it cannot: callers then show no profile UI
- * and send no profile, so the server uses the active one.
+ * `listing` is `null` until it loads, or when it cannot (an older daemon):
+ * callers then show no profile UI and send no profile. `settled` tells the
+ * two apart — a send whose profile depends on the listing waits for it.
  */
-export function useApiProfiles(): ApiProfilesListing | null {
-  const [listing, setListing] = useState<ApiProfilesListing | null>(null);
+export function useApiProfilesState(): { listing: ApiProfilesListing | null; settled: boolean } {
+  const [state, setState] = useState<{ listing: ApiProfilesListing | null; settled: boolean }>({ listing: null, settled: false });
   useEffect(() => {
     let live = true;
-    void loadApiProfiles().then((l) => {
-      if (live) setListing(l);
+    void loadApiProfiles().then((listing) => {
+      if (live) setState({ listing, settled: true });
     });
     return () => {
       live = false;
     };
   }, []);
-  return listing;
+  return state;
+}
+
+/** {@link useApiProfilesState}'s listing alone. */
+export function useApiProfiles(): ApiProfilesListing | null {
+  return useApiProfilesState().listing;
 }

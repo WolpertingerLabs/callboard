@@ -35,7 +35,18 @@ import {
   updateApiProfile,
 } from "../../api";
 import ApiProfileBar from "./apiProfiles/ApiProfileBar";
-import { DEFAULT_PROFILE_TARGETS, loadTarget, savedViewFor, sliceDirty, splitSave, type ProfileTargets } from "./apiProfiles/profileForm";
+import {
+  DEFAULT_PROFILE_TARGETS,
+  baselineOf,
+  baselinesOf,
+  formForTargets,
+  loadTarget,
+  savedViewFor,
+  sliceChanged,
+  splitSave,
+  type ProfileTargets,
+  type SliceBaselines,
+} from "./apiProfiles/profileForm";
 import PiModelSelector from "../../components/PiModelSelector";
 import { EMPTY_API_SETTINGS_FORM, formFromSettings, type ApiSettingsForm } from "./apiSettingsForm";
 import { selectMaskedSecret } from "./maskedSecret";
@@ -863,6 +874,13 @@ export default function ApiSettings() {
   // from that tab's target; Save writes each slice to its own target.
   const [profileListing, setProfileListing] = useState<ApiProfilesListing | null>(null);
   const [profileTargets, setProfileTargets] = useState<ProfileTargets>(DEFAULT_PROFILE_TARGETS);
+  /**
+   * What each provider's slice held when it was last loaded from the server,
+   * and for which profile. Save writes a named profile only the fields changed
+   * against it, and "unsaved changes" is judged against it — never against a
+   * settings object that may be older than the form.
+   */
+  const baselinesRef = useRef<SliceBaselines>({});
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   // Per-engine runtime / version / credential status, from GET /api/engines.
   // Its own call rather than more fields on system-info: it reaches the npm
@@ -995,7 +1013,9 @@ export default function ApiSettings() {
       setSystemInfo(sys);
       setProfileListing(listing);
       setProfileTargets(DEFAULT_PROFILE_TARGETS);
-      setForm(formFromSettings(s));
+      const loaded = formFromSettings(s);
+      baselinesRef.current = baselinesOf(loaded, DEFAULT_PROFILE_TARGETS);
+      setForm(loaded);
       // Catalog (for supportedParameters); best-effort — fields still work offline.
       getOpenRouterCatalog()
         .then(({ models }) => setOrModels(models))
@@ -1069,10 +1089,19 @@ export default function ApiSettings() {
       // route (its masks resolve against that profile only) and is left out of
       // the flat body, so it can never land in the Default fields. Profiles
       // first: the flat PUT's answer then carries their saved (masked) state.
-      const { flat, profiles } = splitSave(form, profileTargets);
+      //
+      // A named profile is sent only the fields changed since its slice was
+      // loaded for it (splitSave), so nothing blank it never loaded is written.
+      const { flat, profiles } = splitSave(form, profileTargets, baselinesRef.current);
       for (const p of profiles) await updateApiProfile(p.provider, p.id, { fields: p.fields });
       const updated = await updateAgentSettings(flat);
       setSettings(updated);
+      // Reload every slice from what the server now holds: a key just typed
+      // comes back as its mask, and the form, the baselines and "unsaved
+      // changes" agree again.
+      const reloaded = formForTargets(updated, profileTargets);
+      baselinesRef.current = baselinesOf(reloaded, profileTargets);
+      setForm(reloaded);
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
       // Re-read so the status card names the binary that is now in effect
@@ -1176,6 +1205,9 @@ export default function ApiSettings() {
       if (target === "default") await updateAgentSettings(fields);
       else {
         await updateApiProfile(provider, target, { fields });
+        // Written: the baseline holds them now, so Save does not send them again.
+        const baseline = baselinesRef.current[provider];
+        if (baseline?.target === target) baselinesRef.current[provider] = { target, values: { ...baseline.values, ...fields } };
         setSettings((prev) => {
           if (!prev?.apiProfiles?.[provider]) return prev;
           const list = prev.apiProfiles[provider]!.map((p) => (p.id === target ? { ...p, fields: { ...p.fields, ...fields } } : p));
@@ -1276,10 +1308,18 @@ export default function ApiSettings() {
   /** Switch `provider`'s tab to another profile, loading its fields into the form. */
   const selectProfileTarget = (provider: ApiProfileProvider, id: string) => {
     if (!settings || id === profileTargets[provider]) return;
-    if (sliceDirty(form, settings, provider, profileTargets[provider]) && !window.confirm("Discard the unsaved changes on this tab?")) return;
+    if (!confirmDiscard(provider)) return;
+    const next = loadTarget(form, settings, provider, id);
+    baselinesRef.current[provider] = baselineOf(next, provider, id);
     setProfileTargets((prev) => ({ ...prev, [provider]: id }));
-    setForm((prev) => loadTarget(prev, settings, provider, id));
+    setForm(next);
   };
+
+  /** Whether `provider`'s slice has edits not saved yet. */
+  const providerDirty = (provider: ApiProfileProvider) => sliceChanged(form, provider, baselinesRef.current[provider]);
+
+  /** Before anything that reloads `provider`'s slice: true to go ahead (nothing unsaved, or the user agreed to discard it). */
+  const confirmDiscard = (provider: ApiProfileProvider) => !providerDirty(provider) || window.confirm("Discard the unsaved changes on this tab?");
 
   /**
    * A profile write landed (created, renamed, deleted, made active, relinked):
@@ -1292,8 +1332,15 @@ export default function ApiSettings() {
     setProfileListing(listing);
     const still = (id: string) => id === "default" || listing.profiles[provider].some((p) => p.id === id);
     const target = select ?? (still(profileTargets[provider]) ? profileTargets[provider] : "default");
+    // From `s`, this read — never from the `settings` this render closed over,
+    // which predates the write (a duplicate would load as blank).
     setProfileTargets((prev) => ({ ...prev, [provider]: target }));
-    setForm((prev) => loadTarget(prev, s, provider, target));
+    // On the latest form, so edits made on other tabs while the write was out survive.
+    setForm((prev) => {
+      const next = loadTarget(prev, s, provider, target);
+      baselinesRef.current[provider] = baselineOf(next, provider, target);
+      return next;
+    });
   };
 
   const profileBar = (provider: ApiProfileProvider) =>
@@ -1304,6 +1351,7 @@ export default function ApiSettings() {
         target={profileTargets[provider]}
         onTarget={(id) => selectProfileTarget(provider, id)}
         onChanged={(select) => handleProfilesChanged(provider, select)}
+        confirmDiscard={() => confirmDiscard(provider)}
         busy={credentialsBusy}
       />
     ) : null;

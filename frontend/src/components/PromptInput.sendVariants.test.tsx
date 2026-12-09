@@ -332,6 +332,22 @@ describe("PromptInput send variants", () => {
     }
   });
 
+  it("a disabled variant's own whenUnavailable overrides its spec: the menu opens, nothing is sent", () => {
+    const original = SEND_VARIANT_SPECS.aside.whenUnavailable;
+    SEND_VARIANT_SPECS.aside.whenUnavailable = "send";
+    try {
+      const reason = "A switch to the HIPAA API profile is staged for your next message.";
+      const { textarea, onSend, onSendVariant } = renderComposer({ sendVariants: { aside: { enabled: false, reason, whenUnavailable: "menu" } } });
+      type(textarea, "plain");
+      asideShortcut(textarea);
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onSendVariant).not.toHaveBeenCalled();
+      expect(screen.getByRole("menu").textContent).toContain(reason);
+    } finally {
+      SEND_VARIANT_SPECS.aside.whenUnavailable = original;
+    }
+  });
+
   it("hands focus back to the textarea after a row is picked", async () => {
     const { chevron, textarea } = renderComposer({ sendVariants: ENABLED });
     type(textarea, "why?");

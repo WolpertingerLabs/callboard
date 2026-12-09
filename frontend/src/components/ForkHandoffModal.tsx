@@ -4,6 +4,10 @@ import ClaudeModelSelector from "./ClaudeModelSelector";
 import CodexModelSelector from "./CodexModelSelector";
 import PiModelSelector from "./PiModelSelector";
 import type { ForkProvider } from "../api";
+import type { ApiProfilesListing } from "shared/types/index.js";
+import ApiProfilePicker from "./ApiProfilePicker";
+import { chooseApiProfile } from "../utils/apiProfileChoice";
+import { getDefaultApiProfiles } from "../utils/localStorage";
 
 interface Props {
   /** Target harness, or null when the modal is closed. */
@@ -13,8 +17,10 @@ interface Props {
    * cannot be forked at all (a retired harness).
    */
   from: ForkProvider | null;
+  /** The API profiles, to pick the target engine's (null: none listed — an older daemon). */
+  profileListing?: ApiProfilesListing | null;
   onCancel: () => void;
-  onConfirm: (opts: { model?: string }) => void;
+  onConfirm: (opts: { model?: string; apiProfile?: string }) => void;
 }
 
 const LABELS: Record<ForkProvider, string> = {
@@ -37,8 +43,15 @@ const LABELS: Record<ForkProvider, string> = {
  * on the target harness — a different target remounts it, so a slug typed for
  * one harness can't leak into a handoff to another where it means nothing.
  */
-export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: Props) {
+export default function ForkHandoffModal({ target, from, profileListing = null, onCancel, onConfirm }: Props) {
   const [model, setModel] = useState("");
+  // The target engine's profile: a hand-off is a new chat there, so it starts
+  // on that engine's remembered pick, else its active profile — shown, and
+  // always sent, never chosen implicitly by the server.
+  const [pickedProfile, setPickedProfile] = useState<string | null>(null);
+  const choice =
+    target && profileListing ? chooseApiProfile({ listing: profileListing, provider: target, remembered: getDefaultApiProfiles()[target] }) : undefined;
+  const apiProfile = pickedProfile ?? choice?.id;
 
   useEffect(() => {
     if (!target) return;
@@ -82,6 +95,17 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
           {target === "codex" && <CodexModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
           {target === "pi" && <PiModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
         </div>
+        {apiProfile && (
+          <ApiProfilePicker
+            listing={profileListing}
+            provider={target}
+            value={apiProfile}
+            onChange={setPickedProfile}
+            notice={pickedProfile === null ? choice?.notice : undefined}
+            hint={`The ${label} profile the new chat runs on.`}
+            label={`${label} API profile`}
+          />
+        )}
 
         <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
           <button
@@ -101,7 +125,7 @@ export default function ForkHandoffModal({ target, from, onCancel, onConfirm }: 
           </button>
           <button
             type="button"
-            onClick={() => onConfirm({ ...(model.trim() && { model: model.trim() }) })}
+            onClick={() => onConfirm({ ...(model.trim() && { model: model.trim() }), ...(apiProfile && { apiProfile }) })}
             style={{
               padding: "8px 16px",
               borderRadius: 6,

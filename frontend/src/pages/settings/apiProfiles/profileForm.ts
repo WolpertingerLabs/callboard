@@ -63,26 +63,87 @@ export interface ProfileSave {
 }
 
 /**
+ * What a provider's slice of the form held when it was last loaded from the
+ * server, and for which profile. Save compares against it.
+ */
+export interface SliceBaseline {
+  target: string;
+  values: Record<string, unknown>;
+}
+
+export type SliceBaselines = Partial<Record<ApiProfileProvider, SliceBaseline>>;
+
+/** `provider`'s slice of `form`, as a baseline for `target`. */
+export function baselineOf(form: ApiSettingsForm, provider: ApiProfileProvider, target: string): SliceBaseline {
+  const values: Record<string, unknown> = {};
+  for (const key of profileFormKeys(provider)) values[key] = form[key];
+  return { target, values };
+}
+
+/** Baselines for every provider's slice of `form`, each for its tab's target. */
+export function baselinesOf(form: ApiSettingsForm, targets: ProfileTargets): SliceBaselines {
+  const out: SliceBaselines = {};
+  for (const provider of API_PROFILE_PROVIDERS) out[provider] = baselineOf(form, provider, targets[provider]);
+  return out;
+}
+
+/** Whether `provider`'s slice differs from what was loaded into it. No baseline reads as unchanged. */
+export function sliceChanged(form: ApiSettingsForm, provider: ApiProfileProvider, baseline: SliceBaseline | undefined): boolean {
+  if (!baseline) return false;
+  return profileFormKeys(provider).some((key) => form[key] !== baseline.values[key]);
+}
+
+/** A named profile's slice was edited against a baseline loaded for a different profile — never written. */
+export class StaleProfileSliceError extends Error {
+  constructor(readonly provider: ApiProfileProvider) {
+    super(`The ${provider} tab's fields were not loaded for the profile it is editing. Reload the page before saving.`);
+    this.name = "StaleProfileSliceError";
+  }
+}
+
+/**
  * The page's Save, split by target. `flat` is the existing full-snapshot body
  * of `PUT /api/agent-settings`, minus every field of a provider whose tab is
  * editing a named profile (so a named profile's values never land in Default).
- * Each named target gets its own slice, sent to its profile route.
+ *
+ * A named profile gets only the fields the user CHANGED since its slice was
+ * loaded from the server for that exact profile. So a Save can never send a
+ * blank key or endpoint the form did not load (a stale or failed load shows
+ * empty fields; they compare equal to an empty baseline only if the baseline
+ * was loaded for this profile — otherwise the slice is refused outright), and
+ * it never overwrites what another tab saved to a field this one did not
+ * touch. An untouched profile is not written at all.
  */
-export function splitSave(form: ApiSettingsForm, targets: ProfileTargets): { flat: Partial<AgentSettings>; profiles: ProfileSave[] } {
+export function splitSave(
+  form: ApiSettingsForm,
+  targets: ProfileTargets,
+  baselines: SliceBaselines,
+): { flat: Partial<AgentSettings>; profiles: ProfileSave[] } {
   const all = settingsFromForm(form) as Record<string, unknown>;
   const flat = { ...all };
   const profiles: ProfileSave[] = [];
   for (const provider of API_PROFILE_PROVIDERS) {
     const target = targets[provider];
     if (target === DEFAULT_API_PROFILE_ID) continue;
+    for (const key of API_PROFILE_FIELDS[provider]) delete flat[key];
+    const baseline = baselines[provider];
+    if (!baseline || baseline.target !== target) throw new StaleProfileSliceError(provider);
     const fields: Record<string, unknown> = {};
-    for (const key of API_PROFILE_FIELDS[provider]) {
-      fields[key] = all[key];
-      delete flat[key];
+    for (const key of profileFormKeys(provider)) {
+      if (form[key] !== baseline.values[key]) fields[key] = all[key];
     }
-    profiles.push({ provider, id: target, fields: fields as Partial<AgentSettings> });
+    if (Object.keys(fields).length > 0) profiles.push({ provider, id: target, fields: fields as Partial<AgentSettings> });
   }
   return { flat: flat as Partial<AgentSettings>, profiles };
+}
+
+/** The form as the server has it now: every tab's slice from its target, global fields as saved. */
+export function formForTargets(settings: AgentSettings, targets: ProfileTargets): ApiSettingsForm {
+  let form = formFromSettings(settings);
+  for (const provider of API_PROFILE_PROVIDERS) {
+    if (targets[provider] !== DEFAULT_API_PROFILE_ID) form = loadTarget(form, settings, provider, targets[provider]);
+  }
+  return form;
 }
 
 /**

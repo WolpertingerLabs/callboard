@@ -1,0 +1,373 @@
+/**
+ * A staged API profile switch on the real chat page, and the one invariant it
+ * must keep: nothing is ever sent on a profile other than the one the UI
+ * shows as next.
+ *
+ * - A normal send carries the switch (`apiProfile` on POST /message).
+ * - Voice uses the staged profile (`provider` + `apiProfile`, not the chat id).
+ * - The paths that cannot carry one — a held message (Enqueue Send), a
+ *   same-engine aside, rerun, continue, a same-engine fork — refuse while it is
+ *   staged, saying why, and send nothing.
+ * - A hand-off to another engine names that engine's profile, shown in its dialog.
+ * - A chat on a deleted profile cannot send until one is picked, and a refusal
+ *   the server explains is shown as it said it, with the message kept.
+ *
+ * Harness as Chat.enqueueSend.test.tsx.
+ */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import type { ReactNode } from "react";
+import Chat from "./Chat";
+import { resetQuoteTraysForTests } from "../hooks/useQuoteTray";
+
+const Q1 = "2026-01-01T10:00:00.000Z";
+const A1 = "2026-01-01T10:00:01.000Z";
+
+const LISTING = {
+  profiles: {
+    "claude-code": [
+      { id: "default", name: "Regular" },
+      { id: "prof_hipaa", name: "HIPAA", openRouterProfileId: "none" },
+    ],
+    codex: [
+      { id: "default", name: "Default" },
+      { id: "prof_cx", name: "Codex HIPAA", openRouterProfileId: "none" },
+    ],
+    pi: [{ id: "default", name: "Default" }],
+    openrouter: [{ id: "default", name: "Default" }],
+  },
+  active: { "claude-code": "default", codex: "prof_cx", pi: "default", openrouter: "default" },
+};
+
+const state = vi.hoisted(() => ({
+  running: false,
+  metadata: "{}",
+  voiceScope: undefined as unknown,
+}));
+
+vi.mock("../api/computerUse", () => ({ computerUseClient: { status: vi.fn(), open: vi.fn(), observe: vi.fn(), control: vi.fn(), action: vi.fn() } }));
+vi.mock("../api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api")>()),
+  getChat: vi.fn(async (id: string) => ({ id, title: "Work", folder: "/tmp", is_git_repo: true, metadata: state.metadata, slash_commands: [] })),
+  getChatTree: vi.fn(async (id: string) => ({
+    targetChatId: id,
+    rootChatId: id,
+    ancestors: [],
+    tree: { chatId: id, title: "Work", provider: "claude-code", status: "ongoing", folder: "/tmp", createdAt: "", updatedAt: "", children: [] },
+  })),
+  getMessages: vi.fn(async () => [
+    { role: "user", type: "text", content: "first question", timestamp: Q1 },
+    { role: "assistant", type: "text", content: "first answer", timestamp: A1 },
+  ]),
+  getPending: vi.fn(async () => null),
+  getActivity: vi.fn(async () => ({ activities: [], conditionWatch: null, awaitingChildren: 0, heldMessages: [] })),
+  markAsRead: vi.fn(async () => ({})),
+  getSlashCommandsAndPlugins: vi.fn(async () => ({ slashCommands: [], plugins: [] })),
+  getSystemInfo: vi.fn(async () => ({})),
+  getMcpTools: vi.fn(async () => ({ tools: [], servers: [] })),
+  listKeywords: vi.fn(async () => ({ keywords: [] })),
+  getNewChatInfo: vi.fn(async () => ({ folder: "/tmp", slash_commands: [], plugins: [] })),
+  loadApiProfiles: vi.fn(async () => LISTING),
+}));
+vi.mock("../contexts/SessionContext", () => ({
+  useIsSessionActive: (id?: string) => (id && state.running ? { type: "web", startedAt: 1 } : null),
+  useMetadataVersion: () => 0,
+}));
+vi.mock("../components/PromptInput", async (importOriginal) => {
+  const { useEffect, useRef, useState } = await import("react");
+  type Update = string | ((current: string) => string);
+  type Variant = { enabled: boolean; reason?: string; whenUnavailable?: "menu" | "send" };
+  function PromptInputStub(props: {
+    onSend: (prompt: string, images?: File[]) => void;
+    sendVariants?: { enqueue?: Variant; aside?: Variant };
+    onSendVariant?: (variant: "enqueue" | "aside", prompt: string, files: File[]) => Promise<void>;
+    accessory?: ReactNode;
+    onSetValue?: (setter: (value: Update) => void) => void;
+    sendBlockedReason?: string;
+    menuItems?: { key: string; label: string; title?: string; onClick: () => void }[];
+    voiceScope?: unknown;
+  }) {
+    const [text, setTextState] = useState("");
+    const liveRef = useRef("");
+    const setText = (next: string) => {
+      liveRef.current = next;
+      setTextState(next);
+    };
+    state.voiceScope = props.voiceScope;
+    useEffect(() => {
+      props.onSetValue?.(() => (value: Update) => setText(typeof value === "function" ? value(liveRef.current) : value));
+    }, [props.onSetValue]);
+    const variant = (name: "enqueue" | "aside") => {
+      const v = props.sendVariants?.[name];
+      if (!v) return null;
+      return (
+        <>
+          <button
+            type="button"
+            disabled={!v.enabled}
+            title={v.reason}
+            data-when-unavailable={v.whenUnavailable}
+            onClick={() => void props.onSendVariant!(name, liveRef.current.trim(), [])}
+          >
+            {name} send
+          </button>
+          {/* Run anyway, as a keyboard shortcut would: the page must refuse it too. */}
+          <button type="button" onClick={() => void props.onSendVariant!(name, liveRef.current.trim(), [])}>
+            {name} shortcut
+          </button>
+        </>
+      );
+    };
+    return (
+      <div>
+        {props.accessory}
+        {props.sendBlockedReason && <div role="note">{props.sendBlockedReason}</div>}
+        <textarea aria-label="Composer" value={text} onChange={(e) => setText(e.target.value)} />
+        <button type="button" onClick={() => (props.onSend(text), setText(""))}>
+          send
+        </button>
+        {variant("enqueue")}
+        {variant("aside")}
+        {props.menuItems?.map((item) => (
+          <button key={item.key} type="button" title={item.title} onClick={item.onClick}>
+            menu {item.label}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  const real = await importOriginal<typeof import("../components/PromptInput")>();
+  return { default: PromptInputStub, parseLeadingCommand: real.parseLeadingCommand };
+});
+vi.mock("../components/GitDiffView", () => ({ default: () => <div /> }));
+vi.mock("../components/ChatDebugPanel", () => ({ default: () => <div /> }));
+
+type Reply = { status: number; body: unknown };
+/** Pushes an SSE frame into the open /stream of the chat (a run another tab started). */
+let pushFrame: ((frame: unknown) => void) | null = null;
+let replies: Record<string, Reply[]> = {};
+const json = (status: number, body: unknown) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
+const posts = (path: string) =>
+  vi
+    .mocked(fetch)
+    .mock.calls.filter(([url, init]) => String(url) === path && (init?.method ?? "GET") === "POST")
+    .map(([, init]) => (typeof init?.body === "string" ? JSON.parse(init.body) : init?.body));
+
+beforeEach(() => {
+  pushFrame = null;
+  state.running = false;
+  state.metadata = "{}";
+  state.voiceScope = undefined;
+  replies = {};
+  resetQuoteTraysForTests();
+  Object.defineProperty(window, "innerWidth", { value: 1200, configurable: true });
+  Element.prototype.scrollTo = vi.fn();
+  Element.prototype.scrollIntoView = vi.fn();
+  for (const name of ["IntersectionObserver", "ResizeObserver"])
+    vi.stubGlobal(
+      name,
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const queued = replies[`${method} ${url}`]?.shift();
+      if (queued) return json(queued.status, queued.body);
+      if (url === "/api/chats/original/stream") {
+        const encoder = new TextEncoder();
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(controller) {
+              pushFrame = (frame) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+            },
+          }),
+          json: async () => ({}),
+        };
+      }
+      if (url === "/api/chats/original/message" && method === "POST") {
+        return { ok: true, status: 200, body: new ReadableStream({ start() {} }), json: async () => ({}) };
+      }
+      if (url === "/api/chats/original/fork" && method === "POST") return json(200, { id: "forked", folder: "/tmp", metadata: "{}" });
+      return json(200, {});
+    }),
+  );
+});
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const tree = () => (
+  <MemoryRouter initialEntries={["/chat/original"]}>
+    <Routes>
+      <Route path="/chat/:id" element={<Chat />} />
+    </Routes>
+  </MemoryRouter>
+);
+
+async function open() {
+  const view = render(tree());
+  await screen.findByText("first answer");
+  return view;
+}
+
+/** Stage a switch to HIPAA from the composer's Model menu. */
+async function stageHipaa() {
+  fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+  fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "prof_hipaa" } });
+  await screen.findByTestId("api-profile-chip");
+}
+
+const type = (value: string) => fireEvent.change(screen.getByLabelText("Composer") as HTMLTextAreaElement, { target: { value } });
+
+describe("a staged profile switch", () => {
+  it("rides on a normal send, and the header and menu say so", async () => {
+    await open();
+    await stageHipaa();
+    expect(screen.getByTestId("api-profile-chip").textContent).toContain("HIPAA");
+    expect(screen.getByRole("button", { name: /^menu Model/ }).title).toMatch(/Switch to the HIPAA API profile pending/);
+    type("PHI-1");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
+    expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "PHI-1", apiProfile: "prof_hipaa" });
+  });
+
+  it("is what voice uses: the staged engine and profile, not the chat id", async () => {
+    await open();
+    await waitFor(() => expect(state.voiceScope).toEqual({ chatId: "original" }));
+    await stageHipaa();
+    await waitFor(() => expect(state.voiceScope).toEqual({ provider: "claude-code", apiProfile: "prof_hipaa" }));
+  });
+
+  it("blocks Enqueue Send (Alt+Enter hold) with a reason, and nothing is held", async () => {
+    // The reviewer's repro: staged on an idle chat, then another tab starts a run.
+    const view = await open();
+    await stageHipaa();
+    state.running = true;
+    view.rerender(tree());
+    await screen.findByRole("button", { name: "enqueue send" });
+    const hold = screen.getByRole("button", { name: "enqueue send" }) as HTMLButtonElement;
+    expect(hold.disabled).toBe(true);
+    expect(hold.title).toMatch(/switch to the HIPAA API profile is staged/i);
+    // Its shortcut opens the menu with that reason, rather than falling back to a plain send.
+    expect(hold.dataset.whenUnavailable).toBe("menu");
+    type("PHI-3");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "enqueue shortcut" }));
+    });
+    expect(posts("/api/chats/original/held")).toEqual([]);
+    expect(await screen.findByText(/switch to the HIPAA API profile is staged/i)).toBeTruthy();
+  });
+
+  it("blocks a same-engine aside from the composer, and nothing is forked", async () => {
+    await open();
+    await stageHipaa();
+    const aside = screen.getByRole("button", { name: "aside send" }) as HTMLButtonElement;
+    expect(aside.disabled).toBe(true);
+    type("PHI-4");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "aside shortcut" }));
+    });
+    expect(posts("/api/chats/original/fork")).toEqual([]);
+  });
+
+  it.each(["Rerun from here", "Continue from here", "Fork here"])("blocks %s, saying why", async (label) => {
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await open();
+    await stageHipaa();
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText(label));
+    expect(alert).toHaveBeenCalledWith(expect.stringMatching(/switch to the HIPAA API profile is staged/i));
+    expect(posts("/api/chats/original/fork")).toEqual([]);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => /\/(rerun|continue-from)/.test(String(url)))).toBe(false);
+  });
+});
+
+describe("a staged switch and runs started elsewhere", () => {
+  it("survives the end of a run another tab started: it is still what the next message uses", async () => {
+    const view = await open();
+    await stageHipaa();
+    state.running = true;
+    view.rerender(tree());
+    await waitFor(() => expect(pushFrame).not.toBeNull());
+    await act(async () => {
+      pushFrame!({ type: "message_complete" });
+    });
+    state.running = false;
+    view.rerender(tree());
+    expect(screen.getByTestId("api-profile-chip").textContent).toContain("HIPAA");
+    type("PHI-7");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
+    expect(posts("/api/chats/original/message")[0]).toMatchObject({ apiProfile: "prof_hipaa" });
+  });
+});
+
+describe("a hand-off to another engine", () => {
+  it("shows and sends that engine's profile (its active one by default)", async () => {
+    await open();
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText("Codex"));
+    const picker = (await screen.findByLabelText("Codex API profile")) as HTMLSelectElement;
+    expect(picker.value).toBe("prof_cx");
+    fireEvent.change(picker, { target: { value: "default" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Continue in Codex" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
+    expect(posts("/api/chats/original/fork")[0]).toMatchObject({ provider: "codex", apiProfile: "default" });
+  });
+});
+
+describe("a chat on a deleted profile", () => {
+  it("cannot send until a profile is picked, and says so", async () => {
+    state.metadata = JSON.stringify({ apiProfileId: "prof_gone" });
+    await open();
+    expect(await screen.findByRole("note")).toHaveProperty("textContent", expect.stringMatching(/API profile was deleted/));
+    expect(screen.getByTestId("api-profile-chip").textContent).toContain("Profile deleted");
+    type("PHI-5");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    expect(posts("/api/chats/original/message")).toEqual([]);
+    // Picking a live profile lets it send, on that profile.
+    fireEvent.click(screen.getByRole("button", { name: /^menu Model/ }));
+    fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "default" } });
+    await waitFor(() => expect(screen.queryByRole("note")).toBeNull());
+    type("PHI-5");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
+    expect(posts("/api/chats/original/message")[0]).toMatchObject({ apiProfile: "default" });
+  });
+
+  it("a refusal the server explains is shown as it said it, and the message goes back in the composer", async () => {
+    await open();
+    replies["POST /api/chats/original/message"] = [
+      { status: 409, body: { error: "This chat's Claude Code API profile no longer exists (it was deleted).", code: "api_profile_missing" } },
+    ];
+    type("PHI-6");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    expect(await screen.findByText(/API profile no longer exists/)).toBeTruthy();
+    expect(screen.queryByText("Network error occurred")).toBeNull();
+    await waitFor(() => expect((screen.getByLabelText("Composer") as HTMLTextAreaElement).value).toBe("PHI-6"));
+  });
+});

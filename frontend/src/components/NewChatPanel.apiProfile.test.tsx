@@ -113,4 +113,27 @@ describe("New Chat: API profile", () => {
     fireEvent.click(screen.getByRole("button", { name: /claude/i }));
     await waitFor(async () => expect((await picker()).value).toBe("prof_hipaa"));
   });
+
+  it("does not create a chat before the profile list has settled", async () => {
+    let answer: (value: unknown) => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (String(url).includes("/agent-settings/profiles")) return new Promise((resolve) => (answer = resolve));
+        if (String(url).includes("/system-info")) return Promise.resolve({ ok: true, json: async () => ({ version: "1.0.0", codexConfigured: true }) });
+        return Promise.resolve({ ok: true, json: async () => ({}) });
+      }),
+    );
+    render(app());
+    expect(await screen.findByText("Loading API profiles…")).toBeTruthy();
+    const recent = screen.getByTitle("/tmp/recent-project") as HTMLButtonElement;
+    expect(recent.disabled).toBe(true);
+    fireEvent.click(recent);
+    expect(screen.queryByText("navigated to new chat")).toBeNull();
+    answer({ ok: true, json: async () => listing });
+    await picker();
+    fireEvent.click(screen.getByTitle("/tmp/recent-project"));
+    await screen.findByText("navigated to new chat");
+    expect(routeState().apiProfile).toBe("default");
+  });
 });

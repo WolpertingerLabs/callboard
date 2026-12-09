@@ -26,7 +26,17 @@ const listing = {
 const h = vi.hoisted(() => ({
   updateAgentSettings: vi.fn(async (patch: Record<string, unknown>) => patch),
   updateApiProfile: vi.fn(async (_p: string, id: string, patch: Record<string, unknown>) => ({ id, ...patch })),
-  createApiProfile: vi.fn(async (_p: string, input: { name: string }) => ({ id: "prof_new", name: input.name, fields: {} })),
+  // A duplicate lands in the settings the page re-reads, as the server's copy would.
+  createApiProfile: vi.fn(async (_p: string, input: { name: string; copyFrom?: string }) => {
+    const source = (h.settings.apiProfiles as { "claude-code": { id: string; fields: Record<string, unknown> }[] })["claude-code"].find(
+      (p) => p.id === input.copyFrom,
+    );
+    const copy = { id: "prof_copy", name: input.name, fields: { ...(source?.fields ?? {}) }, openRouterProfileId: "none", createdAt: "", updatedAt: "" };
+    (h.settings.apiProfiles as { "claude-code": unknown[] })["claude-code"].push(copy);
+    (h.listing as { profiles: { "claude-code": unknown[] } }).profiles["claude-code"].push({ id: "prof_copy", name: input.name, openRouterProfileId: "none" });
+    return copy;
+  }),
+  setActiveApiProfile: vi.fn(async () => ({})),
   getApiProfileUsage: vi.fn(async () => ({ chats: 3, linkedProfiles: 0 })),
   deleteApiProfile: vi.fn(async () => ({})),
   settings: {} as Record<string, unknown>,
@@ -42,6 +52,7 @@ vi.mock("../../api", async (importOriginal) => {
     getApiProfiles: async () => h.listing,
     loadApiProfiles: async () => h.listing,
     updateApiProfile: h.updateApiProfile,
+    setActiveApiProfile: h.setActiveApiProfile,
     createApiProfile: h.createApiProfile,
     getApiProfileUsage: h.getApiProfileUsage,
     deleteApiProfile: h.deleteApiProfile,
@@ -60,7 +71,8 @@ vi.mock("../../utils/localStorage", async (importOriginal) => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  h.listing = listing;
+  vi.restoreAllMocks();
+  h.listing = structuredClone(listing);
   h.settings = {
     apiKey: "••••DDDD",
     apiBaseUrl: "https://regular.example",
@@ -78,7 +90,10 @@ beforeEach(() => {
     },
   };
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 async function editHipaa() {
   render(<ApiSettings />);
@@ -88,7 +103,7 @@ async function editHipaa() {
 }
 
 describe("Settings → API: editing a named profile", () => {
-  it("shows the profile's own fields, and Save sends them — masks untouched — to the profile, not to Default", async () => {
+  it("shows the profile's own fields, and Save sends only what changed to the profile, not to Default", async () => {
     await editHipaa();
     const baseUrl = (await screen.findByLabelText(/^Base URL/)) as HTMLInputElement;
     await waitFor(() => expect(baseUrl.value).toBe("https://hipaa.example"));
@@ -96,22 +111,66 @@ describe("Settings → API: editing a named profile", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
-    expect(h.updateApiProfile).toHaveBeenCalledWith(
-      "claude-code",
-      "prof_hipaa",
-      expect.objectContaining({ fields: expect.objectContaining({ apiKey: "••••HHHH", apiBaseUrl: "https://hipaa2.example", disablePromptCaching: true }) }),
-    );
+    // Only the edited field: never the untouched masked key or a blank it did not load.
+    expect(h.updateApiProfile).toHaveBeenCalledWith("claude-code", "prof_hipaa", { fields: { apiBaseUrl: "https://hipaa2.example" } });
     const flat = h.updateAgentSettings.mock.calls[0][0];
     for (const key of ["apiKey", "apiBaseUrl", "disablePromptCaching", "claudeCodeOpenRouterApiKey"]) expect(flat).not.toHaveProperty(key);
     // A global field on the same tab still saves, to the flat route.
     expect(flat).toHaveProperty("pathToClaudeCodeExecutable");
   });
 
-  it("Duplicate asks the server to copy the profile — keys never round-trip through the page", async () => {
+  it("Duplicate copies on the server, opens the copy with the source's (masked) values, and a Save then writes nothing to it", async () => {
     const bar = await editHipaa();
     fireEvent.click(within(bar).getByRole("button", { name: "Duplicate" }));
     fireEvent.click(within(bar).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(h.createApiProfile).toHaveBeenCalledWith("claude-code", { name: "HIPAA copy", copyFrom: "prof_hipaa" }));
+    // The copy is selected and shows the source's values — not blanks.
+    await waitFor(() => expect((within(bar).getByLabelText("Editing") as HTMLSelectElement).value).toBe("prof_copy"));
+    const baseUrl = screen.getByLabelText(/^Base URL/) as HTMLInputElement;
+    await waitFor(() => expect(baseUrl.value).toBe("https://hipaa.example"));
+    // Save with nothing edited: the copy is not written at all, so its key and endpoint stay.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(h.updateApiProfile).not.toHaveBeenCalled();
+  });
+
+  it("every bar action asks before discarding unsaved edits, and keeps them when declined", async () => {
+    const bar = await editHipaa();
+    const baseUrl = (await screen.findByLabelText(/^Base URL/)) as HTMLInputElement;
+    await waitFor(() => expect(baseUrl.value).toBe("https://hipaa.example"));
+    fireEvent.change(baseUrl, { target: { value: "https://edited.example" } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(within(bar).getByRole("button", { name: "Make active" }));
+    expect(confirm).toHaveBeenCalled();
+    expect(h.setActiveApiProfile).not.toHaveBeenCalled();
+    fireEvent.click(within(bar).getByRole("button", { name: "Duplicate" }));
+    fireEvent.click(within(bar).getByRole("button", { name: "Create" }));
+    expect(h.createApiProfile).not.toHaveBeenCalled();
+    fireEvent.change(within(bar).getByLabelText(/OpenRouter credential/), { target: { value: "active" } });
+    expect(h.updateApiProfile).not.toHaveBeenCalled();
+    expect(baseUrl.value).toBe("https://edited.example");
+    confirm.mockReturnValue(true);
+    fireEvent.click(within(bar).getByRole("button", { name: "Make active" }));
+    await waitFor(() => expect(h.setActiveApiProfile).toHaveBeenCalledWith("claude-code", "prof_hipaa"));
+  });
+
+  it("after a Save, switching profiles does not ask about unsaved changes (the saved key comes back as its mask)", async () => {
+    const bar = await editHipaa();
+    const baseUrl = (await screen.findByLabelText(/^Base URL/)) as HTMLInputElement;
+    await waitFor(() => expect(baseUrl.value).toBe("https://hipaa.example"));
+    fireEvent.change(baseUrl, { target: { value: "https://hipaa2.example" } });
+    // The server now holds the edit; its next GET answers with it.
+    h.updateAgentSettings.mockImplementationOnce(async () => {
+      const profiles = h.settings.apiProfiles as { "claude-code": { fields: Record<string, unknown> }[] };
+      profiles["claude-code"][0].fields.apiBaseUrl = "https://hipaa2.example";
+      return h.settings;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.change(within(bar).getByLabelText("Editing"), { target: { value: "default" } });
+    expect(confirm).not.toHaveBeenCalled();
+    await waitFor(() => expect(baseUrl.value).toBe("https://regular.example"));
   });
 
   it("Delete says how many chats run on the profile before deleting it", async () => {

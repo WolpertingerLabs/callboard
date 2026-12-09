@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { X, ChevronDown, ChevronRight, Bot } from "lucide-react";
 import { listAgents, getAgentIdentityPrompt, cachedSystemInfo, updateSpace, type DefaultPermissions, type AgentConfig } from "../api";
-import { useApiProfiles } from "../hooks/useApiProfiles";
+import { useApiProfilesState } from "../hooks/useApiProfiles";
 import ApiProfilePicker from "./ApiProfilePicker";
 import { apiProfileProviderOf, chooseApiProfile, type ApiProfileChoice } from "../utils/apiProfileChoice";
 import { useSpaces } from "../contexts/SpaceContext";
@@ -227,7 +227,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
   // engine's active profile (utils/apiProfileChoice.ts). One choice per engine,
   // so switching engines shows that engine's own. `null` listing: not loaded,
   // or unreachable — then nothing is sent and the server uses the active one.
-  const profileListing = useApiProfiles();
+  const { listing: profileListing, settled: profilesSettled } = useApiProfilesState();
   const [profileChoices, setProfileChoices] = useState<Partial<Record<AgentProviderKind, ApiProfileChoice>>>({});
   /** Engines whose profile the user picked here; a space change does not re-seed those. */
   const profileTouchedRef = useRef(new Set<AgentProviderKind>());
@@ -387,7 +387,11 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     profileTouchedRef.current.add(provider);
     setProfileChoices((prev) => ({ ...prev, [provider]: { id } }));
   };
-  const profilePicker = (
+  const profilePicker = !profilesSettled ? (
+    <div role="status" style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
+      Loading API profiles…
+    </div>
+  ) : (
     <ApiProfilePicker
       listing={profileListing}
       provider={provider}
@@ -415,6 +419,8 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     const target = dir || folder.trim();
     if (!target) return;
     if (refuseUnsupportedEffort(target)) return;
+    // The chat's profile is decided from the listing: never start one before it settles.
+    if (!profilesSettled) return;
 
     recordRecentDir(target);
     persistChoices();
@@ -447,6 +453,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
   const handleAgentCreate = async (agent: AgentConfig) => {
     if (!agent?.workspacePath) return;
     if (refuseUnsupportedEffort()) return;
+    if (!profilesSettled) return;
 
     // Persist the provider/effort selection just like the folder path
     // (handleCreate) so the toggle remembers the user's choice regardless of
@@ -790,6 +797,8 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
                         >
                           <button
                             onClick={() => handleCreate(dir)}
+                            disabled={!profilesSettled}
+                            aria-disabled={!profilesSettled}
                             title={dir}
                             style={{
                               flex: 1,
@@ -852,7 +861,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
                     </div>
                     <button
                       onClick={() => handleCreate()}
-                      disabled={!folder.trim() || effortBlocked}
+                      disabled={!folder.trim() || effortBlocked || !profilesSettled}
                       title={effortBlocked ? "Choose a supported reasoning effort or clear it first." : undefined}
                       style={{
                         background: folder.trim() && !effortBlocked ? "var(--accent)" : "var(--border)",
@@ -924,7 +933,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
                   <button
                     key={agent.alias}
                     onClick={() => handleAgentCreate(agent)}
-                    disabled={!agent.workspacePath}
+                    disabled={!agent.workspacePath || !profilesSettled}
                     style={{
                       display: "flex",
                       alignItems: "center",

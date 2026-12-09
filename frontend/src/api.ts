@@ -707,7 +707,11 @@ export type ForkProvider = UiAgentProviderKind;
  * calls flattened to text summaries. Omitting it forks within the chat's own
  * harness, which preserves the session log verbatim.
  */
-export async function forkChat(id: string, timestamp: string, opts?: { provider?: ForkProvider; model?: string; effort?: string }): Promise<Chat> {
+export async function forkChat(
+  id: string,
+  timestamp: string,
+  opts?: { provider?: ForkProvider; model?: string; effort?: string; apiProfile?: string },
+): Promise<Chat> {
   return request(`/chats/${seg(id)}/fork`, {
     method: "POST",
     json: {
@@ -715,6 +719,8 @@ export async function forkChat(id: string, timestamp: string, opts?: { provider?
       ...(opts?.provider && { provider: opts.provider }),
       ...(opts?.model && { model: opts.model }),
       ...(opts?.effort && { effort: opts.effort }),
+      // A fork onto another engine names its profile there; same-engine forks keep the chat's.
+      ...(opts?.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
     },
     error: "Failed to fork chat",
   });
@@ -744,6 +750,8 @@ export interface CreateAsideOptions {
   provider?: ForkProvider;
   model?: string;
   effort?: string;
+  /** With `provider` (another engine): the API profile the aside runs on there. */
+  apiProfile?: string;
   /** The originating browser chat view (`originatingChatView()`), as sent with a message. */
   chatView?: unknown;
   /** Active per-directory plugin ids for the first turn, as sent with a message. Only with `prompt` or `imageIds`. */
@@ -868,6 +876,7 @@ export async function createAside(id: string, opts: CreateAsideOptions): Promise
       ...(opts.provider && { provider: opts.provider }),
       ...(opts.model && { model: opts.model }),
       ...(opts.effort && { effort: opts.effort }),
+      ...(opts.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
       ...(opts.chatView !== undefined && { chatView: opts.chatView }),
       ...(startsTurn && opts.activePlugins?.length && { activePlugins: opts.activePlugins }),
       // So the quotes' origin lines show the asker's clock, not the daemon's.
@@ -1894,6 +1903,12 @@ export interface VoiceScope {
   apiProfile?: string;
 }
 
+/** The fields a voice request names its chat by: `chatId`, or `provider` and `apiProfile`. */
+export function voiceScopeFields(scope: VoiceScope | undefined): Record<string, string> {
+  if (scope?.chatId) return { chatId: scope.chatId };
+  return { ...(scope?.provider && { provider: scope.provider }), ...(scope?.apiProfile && { apiProfile: scope.apiProfile }) };
+}
+
 // ── API configuration profiles ──────────────────────────────────────
 
 /** Every provider's profiles (Default first) and the active one — names and ids only, never a key. */
@@ -2714,11 +2729,7 @@ export async function transcribeAudio(wav: Blob, signal?: AbortSignal, scope?: V
   // The recording is the chat's content, so it goes to the chat's OpenRouter
   // credential (its API profile's) — or, for a chat not created yet, to the one
   // the chat will have.
-  if (scope?.chatId) form.append("chatId", scope.chatId);
-  else {
-    if (scope?.provider) form.append("provider", scope.provider);
-    if (scope?.apiProfile) form.append("apiProfile", scope.apiProfile);
-  }
+  for (const [key, value] of Object.entries(voiceScopeFields(scope))) form.append(key, value);
   return request("/voice/transcribe", { method: "POST", body: form, signal, error: "Transcription failed" });
 }
 
@@ -2785,13 +2796,14 @@ export class ReadAloudRequestError extends Error {
  * {@link ReadAloudRequestError} with the server's message (no key, too long,
  * unsupported model, upstream failure, timeout).
  */
-export async function synthesizeSpeech(text: string, signal?: AbortSignal, chatId?: string): Promise<SynthesizedSpeech> {
+export async function synthesizeSpeech(text: string, signal?: AbortSignal, scope?: VoiceScope): Promise<SynthesizedSpeech> {
   const res = await fetch(`${BASE}/voice/speech`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    // A message is read with its chat's OpenRouter credential (its API profile's).
-    body: JSON.stringify({ text, ...(chatId && { chatId }) }),
+    // A message is read with its chat's OpenRouter credential (its API
+    // profile's) — or, while a switch is staged, the one the chat switches to.
+    body: JSON.stringify({ text, ...voiceScopeFields(scope) }),
     ...(signal && { signal }),
   });
   if (!res.ok) {

@@ -35,6 +35,11 @@ export interface ApiProfileBarProps {
   onChanged: (select?: string) => void | Promise<void>;
   /** Disable the bar while the page is saving. */
   busy?: boolean;
+  /**
+   * Asked before any action that reloads this tab's fields (every action here
+   * does): false keeps the user's unsaved edits and cancels the action.
+   */
+  confirmDiscard?: () => boolean;
 }
 
 type Draft = { kind: "new" | "duplicate" | "rename"; name: string } | null;
@@ -50,7 +55,7 @@ const buttonStyle = (disabled: boolean): React.CSSProperties => ({
   minHeight: 32,
 });
 
-export default function ApiProfileBar({ provider, listing, target, onTarget, onChanged, busy = false }: ApiProfileBarProps) {
+export default function ApiProfileBar({ provider, listing, target, onTarget, onChanged, busy = false, confirmDiscard = () => true }: ApiProfileBarProps) {
   const selectId = useId();
   const nameId = useId();
   const linkId = useId();
@@ -66,12 +71,20 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
   const disabled = busy || working;
   const label = PROVIDER_LABEL[provider];
 
-  const run = async (action: () => Promise<unknown>, select?: string) => {
+  /**
+   * Run a profile write, then have the page reload. `action` may name the
+   * profile to switch the tab to (a created one) — passed through `onChanged`,
+   * which reads the fresh settings, never selected afterwards from a render
+   * that predates the write.
+   */
+  const run = async (action: () => Promise<{ select?: string } | unknown>, select?: string, confirmed = false) => {
+    if (!confirmed && !confirmDiscard()) return;
     setWorking(true);
     setError("");
     try {
-      await action();
-      await onChanged(select);
+      const result = await action();
+      const chosen = result && typeof result === "object" && "select" in result && typeof result.select === "string" ? result.select : select;
+      await onChanged(chosen);
       setDraft(null);
     } catch (e) {
       setError(errorMessage(e, "That did not save"));
@@ -91,20 +104,14 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
       setError("A profile needs a name.");
       return;
     }
-    let createdId = "";
-    void run(
-      async () => {
-        const created = await createApiProfile(provider, { name, ...(draft.kind === "duplicate" && { copyFrom: target }) });
-        createdId = created.id;
-      },
-      // Read after the action ran: the new profile's id.
-      undefined,
-    ).then(() => {
-      if (createdId) onTarget(createdId);
+    void run(async () => {
+      const created = await createApiProfile(provider, { name, ...(draft.kind === "duplicate" && { copyFrom: target }) });
+      return { select: created.id };
     });
   };
 
   const startDelete = async () => {
+    if (!confirmDiscard()) return;
     setError("");
     try {
       setConfirmDelete(await getApiProfileUsage(provider, target));
@@ -252,7 +259,8 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
       )}
 
       <div style={{ ...helpStyle, marginTop: 10 }}>
-        Chats that name no profile, and background work, use the active profile. The fields below edit <strong>{current?.name ?? "Default"}</strong>;{" "}
+        New chats that name no profile, and background work, use the active profile; existing chats keep the profile they started on. The fields below edit{" "}
+        <strong>{current?.name ?? "Default"}</strong>;{" "}
         {isDefault ? "Save writes them as before." : "Save writes them to this profile only, and a field left empty stays empty for its chats."}{" "}
         {SHARED_FIELDS_NOTE[provider] ?? ""}
       </div>
@@ -268,7 +276,8 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
         onClose={() => setConfirmDelete(null)}
         onConfirm={() => {
           setConfirmDelete(null);
-          void run(() => deleteApiProfile(provider, target), "default");
+          // Already confirmed in startDelete.
+          void run(() => deleteApiProfile(provider, target), "default", true);
         }}
         title={`Delete the ${label} profile “${current?.name}”?`}
         message={deleteMessage(current?.name ?? "", confirmDelete, target === active)}

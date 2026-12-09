@@ -43,7 +43,7 @@ describe("voice requests name their chat", () => {
 
   it("read aloud sends the message's chat id, and nothing when it has none", async () => {
     const calls = stubFetch({});
-    await synthesizeSpeech("hello", undefined, "chat-1");
+    await synthesizeSpeech("hello", undefined, { chatId: "chat-1" });
     await synthesizeSpeech("hello");
     expect(JSON.parse(calls()[0][1].body as string)).toEqual({ text: "hello", chatId: "chat-1" });
     expect(JSON.parse(calls()[1][1].body as string)).toEqual({ text: "hello" });

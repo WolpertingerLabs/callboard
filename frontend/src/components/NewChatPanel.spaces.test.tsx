@@ -57,6 +57,9 @@ function renderPanel(activeSpaceId: string) {
   );
 }
 
+/** The panel waits for the API profile listing before it creates a chat. */
+const settled = () => waitFor(() => expect(screen.queryByText("Loading API profiles…")).toBeNull());
+
 beforeEach(() => {
   localStorage.clear();
   capture.landed = null;
@@ -74,6 +77,7 @@ afterEach(() => {
 describe("NewChatPanel in a space", () => {
   it("offers the space's own recent folders and files the chat into it", async () => {
     renderPanel("sp_work");
+    await settled();
     expect((screen.getByLabelText("Space for the new chat") as HTMLSelectElement).value).toBe("sp_work");
     fireEvent.click(await screen.findByTitle("/work/repo"));
     await waitFor(() => expect(capture.landed?.pathname).toBe("/chat/new?folder=%2Fwork%2Frepo"));
@@ -84,14 +88,16 @@ describe("NewChatPanel in a space", () => {
 
   it("lets the chip send the chat somewhere else", async () => {
     renderPanel("sp_work");
+    await settled();
     fireEvent.change(screen.getByLabelText("Space for the new chat"), { target: { value: "default" } });
     fireEvent.change(screen.getByPlaceholderText(/Project folder path/), { target: { value: "/elsewhere" } });
     fireEvent.click(screen.getByRole("button", { name: /^(Create|Start|Go|Open)/ }));
     await waitFor(() => expect(capture.landed?.state.spaceId).toBe("default"));
   });
 
-  it("picks General, not 'all', when the tab is in the All view", () => {
+  it("picks General, not 'all', when the tab is in the All view", async () => {
     renderPanel("all");
+    await settled();
     expect((screen.getByLabelText("Space for the new chat") as HTMLSelectElement).value).toBe("default");
   });
 });
@@ -138,6 +144,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("seeds from the space's own defaults", async () => {
     renderLeaky("sp_work");
+    await settled();
     const state = await createIn("/repo");
     expect(state.provider).toBe("codex");
     expect(state.defaultPermissions).toMatchObject({ fileWrite: "allow", codeExecution: "allow" });
@@ -145,6 +152,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("switching to a space without defaults restores the browser's values, not the first space's", async () => {
     renderLeaky("sp_work");
+    await settled();
     fireEvent.change(screen.getByLabelText("Space for the new chat"), { target: { value: "sp_home" } });
     const state = await createIn("/repo");
     expect(state.spaceId).toBe("sp_home");
@@ -156,6 +164,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("does not write a space's seeded values into the browser-wide fallback", async () => {
     renderLeaky("sp_work");
+    await settled();
     await createIn("/repo");
     expect(globalsOf().defaultProvider).toBeUndefined();
     expect(globalsOf().defaultPermissions).toBeUndefined();
@@ -164,6 +173,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("writes only the fields the user changed to the space, and leaves the fallback alone", async () => {
     renderLeaky("sp_work");
+    await settled();
     fireEvent.click(screen.getAllByRole("button", { name: "Claude" })[0]);
     await createIn("/repo");
     expect(updateSpace).toHaveBeenCalledWith("sp_work", { defaults: { provider: "claude-code", model: null } });
@@ -172,6 +182,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("a first choice in a space without defaults goes to that space only, never the browser fallback", async () => {
     renderLeaky("sp_home");
+    await settled();
     fireEvent.click(screen.getAllByRole("button", { name: "Codex" })[0]);
     await createIn("/repo");
     expect(updateSpace).toHaveBeenCalledWith("sp_home", { defaults: { provider: "codex", model: null } });
@@ -182,11 +193,13 @@ describe("NewChatPanel — space defaults do not leak", () => {
   it("live repro: picking Codex in a fresh space leaves General on its old provider", async () => {
     localStorage.setItem("claude-code-settings", JSON.stringify({ defaultProvider: "claude-code" }));
     renderLeaky("sp_home");
+    await settled();
     fireEvent.click(screen.getAllByRole("button", { name: "Codex" })[0]);
     await createIn("/repo");
     cleanup();
     capture.landed = null;
     renderLeaky("default");
+    await settled();
     const state = await createIn("/repo");
     expect(state.spaceId).toBe("default");
     expect(state.provider).toBe("claude-code");
@@ -194,6 +207,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("choices made in General write the browser fallback, as before spaces", async () => {
     renderLeaky("default");
+    await settled();
     fireEvent.click(screen.getAllByRole("button", { name: "Codex" })[0]);
     await createIn("/repo");
     expect(globalsOf().defaultProvider).toBe("codex");
@@ -204,6 +218,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("a field changed by hand survives switching the space picker; untouched ones re-seed", async () => {
     renderLeaky("sp_home");
+    await settled();
     fireEvent.click(screen.getAllByRole("button", { name: "Codex" })[0]);
     fireEvent.change(screen.getByLabelText("Space for the new chat"), { target: { value: "sp_work" } });
     const state = await createIn("/repo");
@@ -215,6 +230,7 @@ describe("NewChatPanel — space defaults do not leak", () => {
 
   it("a model picked for one engine is dropped when the next space switches the engine", async () => {
     renderLeaky("sp_home");
+    await settled();
     fireEvent.change(document.getElementById("newChatClaudeModel")!, { target: { value: "opus" } });
     // Work's default engine is Codex; the user never picked an engine.
     fireEvent.change(screen.getByLabelText("Space for the new chat"), { target: { value: "sp_work" } });
@@ -277,6 +293,7 @@ describe("NewChatPanel — recent folders in the folder browser", () => {
 
   it("opens above the folder chosen last time, listing the space's recent folders", async () => {
     renderPanel("sp_work");
+    await settled();
     fireEvent.click(screen.getByTitle("Browse folders"));
     const section = await screen.findByTestId("folder-browser-recent");
     expect(within(section).getByTitle("/work/repo")).toBeTruthy();
@@ -287,6 +304,7 @@ describe("NewChatPanel — recent folders in the folder browser", () => {
 
   it("removing one in a space removes it from that space's list", async () => {
     renderPanel("sp_work");
+    await settled();
     await removeFromBrowser("/work/repo");
     expect(updateSpace).toHaveBeenCalledWith("sp_work", { removeRecentDirectory: "/work/repo" });
   });
@@ -302,6 +320,7 @@ describe("NewChatPanel — recent folders in the folder browser", () => {
       }),
     );
     renderPanel("default");
+    await settled();
     expect(await screen.findByTitle("/old/a")).toBeTruthy();
     await removeFromBrowser("/old/a");
     const stored = JSON.parse(localStorage.getItem("claude-code-settings") ?? "{}").recentDirectories.map((d: { path: string }) => d.path);

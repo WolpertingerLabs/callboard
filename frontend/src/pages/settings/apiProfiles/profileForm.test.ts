@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { AgentSettings } from "shared/types/index.js";
 import { formFromSettings } from "../apiSettingsForm";
-import { DEFAULT_PROFILE_TARGETS, loadTarget, savedViewFor, sliceDirty, splitSave } from "./profileForm";
+import {
+  DEFAULT_PROFILE_TARGETS,
+  StaleProfileSliceError,
+  baselinesOf,
+  formForTargets,
+  loadTarget,
+  savedViewFor,
+  sliceChanged,
+  sliceDirty,
+  splitSave,
+} from "./profileForm";
 
 /** Settings as GET /api/agent-settings returns them: every key masked, each from its own value. */
 const masked: AgentSettings = {
@@ -44,23 +54,11 @@ describe("editing a named profile on Settings → API", () => {
     expect(form.codexHome).toBe("/home/u/.codex");
   });
 
-  it("an untouched profile round-trips its masks to its own route, and the flat save carries none of its fields", () => {
+  it("an untouched profile is not written at all, and the flat save carries none of its fields", () => {
     const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
     const form = loadTarget(formFromSettings(masked), masked, "claude-code", "prof_hipaa");
-    const { flat, profiles } = splitSave(form, targets);
-    expect(profiles).toEqual([
-      {
-        provider: "claude-code",
-        id: "prof_hipaa",
-        fields: expect.objectContaining({
-          claudeCodeOpenRouterApiKey: "••••HHHH",
-          claudeCodeOpenRouterBaseUrl: "https://hipaa.example/api",
-          disablePromptCaching: true,
-          apiKey: "",
-          apiBaseUrl: "",
-        }),
-      },
-    ]);
+    const { flat, profiles } = splitSave(form, targets, baselinesOf(form, targets));
+    expect(profiles).toEqual([]);
     // Nothing of the profile's — not even its masks — reaches the Default fields.
     for (const key of ["apiKey", "apiBaseUrl", "claudeCodeOpenRouterApiKey", "disablePromptCaching"]) expect(flat).not.toHaveProperty(key);
     // Global fields and the other providers' Default fields still go out.
@@ -68,10 +66,39 @@ describe("editing a named profile on Settings → API", () => {
     expect(sliceDirty(form, masked, "claude-code", "prof_hipaa")).toBe(false);
   });
 
+  it("an edited profile gets only the fields that changed — its masked key and untouched blanks stay out", () => {
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(masked), masked, "claude-code", "prof_hipaa");
+    const baselines = baselinesOf(loaded, targets);
+    const edited = { ...loaded, claudeCodeOpenRouterBaseUrl: "https://hipaa2.example/api" };
+    expect(splitSave(edited, targets, baselines).profiles).toEqual([
+      { provider: "claude-code", id: "prof_hipaa", fields: { claudeCodeOpenRouterBaseUrl: "https://hipaa2.example/api" } },
+    ]);
+    expect(sliceChanged(edited, "claude-code", baselines["claude-code"])).toBe(true);
+    expect(sliceChanged(loaded, "claude-code", baselines["claude-code"])).toBe(false);
+  });
+
+  it("a slice loaded for another profile is never written to this one", () => {
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    // Loaded as if for a profile the settings did not know yet: every field blank.
+    const blank = loadTarget(formFromSettings(masked), masked, "claude-code", "prof_copy");
+    expect(blank.claudeCodeOpenRouterApiKey).toBe("");
+    expect(() => splitSave(blank, targets, baselinesOf(blank, { ...targets, "claude-code": "prof_copy" }))).toThrow(StaleProfileSliceError);
+    expect(() => splitSave(blank, targets, {})).toThrow(StaleProfileSliceError);
+  });
+
   it("with every tab on Default, the save is the flat snapshot, as before profiles", () => {
-    const { flat, profiles } = splitSave(formFromSettings(masked), DEFAULT_PROFILE_TARGETS);
+    const form = formFromSettings(masked);
+    const { flat, profiles } = splitSave(form, DEFAULT_PROFILE_TARGETS, baselinesOf(form, DEFAULT_PROFILE_TARGETS));
     expect(profiles).toEqual([]);
     expect(flat).toMatchObject({ apiKey: "••••DDDD", apiBaseUrl: "https://regular.example" });
+  });
+
+  it("formForTargets reloads every tab from the saved settings, masks included", () => {
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const form = formForTargets(masked, targets);
+    expect(form.claudeCodeOpenRouterApiKey).toBe("••••HHHH");
+    expect(form.piApiKey).toBe("••••PPPP");
   });
 
   it("switching back to Default restores Default's masked fields", () => {

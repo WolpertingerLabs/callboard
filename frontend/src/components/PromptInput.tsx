@@ -861,7 +861,7 @@ export default function PromptInput({
     // alone matches none of them and stays a newline. An open menu still
     // owns Enter: this one dismisses it, as a plain Enter with nothing
     // highlighted does, and sends nothing. A variant offered but unusable
-    // right now does what its spec's `whenUnavailable` says: open the send
+    // right now does what its state's (else its spec's) `whenUnavailable` says: open the send
     // menu, where its row says why (focus on the menu, not on a row — see
     // SendMenu's `initialFocus`), or fall back to a plain Send.
     if (e.key === "Enter") {
@@ -871,7 +871,7 @@ export default function PromptInput({
         if (showAutocomplete) setAutocompleteDismissed(true);
         else if (keywordMenuOpen && activeKeywordToken) setKeywordDismissal({ start: activeKeywordToken.start, query: activeKeywordToken.query });
         else if (sendVariants?.[variant]?.enabled) void handleSendVariant(variant);
-        else if (SEND_VARIANT_SPECS[variant].whenUnavailable === "send") handleSend();
+        else if ((sendVariants?.[variant]?.whenUnavailable ?? SEND_VARIANT_SPECS[variant].whenUnavailable) === "send") handleSend();
         else if (canSend) setSendMenu({ openedByTouch: false, initialFocus: "menu" });
         return;
       }
