@@ -76,6 +76,7 @@ const GLOBAL_SETTINGS_READERS: Record<string, string> = {
  */
 const SETTINGS_FILE_NAMERS: Record<string, string> = {
   "services/secret-inventory.ts": "redaction list: names the file to keep it out of exports, never reads it",
+  "services/settings-read-state.ts": "SettingsUnreadableError's message names the file to fix; never reads it",
 };
 
 function sourceFiles(dir: string): string[] {
@@ -85,6 +86,9 @@ function sourceFiles(dir: string): string[] {
     return entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") ? [path] : [];
   });
 }
+
+/** Keywords after which a `/` starts a regex literal, not a division (`return /x/.test(u)`). */
+const REGEX_AFTER_KEYWORD = /(?<![\w$.])(?:return|typeof|instanceof|in|of|case|do|else|void|delete|throw|yield|await|new)\s*$/;
 
 /**
  * Source text with comments removed, so a doc-comment naming the function is
@@ -151,7 +155,7 @@ function code_(text: string): string {
       out += c;
       i++;
       scanTemplate();
-    } else if (c === "/" && (prev === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev))) {
+    } else if (c === "/" && (prev === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev) || REGEX_AFTER_KEYWORD.test(out))) {
       // A regex literal: to the closing unescaped `/` outside a class.
       let j = i + 1;
       let inClass = false;
@@ -282,8 +286,10 @@ function callArgs(text: string, open: number): string {
  * A type assertion in `text` that could hide the brand, if any:
  * - `as T` or `<T>expr` where `T` names a carrier type, or is
  *   `Parameters<typeof f>` / `ReturnType<typeof f>` of a carrier function;
- * - an `as any` / `as unknown` / `<any>` assertion inside the arguments of a
- *   call to a carrier function (`assertStoredReasoningEffort({ … } as any)`).
+ * - an `as any` / `as unknown` / `as never` / `<any>` assertion inside the
+ *   arguments of a call to a carrier function
+ *   (`assertStoredReasoningEffort({ … } as any)`), or a non-null assertion on
+ *   a `settings` field there (`settings: undefined!` is `never`).
  */
 function brandCast(text: string, carriers: { types: Set<string>; functions: Set<string> }): string | undefined {
   const isCarrier = (target: string) =>
@@ -299,7 +305,7 @@ function brandCast(text: string, carriers: { types: Set<string>; functions: Set<
   for (const name of carriers.functions) {
     for (const m of text.matchAll(new RegExp(`\\b${name}\\s*(?:<[^>]*>)?\\s*\\(`, "g"))) {
       const args = callArgs(text, m.index + m[0].length - 1);
-      const loose = /(?<![\w$.])as\s+(any|unknown)\b|<\s*(any|unknown)\s*>/.exec(args);
+      const loose = /(?<![\w$.])as\s+(any|unknown|never)\b|<\s*(any|unknown|never)\s*>|\bsettings\s*:[^,}]*!\s*(?=[,}\n])/.exec(args);
       if (loose) return `${name}(… ${loose[0]} …)`;
     }
   }
@@ -394,6 +400,8 @@ describe("settings access guard — self-tests", () => {
     ["a call after a string containing //", code_(`const sep = "a//b"; getAgentSettings().apiKey;`)],
     ["a call after a URL in a template", code_(`const u = \`https://x/\${1}\`; getAgentSettings();`)],
     ["a call after a regex literal containing //", code_(`const ok = /["']\\/\\//.test(x); getAgentSettings();`)],
+    ["a call after a regex following return", code_("function f(u) { return /^https?:\\/\\//.test(u) && getAgentSettings().apiKey; }")],
+    ["a call after a regex following typeof/case/await", code_("switch (x) { case /a\\/\\//.source: void /b\\/\\//; } getAgentSettings();")],
   ])("catches %s", (_label, text) => {
     expect(reaches(text)).toBe(true);
   });
@@ -413,6 +421,12 @@ describe("settings access guard — self-tests", () => {
     expect(reaches(code_(`/* getAgentSettings() */ const x = 1;`))).toBe(false);
     expect(reaches(code_(`const u = "https://x"; // getAgentSettings()`))).toBe(false);
     expect(reaches(code_(`const t = \`\${a}\`; // getAgentSettings()`))).toBe(false);
+  });
+
+  it("still reads a division after an identifier or a closing paren as division", () => {
+    expect(code_("const r = total / count; // getAgentSettings()")).toBe("const r = total / count; ");
+    expect(code_("const r = (a) / 2; // getAgentSettings()")).toBe("const r = (a) / 2; ");
+    expect(code_("const r = inner / 2; // getAgentSettings()")).toBe("const r = inner / 2; ");
   });
 
   it("keeps the code of a template's substitutions, and its closing", () => {
@@ -443,6 +457,10 @@ describe("settings access guard — self-tests", () => {
     expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", effort: "high" } as any);`, c)).toBeDefined();
     expect(brandCast(`await assertStoredReasoningEffort(\n  { ...action, cwd } as unknown as X,\n);`, c)).toBeDefined();
     expect(brandCast(`assertStoredReasoningEffort(<any>{ effort: "high" });`, c)).toBeDefined();
+    expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", effort: "high" } as never);`, c)).toBeDefined();
+    expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", settings: undefined! });`, c)).toBeDefined();
+    expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", settings: maybe!, cwd });`, c)).toBeDefined();
+    expect(brandCast(`assertStoredReasoningEffort({ provider: "codex", settings, cwd: dir! });`, c)).toBeUndefined();
     expect(brandCast(`other({ a: 1 } as any); assertStoredReasoningEffort(req);`, c)).toBeUndefined();
   });
 

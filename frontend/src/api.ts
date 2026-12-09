@@ -50,6 +50,7 @@ import type {
   Trigger,
   TriggerFilter,
   AgentSettings,
+  AgentSettingsResponse,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -142,6 +143,7 @@ export type {
   FilterCondition,
   QuietHours,
   AgentSettings,
+  AgentSettingsResponse,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -1879,7 +1881,7 @@ export async function removeAgentSandboxProfile(name: string, scope: string): Pr
 
 // Agent settings API functions
 
-export async function getAgentSettings(): Promise<AgentSettings> {
+export async function getAgentSettings(): Promise<AgentSettingsResponse> {
   return request("/agent-settings", { error: "Failed to get agent settings" });
 }
 

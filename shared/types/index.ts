@@ -254,6 +254,7 @@ export type {
 
 export type {
   AgentSettings,
+  AgentSettingsResponse,
   KeyAliasInfo,
   EnrolledCaller,
   EnrolledCallerAgent,

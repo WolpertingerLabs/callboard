@@ -51,7 +51,7 @@ import ProtectedFoldersPanel from "./ProtectedFoldersPanel";
 import ChatRetentionSection from "./ChatRetentionSection";
 import TrustedFoldersList from "./TrustedFoldersList";
 import type { EngineRecheckOutcome } from "./EngineStatusCard";
-import type { AgentSettings, OpenRouterModelInfo } from "shared/types/index.js";
+import type { AgentSettings, AgentSettingsResponse, OpenRouterModelInfo } from "shared/types/index.js";
 import { DEFAULT_VOICE_MODEL, type VoiceModelInfo } from "shared/types/voice.js";
 import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo } from "shared/types/readAloud.js";
 import type { SystemInfo, EngineStatus, EngineBinaryCheckResponse } from "../../api";
@@ -852,7 +852,7 @@ export default function ApiSettings() {
   // they actually use; purely a view selector, not persisted back.
   const [activeProvider, setActiveProvider] = useState<SettingsTab>(() => getDefaultProvider());
 
-  const [settings, setSettings] = useState<AgentSettings | null>(null);
+  const [settings, setSettings] = useState<AgentSettingsResponse | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   // Per-engine runtime / version / credential status, from GET /api/engines.
   // Its own call rather than more fields on system-info: it reaches the npm
@@ -1455,6 +1455,7 @@ export default function ApiSettings() {
 
   return (
     <>
+      {settings?.settingsFile?.state === "unreadable" && <SettingsFileUnreadableBanner settingsFile={settings.settingsFile} />}
       {/* Integration toggle — Claude and OpenRouter as first-class providers */}
       <div
         style={{
@@ -2763,5 +2764,42 @@ function ReadAloudVoiceSelect({
         </option>
       ))}
     </select>
+  );
+}
+
+/**
+ * The settings file exists but could not be read: the fields below show
+ * defaults, not what is stored, chats and model calls are refused, and saving
+ * is refused too (it would replace the file with defaults).
+ */
+export function SettingsFileUnreadableBanner({ settingsFile }: { settingsFile: NonNullable<AgentSettingsResponse["settingsFile"]> }) {
+  return (
+    <div
+      role="alert"
+      style={{
+        display: "flex",
+        gap: 8,
+        alignItems: "flex-start",
+        padding: "10px 12px",
+        marginBottom: 16,
+        borderRadius: 8,
+        border: "1px solid var(--danger)",
+        background: "var(--danger-bg)",
+        color: "var(--text)",
+        fontSize: 13,
+      }}
+    >
+      <AlertTriangle size={14} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 2 }} />
+      <span>
+        {settingsFile.danglingLink
+          ? "Callboard's settings file is a symlink whose target does not exist (an unmounted or moved folder?). "
+          : "Callboard's settings file exists but could not be read. "}
+        The fields below show defaults, not your stored settings, and chats and model calls are refused until it is fixed.{" "}
+        {settingsFile.danglingLink
+          ? "Saving here creates the file the link points at."
+          : "Saving is refused too, because it would replace the file with defaults. Fix or restore agent-settings.json, then reload this page."}
+        {settingsFile.error && <span style={{ display: "block", marginTop: 4, color: "var(--text-muted)", fontSize: 12 }}>{settingsFile.error}</span>}
+      </span>
+    </div>
   );
 }

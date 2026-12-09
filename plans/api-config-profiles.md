@@ -198,7 +198,19 @@ throws `SettingsUnreadableError` on that fallback (recognised by identity,
 `ifUnreadable: "defaults"`. Only content-free work says that: status cards
 (`system-info`, `engine-status`) and catalog/model listings
 (`openrouter-models`, `openrouter-listing-cache`, `sdk-info`, `codex-models`).
-Voice, read aloud and theme generation send content and refuse. PR 2's
+Voice, read aloud and theme generation send content and refuse. Only a missing path is "absent": a dangling symlink (an unmounted synced
+folder) or an EACCES on the data dir is unreadable. Writes refuse too
+(`loadSettingsForWrite`; the routes answer 503 `SETTINGS_UNREADABLE`). The one
+exception is a deliberate Settings → API save (`PUT /api/agent-settings`,
+`createThroughDanglingLink`) through a dangling symlink: nothing is stored
+there, and that save creates the target. Incidental writers (favorites, the
+default caller, the model-alias tool) refuse even then, so a click or an agent
+cannot quietly make the file readable again. `GET /api/agent-settings` carries
+`settingsFile` so Settings → API shows a banner instead of blank fields. The
+read error is reduced to its structure (`describeSettingsReadError`): V8's
+`JSON.parse` message can quote the characters around the bad token, a key's
+tail, and it reaches 503 bodies, logs and an agent's tool result. PR 2's
+profiles file must do the same. PR 2's
 profile store must keep the same property: a profiles file that cannot be read
 refuses, never resolves to Default.
 
