@@ -4,7 +4,18 @@
  */
 import { describe, expect, it } from "vitest";
 import type { ChatTreeNode } from "../api";
-import { attentionBelow, countRunningBelow, nodeIsRunning, nodeIsWaiting, subtreeWaiting, visibleChildren, type TreeVisibility } from "./chatTreeNodes";
+import {
+  attentionBelow,
+  countRowsBelow,
+  countRunningBelow,
+  foldedAsideChildren,
+  isFoldedAside,
+  nodeIsRunning,
+  nodeIsWaiting,
+  subtreeWaiting,
+  visibleChildren,
+  type TreeVisibility,
+} from "./chatTreeNodes";
 
 function makeNode(chatId: string, overrides: Partial<ChatTreeNode> = {}): ChatTreeNode {
   return { chatId, title: chatId, provider: "claude-code", status: "stopped", folder: "/f", createdAt: "", updatedAt: "", children: [], ...overrides };
@@ -120,5 +131,41 @@ describe("nodeIsWaiting / subtreeWaiting", () => {
   it("reads the snapshot's waiting status deep in the tree without a live poll", () => {
     const t = makeNode("r", { children: [makeNode("c", { children: [makeNode("g", { status: "waiting" })] })] });
     expect(subtreeWaiting(t)).toBe(true);
+  });
+});
+
+describe("live asides are not folded", () => {
+  const tree = makeNode("n", {
+    children: [makeNode("idle", { role: "aside" }), makeNode("run", { role: "aside" }), makeNode("c", { children: [makeNode("gcAside", { role: "aside" })] })],
+  });
+
+  it("unfolds an aside the live registry reports, into a node of its own", () => {
+    const opts: TreeVisibility = { ...OPTS, isLive: live("run") };
+    expect(isFoldedAside(tree.children[1]!, opts)).toBe(false);
+    expect(foldedAsideChildren(tree, opts).map((c) => c.chatId)).toEqual(["idle"]);
+    expect(visibleChildren(tree, false, opts).map((c) => c.chatId)).toEqual(["run", "c"]);
+  });
+
+  it("reads the live set alone, never the snapshot's status (the rows fold by that set)", () => {
+    const none: TreeVisibility = { ...OPTS, isLive: live() };
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "ongoing" }), none)).toBe(true);
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "waiting" }), none)).toBe(true);
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "stopped" }), { ...OPTS, isLive: live("a") })).toBe(false);
+  });
+
+  it("folds every aside without a live set, as the rows do", () => {
+    expect(isFoldedAside(makeNode("a", { role: "aside", status: "ongoing" }), OPTS)).toBe(true);
+  });
+
+  it("counts a live aside below a collapsed node once, as a row", () => {
+    const opts: TreeVisibility = { ...OPTS, isLive: live("gcAside") };
+    // c and the unfolded gcAside are rows; idle and run (not live here) stay folded on n.
+    expect(countRowsBelow(tree, false, opts)).toBe(2);
+    expect(countRowsBelow(tree, false, OPTS)).toBe(1);
+    expect(countRunningBelow(tree, false, opts, live("gcAside"))).toBe(1);
+  });
+
+  it("leaves every aside folded while a search is not folding anyway", () => {
+    expect(isFoldedAside(tree.children[1]!, { ...OPTS, foldAsides: false, isLive: live() })).toBe(false);
   });
 });
