@@ -3,7 +3,8 @@ import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import type { EffectiveSettings } from "./effective-settings.js";
+import { effectiveProvenance, type EffectiveSettings } from "./effective-settings.js";
+import { createHash } from "node:crypto";
 import { getApiEnvOverrides, getCodexExecutablePath, OPENROUTER_CODEX_BASE_URL } from "./agent-settings.js";
 import { isCodexRoutedThroughOpenRouter, isCodexSubscriptionRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
 const require = createRequire(import.meta.url);
@@ -238,7 +239,25 @@ export async function resolveCodexExecutionRoute(settings: EffectiveSettings, cw
   // Match the SDK's baseUrl translation exactly (a CLI config override, not
   // merely an environment variable; unchanged from SDK 0.153.4 to 0.172.0). No API key is needed for config/read.
   const args = [...prefix, "app-server", ...(baseUrlOverride ? ["--config", `openai_base_url=${JSON.stringify(baseUrlOverride)}`] : [])];
-  const key = JSON.stringify([command, env.CODEX_HOME, cwd, baseUrlOverride, env.OPENAI_BASE_URL, injectedOpenRouter, subscriptionViaOpenRouter]);
+  // Two chats on different API profiles never share a probe, even while one is
+  // in flight: the key carries the Codex profile and a digest of the
+  // credentials the probe runs with (never the credentials themselves).
+  const credentials = createHash("sha256")
+    .update(JSON.stringify([env.OPENAI_API_KEY, env.OPENROUTER_API_KEY, settings.codexOpenRouterBaseUrl, settings.codexAuthMode]))
+    .digest("hex");
+  const profile = effectiveProvenance(settings);
+  const codexProfile = profile?.harness === "codex" ? profile.profileId : (settings.activeApiProfiles?.codex ?? "default");
+  const key = JSON.stringify([
+    command,
+    env.CODEX_HOME,
+    cwd,
+    baseUrlOverride,
+    env.OPENAI_BASE_URL,
+    injectedOpenRouter,
+    subscriptionViaOpenRouter,
+    codexProfile,
+    credentials,
+  ]);
   let pending = inFlight.get(key);
   if (!pending) {
     pending = new Promise((resolve) => {

@@ -10,7 +10,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
     "info: Injected proxy tools (mode=local, alias=agent-caller)",
     "debug: Set MCP_KEY_ALIAS="agent-caller" for agent=keyed-agent",
     "info: Injected Callboard agent tools for agent="keyed-agent" (spec.name=callboard, 35 tools)",
-    "info: MCP servers for session: [fake-stdio(stdio), fake-missing(stdio), fake-http(http), computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
+    "info: MCP servers for session: [fake-stdio(stdio), fake-missing(stdio), fake-http(http), computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -21,6 +21,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -89,7 +90,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       ],
       "mcpServers": {
         "callboard": "[ToolServer callboard: 35 tools]",
-        "callboard-tools": "[ToolServer callboard-tools: 46 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 47 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
         "fake-http": {
           "headers": {
@@ -184,7 +185,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
     "info: Agent "bare-agent" has no caller alias assigned — proxy tools not injected",
     "debug: Set MCP_KEY_ALIAS="-no-caller-" for agent=bare-agent",
     "info: Injected Callboard agent tools for agent="bare-agent" (spec.name=callboard, 35 tools)",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -195,6 +196,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -246,7 +248,7 @@ exports[`sendMessage queryOpts characterization > claude-code: agent session wit
       ],
       "mcpServers": {
         "callboard": "[ToolServer callboard: 35 tools]",
-        "callboard-tools": "[ToolServer callboard-tools: 46 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 47 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -296,7 +298,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -307,6 +309,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -340,7 +343,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -390,7 +393,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: Injected job-tools MCP server (run=run-x, step=step-y)",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), job-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases, mcp__job-tools__complete_job_step, mcp__job-tools__set_job_run_title]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), job-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases, mcp__job-tools__complete_job_step, mcp__job-tools__set_job_run_title]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -401,6 +404,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -437,7 +441,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "job-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
         "job-tools": "[ToolServer job-tools: 2 tools]",
       },
@@ -494,7 +498,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
   "logs": [
     "info: Injected callboard-tools MCP server",
     "info: Injected objective-tools MCP server (explicit completion required)",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), objective-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases, mcp__objective-tools__objective_complete]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), objective-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases, mcp__objective-tools__objective_complete]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -505,6 +509,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -540,7 +545,7 @@ exports[`sendMessage queryOpts characterization > claude-code: explicit completi
         "objective-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
         "objective-tools": "[ToolServer objective-tools: 1 tools]",
       },
@@ -596,7 +601,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -607,6 +612,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -640,7 +646,7 @@ exports[`sendMessage queryOpts characterization > claude-code: no claude binary 
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "permissionMode": "default",
@@ -687,7 +693,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -698,6 +704,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -731,7 +738,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plain new chat 1`
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -783,7 +790,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
     "info: Built 1 hook callback(s) from enabled plugins",
     "info: Injected callboard-tools MCP server",
     "info: Injected proxy tools (mode=local, alias=default-caller)",
-    "info: MCP servers for session: [fake-stdio(stdio), fake-missing(stdio), fake-http(http), computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [fake-stdio(stdio), fake-missing(stdio), fake-http(http), computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=7, model=opus, resume=none",
   ],
   "request": {
@@ -794,6 +801,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -845,7 +853,7 @@ exports[`sendMessage queryOpts characterization > claude-code: plugins + MCP + h
         "mcp-proxy",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
         "fake-http": {
           "headers": {
@@ -942,7 +950,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
     "info: Injected proxy tools (mode=local, alias=agent-caller)",
     "debug: Set MCP_KEY_ALIAS="agent-caller" for agent=keyed-agent",
     "info: Injected Callboard agent tools for agent="keyed-agent" (spec.name=callboard, 35 tools)",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio), mcp-proxy(stdio), callboard(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__list_model_aliases, mcp__callboard__talk_to_agent, mcp__callboard__deploy_agent, mcp__callboard__list_cron_jobs, mcp__callboard__create_cron_job, mcp__callboard__update_cron_job, mcp__callboard__list_triggers, mcp__callboard__create_trigger, mcp__callboard__update_trigger, mcp__callboard__get_activity, mcp__callboard__list_agents, mcp__callboard__get_agent_info, mcp__callboard__create_agent, mcp__callboard__update_agent, mcp__callboard__list_themes, mcp__callboard__get_theme, mcp__callboard__describe_job_schema, mcp__callboard__create_job, mcp__callboard__update_job, mcp__callboard__spawn_job, mcp__callboard__resume_job_run, mcp__callboard__retry_job_step]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=sonnet, resume=<chat>",
   ],
   "request": {
@@ -953,6 +961,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1005,7 +1014,7 @@ exports[`sendMessage queryOpts characterization > claude-code: resume recovers a
       ],
       "mcpServers": {
         "callboard": "[ToolServer callboard: 35 tools]",
-        "callboard-tools": "[ToolServer callboard-tools: 46 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 47 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
         "mcp-proxy": "[ToolServer mcp-proxy: 21 tools]",
       },
@@ -1059,7 +1068,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
   "codexRouteCalls": 1,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: Codex chat config — trackingId=track-1, authMode=openrouter, model=openai/gpt-5, effort=(default), binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex, orBaseUrl=https://or.example/api, orKeyTail=…9876",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
@@ -1071,6 +1080,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1124,7 +1134,7 @@ exports[`sendMessage queryOpts characterization > codex: OpenRouter-injected rou
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1149,7 +1159,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
   "codexRouteCalls": 1,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: Codex chat config — trackingId=track-1, authMode=api-key, model=gpt-5.5, effort=high, binary=(bundled), cap=workspace-write, protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex, apiKeyTail=…1234",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
@@ -1161,6 +1171,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1225,7 +1236,7 @@ exports[`sendMessage queryOpts characterization > codex: api-key mode, direct-UI
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1248,7 +1259,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
   "codexRouteCalls": 1,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=(default), binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
@@ -1260,6 +1271,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1312,7 +1324,7 @@ exports[`sendMessage queryOpts characterization > codex: subscription, default r
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1335,7 +1347,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
   "codexRouteCalls": 1,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: Codex chat config — trackingId=track-1, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
@@ -1347,6 +1359,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1397,7 +1410,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1420,7 +1433,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
   "codexRouteCalls": 1,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: Codex chat config — trackingId=<chat>, authMode=subscription, model=(default), effort=low, binary=(bundled), cap=(none), protectedPaths=fallback(legacy, view_image off), codexHome=~/.codex",
     "debug: SDK query options — provider=codex, cwd=<work>, maxTurns=200, model=(default), resume=<chat>",
   ],
@@ -1432,6 +1445,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1482,7 +1496,7 @@ exports[`sendMessage queryOpts characterization > codex: unknown route and resum
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1506,7 +1520,7 @@ exports[`sendMessage queryOpts characterization > pi: configured, new 1`] = `
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: pi chat config — trackingId=track-1, provider=anthropic, model=pi-default, effort=high, resume=new, apiKey=…7777",
     "debug: SDK query options — provider=pi, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
@@ -1518,6 +1532,7 @@ exports[`sendMessage queryOpts characterization > pi: configured, new 1`] = `
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1550,7 +1565,7 @@ exports[`sendMessage queryOpts characterization > pi: configured, new 1`] = `
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1586,7 +1601,7 @@ exports[`sendMessage queryOpts characterization > pi: resume whose session file 
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "warn: pi chat <chat> references session <chat> but no session file exists — starting a fresh session",
     "info: pi chat config — trackingId=<chat>, provider=(openrouter), model=(provider default), effort=(default), resume=UNRESOLVED — fresh session, apiKey=(from environment)",
     "debug: SDK query options — provider=pi, cwd=<work>, maxTurns=200, model=(default), resume=<chat>",
@@ -1599,6 +1614,7 @@ exports[`sendMessage queryOpts characterization > pi: resume whose session file 
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1631,7 +1647,7 @@ exports[`sendMessage queryOpts characterization > pi: resume whose session file 
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1663,7 +1679,7 @@ exports[`sendMessage queryOpts characterization > pi: resume with a resolvable s
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "info: pi chat config — trackingId=<chat>, provider=(openrouter), model=(provider default), effort=(default), resume=path resolved, apiKey=(from environment)",
     "debug: SDK query options — provider=pi, cwd=<work>, maxTurns=200, model=(default), resume=<chat>",
   ],
@@ -1675,6 +1691,7 @@ exports[`sendMessage queryOpts characterization > pi: resume with a resolvable s
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1707,7 +1724,7 @@ exports[`sendMessage queryOpts characterization > pi: resume with a resolvable s
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",
@@ -1740,7 +1757,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
   "codexRouteCalls": 0,
   "logs": [
     "info: Injected callboard-tools MCP server",
-    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
+    "info: MCP servers for session: [computer_use(stdio), callboard-tools(stdio)], allowedTools: [mcp__callboard-tools__set_chat_status, mcp__callboard-tools__summon_user, mcp__callboard-tools__set_chat_title, mcp__callboard-tools__list_anthropic_models, mcp__callboard-tools__list_api_profiles, mcp__callboard-tools__list_codex_models, mcp__callboard-tools__list_openrouter_models, mcp__callboard-tools__get_session_status, mcp__callboard-tools__continue_chat, mcp__callboard-tools__list_pending_requests, mcp__callboard-tools__respond_to_request, mcp__callboard-tools__wait, mcp__callboard-tools__wait_condition_met, mcp__callboard-tools__describe_job_schema, mcp__callboard-tools__create_job, mcp__callboard-tools__update_job, mcp__callboard-tools__spawn_job, mcp__callboard-tools__resume_job_run, mcp__callboard-tools__retry_job_step, mcp__callboard-tools__list_model_aliases]",
     "debug: SDK query options — provider=claude-code, cwd=<work>, maxTurns=200, model=(default), resume=none",
   ],
   "request": {
@@ -1751,6 +1768,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
         "mcp__callboard-tools__summon_user",
         "mcp__callboard-tools__set_chat_title",
         "mcp__callboard-tools__list_anthropic_models",
+        "mcp__callboard-tools__list_api_profiles",
         "mcp__callboard-tools__list_codex_models",
         "mcp__callboard-tools__list_openrouter_models",
         "mcp__callboard-tools__get_session_status",
@@ -1784,7 +1802,7 @@ exports[`sendMessage queryOpts characterization > repository Claude config (H-02
         "callboard-tools",
       ],
       "mcpServers": {
-        "callboard-tools": "[ToolServer callboard-tools: 60 tools]",
+        "callboard-tools": "[ToolServer callboard-tools: 61 tools]",
         "computer_use": "[ToolServer computer_use: 9 tools]",
       },
       "mcpServersDelivery": "argv",

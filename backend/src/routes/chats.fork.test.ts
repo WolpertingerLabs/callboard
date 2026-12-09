@@ -11,6 +11,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const effortContexts = vi.hoisted(() => vi.fn());
 /** Which check the route ran for each call: "explicit" (fail-closed) or "stored". */
 const effortChecks = vi.hoisted(() => vi.fn());
@@ -140,7 +143,10 @@ vi.mock("../agents/factory.js", () => ({
 vi.mock("../services/claude.js", () => ({ hasPendingRequest: () => false }));
 vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { notifyMetadata: () => {} } }));
 
+// The fork resolves the source's API profile from the stored settings: a throwaway data dir, never the host's.
+process.env.CALLBOARD_DATA_DIR = mkdtempSync(join(tmpdir(), "callboard-fork-test-"));
 const { chatsRouter } = await import("./chats.js");
+const { createApiProfile } = await import("../services/api-profiles.js");
 
 const forkHandler = (chatsRouter as any).stack.find((layer: any) => layer.route?.path === "/:id/fork" && layer.route.methods.post).route.stack[0].handle as (
   req: Request,
@@ -224,6 +230,21 @@ describe("POST /api/chats/:id/fork metadata", () => {
     expect(res.chat.workspaceId).toBe("ws-abc123");
   });
 
+  it("a same-engine fork keeps the source's API profile", async () => {
+    const hipaa = createApiProfile("claude-code", { name: "Fork HIPAA" });
+    setParent({ apiProfileId: hipaa.id });
+    const res = await fork();
+    expect(res.code).toBe(201);
+    expect(res.meta.apiProfileId).toBe(hipaa.id);
+  });
+
+  it("keeps the source's contentOrigin on a same-engine fork and on a fork onto another engine", async () => {
+    const origin = { provider: "claude-code", id: "prof_origin" };
+    setParent({ contentOrigin: origin });
+    expect((await fork()).meta.contentOrigin).toEqual(origin);
+    expect((await fork({ provider: "codex", apiProfile: "default" })).meta.contentOrigin).toEqual(origin);
+  });
+
   it("stamps the fork point so the original thread can mark it", async () => {
     setParent({});
     const same = await fork({ timestamp: "2026-02-03T04:05:06.000Z" });
@@ -292,6 +313,47 @@ describe("POST /api/chats/:id/fork cross-harness handoff", () => {
     // Not a harness switch — the chat stays on codex and keeps the fork role.
     expect(res.meta.provider).toBe("codex");
     expect(res.meta.chatRole).toBe("fork");
+  });
+
+  it("from a chat on a named API profile, refuses a handoff that names no profile for the target", async () => {
+    setParent({ apiProfileId: "prof_hipaa" });
+    const refused = await fork({ provider: "codex" });
+    expect(refused.code).toBe(400);
+    expect(refused.meta.code).toBe("api_profile_handoff_refused");
+    expect(refused.meta.error).toMatch(/Pass `apiProfile`/);
+    expect(calls.seedSession).toEqual([]);
+    // Naming one is a choice: the fork goes ahead on it.
+    const chosen = await fork({ provider: "codex", apiProfile: "default" });
+    expect(chosen.code).toBe(201);
+    expect(chosen.meta.provider).toBe("codex");
+    expect(chosen.meta.apiProfileId).toBeUndefined();
+  });
+
+  it("expectedApiProfile: a stale tab's fork, handoff or aside is refused before anything is written; a match forks", async () => {
+    setParent({ apiProfileId: "prof_new" });
+    for (const body of [
+      { expectedApiProfile: "prof_old" },
+      { expectedApiProfile: "default", provider: "codex", apiProfile: "default" },
+      { expectedApiProfile: "prof_old", kind: "aside", forkAtLatest: true, prompt: "q", timestamp: undefined },
+    ]) {
+      const res = await fork(body);
+      expect(res.code).toBe(409);
+      expect(res.meta).toMatchObject({ code: "api_profile_changed", currentApiProfile: "prof_new" });
+      expect(calls.forkSession).toEqual([]);
+      expect(calls.seedSession).toEqual([]);
+    }
+    expect((await fork({ expectedApiProfile: "prof_x/../y" })).code).toBe(400);
+    // A switch landing while the route awaits its effort check is caught by the re-check after it.
+    setParent({});
+    effortChecks.mockImplementationOnce(() => setParent({ apiProfileId: "prof_switched" }));
+    const raced = await fork({ expectedApiProfile: "default" });
+    expect(raced.code).toBe(409);
+    expect(raced.meta).toMatchObject({ code: "api_profile_changed", currentApiProfile: "prof_switched" });
+    expect(calls.forkSession).toEqual([]);
+    // Omitted, or matching: forks as before.
+    setParent({});
+    expect((await fork({ expectedApiProfile: "default" })).code).toBe(201);
+    expect((await fork({})).code).toBe(201);
   });
 
   it("rejects an unknown target harness", async () => {

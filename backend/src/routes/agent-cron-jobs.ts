@@ -1,4 +1,4 @@
-import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
+import { apiProfileNamesById, prepareActionForSave } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { getAgentWorkspacePath } from "../services/agent-file-service.js";
@@ -7,7 +7,6 @@ import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
 
 const log = createLogger("cron-jobs-api");
 
@@ -31,7 +30,7 @@ agentCronJobsRouter.get("/", (req: Request, res: Response): void => {
   const alias = req.params.alias as string;
 
   const jobs = listCronJobs(alias);
-  res.json({ jobs });
+  res.json({ jobs, apiProfileNames: apiProfileNamesById() });
 });
 
 /** GET /api/agents/:alias/cron-jobs/:jobId — get a single cron job */
@@ -45,7 +44,7 @@ agentCronJobsRouter.get("/:jobId", (req: Request, res: Response): void => {
     return;
   }
 
-  res.json({ job });
+  res.json({ job, apiProfileNames: apiProfileNamesById() });
 });
 
 /** POST /api/agents/:alias/cron-jobs — create a new cron job */
@@ -71,17 +70,12 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const cronAction: CronAction = action || { type: "start_session" };
-  try {
-    await assertReasoningEffort({
-      ...cronAction,
-      cwd: getAgentWorkspacePath(alias),
-      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider }),
-    });
-  } catch (error) {
-    res.status(400).json({ error: (error as Error).message });
+  const prepared = await prepareActionForSave(action || { type: "start_session" }, getAgentWorkspacePath(alias));
+  if (!prepared.ok) {
+    res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
     return;
   }
+  const cronAction: CronAction = prepared.action;
 
   const job = createCronJob(alias, {
     name: name.trim(),
@@ -117,16 +111,12 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   }
 
   if (safeUpdates.action !== undefined) {
-    try {
-      await assertReasoningEffort({
-        ...safeUpdates.action,
-        cwd: getAgentWorkspacePath(alias),
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: safeUpdates.action.provider }),
-      });
-    } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+    const prepared = await prepareActionForSave(safeUpdates.action, getAgentWorkspacePath(alias));
+    if (!prepared.ok) {
+      res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
       return;
     }
+    safeUpdates.action = prepared.action;
   }
 
   const job = updateCronJob(alias, jobId, safeUpdates);
@@ -173,6 +163,8 @@ agentCronJobsRouter.post("/:jobId/run", async (req: Request, res: Response): Pro
     ...(job.action?.provider && { provider: job.action.provider }),
     ...(job.action?.model && { model: job.action.model }),
     ...(job.action?.effort && { effort: job.action.effort }),
+    ...(job.action?.apiProfile && { apiProfile: job.action.apiProfile }),
+    ...(job.action?.contentOrigin && { contentOrigin: job.action.contentOrigin }),
     ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   }).catch((err) => {
     log.error(`Manual cron run failed for job ${jobId}: ${err}`);

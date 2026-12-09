@@ -1,4 +1,5 @@
 import { collectContentMatches } from "../services/chat-content-search.js";
+import { apiProfileChanged, parseExpectedApiProfile } from "../services/expected-api-profile.js";
 import { deleteSandboxChatData } from "../services/sandbox-desktop.js";
 import { listChatsSnapshot, listChatsSnapshotChecked } from "../services/chats-snapshot.js";
 import { createCardMembership, isNativeRecord } from "../services/card-membership.js";
@@ -28,7 +29,9 @@ import { getCommandsAndPluginsForDirectory, getAllCommandsForDirectory, resolveS
 import { getAllAppPluginsData } from "../services/app-plugins.js";
 import { getGitInfo, resolveWorktreeToMainRepoCached, type GitInfo } from "../utils/git.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { apiProfileRefusal, resolveApiProfileSelection, resolveEffectiveSettings } from "../services/effective-settings.js";
+import { implicitHandoffError, isNamedApiProfile } from "../services/api-profile-choice.js";
+import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 import { SessionRoutingError } from "../agents/ports/SessionProvider.js";
 import { readChatSessionMessages, withSessionProvider, withSessionProviderMeta, findChat } from "../utils/chat-lookup.js";
 import { buildChatTree, buildLineageIndex, getParentChatId, paginateTreeRows, walkToRootId } from "../services/chat-lineage.js";
@@ -1492,6 +1495,8 @@ chatsRouter.post("/:id/fork", async (req, res) => {
             model: { type: "string", description: "Model for the new chat. Required-ish on a harness switch, where the source model id is meaningless to the target." },
             effort: { type: "string", description: "Reasoning effort for the new chat (codex only)." },
             kind: { type: "string", enum: ["fork", "aside"], description: "fork (default) or aside. quotes, prompt, permissions, readOnly, activePlugins, timeZone, forkAtLatest and imageIds are accepted only with aside." },
+            apiProfile: { type: "string", description: "With provider (a fork onto another engine): the API profile (id or name) the new chat runs on. Required from a chat on a named profile." },
+            expectedApiProfile: { type: "string", description: "The profile id (or \"default\") the client believes this chat is on. A mismatch is refused before anything is written: 409 { code: \"api_profile_changed\", currentApiProfile }. Omit for no check." },
             forkAtLatest: { type: "boolean", description: "Aside only: fork at the newest message of this chat instead of at quotes. Omit timestamp and quotes; give a prompt or imageIds." },
             quotes: { type: "array", maxItems: 20, items: { type: "object", required: ["timestamp", "role", "text"], properties: { timestamp: { type: "string" }, role: { type: "string", enum: ["user", "assistant", "system"] }, text: { type: "string", maxLength: 10000 } } }, description: "Aside only, required unless forkAtLatest: the quoted passages. `timestamp` must equal the latest of their timestamps (the fork point)." },
             prompt: { type: "string", maxLength: 20000, description: "Aside only: the question. When given, the first turn is started immediately." },
@@ -1523,12 +1528,18 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     return res.status(400).json({ error: "timestamp is required" });
   }
 
+  const expectedProfile = parseExpectedApiProfile(req.body.expectedApiProfile);
+  if ("error" in expectedProfile) return res.status(400).json({ error: expectedProfile.error, code: "INVALID_EXPECTED_API_PROFILE" });
+
   const chat = findChat(req.params.id, false) as any;
   if (!chat) return res.status(404).json({ error: "Chat not found" });
 
   const source = resolveForkSource(chat);
   if (!source.ok) return res.status(source.status).json({ error: source.error });
   const { meta, providerKind } = source;
+  // A stale tab (the chat's profile changed elsewhere): refused before anything is written or started.
+  const profileChanged = apiProfileChanged(expectedProfile.value, meta);
+  if (profileChanged) return res.status(409).json(profileChanged);
 
   // An aside: everything it carries is checked before anything is written.
   const aside = parseAsideRequest(req.body, typeof requestedTimestamp === "string" ? requestedTimestamp : undefined, meta.defaultPermissions);
@@ -1591,6 +1602,21 @@ chatsRouter.post("/:id/fork", async (req, res) => {
   const requestedEffort = typeof req.body.effort === "string" && req.body.effort.trim() ? req.body.effort.trim() : undefined;
   const model = requestedModel ?? (isHandoff ? undefined : meta.model);
   const effort = req.body.effort !== undefined ? requestedEffort : isHandoff ? undefined : meta.effort;
+  const requestedProfile = typeof req.body.apiProfile === "string" && req.body.apiProfile.trim() ? req.body.apiProfile.trim() : undefined;
+  if (requestedProfile && !isHandoff) {
+    return res
+      .status(400)
+      .json({ error: "apiProfile applies to a fork onto another engine; a same-engine fork keeps the chat's own profile.", code: FORK_TARGET_INVALID });
+  }
+  // A fork onto another engine takes the source's content with it. From a chat
+  // on a named profile it must say which profile it lands on: the target
+  // engine's active one was chosen by nobody for this content.
+  const sourceProfileId = typeof meta.apiProfileId === "string" ? meta.apiProfileId : undefined;
+  if (isHandoff && !requestedProfile && isNamedApiProfile(sourceProfileId)) {
+    const refusal = implicitHandoffError({ provider: providerKind, apiProfileId: sourceProfileId! }, `a fork onto ${providerLabel(targetKind)}`);
+    return res.status(400).json({ error: refusal.message, code: refusal.code });
+  }
+  let forkProfileId = DEFAULT_API_PROFILE_ID;
 
   try {
     // An effort named in the request is a new selection and fails closed. An
@@ -1598,14 +1624,27 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     // is checked the way resume checks it: refused only when the catalog knows
     // the model rules it out, not because the route probe could not answer.
     // A same-harness fork continues the source chat, so it is judged with the
-    // source's settings; a handoff is a new chat on the target harness.
-    const settings = isHandoff
-      ? resolveEffectiveSettings({ kind: "new-chat", provider: targetKind })
-      : resolveEffectiveSettings({ kind: "chat", provider: providerKind, meta });
+    // source's settings and keeps its API profile; a handoff is a new chat on
+    // the target harness, on the profile the request named or that harness's
+    // active one — never the source's, which belongs to another provider.
+    const selection = isHandoff
+      ? resolveApiProfileSelection({ kind: "new-chat", provider: targetKind, ...(requestedProfile && { profile: requestedProfile }) })
+      : resolveApiProfileSelection({ kind: "chat", provider: providerKind, meta });
+    const settings = selection.settings;
+    forkProfileId = selection.profileId;
     if (req.body.effort !== undefined) await assertReasoningEffort({ provider: targetKind, model, effort: req.body.effort, cwd: chat.folder, settings });
     else await assertStoredReasoningEffort({ provider: targetKind, model, effort, cwd: chat.folder, settings });
   } catch (error) {
+    const refusal = apiProfileRefusal(error);
+    if (refusal) return res.status(isHandoff ? 400 : 409).json({ error: refusal.message, code: refusal.code });
     return res.status(400).json({ error: (error as Error).message, code: FORK_TARGET_INVALID });
+  }
+
+  // The effort checks above awaited: re-check the expectation against the
+  // chat as it is now, as POST /:id/message does, before anything is written.
+  if (expectedProfile.value !== undefined) {
+    const changedSince = apiProfileChanged(expectedProfile.value, parseChatMetadata(findChat(req.params.id, false)?.metadata));
+    if (changedSince) return res.status(409).json(changedSince);
   }
 
   const newSessionId = randomUUID();
@@ -1680,6 +1719,11 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     // that guard doesn't apply here, since this route writes metadata itself.
     ...(model && { model }),
     ...inheritedChatFields(meta),
+    ...(forkProfileId !== DEFAULT_API_PROFILE_ID && { apiProfileId: forkProfileId }),
+    // The same content, so the same lineage. Kept across a hand-off to another
+    // engine too: the user moved the chat, but agents in the new chat stay
+    // bound by the profile its content came from.
+    ...(meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
     ...(asideSpec && {
       // None for an aside at the latest message: `forkedAt` alone places its marker.
       ...(asideSpec.quotes.length > 0 && { asideQuotes: asideSpec.quotes }),
@@ -1896,6 +1940,9 @@ function continuationMeta(source: ForkSource): Record<string, unknown> {
     ...(providerKind !== "claude-code" && { provider: providerKind }),
     ...(meta.model && { model: meta.model }),
     ...(meta.effort && { effort: meta.effort }),
+    // Same harness, same conversation: the same API profile.
+    ...(typeof meta.apiProfileId === "string" && meta.apiProfileId && { apiProfileId: meta.apiProfileId }),
+    ...(meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
     ...inheritedChatFields(meta),
     // Unlike a fork — a child of C, whose parent C is not an answerer the user
     // chose — N sits in C's own slot under C's parent, so the parent C was
@@ -1924,6 +1971,8 @@ function continuationSendOptions(source: ForkSource): Partial<SendMessageOptions
     provider: source.providerKind as SendMessageOptions["provider"],
     ...(carried.model && { model: carried.model }),
     ...(carried.effort && { effort: carried.effort }),
+    ...(typeof carried.apiProfileId === "string" && carried.apiProfileId && { apiProfile: carried.apiProfileId }),
+    ...(carried.contentOrigin && { contentOrigin: carried.contentOrigin }),
     ...(carried.defaultPermissions && { defaultPermissions: carried.defaultPermissions }),
     ...(carried.modelReview === true && { modelReview: true }),
     ...(carried.agentAlias && { agentAlias: carried.agentAlias }),

@@ -1,4 +1,5 @@
 import { assertJobReasoningEfforts } from "../services/job-reasoning-validation.js";
+import { apiProfileNamesById } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import type { JobRun, JobRunStatus } from "shared";
@@ -210,7 +211,8 @@ jobsRouter.post("/runs/:runId/retry-step", (req, res): void => {
 jobsRouter.get("/", (_req: Request, res: Response): void => {
   // #swagger.tags = ['Jobs']
   // #swagger.summary = 'List job definitions'
-  res.json({ jobs: listJobs() });
+  // Profiles are stored by id; this names them for display.
+  res.json({ jobs: listJobs(), apiProfileNames: apiProfileNamesById() });
 });
 
 jobsRouter.get("/:id", (req, res): void => {
@@ -221,7 +223,7 @@ jobsRouter.get("/:id", (req, res): void => {
     res.status(404).json({ error: "Job not found" });
     return;
   }
-  res.json({ job });
+  res.json({ job, apiProfileNames: apiProfileNamesById() });
 });
 
 // Export a job definition as a downloadable envelope. The two-segment

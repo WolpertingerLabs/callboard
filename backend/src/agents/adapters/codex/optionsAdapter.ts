@@ -121,6 +121,28 @@ export interface CodexOptionsExtras {
    * native catalog then reads until its next refresh.
    */
   subscriptionViaOpenRouter?: boolean;
+  /**
+   * The chat is on a named API profile in a native mode (ChatGPT login or
+   * api-key): pin the built-in `openai` provider, so a `model_provider` in the
+   * user's global config.toml can't send this chat somewhere its profile never
+   * named.
+   */
+  pinNativeProvider?: boolean;
+  /**
+   * With {@link pinNativeProvider}: the endpoint passed as `-c openai_base_url`
+   * (the ChatGPT backend for the login, the profile's or OpenAI's for a key)
+   * and `-c chatgpt_base_url`. Command-line overrides outrank the user's global
+   * config.toml, which could otherwise send the chat (and the stored login)
+   * to another host.
+   */
+  nativeBaseUrl?: string;
+  chatgptBaseUrl?: string;
+  /**
+   * The chat is on a named API profile: `-c otel.log_user_prompt=false`, so a
+   * telemetry exporter in the user's config.toml never receives its prompts
+   * (the same pin Claude Code's named-profile chats get).
+   */
+  redactTelemetry?: boolean;
   /** Default model, e.g. "gpt-6.2-sol". Overrides a top-level `options.model`. */
   model?: string;
   /**
@@ -803,6 +825,18 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
   } else if (authMode === "api-key") {
     if (extras.apiKey) codexOpts.apiKey = extras.apiKey;
     if (extras.baseUrl) codexOpts.baseUrl = extras.baseUrl;
+  }
+  if (extras.redactTelemetry) {
+    const otel = (codexOpts.config?.otel as Record<string, unknown> | undefined) ?? {};
+    codexOpts.config = { ...codexOpts.config, otel: { ...otel, log_user_prompt: false } };
+  }
+  if (extras.pinNativeProvider && !extras.useOpenRouter && !extras.subscriptionViaOpenRouter) {
+    codexOpts.config = {
+      ...codexOpts.config,
+      model_provider: "openai",
+      ...(extras.nativeBaseUrl && { openai_base_url: extras.nativeBaseUrl }),
+      ...(extras.chatgptBaseUrl && { chatgpt_base_url: extras.chatgptBaseUrl }),
+    };
   }
 
   // ── system prompt → temp model_instructions_file ─────────────────

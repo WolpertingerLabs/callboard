@@ -1,4 +1,5 @@
 import { writeFileSync, existsSync, mkdirSync } from "fs";
+import { pinActionApiProfile } from "./api-profile-choice.js";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getAgentDataDir } from "./agent-file-service.js";
@@ -64,6 +65,8 @@ export function getTrigger(alias: string, triggerId: string): Trigger | undefine
 }
 
 export function createTrigger(alias: string, trigger: Omit<Trigger, "id">): Trigger {
+  // The profile is stored by id, so a rename can't re-target it (api-profile-choice.ts).
+  if (trigger.action) trigger = { ...trigger, action: pinActionApiProfile(trigger.action) };
   const { raw } = loadTriggersForWrite(alias);
   const newTrigger: Trigger = {
     ...trigger,
@@ -82,6 +85,7 @@ export function updateTrigger(alias: string, triggerId: string, updates: Partial
 
   // Don't allow changing the id
   const { id: _id, ...safeUpdates } = updates;
+  if (safeUpdates.action) safeUpdates.action = pinActionApiProfile(safeUpdates.action);
   const updated: Trigger = { ...existing, ...safeUpdates };
   if (safeUpdates.filter !== undefined)
     checkRegexCap(

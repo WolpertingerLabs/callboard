@@ -2,7 +2,8 @@ import { resolveJobSessionFolder } from "./job-session-folder.js";
 import { runLandingSpace } from "./job-space-scope.js";
 import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import { effectiveProvenance, resolveEffectiveSettings } from "./effective-settings.js";
+import { assertHandoffAllowed, contentOriginFor, resolveJobSessionApiProfile } from "./api-profile-choice.js";
 /**
  * Job runner — the deterministic state machine behind job runs.
  *
@@ -366,6 +367,8 @@ export function spawnJobRun(
   opts?: {
     rootChatId?: string;
     executionKey?: string;
+    /** The spawning chat's API profile (or the parent run's), for same-provider steps that name none. */
+    spawnApiProfile?: JobRun["spawnApiProfile"];
     /** A sub-job run inherits its parent run's principal (it overrides the child job's own). */
     principal?: JobPrincipal;
     /**
@@ -424,7 +427,7 @@ export function spawnJobRun(
   }
   const principal = opts?.principal ?? opts?.spawner;
   const frozen = principal ? { ...job, principal } : job;
-  const run = createRun(frozen, resolved, parent, opts?.rootChatId, opts?.executionKey);
+  const run = createRun(frozen, resolved, parent, opts?.rootChatId, opts?.executionKey, opts?.spawnApiProfile);
   log.info(`Spawned run ${run.runId} of job "${jobId}" (version ${job.version})${parent ? ` as child of ${parent.parentRunId}` : ""}`);
   enterStep(run, job.steps[0].id, 0);
   return getRun(run.runId) ?? run;
@@ -896,7 +899,12 @@ function startSubJobStep(run: JobRun, step: SubJobStep, syncDepth: number): void
       step.jobId,
       childInputs,
       { parentRunId: run.runId, parentStepId: step.id, depth: depth + 1 },
-      { rootChatId: run.rootChatId, executionKey: key, ...(run.definition.principal && { principal: run.definition.principal }) },
+      {
+        rootChatId: run.rootChatId,
+        executionKey: key,
+        ...(run.definition.principal && { principal: run.definition.principal }),
+        ...(run.spawnApiProfile && { spawnApiProfile: run.spawnApiProfile }),
+      },
     );
   } catch (err: any) {
     failSubJobStep(run, step, `Job step "${step.id}" failed to spawn child job "${step.jobId}": ${err.message}`, syncDepth);
@@ -1252,7 +1260,13 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   // The job-level default model belongs to the job-level default harness; a
   // step on another harness, or a native step handed an OpenRouter slug, gets
   // none — see resolveJobSessionModel.
-  const model = resolveJobSessionModel(sessionFields ?? {}, defaults, resolveEffectiveSettings({ kind: "new-chat", provider }));
+  const apiProfile = resolveJobSessionApiProfile(sessionFields ?? {}, defaults, run.spawnApiProfile, provider);
+  // A profile that no longer exists fails the step here, like any other spawn error.
+  const stepSettings = resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) });
+  // A run spawned from a chat on a contained profile keeps that chat's
+  // content on it: a step (or sub-job step) on another profile fails here.
+  assertHandoffAllowed(run.spawnApiProfile, { provider, profileId: effectiveProvenance(stepSettings)?.profileId ?? "default" }, `job step "${stepId}"`);
+  const model = resolveJobSessionModel(sessionFields ?? {}, defaults, stepSettings);
 
   const promptIterable = toPromptIterable(prompt);
 
@@ -1274,6 +1288,9 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
     provider,
     ...(model && { model }),
     ...(sessionFields?.effort && { effort: sessionFields.effort }),
+    ...(apiProfile && { apiProfile }),
+    // A run spawned from a chat bound to a contained profile binds its step chats too.
+    ...(contentOriginFor(run.spawnApiProfile) && { contentOrigin: contentOriginFor(run.spawnApiProfile) }),
     // Only consulted when the run has no root to inherit a space from — see
     // sendMessage's space resolution. Then the space this step would land in,
     // unless a folder known only now would take a plugin of the job's own

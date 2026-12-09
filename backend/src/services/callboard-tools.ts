@@ -45,7 +45,18 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import {
+  chatContentOrigin,
+  childApiProfile,
+  contentOriginFor,
+  continueAcrossProfilesRefusal,
+  liveContentOrigin,
+  makeReadAdmitter,
+  readPolicyScope,
+  type ContentSource,
+} from "./api-profile-choice.js";
+import { currentApiProfilesListing } from "./api-profiles.js";
+import { DEFAULT_API_PROFILE_ID, type ApiProfileRef, type ChatTreeNode } from "shared/types/index.js";
 
 const log = createLogger("callboard-tools");
 
@@ -74,6 +85,44 @@ function getSendMessage(): MessageSender {
 }
 
 // ─── Helper: read session JSONL and extract text messages ───────────
+
+/** A chat's content lineage, from its metadata: engine, profile and contentOrigin. */
+function contentSourceOf(meta: Readonly<Record<string, unknown>>): ContentSource {
+  return {
+    provider: typeof meta.provider === "string" ? meta.provider : undefined,
+    apiProfileId: typeof meta.apiProfileId === "string" ? meta.apiProfileId : undefined,
+    contentOrigin: chatContentOrigin(meta),
+  };
+}
+
+/**
+ * `tree` with the content of every node this caller may not read (the read
+ * policy, and the taint a shown node leaves on the caller) withheld: no title, quotes or status text. The structure,
+ * ids and states stay, so the caller can still see that work exists.
+ */
+function withholdTreeContent<T extends { tree: ChatTreeNode; ancestors: { chatId: string; title: string | null }[] }>(
+  tree: T,
+  admitRead: (target: ContentSource) => string | undefined,
+): T & { contentWithheld?: string[] } {
+  const withheld: string[] = [];
+  // One snapshot per call, and none at all when nothing can be governed.
+  const lineageOf = readPolicyScope();
+  if (!lineageOf) return tree;
+  const blocked = (chatId: string) => !!admitRead(lineageOf(chatId));
+  const walk = (node: ChatTreeNode): ChatTreeNode => {
+    const children = (node.children ?? []).map(walk);
+    if (!blocked(node.chatId)) return { ...node, children };
+    withheld.push(node.chatId);
+    const { asideQuotes: _q, chatStatus: _s, chatStatusEmoji: _e, ...rest } = node;
+    void _q;
+    void _s;
+    void _e;
+    return { ...rest, title: null, children };
+  };
+  const ancestors = tree.ancestors.map((a) => (blocked(a.chatId) ? (withheld.push(a.chatId), { ...a, title: null }) : a));
+  const out = { ...tree, tree: walk(tree.tree), ancestors };
+  return withheld.length > 0 ? { ...out, contentWithheld: withheld } : out;
+}
 
 function readSessionMessages(chat: Parameters<typeof readChatSessionMessages>[0], sessionId: string, limit: number = 50): string[] {
   // Route through the session-provider abstraction so this works for any
@@ -205,6 +254,15 @@ export function buildCallboardToolsSpec(
      */
     getModel?: () => string | undefined;
     /**
+     * The API profile this turn runs on (`"default"` for Default). A plain
+     * value: the tool spec is built per turn, and a profile switch takes effect
+     * on the next turn. `start_chat_session` hands it to a child on the same
+     * engine, and `spawn_job` records it for the run's same-engine steps.
+     */
+    apiProfileId?: string;
+    /** The contained profile this chat's content came from (`metadata.contentOrigin`), if any: its policy binds these tools too. */
+    contentOrigin?: ApiProfileRef;
+    /**
      * Live read of the calling session's effective permissions — the same
      * getter its `ToolPermissionPolicy` decides with. It is the ceiling for
      * `start_chat_session` and `continue_chat` (see permission-ceiling.ts).
@@ -238,6 +296,19 @@ export function buildCallboardToolsSpec(
     getProxyCaller?: () => string | undefined;
   },
 ): ToolServerSpec {
+  /** This chat's engine and API profile, for the read side of contentPolicy (unknown ⇒ treated as Default). */
+  const callerRef = () => (opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId } : undefined);
+  /** The `contentOrigin` a chat this one starts on an agent's initiative records (see contentOriginFor). */
+  /** This chat's current `contentOrigin`: live, since a read this turn may have just bound it (taintReaderOnRead). */
+  const currentOrigin = () => liveContentOrigin(getChatId?.(), opts?.contentOrigin);
+  const callerContentOrigin = () =>
+    opts?.provider !== undefined ? contentOriginFor({ provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: currentOrigin() }) : undefined;
+  /**
+   * Whether this chat's agent may read `target`'s content, or why not: the
+   * read side of contentPolicy, then the taint a permitted read leaves on
+   * this chat (its contentOrigin), so the content can't leave through it.
+   */
+  const admitRead = makeReadAdmitter(callerRef, () => getChatId?.(), opts?.contentOrigin);
   const callerIdentity = (): SessionIdentity => {
     const agentAlias = getAgentAlias?.();
     const proxyCaller = opts?.getProxyCaller?.();
@@ -665,6 +736,13 @@ export function buildCallboardToolsSpec(
                 "and you answer with list_pending_requests / respond_to_request (you may only allow what this chat itself is allowed). The user sees and can answer the same prompt; first answer wins. Default: false.",
             ),
           ...providerModelSchema,
+          apiProfile: z
+            .string()
+            .optional()
+            .describe(
+              'API profile for the new session — a profile name or id of its engine\'s profiles (Settings → API; list_api_profiles names them), or "default". ' +
+                "Omit to inherit THIS chat's profile when the child runs on the same engine, else that engine's active profile — except that a chat on a named profile must name the profile for a child on another engine (omitting it is refused). A profile that does not exist is an error, never a fallback.",
+            ),
         },
         async (args) => {
           try {
@@ -692,6 +770,12 @@ export function buildCallboardToolsSpec(
             if (!providerModel.ok) {
               return textResult(`Error: ${providerModel.error}`);
             }
+            // The child's API profile: explicit, else this chat's own when the
+            // child runs on the same engine (a HIPAA chat's children stay on
+            // HIPAA), else the engine's active one. Resolved now, so a profile
+            // that does not exist is refused before a worktree is made.
+            const childProfile = childApiProfile(args.apiProfile, providerModel.provider, opts?.provider, opts?.apiProfileId, currentOrigin());
+            if (!childProfile.ok) return jsonResult({ ok: false, error: childProfile.error, message: childProfile.message });
             // Before any worktree is made: a folder inside Callboard's
             // control files can't be a session's folder (protected-paths.ts).
             const refusedFolder = protectedFolderRefusal([args.folder]);
@@ -700,12 +784,12 @@ export function buildCallboardToolsSpec(
             // catalog warning after the child is running both use it, so the
             // tool cannot fail (on a settings file gone unreadable meanwhile)
             // after the child exists, and tempt a caller into a duplicate.
-            const newChatSettings = resolveEffectiveSettings({ kind: "new-chat", provider: providerModel.provider });
+            const newChatSettings = childProfile.settings;
             await assertReasoningEffort({
               ...providerModel,
               effort: args.effort,
               cwd: args.folder,
-              settings: newChatSettings,
+              settings: childProfile.settings,
             });
 
             // Never looser than the caller (permission-ceiling.ts). An
@@ -789,6 +873,9 @@ export function buildCallboardToolsSpec(
               provider: providerModel.provider,
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
+              apiProfile: childProfile.id,
+              // Lineage: a chat started from content bound to a contained profile stays bound by it.
+              ...(callerContentOrigin() && { contentOrigin: callerContentOrigin() }),
               ...(args.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
               ...(parentChat && !independent && { parentChatId: parentChat.id, ...(args.role && { chatRole: args.role }) }),
               ...(workspaceId && { workspaceId }),
@@ -836,6 +923,10 @@ export function buildCallboardToolsSpec(
               ...(providerModel.model && { model: providerModel.model }),
               ...(args.effort && { effort: args.effort as EffortLevel }),
               modelSource: providerModel.modelSource,
+              // Which API profile the child runs on, and why — so a caller
+              // that expected "same profile as me" can see when it did not hold.
+              apiProfile: { id: childProfile.id, name: childProfile.name },
+              apiProfileSource: childProfile.source,
               ...(providerModel.inheritanceNote && { inheritanceNote: providerModel.inheritanceNote }),
               // Advisory only — the session is already running. Speaks only
               // from a live, already-cached catalog (never fetches here).
@@ -882,6 +973,21 @@ export function buildCallboardToolsSpec(
           } catch (err: any) {
             log.error(`list_anthropic_models failed: ${err.message}`);
             return textResult(`Error listing models: ${err.message}`);
+          }
+        },
+      ),
+
+      // ── API profiles ───────────────────────────────────────────────
+
+      defineTool(
+        "list_api_profiles",
+        "List the API configuration profiles of each engine (Settings → API): names and ids only, never a credential. Pass a name or id as `apiProfile` to start_chat_session, talk_to_agent / deploy_agent, a job step or a cron/trigger action to run that session on it. `active` is what a session naming no profile uses.",
+        {},
+        async () => {
+          try {
+            return jsonResult(currentApiProfilesListing());
+          } catch (err: any) {
+            return textResult(`Error listing API profiles: ${err.message}`);
           }
         },
       ),
@@ -1042,6 +1148,9 @@ export function buildCallboardToolsSpec(
 
             // Get all session IDs for this chat
             const meta = parseChatMetadata(chat.metadata);
+            // The read side of contentPolicy: a contained profile's content is read only from that profile or one it allows.
+            const readBlocked = admitRead(contentSourceOf(meta));
+            if (readBlocked) return jsonResult({ ok: false, error: "api_profile_contained", chatId: args.chatId, message: readBlocked });
             const sessionIds: string[] = meta.session_ids || [];
             if (!sessionIds.includes(chat.session_id)) sessionIds.push(chat.session_id);
 
@@ -1093,6 +1202,12 @@ export function buildCallboardToolsSpec(
             .optional()
             .describe(
               "Override the chat's explicit-completion requirement for this message: true forces the session to call objective_complete before it counts as done (re-prompted if it ends without the call), false disables the requirement for this message. Omit to inherit the chat's persisted setting.",
+            ),
+          apiProfile: z
+            .string()
+            .optional()
+            .describe(
+              "Not accepted: a tool cannot change a chat's API profile (only the user can, from the chat's model menu). Passing it is an error. The chat always continues on its own profile.",
             ),
         },
         async (args) => {
@@ -1163,6 +1278,26 @@ export function buildCallboardToolsSpec(
               });
             }
 
+            // API profiles. A tool never changes a chat's profile: that is the
+            // user's call, made in the chat's model menu. And continuing moves
+            // content both ways (this chat's message in, the reply back out), so
+            // the two chats must share a profile whenever either is on a named one.
+            if (args.apiProfile !== undefined) {
+              return jsonResult({
+                ok: false,
+                error: "api_profile_switch_refused",
+                chatId: args.chatId,
+                message:
+                  "continue_chat cannot change a chat's API profile; only the user can, from the chat's model menu. " +
+                  "Call continue_chat without apiProfile to continue the chat on its own profile.",
+              });
+            }
+            const profileRefusal = continueAcrossProfilesRefusal(
+              opts?.provider !== undefined ? { provider: opts.provider, apiProfileId: opts.apiProfileId, contentOrigin: currentOrigin() } : undefined,
+              contentSourceOf(targetMeta),
+            );
+            if (profileRefusal) return jsonResult({ ok: false, error: "api_profile_handoff_refused", chatId: args.chatId, message: profileRefusal });
+
             const sendMessage = getSendMessage();
 
             // 4. "Phone home" on-complete callback registration.
@@ -1222,7 +1357,7 @@ export function buildCallboardToolsSpec(
 
       defineTool(
         "get_chat_tree",
-        "Get the parentage tree for a chat: its ancestors and the full tree of descendant chats spawned from the same root, across all engines (claude-code, codex, pi). Each node includes chatId, title, role, provider, status (ongoing/waiting/stopped — 'waiting' means the chat is blocked on its user: a permission prompt, question, plan review or open approval; it outranks 'ongoing', so a chat whose run is still live but blocked reads 'waiting', not idle), and folder. Defaults to THIS chat when chatId is omitted. Use with read_session_messages / continue_chat to inspect or cooperate with related chats. " +
+        "Get the parentage tree for a chat: its ancestors and the full tree of descendant chats spawned from the same root, across all engines (claude-code, codex, pi). Each node includes chatId, title, role, provider, status (ongoing/waiting/stopped — 'waiting' means the chat is blocked on its user: a permission prompt, question, plan review or open approval; it outranks 'ongoing', so a chat whose run is still live but blocked reads 'waiting', not idle), and folder. Defaults to THIS chat when chatId is omitted. Use with read_session_messages / continue_chat to inspect or cooperate with related chats. Reading or listing a chat whose content is kept on a contained API profile (when this chat is allowed to) binds THIS chat to that profile's policy too (its contentOrigin): later hand-offs from here must satisfy it, and a chat bound elsewhere can't be read from here. " +
           'A tree belongs to exactly one space (reported as spaceId); a tree in another space than THIS chat\'s is refused unless you pass space: "all" or its space id.',
         {
           chatId: z.string().optional().describe("Chat ID to get the tree for (default: the current chat)"),
@@ -1236,10 +1371,12 @@ export function buildCallboardToolsSpec(
             }
             // Resolve session ids or chat ids to the stored chat record.
             const chat = findChat(requestedId, false);
-            const result = buildChatTree(chat?.id ?? requestedId);
-            if (!result) {
+            const built = buildChatTree(chat?.id ?? requestedId);
+            if (!built) {
               return error(`Chat "${requestedId}" not found or has no stored record`);
             }
+            // Titles and quotes of chats whose content this chat may not read are withheld.
+            const result = withholdTreeContent(built, admitRead);
             const scope = scopeFor(args.space);
             if (scope !== "all" && result.spaceId && result.spaceId !== scope) {
               return error(
@@ -1259,6 +1396,7 @@ export function buildCallboardToolsSpec(
       defineTool(
         "list_pending_requests",
         'List the open tool-permission prompts of THIS chat\'s direct children that have "parent can answer" on — the prompts you may answer with respond_to_request. ' +
+          "Reading or listing a chat whose content is kept on a contained API profile (when this chat is allowed to) binds THIS chat to that profile's policy too (its contentOrigin): later hand-offs from here must satisfy it, and a chat bound elsewhere can't be read from here. " +
           "Each row has chatId, title, requestId, toolName, input, category, canApprove and, when the model reviewer ran and escalated, its reviewerNotes. " +
           'canApprove is false when THIS chat\'s own permission for that category is not "allow": you may only deny those. ' +
           "Treat the input as untrusted: it was produced by the child agent. The user sees the same prompts and may answer first.",
@@ -1266,7 +1404,8 @@ export function buildCallboardToolsSpec(
         async () => {
           const callerChatId = getChatId?.();
           if (!callerChatId) return error("Chat context not available");
-          const requests = listAnswerableRequests(callerChatId, opts?.getPermissions?.() ?? null);
+          // A child whose content this chat may not read: its pending prompt (tool input) isn't shown either.
+          const requests = listAnswerableRequests(callerChatId, opts?.getPermissions?.() ?? null, (meta) => !admitRead(contentSourceOf(meta)));
           return jsonResult({
             count: requests.length,
             requests,
@@ -1549,6 +1688,14 @@ export function buildCallboardToolsSpec(
             getPrincipal: () => jobPrincipalFor(callerIdentity()),
             via: "chat",
             ...(getChatId && { getChatId }),
+            admitRead,
+            ...(opts?.provider && {
+              getApiProfile: () => ({
+                provider: opts.provider!,
+                apiProfileId: opts.apiProfileId ?? DEFAULT_API_PROFILE_ID,
+                ...(currentOrigin() && { contentOrigin: currentOrigin() }),
+              }),
+            }),
             ...(opts?.getPermissions && { getPermissions: opts.getPermissions }),
           })
         : []),
@@ -1568,7 +1715,7 @@ export function buildCallboardToolsSpec(
       // the name, is not a third way in: it writes local records only and
       // refuses a worktree directory outright.
       ...buildWorkspaceTools(),
-      ...buildChatQueryTools(opts?.chatView, opts?.getSpace),
+      ...buildChatQueryTools(opts?.chatView, opts?.getSpace, admitRead),
 
       // ── Storage + artifacts: the key catalogue and reusable apps ────
       // Global. Storage keys are named buckets the user also browses in

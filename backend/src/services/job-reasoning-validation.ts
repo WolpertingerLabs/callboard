@@ -1,7 +1,8 @@
 import { resolveJobSessionFolder } from "./job-session-folder.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
 import { resolveSessionModel } from "./agent-settings.js";
-import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
+import { type EffectiveSettings } from "./effective-settings.js";
+import { effortCheckSettings, resolveJobSessionApiProfile } from "./api-profile-choice.js";
 import { isCodexRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
 import { OPENROUTER_REASONING_EFFORTS } from "shared/types/reasoning.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
@@ -24,8 +25,18 @@ export async function assertJobReasoningEfforts(raw: unknown): Promise<void> {
     if (step.type !== "agent" && step.type !== "poll") return;
     try {
       const provider = (step.provider ?? defaults.provider ?? "claude-code") as string;
-      // Each step will start a chat on its own harness.
-      const settings = resolveEffectiveSettings({ kind: "new-chat", provider });
+      // Each step will start a chat on its own harness and API profile (the
+      // step's, else the job default on the default provider; a spawning
+      // chat's profile is not known until the run starts). A profile that
+      // does not exist skips the check: the step refuses it when it starts.
+      const apiProfile = resolveJobSessionApiProfile(
+        { provider: step.provider as string | undefined, apiProfile: typeof step.apiProfile === "string" ? step.apiProfile : undefined },
+        { provider: defaults.provider as string | undefined, apiProfile: typeof defaults.apiProfile === "string" ? defaults.apiProfile : undefined },
+        undefined,
+        provider,
+      );
+      const settings = effortCheckSettings(provider, apiProfile);
+      if (!settings) return;
       const input = {
         provider,
         model: resolveJobSessionModel(step as { provider?: string; model?: string }, defaults as { provider?: string; model?: string }, settings),

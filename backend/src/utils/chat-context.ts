@@ -18,6 +18,8 @@ export function chatContextFingerprint(chat: StoredChatContext | null | undefine
     provider: meta.provider,
     model: meta.model,
     effort: meta.effort,
+    // A profile switch changes where the turn goes, like a model change.
+    apiProfileId: meta.apiProfileId,
     session_ids: meta.session_ids,
     lastBranch: meta.lastBranch,
   });

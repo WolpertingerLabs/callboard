@@ -288,10 +288,11 @@ fields in the chat's effective settings:
 - **"default"**, or **an id**: that OpenRouter profile. This is how the HIPAA
   Claude Code profile points at a HIPAA OpenRouter credential.
 - **"none"**: every OpenRouter field in the effective object is cleared. That
-  makes subscription-via-OpenRouter inert, keeps utility completions off
-  OpenRouter, and makes voice and read-aloud in that chat answer "no OpenRouter
-  key". Every path fails closed through the code that already handles a
-  missing key.
+  keeps utility completions off OpenRouter and makes voice and read-aloud in
+  that chat answer "no OpenRouter key". A profile in subscription-via-OpenRouter
+  mode (Claude Code or Codex) with no linked credential is **refused**
+  (`ApiProfileConfigError`), not run on the login directly: that would change
+  where its content goes (§12).
 
 How `quickCompletion` picks a backend for a chat on a **named** harness profile
 when the effective `openRouterUtilityCompletions` is off: it runs on the
@@ -325,13 +326,13 @@ Every place that creates or continues a chat:
 |---|---|
 | `POST /api/chats/new/message` (`stream.ts`) | accepts `apiProfile`; swagger documented |
 | `POST /:id/message` → `chat-turn.ts` | accepts `apiProfile` (switch) |
-| Fork / aside / rerun / supersede (`continuationMeta`, `continuationSendOptions`) | same harness: carry `apiProfileId`. Handoff to another harness: `req.body.apiProfile` or the target's active profile, never the source's id. |
+| Fork / aside / rerun / supersede (`continuationMeta`, `continuationSendOptions`) | same harness: carry `apiProfileId`. Handoff to another harness: `req.body.apiProfile` or the target's active profile, never the source's id; from a source on a named profile `apiProfile` is required (400 `api_profile_handoff_refused`). |
 | Compression | chat scope |
-| `start_chat_session` (`callboard-tools.ts:770`, schema in `mcp-tool-registry.ts:159`) | optional `apiProfile` (id or name). When absent and the child is on the **same provider** as the parent: inherit the parent's profile, so a HIPAA chat's children stay on HIPAA. Otherwise the target's active profile. The result reports `apiProfile: {id,name}` and `apiProfileSource: "explicit"\|"inherited"\|"active"`, in the same style as `modelSource`. |
-| `continue_chat` | optional `apiProfile` switches the target chat, the same as the route. Absent: uses the stamp. |
-| agent tools (`agent-tools.ts:192` etc.) | optional `apiProfile`, otherwise active. Must not break: unchanged callers get the active profile. |
-| Jobs (`JobSessionFields`, `JobDefinition.defaults`) | optional `apiProfile`. Resolution: step → job defaults (same provider only, like `model`) → the spawning chat's profile when same provider (recorded on the run at `spawn_job`) → active. Unknown at spawn time fails the step with a clear message. `describe_job_schema` / `job-management-tools.ts` validation are updated. |
-| Cron and trigger `CronAction` (`agentFeatures.ts`; `automation-schema.ts` `ACTION_KEYS`; `cron-scheduler.ts:173`, `trigger-dispatcher.ts:286`, `trigger-debounce.ts:140`, `agent-cron-jobs.ts:166`, `agent-executor.ts:109`) | optional `apiProfile`, passed through |
+| `start_chat_session` (`callboard-tools.ts:770`, schema in `mcp-tool-registry.ts:159`) | optional `apiProfile` (id or name). When absent and the child is on the **same provider** as the parent: inherit the parent's profile, so a HIPAA chat's children stay on HIPAA. Otherwise the target's active profile, **except** from a parent on a named profile: then refused (`api_profile_handoff_refused`) until `apiProfile` is given (§12). The result reports `apiProfile: {id,name}` and `apiProfileSource: "explicit"\|"inherited"\|"active"`, in the same style as `modelSource`. |
+| `continue_chat` | **never changes a chat's profile**: `apiProfile` is refused (`api_profile_switch_refused`); switching is a session-authenticated UI action (`POST /:id/message`). Refused (`api_profile_handoff_refused`) when the caller and target chats are on different profiles and either is a named one (§12). |
+| agent tools (`talk_to_agent`, `deploy_agent`) | optional `apiProfile`, same rule as `start_chat_session` (inherit on the same engine; another engine from a named-profile caller needs it). Cron jobs and triggers an agent saves from a named-profile chat are stamped with that chat's engine and profile; `generate_theme` (active profile, no chat) is refused there. Unchanged callers on Default get the active profile, as before. |
+| Jobs (`JobSessionFields`, `JobDefinition.defaults`) | optional `apiProfile`, **stored as the id** (§12). Resolution: step → the spawning chat's profile when same provider (recorded on the run at `spawn_job`; it outranks the job default, so a HIPAA chat's inputs stay on HIPAA) → job defaults (same provider only, like `model`) → active, **except** a step on another engine than a named-profile spawner with no profile named: the step fails (`ApiProfileHandoffError`). Unknown at spawn time fails the step with a clear message. |
+| Cron and trigger `CronAction` (`agentFeatures.ts`; `automation-schema.ts` `ACTION_KEYS`; `cron-scheduler.ts:173`, `trigger-dispatcher.ts:286`, `trigger-debounce.ts:140`, `agent-cron-jobs.ts:166`, `agent-executor.ts:109`) | optional `apiProfile`, accepted as a name or id, **stored as the id** (§12) |
 | interrupted-run auto-continue, session callbacks | resume via the stamp; no change needed (test it) |
 | New MCP tool `list_api_profiles` | read-only `{provider: [{id, name, active}]}`, no secrets |
 
@@ -547,3 +548,365 @@ signature changes.
 5. **Jobs (PR 2):** explicit profile on steps/defaults; a run spawned from a
    chat inherits that chat's profile for same-provider steps; otherwise the
    active profile.
+
+## 12. Review hardening (PR 2, security review round 1)
+
+The governing rule: **content and credentials of a chat on a named profile
+never leave that profile implicitly.**
+
+### A named profile never uses the daemon's environment
+
+`getApiEnvOverrides` builds a different env for a chat (or new chat) whose own
+harness is on a named profile (`isolatedProfileEnv` in `agent-settings.ts`).
+Default chats, and background work, get exactly the env they got before.
+
+- **Every** credential and endpoint variable of the chat's harness is set, to
+  the profile's value or to `""`: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`,
+  `CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY` (and
+  `CLAUDE_CODE_OAUTH_TOKEN` in the key, token and OpenRouter modes); for Codex
+  `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `OPENROUTER_API_KEY`.
+  An ambient `ANTHROPIC_API_KEY` can no longer ride along as `x-api-key`
+  (pinned with the real CLI in `claude.apiProfiles.sdk.test.ts`).
+- The endpoint is named outright: the profile's, OpenRouter's, or the vendor's
+  (`https://api.anthropic.com`, `https://api.openai.com/v1`). A named Codex
+  profile in a native mode also pins `model_provider = "openai"`, so a
+  `model_provider` in the global `config.toml` can't redirect it.
+- The env-detection doors (`detectClaudeCodeOpenRouterEnv`,
+  `detectCodexOpenRouterEnv`) are skipped for fields from a named profile.
+- **The other harnesses' credential variables are blanked**, so a tool call
+  inside the chat (`codex exec`, `curl $ANTHROPIC_API_KEY`) can't reach the
+  Default or active profile's account.
+- A profile whose mode can't run without the environment is refused at
+  resolution (`ApiProfileConfigError`, code `api_profile_misconfigured`), so a
+  route, tool or switch refuses it before anything is saved or sent:
+  OpenRouter routing with no key; subscription via OpenRouter with no linked
+  OpenRouter credential (Claude Code and Codex); Codex api-key mode with no
+  key; pi with no key (pi otherwise falls back to its own env lookup). Only
+  where no sane default exists: a Claude Code key or token with no base URL
+  runs on `https://api.anthropic.com`, and a Codex key with no base URL on
+  `https://api.openai.com/v1`, each set explicitly so an ambient base URL
+  still can't redirect it.
+
+### Hand-offs
+
+From a source on a named profile, a destination whose profile would be chosen
+implicitly is refused (`ApiProfileHandoffError`, code
+`api_profile_handoff_refused`, message tells the caller to pass `apiProfile`):
+a `start_chat_session` child or agent-tool session on another engine, a fork
+onto another engine, a job step on another engine. On the source's own engine
+the destination inherits the source's profile, and for jobs the spawner's
+profile outranks `defaults.apiProfile`. `continue_chat` never switches a
+chat's profile, and refuses to cross between two chats on different profiles
+when either is named.
+
+### Voice and read aloud
+
+`POST /api/voice/transcribe` (multipart fields) and `POST /api/voice/speech`
+(JSON) take either `chatId` (an existing chat), or `provider` **and**
+`apiProfile` (a chat not created yet: the new-chat composer's engine and
+selected profile, a name or id). With neither, they run on the background
+scope only while no named Claude Code, Codex or pi profile exists; once one
+does, they answer **400 `API_PROFILE_SCOPE_REQUIRED`**, so a tab running an
+older bundle fails closed. A chat or new chat whose profile is missing or
+misconfigured is 409 with the profile error's code.
+
+### Definitions store ids
+
+Cron and trigger actions (`createCronJob`/`updateCronJob`,
+`createTrigger`/`updateTrigger`) and job definitions (`defaults`, steps,
+parallel branches; `createJob`/`updateJob`) accept a profile name or id and
+store the **id**, so renaming a profile, or deleting one and reusing its name,
+never re-targets an automation. The GET routes for cron jobs, triggers and
+jobs add `apiProfileNames: { [id]: name }` for display. Profile names may not
+look like ids (`prof_…`).
+
+### Correctness review round 1
+
+- **Duplicating Default** links the copy to the OpenRouter profile Default
+  resolves to at copy time (the active one, or `"default"`), by id: never
+  `"none"`, which would drop subscription-via-OpenRouter routing, utility
+  completions, voice and read aloud, and never `"active"`, which could drift.
+  A copy of Default resolves exactly as Default does
+  (`api-profiles.duplicate-default.test.ts`).
+- **Branch names** (`POST /api/git/generate-branch-name`) take the new chat's
+  `apiProfile`, by the voice rule: required (400 `API_PROFILE_SCOPE_REQUIRED`)
+  once a named Claude Code, Codex or pi profile exists; a missing or
+  misconfigured profile is 409 with the profile error's code.
+- **Save-time and import-time effort checks** (job definitions, cron and
+  trigger routes, agent-archive import) run under the step's or action's
+  profile (for a job step: its own, else the job default on the default
+  provider; the spawning chat is not known yet). A profile that doesn't exist
+  or can't run skips the check; the session start refuses it. Saving a cron or
+  trigger action through the routes still needs a resolvable profile, since
+  its id is what is stored (400 `api_profile_missing`); an imported archive is
+  written as is and fails closed at run time.
+- **Codex native children** listed from their rollouts carry their nearest
+  stored ancestor's `apiProfileId`, so work later done on their behalf
+  resolves that profile.
+- **Utility completions for a named Codex or pi chat** run on the chat's own
+  harness (`runChatModelCompletion`) and drop the Claude-Code-shaped `model`
+  tier, `effort` and `tools`: the chat's configured model at its default
+  effort, under a 2-minute timeout.
+- Every plumbing line that carries a profile (fork/aside stamp, continuation
+  and rerun, job step, `spawn_job` from chats and agents, sub-jobs, cron,
+  run-now, triggers, debounced triggers, the preflight fingerprint, the
+  utility path, the agent tools) has a test that fails when the line is
+  removed; each was checked by removing it.
+
+### Security review round 2
+
+- **Claude Code's own settings files.** Claude Code applies the `env` and
+  credential helpers of the user's `settings.json`, and of a trusted repo's
+  `.claude/settings.json`, over its process env. So a named-profile chat also
+  gets flag-level settings (`--settings`, which outranks both), from the
+  `api-profile` spawn contributor (`api-profile-spawn.ts`, after the repo
+  lockdown in `claude.ts`):
+  - `env` with every credential, endpoint and model variable of the profile
+    (`namedProfileClaudeFlagEnv`), blank ones as `""`;
+  - every credential helper (`apiKeyHelper`, `awsCredentialExport`,
+    `awsAuthRefresh`, `gcpAuthRefresh`, `otelHeadersHelper`,
+    `proxyAuthHelper`) set to `""`. Checked on the real CLI that the flag
+    value switches off a user-level helper.
+
+  Utility completions (`quickCompletion`, `runChatModelCompletion`) load no
+  settings files (`settingSources: []`), so they need nothing more.
+- **The claude.ai login only goes to Anthropic.** A named Claude Code profile
+  with a base URL other than `https://api.anthropic.com`, no key or token and
+  no OpenRouter routing is refused (`ApiProfileConfigError`): the login would
+  authenticate to that host. With a key or token, `CLAUDE_CODE_OAUTH_TOKEN`
+  is blanked in the process env and at flag level.
+- **Codex's global `config.toml`.** For a named Codex profile in a native
+  mode, `-c openai_base_url` (the ChatGPT backend for the login, the profile's
+  or OpenAI's endpoint for a key) and `-c chatgpt_base_url` are passed on the
+  command line, which outranks `config.toml` (checked with the real binary).
+- **Content policy** (`ApiProfile.contentPolicy`, `allowedHandoffProfiles`):
+  - Every new named harness profile is `"contained"`. An absent policy on a
+    named profile reads as contained, and Default is always `"open"`. A
+    duplicate keeps its source's policy.
+  - From a chat on a contained profile, every destination an agent starts or
+    saves must be that profile or one in its `allowedHandoffProfiles` (any
+    engine, `{ provider, id }`, Default allowed by id `"default"`). That
+    covers `start_chat_session`, `deploy_agent` and `talk_to_agent`, the
+    profiles named in a job definition it writes (`create_job`,
+    `update_job`), and every step of a run it spawns, sub-jobs included,
+    checked when the step starts. Its cron jobs and triggers are stamped with
+    its own profile.
+  - Naming anything else is refused with `api_profile_contained`.
+  - User actions through session-authenticated routes are not affected:
+    switching the chat, forking it, starting a new chat.
+  - **This guards against accidents and prompt-injection steering, not a
+    determined agent.** An agent with Bash can still `curl` content anywhere,
+    and drawlatch proxy tools, `notify_user`, MCP servers and the residual
+    reads below are outside it.
+- **Job precedence:** only a *named* spawning chat outranks a job's
+  `defaults.apiProfile` on its engine. A Default spawner no longer overrides
+  the job author's choice.
+- **Scope gates:** voice and read aloud take `provider` + `apiProfile` only for
+  an engine with profiles. Executing a draft for a new chat
+  (`POST /api/queue/:id/execute-now`) is refused with 409
+  `API_PROFILE_SCOPE_REQUIRED` once named profiles exist, because drafts don't
+  carry a profile yet (PR 3).
+- **Job export** carries `apiProfileNames` (id → name) for the profiles the
+  job references. An import whose profile id doesn't exist here names the
+  profile it wanted.
+
+### Stale tabs: `expectedApiProfile`
+
+A tab opened before a chat was switched elsewhere would send its stale
+explicit `apiProfile` and switch the chat back, sending its history to the old
+profile. So every request that acts on an existing chat and accepts a profile
+takes an optional `expectedApiProfile`: a profile id (`prof_…`) or `"default"`.
+That is `POST /api/chats/:id/message` and `POST /api/chats/:id/fork`, which
+includes asides and engine hand-offs. For an explicit switch it is the profile
+being switched *from*.
+
+- When it differs from the chat's stored profile (unstamped is `"default"`),
+  the request is refused with 409
+  `{ code: "api_profile_changed", currentApiProfile }` before anything
+  happens: no metadata write, no starting mark, no session stop, no enqueue.
+- A malformed value is 400 `INVALID_EXPECTED_API_PROFILE`.
+- Omitted (older bundles): no check.
+- Rerun, continue, compress and held messages take no profile and always run
+  on the stored one, so they have nothing to check.
+- Helper: `services/expected-api-profile.ts`.
+
+### Security review round 3
+
+- **Route variables by pattern, not by list.** A named-profile chat blanks
+  (`""`) every variable that can choose where Claude Code sends a request or
+  with which credential (`isClaudeRouteVar`), unless the profile sets it:
+  - every `ANTHROPIC_*` except `ANTHROPIC_CONFIG_DIR`;
+  - every `CLAUDE_CODE_USE_*` provider switch (Bedrock, Vertex, Foundry,
+    Mantle, Anthropic on AWS or Google Cloud, Gateway, and any added later);
+  - `AWS_BEARER_TOKEN_*`;
+  - the `CLAUDE_*` base URLs, tokens and keys.
+
+  The claude.ai login's variables are left alone only in the login's own
+  modes. Blanking happens over every name present, in both places:
+  - In the process env: the known lists plus every matching name in the
+    daemon's env.
+  - At flag level: the same, plus the names in the user's `settings.json` env
+    and the project's `.claude/settings*.json` env (`settingsFileEnvNames`).
+
+  Codex works the same way (`isCodexRouteVar`: `OPENAI_*`, `AZURE_OPENAI_*`,
+  `OPENROUTER_*`, `CODEX_*` keys, tokens and base URLs). `claude-route-vars.test.ts`
+  pulls the provider switches and endpoint and credential names out of the
+  bundled CLI binary and fails on any the pattern doesn't cover, so an SDK bump
+  that adds one fails CI.
+- **pi** only reads credentials or endpoints from the environment for
+  providers whose design needs it (Bedrock, Vertex, Azure). Those are refused
+  for named pi profiles, and every other pi provider needs the profile's key.
+- **Telemetry.** Every named profile pins `OTEL_LOG_USER_PROMPTS=0`,
+  `OTEL_LOG_TOOL_DETAILS=0` and `OTEL_LOG_TOOL_CONTENT=0`, in the process env
+  and at flag level. Named Codex profiles get `-c otel.log_user_prompt=false`.
+  A contained profile also sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  **By design, users lose prompt and tool-content telemetry in named-profile
+  chats**, while usage metrics still flow. The user's `otelHeadersHelper` is
+  switched off along with every other credential helper, so an exporter that
+  needs it gets no auth headers in these chats.
+- **Proxies.** `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase
+  forms are pinned at flag level to the daemon's own values (blank if unset).
+  The machine's proxy still applies, but a settings-file proxy can't be
+  swapped in.
+- **Content lineage (`contentOrigin`).** A chat started by an agent-initiated
+  hand-off from a chat bound to a contained profile records
+  `metadata.contentOrigin: { provider, id }`: the source's own origin if it has
+  one, else the source's profile. Every later agent-initiated hand-off from it
+  must satisfy the origin's policy as well as its own profile's, so
+  HIPAA → X (open, allowed by HIPAA) → Default is refused at the second hop.
+  - Lineage travels through `start_chat_session`, `deploy_agent` /
+    `talk_to_agent`, job runs (`spawnApiProfile.contentOrigin`, inherited by
+    sub-jobs and stamped on step chats), and agent-saved cron and trigger
+    actions (`action.contentOrigin`).
+  - Forks (to the same engine or another one), asides, continuations and
+    Codex native children keep it. A user's move to another engine doesn't
+    unbind the agents in the new chat.
+  - `continue_chat` stays within one lineage.
+- **Reads.** The read side of the same policy (`readRefusal`): an MCP tool
+  returns another chat's content only when that chat is not bound to a
+  contained profile (its own, or its `contentOrigin`) or the caller is on that
+  profile or one it allows.
+  - `read_session_messages` refuses (`api_profile_contained`).
+  - `search_chats` leaves such rows out (`withheld`).
+  - `get_chat_tree` keeps the node but drops its title, quotes and status
+    text (`contentWithheld`).
+  - `list_pending_requests` leaves out such a child's pending tool input.
+  - Reads in the UI are not affected.
+
+### Round 4
+
+- **Reading taints the reader.** When an agent reads a chat whose content is
+  bound to a contained profile (its own or its `contentOrigin`) from a chat
+  that is not on that profile itself, the reader takes that binding as its own
+  `contentOrigin`, persisted (`taintReaderOnRead`). So the two-hop leak through
+  a read (an allowed open profile reads HIPAA content, then hands it to
+  Default) is refused the same way as the hand-off chain. One chat carries one
+  origin: a reader already bound to a different one is refused. The tools read
+  the origin live, so the binding applies within the same turn. This covers
+  `read_session_messages`, `search_chats`, `get_chat_tree`,
+  `list_pending_requests`, `list_job_runs` and `get_job_run`.
+- **Job runs.** `list_job_runs` and `get_job_run` apply the read policy to a
+  run's `spawnApiProfile` (with its `contentOrigin`). For a caller it refuses,
+  the run's inputs, outputs, title, approval message and step details are
+  withheld (`contentWithheld`); its structure and states stay.
+- **Cost.** `search_chats` and `get_chat_tree` read each row's lineage from
+  one snapshot of the stored records per call (`readPolicyScope`), never a
+  per-row lookup. They skip the filter entirely when nothing can be governed:
+  no named harness profile, and no chat carrying a `contentOrigin`.
+- **An origin naming a deleted profile stays contained for good.** A deleted
+  profile allows nothing, so those chats can't be read by any agent tool, and
+  every agent hand-off from them is refused. This fails closed. Only the user
+  can move such content (switching the chat's own profile doesn't clear its
+  origin). PR 3 shows it as "content from a deleted profile".
+- **Non-route toggles.** `CLAUDE_CODE_USE_POWERSHELL_TOOL`,
+  `CLAUDE_CODE_USE_NATIVE_FILE_SEARCH` and `CLAUDE_CODE_USE_COWORK_PLUGINS`
+  are exempt from the prefix blanking (`CLAUDE_ROUTE_VAR_EXCEPTIONS`).
+  Everything else under the prefixes is still blanked, `CLAUDE_CODE_USE_CCR_V2`
+  included. The CI guard checks each exemption is still a name the CLI reads.
+- **Held messages and voice (`expectedApiProfile`).**
+  - `POST /api/chats/:id/held` accepts `expectedApiProfile`. A mismatch is a
+    409 `api_profile_changed` with `currentApiProfile`.
+  - The chat's profile at hold time is recorded on the item
+    (`apiProfileAtHold`). If the chat is on another profile when the turn
+    comes, the item is not sent: it is handed back `failed` with
+    `blockedReason: "api_profile_changed"` and `currentApiProfile`, and the
+    UI offers Resend or Discard.
+  - `POST /api/voice/transcribe` and `/speech` accept `expectedApiProfile`
+    alongside `chatId`, with the same 409.
+
+### Round 5
+
+- **Held messages after a profile switch: Resume.**
+  - A plain `POST /api/chats/:id/held/resume` never re-queues a message held
+    on another profile than the chat is on now. An item already blocked
+    (`blockedReason: "api_profile_changed"`) stays `failed`. Any other paused
+    or failed item whose `apiProfileAtHold` differs from the chat's current
+    profile is blocked there and then, rather than queued for the dispatcher
+    to block one per resume.
+  - Everything else is re-queued. The response reports
+    `{ resumed, blocked, started }`. As before profiles, the idle handler runs
+    whenever anything is queued, so Resume still kicks an idle chat. Blocked
+    items stay `failed` and are never queued, so resuming again without a
+    change re-blocks nothing and repeats no block cycle.
+  - `acceptApiProfile: <id | "default">` is the UI's explicit "Resend on
+    <profile>". It must equal the chat's current stored profile (otherwise
+    409 `api_profile_changed` with `currentApiProfile`, and nothing changes).
+    It re-stamps every held item's `apiProfileAtHold` to that profile, clears
+    `blockedReason` / `currentApiProfile`, and resumes them all.
+  - Whenever an item leaves `failed`, its `blockedReason` and
+    `currentApiProfile` are cleared.
+- **Job runs, by where their steps ran.** Besides the spawning chat's
+  binding, a run's step is governed by its own step chat's lineage. That
+  covers a run spawned from the UI, or by a Default chat on a job whose
+  default names a contained profile. For a caller the read policy refuses:
+  - that step's outputs, detail and approval message are withheld;
+  - so are the run's outputs, which may carry them, and its title;
+  - the run's inputs (the spawner's) stay.
+- **Error codes.** The profile errors are lower case (`api_profile_missing`,
+  `api_profile_misconfigured`, `api_profile_handoff_refused`,
+  `api_profile_contained`, `api_profile_changed`). Shape errors follow the
+  voice routes' upper-case style (`INVALID_EXPECTED_API_PROFILE`,
+  `API_PROFILE_SCOPE_REQUIRED`). Clients match on both as given.
+
+### Residuals
+
+- **What a contained policy can't stop.**
+  - An agent with Bash can still `curl` content anywhere.
+  - Drawlatch proxy tools, `notify_user` and third-party MCP servers are
+    outside the policy too.
+  - **Transcript files** (`~/.claude/projects/**`, `$CODEX_HOME/sessions/**`,
+    the pi session dir) are ordinary files: a chat with file-read access can
+    read another chat's transcript with its file tools, whatever the MCP read
+    tools refuse.
+  - **Shared stores** (storage items, artifacts, canvases) record no owning
+    chat. A contained chat's agent that saves content there makes it readable
+    from any chat.
+  - **Job templating carries step outputs between profiles.** A job whose
+    step runs on a contained profile can pass that step's outputs into later
+    steps on other profiles: through `{{steps.X.outputs…}}`, approval
+    messages, or a `job` step's harvested sub-job outputs. Run containment
+    checks only the spawner, not where earlier steps ran.
+  - **Other files on disk.**
+    - Attachments under `<data>/images/` are passed to sessions by path.
+    - `sandbox-deliverables/` holds computer-use output.
+    - Files a contained chat's agent writes in a working folder are there for
+      any other chat using the same folder.
+
+    All of these are readable by a chat with file-read access.
+
+  The policy guards against accidents and injection steering, not a
+  determined agent.
+- **Same-user filesystem access** is OS territory. Anything running as the
+  same user can read files or swap the per-spawn `--settings` file between
+  its write and the spawn (see `protected-paths.ts`).
+- **The route-variable guard** only finds names matching its patterns. A
+  future switch named outside them (say `CLAUDE_CODE_ENABLE_X_PROVIDER`)
+  wouldn't be caught; the prefix rule covers most such additions.
+- **Managed (enterprise policy) Claude Code settings** outrank flag-level
+  settings, so a managed `env` would still apply.
+- **pi's own tools** run in the daemon's process and inherit its environment,
+  which callboard's env isolation does not reach (pi takes no subprocess env).
+- **One login per install.** A Claude Code or Codex chat's tools can still run
+  `claude` / `codex` with the machine's one subscription login
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); that login is global by design (§11.4).

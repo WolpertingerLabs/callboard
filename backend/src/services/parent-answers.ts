@@ -120,13 +120,19 @@ export interface AnswerableRequest {
  * Open prompts of `callerChatId`'s direct children that it may answer, each
  * flagged with whether it could approve (or only deny) them.
  */
-export function listAnswerableRequests(callerChatId: string, callerPermissions: DefaultPermissions | null): AnswerableRequest[] {
+export function listAnswerableRequests(
+  callerChatId: string,
+  callerPermissions: DefaultPermissions | null,
+  /** Whether the caller may read this child's content (its pending tool input); from the same metadata snapshot. Absent ⇒ yes. */
+  canRead?: (meta: Readonly<Record<string, unknown>>) => boolean,
+): AnswerableRequest[] {
   const rows: AnswerableRequest[] = [];
   const metaOf = metadataIndex();
   for (const [chatId, entry] of pendingRequests) {
     if (!entry.requestId || !isOfferedTo(entry, callerChatId)) continue;
     const meta = metaOf(chatId);
     if (!childStillOffers(meta)) continue;
+    if (canRead && !canRead(meta ?? {})) continue;
     const title = meta?.title;
     rows.push({
       chatId,

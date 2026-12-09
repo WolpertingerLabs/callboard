@@ -24,6 +24,7 @@ import {
   MAX_VOICE_UPLOAD_BYTES,
   READ_ALOUD_HEADERS,
   VOICE_ERROR_CODES,
+  apiProfileProviderForHarness,
   type ReadAloudModelsResponse,
   type TranscribeResponse,
   type VoiceModelsResponse,
@@ -42,36 +43,73 @@ import {
 import { createLogger } from "../utils/logger.js";
 import { chatFileService } from "../services/chat-file-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
-import { SettingsUnreadableError, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
+import { SettingsUnreadableError, apiProfileRefusal, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
 import { isPlainChatId } from "../utils/chat-id.js";
+import { apiProfileChanged, parseExpectedApiProfile } from "../services/expected-api-profile.js";
+import { hasNamedHarnessProfiles } from "../services/api-profiles.js";
 
 const log = createLogger("voice");
 
 export const voiceRouter = Router();
 
 /**
- * The settings a voice request runs with. A request that names a chat (its
- * `chatId` field: the message read aloud, the composer dictated into) runs on
- * that chat's settings; one that names none runs on the background scope. A
- * `chatId` that is present but not a plain id, or names no chat, is refused,
- * never quietly run in the background scope: that would send a chat's content
- * somewhere its own settings may not allow. The id is checked before the
- * lookup because the lookup reads `<chatsDir>/<id>.json`: a traversing id
- * would load (or probe for) any JSON file the daemon can read. An unreadable
- * settings file is a 503, never the ambient credentials.
+ * The settings a voice request runs with. A request names whose content it
+ * carries, and runs on that chat's settings (so its OpenRouter credential):
+ * - `chatId`: an existing chat (the message read aloud, the composer dictated
+ *   into). Present but not a plain id, or naming no chat, is refused, never
+ *   quietly run on the background scope. The id is checked before the lookup
+ *   because the lookup reads `<chatsDir>/<id>.json`: a traversing id would
+ *   load (or probe for) any JSON file the daemon can read.
+ * - `provider` + `apiProfile`: a chat not created yet (the new-chat composer),
+ *   on that engine and profile.
+ * A request naming neither runs on the background scope (the active
+ * profiles) only while no named harness profile exists. Once one does it is
+ * refused (400 API_PROFILE_SCOPE_REQUIRED): a client that doesn't say whose
+ * content this is (a tab running an older bundle) fails closed instead of
+ * sending a named-profile chat's audio or text to the account-wide key.
+ * An unreadable settings file is a 503, never the ambient credentials.
  */
-function voiceSettings(body: unknown): { settings: EffectiveSettings } | { status: 400 | 404 | 503; error: string; code: string } {
-  const raw = (body as Record<string, unknown> | undefined)?.chatId;
+function voiceSettings(
+  body: unknown,
+): { settings: EffectiveSettings } | { status: 400 | 404 | 409 | 503; error: string; code: string; currentApiProfile?: string } {
+  const fields = (body ?? {}) as Record<string, unknown>;
+  const raw = fields.chatId;
   try {
-    if (raw === undefined || raw === "") return { settings: resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }) };
+    if (raw === undefined || raw === "") {
+      const provider = typeof fields.provider === "string" && fields.provider ? fields.provider : undefined;
+      const apiProfile = typeof fields.apiProfile === "string" && fields.apiProfile.trim() ? fields.apiProfile : undefined;
+      // Only an engine with API profiles names a scope; anything else would
+      // resolve with no harness and fall back to the active OpenRouter profile.
+      const harness = provider ? apiProfileProviderForHarness(provider) : undefined;
+      if (harness && apiProfile) return { settings: resolveEffectiveSettings({ kind: "new-chat", provider, profile: apiProfile }) };
+      if (hasNamedHarnessProfiles()) {
+        return {
+          status: 400,
+          error:
+            "Named API profiles exist, so voice and read aloud need to know whose content this is: send chatId (an existing chat) or provider and apiProfile (a new chat). Reload the page if this persists.",
+          code: VOICE_ERROR_CODES.apiProfileScopeRequired,
+        };
+      }
+      return { settings: resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }) };
+    }
     if (!isPlainChatId(raw)) return { status: 400, error: "chatId must be a plain chat id", code: VOICE_ERROR_CODES.invalidChatId };
     const chat = chatFileService.getChat(raw);
     if (!chat) return { status: 404, error: "Chat not found", code: VOICE_ERROR_CODES.chatNotFound };
     const meta = parseChatMetadata(chat.metadata);
+    // A tab that believes the chat is on another profile (it was switched
+    // elsewhere): refused, so its audio or text never goes to a credential
+    // the user didn't expect.
+    const expected = parseExpectedApiProfile(fields.expectedApiProfile);
+    if ("error" in expected) return { status: 400, error: expected.error, code: "INVALID_EXPECTED_API_PROFILE" };
+    const changed = apiProfileChanged(expected.value, meta);
+    if (changed) return { status: 409, error: changed.error, code: changed.code, currentApiProfile: changed.currentApiProfile };
     return { settings: resolveEffectiveSettings({ kind: "chat", provider: typeof meta.provider === "string" ? meta.provider : undefined, meta }) };
-  } catch (err) {
-    if (err instanceof SettingsUnreadableError) return { status: 503, error: err.message, code: VOICE_ERROR_CODES.settingsUnreadable };
-    throw err;
+  } catch (error) {
+    // A chat on a deleted or misconfigured profile, or a new chat naming an unknown one: never another profile's credential.
+    const refusal = apiProfileRefusal(error);
+    if (refusal) return { status: 409, error: refusal.message, code: refusal.code };
+    if (error instanceof SettingsUnreadableError) return { status: 503, error: error.message, code: VOICE_ERROR_CODES.settingsUnreadable };
+    throw error;
   }
 }
 
@@ -132,7 +170,9 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
           properties: {
             audio: { type: "string", format: "binary" },
             language: { type: "string", example: "en" },
-            chatId: { type: "string", description: "The chat this is dictated into: runs on its settings. Omit for none." }
+            chatId: { type: "string", description: "The chat this is dictated into: runs on its settings (its API profile's OpenRouter credential). Omit for none." },
+            provider: { type: "string", description: "For a chat not created yet: its engine." },
+            apiProfile: { type: "string", description: "For a chat not created yet: its API profile." }
           }
         }
       }
@@ -166,7 +206,9 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
   }
   const scoped = voiceSettings(req.body);
   if ("status" in scoped) {
-    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    res
+      .status(scoped.status)
+      .json({ error: scoped.error, code: scoped.code, ...(scoped.currentApiProfile && { currentApiProfile: scoped.currentApiProfile }) });
     return;
   }
 
@@ -255,7 +297,9 @@ voiceRouter.post("/speech", async (req, res) => {
   if (!normalizeSpeechInput(raw)) return void noText();
   const scoped = voiceSettings(req.body);
   if ("status" in scoped) {
-    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    res
+      .status(scoped.status)
+      .json({ error: scoped.error, code: scoped.code, ...(scoped.currentApiProfile && { currentApiProfile: scoped.currentApiProfile }) });
     return;
   }
 

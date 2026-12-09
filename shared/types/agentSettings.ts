@@ -119,9 +119,12 @@ export interface AgentSettings {
 
   /**
    * DISABLE_PROMPT_CACHING: send no `cache_control` directives. Applies in
-   * every Claude Code credential mode, and to pi (its `cacheRetention: "none"`).
-   * Absent or `false` injects nothing, so a value exported in the daemon's own
-   * environment still applies.
+   * every Claude Code credential mode. Absent or `false` injects nothing, so a
+   * value exported in the daemon's own environment still applies.
+   *
+   * This used to cover pi as well. pi now has its own
+   * {@link piDisablePromptCaching}; while that is unset, pi's Default profile
+   * still follows this field, so nobody's pi chats changed.
    */
   disablePromptCaching?: boolean;
 
@@ -508,6 +511,14 @@ export interface AgentSettings {
    */
   piBaseUrl?: string;
 
+  /**
+   * Send pi's requests with no prompt-cache directives (`cacheRetention:
+   * "none"`). Unset ⇒ pi's Default profile follows {@link disablePromptCaching},
+   * which used to govern both harnesses. Named pi profiles always store their
+   * own value.
+   */
+  piDisablePromptCaching?: boolean;
+
   // No `piThinkingLevel` here, despite the plan listing one. Reasoning effort is
   // per-chat for every harness — it rides on `ProviderRunConfig.effort` and is
   // persisted to chat metadata by `routes/stream.ts` — and no other provider
@@ -626,6 +637,27 @@ export interface AgentSettings {
    * for the user. 0 ⇒ never. Absent ⇒ {@link DEFAULT_AUTO_CONTINUE_MAX_AGE_HOURS}.
    */
   autoContinueInterruptedMaxAgeHours?: number;
+
+  // ── API configuration profiles ────────────────────────────────────
+  // Named alternatives to a provider's API fields (endpoint, credentials,
+  // prompt caching, default models), chosen per chat. The provider fields above
+  // stay where they are and are that provider's implicit **Default** profile,
+  // so a user with no profiles has nothing here at all. See
+  // plans/api-config-profiles.md and backend/src/services/effective-settings.ts.
+
+  /** Named profiles per provider, in creation order. Absent/empty ⇒ only Default. */
+  apiProfiles?: ApiProfiles;
+
+  /**
+   * The profile a chat on each provider uses when it names none, and what
+   * background work (status cards, catalogs, theme generation) runs with.
+   * Absent or {@link DEFAULT_API_PROFILE_ID} ⇒ Default. Written only through
+   * the profile routes.
+   */
+  activeApiProfiles?: Partial<Record<ApiProfileProvider, string>>;
+
+  /** Display names for each provider's Default profile. Blank ⇒ "Default". */
+  defaultApiProfileLabels?: Partial<Record<ApiProfileProvider, string>>;
 }
 
 /** Default for {@link AgentSettings.autoContinueInterruptedMaxAgeHours}. */
@@ -720,6 +752,218 @@ export interface EnrolledCaller {
    * sessions have no drawlatch/MCP-proxy access.
    */
   isDefault: boolean;
+}
+
+// ── API configuration profiles ──────────────────────────────────────
+
+/** The providers that have API profiles: the three harnesses, and the account-wide OpenRouter credential. */
+export const API_PROFILE_PROVIDERS = ["claude-code", "codex", "pi", "openrouter"] as const;
+export type ApiProfileProvider = (typeof API_PROFILE_PROVIDERS)[number];
+
+/** The harness providers, whose profiles can link an OpenRouter profile. */
+export type HarnessApiProfileProvider = Exclude<ApiProfileProvider, "openrouter">;
+
+/** The reserved id of each provider's Default profile: the top-level settings fields. */
+export const DEFAULT_API_PROFILE_ID = "default";
+
+/**
+ * The fields a profile of each provider holds. A profile holds all of them: a
+ * field it leaves unset is unset for its chats, never filled in from Default.
+ *
+ * Deliberately left out, and global for every profile (see
+ * plans/api-config-profiles.md §1): the binary paths (`pathToClaudeCodeExecutable`,
+ * `codexPathOverride`), which describe the machine; `codexHome`, because session
+ * discovery and resume read one Codex home; and the security caps
+ * `codexSandboxMode` and `claudeProjectHooks`, which a profile must not loosen.
+ */
+export const API_PROFILE_FIELDS = {
+  "claude-code": [
+    "apiBaseUrl",
+    "apiKey",
+    "authToken",
+    "model",
+    "defaultOpusModel",
+    "defaultSonnetModel",
+    "defaultHaikuModel",
+    "subagentModel",
+    "disablePromptCaching",
+    "claudeCodeUseOpenRouter",
+    "claudeCodeOpenRouterApiKey",
+    "claudeCodeOpenRouterBaseUrl",
+    "claudeCodeOpenRouterModel",
+    "claudeCodeOpenRouterOpusModel",
+    "claudeCodeOpenRouterSonnetModel",
+    "claudeCodeOpenRouterHaikuModel",
+    "claudeCodeOpenRouterSubagentModel",
+    "claudeCodeSubscriptionViaOpenRouter",
+  ],
+  codex: [
+    "codexAuthMode",
+    "codexApiKey",
+    "codexBaseUrl",
+    "codexModel",
+    "codexUseOpenRouter",
+    "codexOpenRouterApiKey",
+    "codexOpenRouterBaseUrl",
+    "codexOpenRouterModel",
+    "codexSubscriptionViaOpenRouter",
+  ],
+  pi: ["piProviderId", "piModel", "piApiKey", "piBaseUrl", "piDisablePromptCaching"],
+  openrouter: [
+    "openRouterApiKey",
+    "openRouterBaseUrl",
+    "openRouterUtilityCompletions",
+    "openRouterUtilityHaikuModel",
+    "openRouterUtilitySonnetModel",
+    "openRouterUtilityOpusModel",
+    "openRouterVoiceModel",
+    "openRouterTtsModel",
+    "openRouterTtsVoice",
+  ],
+} as const satisfies Record<ApiProfileProvider, readonly (keyof AgentSettings)[]>;
+
+export type ApiProfileField<P extends ApiProfileProvider = ApiProfileProvider> = (typeof API_PROFILE_FIELDS)[P][number];
+
+/**
+ * Every settings field that is NOT a profile field: global for every chat. With
+ * {@link API_PROFILE_FIELDS} this accounts for every key of {@link AgentSettings}
+ * — the check below fails to compile when a new field is in neither list, so
+ * adding a field means deciding whether it can differ per chat.
+ */
+export const GLOBAL_SETTING_FIELDS = [
+  "mcpConfigDir",
+  "localMcpConfigDir",
+  "remoteMcpConfigDir",
+  "proxyMode",
+  "defaultCallerLocal",
+  "defaultCallerRemote",
+  "remoteServerUrl",
+  "tunnelEnabled",
+  "remoteAccessIpAllowlist",
+  "allowEngineInstalls",
+  "pathToClaudeCodeExecutable",
+  "openRouterModelAliases",
+  "modelAliases",
+  "codexHome",
+  "codexPathOverride",
+  "codexSandboxMode",
+  "claudeProjectHooks",
+  "unpinChatsOnArchive",
+  "favoriteSkills",
+  "favoriteJobs",
+  "starredSidebarFolders",
+  "maxCallbackChainDepth",
+  "maxPendingCallbacks",
+  "autoContinueInterruptedChats",
+  "autoContinueInterruptedMaxAgeHours",
+  "apiProfiles",
+  "activeApiProfiles",
+  "defaultApiProfileLabels",
+] as const satisfies readonly (keyof AgentSettings)[];
+
+type UnclassifiedSettingField = Exclude<keyof AgentSettings, ApiProfileField | (typeof GLOBAL_SETTING_FIELDS)[number]>;
+/** Compile-time: every AgentSettings field is a profile field or a global one. The error names the field that is neither. */
+export const SETTING_FIELDS_CLASSIFIED: [UnclassifiedSettingField] extends [never] ? true : UnclassifiedSettingField = true;
+
+/**
+ * Which OpenRouter credential a chat on a named harness profile uses — for
+ * "subscription via OpenRouter", its utility completions (title, branch name,
+ * review) and its voice input and read aloud:
+ * - `"none"` (also what an absent value means): no OpenRouter credential at
+ *   all. Those calls run on the chat's own harness profile, and subscription
+ *   routing, voice and read aloud are unavailable in its chats.
+ * - `"active"`: whichever OpenRouter profile is active.
+ * - `"default"`: the OpenRouter Default profile.
+ * - an OpenRouter profile id. A deleted one reads as `"none"`.
+ *
+ * Default harness profiles have no link: they use the active OpenRouter
+ * profile, which is what every chat did before profiles.
+ */
+export type OpenRouterProfileLink = "none" | "active" | typeof DEFAULT_API_PROFILE_ID | (string & {});
+export const OPENROUTER_LINK_NONE = "none";
+export const OPENROUTER_LINK_ACTIVE = "active";
+
+export interface ApiProfile<P extends ApiProfileProvider = ApiProfileProvider> {
+  /** Opaque and immutable (`prof_…`). Never {@link DEFAULT_API_PROFILE_ID}. */
+  id: string;
+  /** Unique per provider, compared case-insensitively. */
+  name: string;
+  fields: Partial<Pick<AgentSettings, ApiProfileField<P>>>;
+  /** Harness profiles only. See {@link OpenRouterProfileLink}. */
+  openRouterProfileId?: OpenRouterProfileLink;
+  /**
+   * Harness profiles only. Whether a chat's agent may move content off this
+   * profile on its own (MCP and agent tools: child chats, agent sessions, job
+   * steps, saved automations). Absent ⇒ `"contained"`. See
+   * {@link ApiProfileContentPolicy}.
+   */
+  contentPolicy?: ApiProfileContentPolicy;
+  /**
+   * Harness profiles only. With `contentPolicy: "contained"`: the other
+   * profiles (any engine) an agent may still hand this profile's content to.
+   * The profile itself is always allowed.
+   */
+  allowedHandoffProfiles?: ApiProfileRef[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * What an agent on a chat may do with that chat's content, by itself:
+ * - `"contained"` (every new named profile): a session, job step or saved
+ *   automation an MCP or agent tool starts from the chat runs on this same
+ *   profile or one in `allowedHandoffProfiles`; naming any other is refused
+ *   (`api_profile_contained`). Moving content elsewhere stays a user action
+ *   (switch the chat, fork it, start a new chat). This guards against
+ *   accidents and prompt-injection steering, not a determined agent: Bash,
+ *   curl, proxy tools and notifications can still send content out.
+ * - `"open"`: any profile may be named explicitly. Default is always open.
+ */
+export type ApiProfileContentPolicy = "contained" | "open";
+
+/** One profile of one engine: what `allowedHandoffProfiles` lists. `id` may be {@link DEFAULT_API_PROFILE_ID}. */
+export interface ApiProfileRef {
+  provider: HarnessApiProfileProvider;
+  id: string;
+}
+
+export type ApiProfiles = { [P in ApiProfileProvider]?: ApiProfile<P>[] };
+
+/** One profile as the secret-free listing (`GET /api/agent-settings/profiles`) shows it. */
+export interface ApiProfileSummary {
+  id: string;
+  name: string;
+  /** Harness profiles only. */
+  openRouterProfileId?: OpenRouterProfileLink;
+  /** Harness profiles only: the profile's content policy (Default is always `"open"`). */
+  contentPolicy?: ApiProfileContentPolicy;
+  /** Harness profiles only, with `"contained"`: the profiles its content may be handed to. */
+  allowedHandoffProfiles?: ApiProfileRef[];
+}
+
+/** `GET /api/agent-settings/profiles`: what the new-chat picker and `list_api_profiles` read. No secrets. */
+export interface ApiProfilesListing {
+  /** Per provider, Default first (id {@link DEFAULT_API_PROFILE_ID}), then the named profiles. */
+  profiles: Record<ApiProfileProvider, ApiProfileSummary[]>;
+  /** The active profile id per provider ({@link DEFAULT_API_PROFILE_ID} when none is set). */
+  active: Record<ApiProfileProvider, string>;
+}
+
+/** The display name of a provider's Default profile. */
+export function defaultApiProfileLabel(settings: Pick<AgentSettings, "defaultApiProfileLabels">, provider: ApiProfileProvider): string {
+  return settings.defaultApiProfileLabels?.[provider]?.trim() || "Default";
+}
+
+/** The profile provider a chat's harness uses, or `undefined` for one without profiles (`mock`). */
+export function apiProfileProviderForHarness(provider: string | undefined): HarnessApiProfileProvider | undefined {
+  if (provider === undefined || provider === "claude-code") return "claude-code";
+  if (provider === "codex" || provider === "pi") return provider;
+  return undefined;
+}
+
+/** The secret fields a profile of `provider` holds. */
+export function apiProfileSecretFields(provider: ApiProfileProvider): SecretSettingField[] {
+  return (SECRET_SETTING_FIELDS as readonly SecretSettingField[]).filter((field) => (API_PROFILE_FIELDS[provider] as readonly string[]).includes(field));
 }
 
 /**

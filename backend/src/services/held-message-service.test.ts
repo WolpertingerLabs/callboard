@@ -52,13 +52,23 @@ describe("heldMessageService", () => {
     expect(heldMessageService.list(chat).find((m) => m.id === a.id)?.state).toBe("paused");
   });
 
+  it("an item leaving failed drops its API-profile block fields", () => {
+    const chat = freshChat();
+    const a = heldMessageService.add(chat, { text: "one", apiProfileAtHold: "prof_old" });
+    heldMessageService.claimNext(chat);
+    heldMessageService.markFailed(chat, a.id, "profile changed", { blockedReason: "api_profile_changed", currentApiProfile: "prof_new" });
+    const updated = heldMessageService.update(chat, a.id, { state: "paused", reason: "You stopped the run." })!;
+    expect(updated).not.toHaveProperty("blockedReason");
+    expect(updated).not.toHaveProperty("currentApiProfile");
+  });
+
   it("pause and resume move queued ↔ paused, and resume re-queues failed items", () => {
     const chat = freshChat();
     const a = heldMessageService.add(chat, { text: "one" });
     const b = heldMessageService.add(chat, { text: "two" });
     expect(heldMessageService.pause(chat, "You stopped the run.")).toBe(2);
     expect(heldMessageService.list(chat).every((m) => m.state === "paused" && m.reason === "You stopped the run.")).toBe(true);
-    expect(heldMessageService.resume(chat)).toBe(2);
+    expect(heldMessageService.resume(chat)).toEqual({ resumed: 2, blocked: 0 });
     expect(heldMessageService.list(chat).every((m) => m.state === "queued" && m.reason === undefined)).toBe(true);
 
     heldMessageService.claimNext(chat);
@@ -67,7 +77,7 @@ describe("heldMessageService", () => {
     expect(after[0]).toMatchObject({ id: a.id, state: "failed", reason: "branch moved" });
     // What was queued behind a failure is paused, so it cannot overtake it.
     expect(after[1]).toMatchObject({ id: b.id, state: "paused", reason: PAUSE_REASON_BLOCKED });
-    expect(heldMessageService.resume(chat)).toBe(2);
+    expect(heldMessageService.resume(chat)).toEqual({ resumed: 2, blocked: 0 });
     expect(heldMessageService.claimNext(chat)?.id).toBe(a.id);
   });
 

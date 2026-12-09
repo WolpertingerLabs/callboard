@@ -50,7 +50,7 @@ import { createLogger } from "../utils/logger.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
 import { removeCallerGrants } from "../services/caller-grants.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { effortCheckSettings } from "../services/api-profile-choice.js";
 
 const log = createLogger("agent-export-import");
 
@@ -71,13 +71,18 @@ export async function dropUnsupportedActionEfforts(alias: string, fileName: stri
     // Only the fields the check reads, each narrowed: a spread of the parsed
     // archive would carry anything (a `codexRoute`, say) into the probe.
     const provider = typeof action.provider === "string" ? action.provider : undefined;
+    // Judged under the action's own API profile. One this install doesn't
+    // have (the archive came from elsewhere) skips the check and keeps the
+    // effort: the session start refuses the unknown profile anyway.
+    const settings = effortCheckSettings(provider, action.apiProfile);
+    if (!settings) continue;
     try {
       await assertStoredReasoningEffort({
         provider,
         model: typeof action.model === "string" ? action.model : undefined,
         effort: action.effort,
         cwd,
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider }),
+        settings,
       });
     } catch (error) {
       const label = typeof (entry as { name?: unknown }).name === "string" ? (entry as { name: string }).name : ((entry as { id?: string }).id ?? "?");

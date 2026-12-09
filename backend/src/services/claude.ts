@@ -40,6 +40,9 @@ import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermi
 import type { PermissionRequestGate } from "./claude-session-options.js";
 import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
+import { apiProfileContributor } from "./api-profile-spawn.js";
+import type { ApiProfileRef } from "shared/types/index.js";
+import { chatContentOrigin } from "./api-profile-choice.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
@@ -61,7 +64,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
-import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
+import { effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { resumeProxyCaller, stampNewChatIdentity } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
@@ -94,7 +97,7 @@ import { asideInstructionFor } from "./aside.js";
 import { claimRideAlongNotices, prependToPrompt } from "./chat-notices.js";
 import { readChat, resolveNewChatSpace, spaceInstructionsPrompt, spaceOfChat, spaceRecord } from "./space-service.js";
 import { spaceForFolder, touchSpaceRecentDirectory } from "./space-store.js";
-import { DEFAULT_SPACE_ID } from "shared";
+import { DEFAULT_API_PROFILE_ID, DEFAULT_SPACE_ID } from "shared";
 import { getGitInfo } from "../utils/git.js";
 import { createLogger } from "../utils/logger.js";
 import { promptSourceText, toPromptIterable } from "./session-spawn.js";
@@ -1116,6 +1119,24 @@ export interface SendMessageOptions {
    */
   model?: string;
   /**
+   * The API profile a NEW chat runs on — a profile id or name of its
+   * provider's profiles (`"default"` for the top-level settings). Omitted ⇒
+   * that provider's active profile. Resolved here and stamped on the chat as
+   * `apiProfileId` (only when not Default), so every later turn, resume, fork
+   * and utility call made for the chat uses the same profile. An unknown
+   * profile throws `ApiProfileMissingError` before anything is created.
+   * Ignored for an existing chat, which switches profile through
+   * `startChatTurn` (chat-turn.ts) instead.
+   */
+  apiProfile?: string;
+  /**
+   * New chats only: the contained API profile this chat's content comes from,
+   * when an agent started it from a chat bound by one (api-profile-choice.ts
+   * `contentOriginFor`). Stamped as `metadata.contentOrigin`; that profile's
+   * policy then applies to this chat's hand-offs and reads too.
+   */
+  contentOrigin?: ApiProfileRef;
+  /**
    * When true, the session is not considered done until it explicitly calls
    * a completion tool: objective_complete (injected for this run) for normal
    * sessions, or complete_job_step for job-step sessions. If the message
@@ -1316,6 +1337,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // per-harness options builder below. Nothing past this point reads the
   // global settings for an API, credential or model field.
   let agentSettings: EffectiveSettings;
+  // A new chat's resolved profile, stamped into its metadata below.
+  let newChatApiProfileId: string | undefined;
 
   if (opts.chatId) {
     // Existing chat flow — check file storage first, then fall back to filesystem.
@@ -1399,7 +1422,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Every route/tool/runner that hands a new chat here validated the explicit
     // selection fail-closed already; this pass only guards against a stored
     // automation setting the catalog has since ruled out.
-    agentSettings = resolveEffectiveSettings({ kind: "new-chat", provider: opts.provider });
+    const selection = resolveApiProfileSelection({ kind: "new-chat", provider: opts.provider, ...(opts.apiProfile && { profile: opts.apiProfile }) });
+    agentSettings = selection.settings;
+    newChatApiProfileId = selection.profileId;
     if (opts.provider === "codex" && opts.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
     await assertStoredReasoningEffort({ provider: opts.provider, model: opts.model, effort: opts.effort, cwd: folder, codexRoute, settings: agentSettings });
     initialMetadata = {
@@ -1467,6 +1492,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       // this chat keep nudging for objective_complete without every caller
       // having to re-thread the flag.
       ...(opts.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
+      // Pin the API profile so resumes keep it even after the active profile
+      // changes. Default is not written: an unstamped chat runs on Default, so
+      // a user with no profiles gets no new metadata at all.
+      ...(newChatApiProfileId && newChatApiProfileId !== DEFAULT_API_PROFILE_ID && { apiProfileId: newChatApiProfileId }),
+      ...(opts.contentOrigin && { contentOrigin: opts.contentOrigin }),
     };
     // Link this chat into the parentage tree when spawned by another chat.
     // resolveParentage returns null when the parent has no stored record
@@ -2084,6 +2114,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           // model can change mid-session, and a still-registering chat (temp
           // tracking id, no record yet) simply reads as undefined.
           getModel: () => chatFileService.getModelOverride(trackingId),
+          // This turn's API profile, so a child on the same engine inherits it
+          // (a HIPAA chat's children stay on HIPAA) and job runs remember it.
+          apiProfileId: effectiveProvenance(agentSettings)?.profileId ?? DEFAULT_API_PROFILE_ID,
+          // The contained profile this chat's content came from, if any: its policy binds the tools too.
+          contentOrigin: chatContentOrigin(initialMetadata),
           // The ceiling for start_chat_session / continue_chat: this session's
           // own effective policy, read live like every other permission check.
           // start_chat_session (without branch arguments) and continue_chat are
@@ -2200,6 +2235,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           provider: providerKind,
           // Same live model-override read as the callboard-tools spec above.
           getModel: () => chatFileService.getModelOverride(trackingId),
+          // This turn's API profile: the agent tools keep a named profile's
+          // content on it (see api-profile-choice.ts).
+          apiProfileId: effectiveProvenance(agentSettings)?.profileId ?? DEFAULT_API_PROFILE_ID,
+          contentOrigin: chatContentOrigin(initialMetadata),
           // Same ceiling as callboard-tools: an agent chat a user started with
           // "ask" must not start or schedule allow-all runs.
           getPermissions: getDefaultPermissions,
@@ -2383,6 +2422,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     },
     [
       repoConfigContributor,
+      // A named API profile's credentials, endpoint and models at flag level,
+      // and no credential helpers: after the lockdown, so it wins over it.
+      apiProfileContributor(() => agentSettings),
       // Deny rules for Callboard's control files, and the refusal of a folder inside one.
       protectedPathsContributor,
       policyAskContributor({

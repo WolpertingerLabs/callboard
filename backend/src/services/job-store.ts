@@ -12,6 +12,7 @@
  * routes, and the runner so every entry point rejects the same things with
  * the same messages.
  */
+import { apiProfileNamesById, jobApiProfileRefs, pinJobDefinitionApiProfiles } from "./api-profile-choice.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { readFileSync, readdirSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -184,11 +185,14 @@ export function definitionHasOperatorGateRoutes(def: Pick<JobDefinition, "gateRo
   return !def.principal && def.createdBy?.kind === "ui";
 }
 
-export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+export function createJob(rawInput: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+  // API profiles are stored by id, so renaming one can't re-target the job.
+  const { input, errors: profileErrors } = pinJobDefinitionApiProfiles(rawInput);
   const id = input.id?.trim() || slugifyJobId(input.name);
   const principal = opts?.principal ?? undefined;
   const errors = [
     ...validateJobDefinition({ ...input, id }, opts),
+    ...profileErrors,
     ...principalViolations(input, principal),
     ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
   ];
@@ -217,12 +221,14 @@ export function createJob(input: JobDefinitionInput, opts?: JobWriteOptions): Jo
   return job;
 }
 
-export function updateJob(id: string, input: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+export function updateJob(id: string, rawInput: JobDefinitionInput, opts?: JobWriteOptions): JobDefinition {
+  const { input, errors: profileErrors } = pinJobDefinitionApiProfiles(rawInput);
   const existing = getJob(id);
   if (!existing) throw new JobNotFoundError(`Job "${id}" not found`);
   const principal = opts && "principal" in opts ? (opts.principal ?? undefined) : existing.principal;
   const errors = [
     ...validateJobDefinition({ ...input, id }, opts),
+    ...profileErrors,
     ...principalViolations(input, principal),
     ...(opts?.forbidApprovalTimeoutRoutes ? approvalTimeoutRouteErrors(input) : []),
   ];
@@ -293,10 +299,14 @@ function toPayload(def: Record<string, unknown>): JobDefinitionPayload {
 export function exportJobEnvelope(id: string): JobExportEnvelope | null {
   const job = getJob(id);
   if (!job) return null;
+  const payload = toPayload(job as unknown as Record<string, unknown>);
+  const names = apiProfileNamesById();
+  const referenced = Object.fromEntries(jobApiProfileRefs(payload).flatMap((ref) => (names[ref] ? [[ref, names[ref]]] : [])));
   return {
     callboardJobExport: 1,
     exportedAt: new Date().toISOString(),
-    job: toPayload(job as unknown as Record<string, unknown>),
+    job: payload,
+    ...(Object.keys(referenced).length > 0 && { apiProfileNames: referenced }),
   };
 }
 
@@ -355,14 +365,40 @@ export function importJobDefinition(
 
   const createdBy = opts?.createdBy ?? { kind: "api" as const };
   const existing = getJob(id);
+  const exportedNames =
+    "callboardJobExport" in obj && obj.apiProfileNames && typeof obj.apiProfileNames === "object" ? (obj.apiProfileNames as Record<string, unknown>) : {};
+  try {
+    return importAs(existing, id, payload, createdBy, lenient, opts?.mode);
+  } catch (err) {
+    // A profile id from the exporting install: say which profile it was there.
+    if (err instanceof JobValidationError) {
+      throw new JobValidationError(
+        err.errors.map((e) => {
+          const ref = /API profile "([^"]+)"/.exec(e)?.[1];
+          const name = ref !== undefined ? exportedNames[ref] : undefined;
+          return typeof name === "string" ? `${e} (it was the profile named "${name}" where this job was exported; pick a profile here and save again)` : e;
+        }),
+      );
+    }
+    throw err;
+  }
+}
 
+function importAs(
+  existing: JobDefinition | null,
+  id: string,
+  payload: ReturnType<typeof toPayload>,
+  createdBy: NonNullable<JobDefinition["createdBy"]>,
+  lenient: JobValidationOptions,
+  mode: "copy" | "overwrite" | undefined,
+): JobDefinition {
   if (!existing) {
     return createJob({ ...payload, id, createdBy }, lenient);
   }
-  if (opts?.mode === "overwrite") {
+  if (mode === "overwrite") {
     return updateJob(id, { ...payload, id, createdBy }, { ...lenient, principal: null });
   }
-  if (opts?.mode === "copy") {
+  if (mode === "copy") {
     const newId = uniqueJobId(id);
     return createJob({ ...payload, id: newId, createdBy }, lenient);
   }
@@ -504,6 +540,7 @@ export function createRun(
   parent?: RunParentLink,
   rootChatId?: string,
   executionKey?: ExecutionKey,
+  spawnApiProfile?: JobRun["spawnApiProfile"],
 ): JobRun {
   const now = new Date().toISOString();
   const run: JobRun = {
@@ -528,6 +565,7 @@ export function createRun(
     // the spawning chat's tree, never caller-chosen (membership is lineage).
     ...(rootChatId && { rootChatId }),
     ...(executionKey && { executionKey }),
+    ...(spawnApiProfile && { spawnApiProfile }),
     createdAt: now,
     updatedAt: now,
   };
@@ -889,6 +927,13 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
   // Step-level `outputs` is a string[] (the definition-level `outputs` is a
   // Record) — reject the wrong shape here so the runner's iterations never
   // throw on it.
+  // Only the shape here. createJob/updateJob resolve each profile to its id
+  // first (pinJobDefinitionApiProfiles), and the step checks it again when it
+  // starts: profiles can be deleted after the job is saved.
+  const checkApiProfile = (label: string, apiProfile: unknown): void => {
+    if (apiProfile !== undefined && (typeof apiProfile !== "string" || !apiProfile.trim())) errors.push(`${label}: apiProfile must be a profile name or id`);
+  };
+  checkApiProfile("defaults", (input.defaults as { apiProfile?: unknown } | undefined)?.apiProfile);
   const checkStepOutputs = (stepId: string, outputs: unknown): void => {
     if (outputs === undefined) return;
     if (!Array.isArray(outputs) || outputs.some((key) => typeof key !== "string")) {
@@ -948,6 +993,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         else checkTemplate(step.id, "prompt", step.prompt);
         checkStepOutputs(step.id, step.outputs);
         if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        checkApiProfile(`step "${step.id}"`, step.apiProfile);
         if (step.retry && (!Number.isInteger(step.retry.attempts) || step.retry.attempts < 1)) {
           errors.push(`step "${step.id}": retry.attempts must be a positive integer`);
         }
@@ -965,6 +1011,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
         if (!(step.intervalMinutes >= 1)) errors.push(`step "${step.id}": intervalMinutes must be >= 1`);
         if (!Number.isInteger(step.maxAttempts) || step.maxAttempts < 1) errors.push(`step "${step.id}": maxAttempts must be a positive integer`);
         if (step.model && step.provider && !MODEL_CAPABLE_PROVIDERS.includes(step.provider)) errors.push(`step "${step.id}": ${MODEL_PROVIDER_ERROR}`);
+        checkApiProfile(`step "${step.id}"`, step.apiProfile);
         checkTarget(step.id, "onTimeout", step.onTimeout, true);
         break;
       case "wait_event":
@@ -1033,6 +1080,7 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
           if (branch.model && branch.provider && !MODEL_CAPABLE_PROVIDERS.includes(branch.provider)) {
             errors.push(`${label}: ${MODEL_PROVIDER_ERROR}`);
           }
+          checkApiProfile(label, (branch as { apiProfile?: unknown }).apiProfile);
         });
         break;
       }

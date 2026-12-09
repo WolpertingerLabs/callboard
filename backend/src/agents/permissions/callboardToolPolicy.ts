@@ -143,6 +143,8 @@ const CALLBOARD_TOOLS: Readonly<Record<string, Entry>> = {
   // Model catalogues: no user content, cached by the daemon.
   list_anthropic_models: UNGATED,
   list_codex_models: UNGATED,
+  // Names and ids of API profiles; never a credential.
+  list_api_profiles: UNGATED,
   list_openrouter_models: UNGATED,
   list_model_aliases: UNGATED,
   // ── Chat tree metadata, or already capped by an internal ceiling ──

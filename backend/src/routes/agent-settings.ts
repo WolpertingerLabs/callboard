@@ -42,10 +42,15 @@ import { refreshSdkInfoCache } from "../services/sdk-info.js";
 import { resetEngineProbeCaches } from "../services/engine-status.js";
 import { refreshCodexModelsCache } from "../services/codex-models.js";
 import { createLogger } from "../utils/logger.js";
+import { apiProfilesRouter, redactApiProfiles } from "./api-profiles.js";
 
 const log = createLogger("agent-settings-routes");
 
 export const agentSettingsRouter = Router();
+
+// Named API profiles have their own routes; this file's flat PUT edits each
+// provider's Default profile (the top-level fields) and never touches them.
+agentSettingsRouter.use("/profiles", apiProfilesRouter);
 
 /**
  * Sanitize an ordered id list (the favorites). Trims, drops blanks and
@@ -159,6 +164,8 @@ function redactSecrets(settings: AgentSettings): AgentSettings {
     const value = out[field];
     if (typeof value === "string" && value) out[field] = maskSecret(value);
   }
+  // Every named profile's credentials too, each masked from its own value.
+  if (settings.apiProfiles) out.apiProfiles = redactApiProfiles(settings);
   return out;
 }
 
@@ -277,6 +284,7 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     claudeCodeOpenRouterSubagentModel,
     claudeCodeSubscriptionViaOpenRouter,
     disablePromptCaching,
+    piDisablePromptCaching,
     openRouterApiKey,
     openRouterBaseUrl,
     openRouterUtilityCompletions,
@@ -313,6 +321,10 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     autoContinueInterruptedChats,
     autoContinueInterruptedMaxAgeHours,
   } = body;
+  // Not read: `apiProfiles`, `activeApiProfiles` and `defaultApiProfileLabels`.
+  // GET returns the profiles masked, and a page echoing that object back must
+  // not overwrite them — they change only through /profiles, where every mask
+  // is resolved against the profile it came from.
 
   // Empty strings clear an override; undefined leaves the field untouched.
   const normalize = (v: unknown): string | undefined => (typeof v === "string" ? (v.trim() === "" ? undefined : v.trim()) : undefined);
@@ -592,6 +604,7 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
         ...(claudeCodeOpenRouterSubagentModel !== undefined && { claudeCodeOpenRouterSubagentModel: normalize(claudeCodeOpenRouterSubagentModel) }),
         ...(claudeCodeSubscriptionViaOpenRouter !== undefined && { claudeCodeSubscriptionViaOpenRouter: normalizeBool(claudeCodeSubscriptionViaOpenRouter) }),
         ...(disablePromptCaching !== undefined && { disablePromptCaching: normalizeBool(disablePromptCaching) }),
+        ...(piDisablePromptCaching !== undefined && { piDisablePromptCaching: normalizeBool(piDisablePromptCaching) }),
         ...(openRouterApiKey !== undefined && { openRouterApiKey: normalize(openRouterApiKey) }),
         ...(openRouterBaseUrl !== undefined && { openRouterBaseUrl: normalize(openRouterBaseUrl) }),
         ...(openRouterUtilityCompletions !== undefined && { openRouterUtilityCompletions: normalizeBool(openRouterUtilityCompletions) }),

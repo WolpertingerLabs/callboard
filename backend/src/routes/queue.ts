@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { hasNamedHarnessProfiles } from "../services/api-profiles.js";
 import { queueFileService, isValidQueueItemId } from "../services/queue-file-service.js";
 import { sendMessage } from "../services/claude.js";
 import { sendRetiredProviderError } from "../utils/route-errors.js";
@@ -244,6 +245,17 @@ queueRouter.post("/:id/execute-now", async (req, res) => {
   const imageMetadata = imageIds.length ? loadImageBuffers(imageIds) : [];
   if (imageMetadata.length !== imageIds.length) {
     return res.status(409).json({ error: "Some of this draft's images could not be loaded; open the draft to send it" });
+  }
+
+  // A draft for a new chat stores neither its engine nor its API profile, so
+  // it would start on the active Claude Code profile. Once named profiles
+  // exist that may not be the one the user meant: refused until drafts carry
+  // the profile (the client opens the draft and sends it from the composer).
+  if (!queueItem.chat_id && hasNamedHarnessProfiles()) {
+    return res.status(409).json({
+      error: "This draft is for a new chat, and named API profiles exist: open the draft and send it from the composer, which picks the profile.",
+      code: "API_PROFILE_SCOPE_REQUIRED",
+    });
   }
 
   if (executingDrafts.has(queueItem.id)) {

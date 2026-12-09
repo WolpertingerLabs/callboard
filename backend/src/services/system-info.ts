@@ -299,6 +299,9 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
     codexAuthNote,
     voiceInputAvailable,
     readAloudAvailable,
+    // This daemon serves per-chat API profiles (/api/agent-settings/profiles):
+    // lets a client tell an older daemon from a proxy that 404s that route.
+    apiProfiles: true,
     // `acpProviders` (the retired ACP harness's vendor list) is no longer
     // sent. Old bundles read `info.acpProviders ?? []`, so absence reads as
     // "no ACP vendors".

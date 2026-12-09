@@ -32,7 +32,9 @@ import { z } from "zod";
 import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
-import type { EffectiveSettings } from "./effective-settings.js";
+import { effectiveProvenance, type EffectiveSettings } from "./effective-settings.js";
+import { runChatModelCompletion } from "./chat-model-completion.js";
+import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
 import { isOpenRouterUtilityCompletionEnabled, resolveUtilityModel, runOpenRouterCompletion } from "./openrouter-completion.js";
@@ -42,6 +44,9 @@ import { prepareThemeWrite, describeFailures, describeCorrections } from "./them
 import { THEME_VARIABLE_NAMES } from "./theme-variables.js";
 
 const log = createLogger("quick-completion");
+
+/** A utility completion on a Codex or pi chat's own harness: a full harness run, so allowed longer than the SDK path. */
+const CHAT_HARNESS_UTILITY_TIMEOUT_MS = 2 * 60 * 1000;
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -148,6 +153,34 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
     return runOpenRouterCompletion({ prompt, systemPrompt, model: orModel, effort, settings, ...(signal && { signal }) });
   }
   if (signal?.aborted) throw new Error("quickCompletion cancelled before it started");
+
+  // A Codex or pi chat on a named API profile keeps its content on that
+  // profile: with OpenRouter out of the picture (its link is "none", or the
+  // linked credential does not do utility completions), the fallback below —
+  // the Claude Code SDK on whatever Claude Code profile is active — would send
+  // it somewhere the chat was moved off. So it runs on the chat's own harness.
+  //
+  // What this path drops, deliberately: the `model` tier ("haiku" / "sonnet"
+  // names Claude Code's roles, not a Codex or pi model), `effort` and `tools`
+  // (the harness's own run has neither knob in runChatModelCompletion). The
+  // completion runs on the chat's configured model at its default effort, under
+  // CHAT_HARNESS_UTILITY_TIMEOUT_MS; title and branch name fall back to their
+  // non-model defaults on a timeout, and the permission review escalates to
+  // the human. Pinned in quick-completion.api-profile.test.ts.
+  const origin = effectiveProvenance(settings);
+  if (origin?.harness && origin.harness !== "claude-code" && origin.profileId !== DEFAULT_API_PROFILE_ID) {
+    log.debug(`quickCompletion — backend=${origin.harness} (the chat's own API profile), effort=${effort}`);
+    const started = Date.now();
+    const text = await runChatModelCompletion({
+      provider: origin.harness,
+      prompt,
+      ...(systemPrompt && { systemPrompt }),
+      settings,
+      ...(signal && { signal }),
+      timeoutMs: CHAT_HARNESS_UTILITY_TIMEOUT_MS,
+    });
+    return { text, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, durationMs: Date.now() - started };
+  }
 
   const agentProvider = getAgentProvider("claude-code");
 
