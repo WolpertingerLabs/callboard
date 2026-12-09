@@ -28,6 +28,8 @@
  *  - A start that never settles: raced against a timeout, after which the
  *    item is `failed` (takeable again) and a late start is aborted.
  */
+import { parseChatMetadata } from "../utils/chat-metadata.js";
+import { API_PROFILE_CHANGED, storedApiProfile } from "./expected-api-profile.js";
 import type { EventEmitter } from "events";
 import { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } from "./held-message-service.js";
 import { sessionRegistry } from "./session-registry.js";
@@ -147,6 +149,21 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
     heldMessageService.markFailed(chatId, item.id, "The chat no longer has a readable record.");
     log.warn(`Held message ${item.id} on ${chatId} not sent: the chat has no readable record`);
     return false;
+  }
+
+  // The chat was switched to another API profile after this was held: the
+  // message was written for the old one, so it is handed back (Resend or
+  // Discard), never sent to a profile its author didn't send it to.
+  if (item.apiProfileAtHold !== undefined) {
+    const currentApiProfile = storedApiProfile(parseChatMetadata(storedChatRecord(chatId)?.metadata));
+    if (currentApiProfile !== item.apiProfileAtHold) {
+      heldMessageService.markFailed(chatId, item.id, "The chat was switched to another API profile after this was held, so it wasn't sent.", {
+        blockedReason: API_PROFILE_CHANGED,
+        currentApiProfile,
+      });
+      log.warn(`Held message ${item.id} on ${chatId} not sent: the chat's API profile changed since it was held`);
+      return false;
+    }
   }
 
   // From here until the turn registers (or fails), the chat reads as busy to

@@ -196,6 +196,13 @@ describe("native Codex replay", () => {
     ];
     const listed = withNativeCodexChats(state.chats);
     for (const id of [CHILD, LEAF]) expect(JSON.parse(listed.find((chat) => chat.id === id)!.metadata!)).toMatchObject({ apiProfileId: "prof_hipaa" });
+    // The content lineage follows the same chain.
+    state.chats[0].metadata = JSON.stringify({ provider: "codex", apiProfileId: "prof_open", contentOrigin: { provider: "claude-code", id: "prof_hipaa" } });
+    for (const id of [CHILD, LEAF]) {
+      expect(JSON.parse(withNativeCodexChats(state.chats).find((chat) => chat.id === id)!.metadata!)).toMatchObject({
+        contentOrigin: { provider: "claude-code", id: "prof_hipaa" },
+      });
+    }
     // A parent on Default stamps nothing.
     state.chats[0].metadata = JSON.stringify({ provider: "codex" });
     expect(JSON.parse(withNativeCodexChats(state.chats).find((chat) => chat.id === CHILD)!.metadata!)).not.toHaveProperty("apiProfileId");

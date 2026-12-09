@@ -271,6 +271,14 @@ describe("POST /:id/rerun", () => {
     expect(calls.send.at(-1)).toMatchObject({ apiProfile: "prof_hipaa" });
   });
 
+  it("carries the chat's contentOrigin on both paths, so its policy keeps binding the continuation", async () => {
+    const origin = { provider: "claude-code", id: "prof_origin" };
+    const forked = await rerun(makeChat({ contentOrigin: origin }).id, { timestamp: t(10) });
+    expect(metaOf(forked.body.chat.id)).toMatchObject({ contentOrigin: origin });
+    await rerun(makeChat({ contentOrigin: origin }).id, { timestamp: t(0) });
+    expect(calls.send.at(-1)).toMatchObject({ contentOrigin: origin });
+  });
+
   it("on an assistant message: reruns the user prompt it answers, not a tool result", async () => {
     const chat = makeChat({ provider: "codex", model: "gpt-5.5" });
     const res = await rerun(chat.id, { timestamp: t(13), role: "assistant" });

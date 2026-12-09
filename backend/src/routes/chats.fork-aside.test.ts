@@ -239,6 +239,14 @@ describe("POST /api/chats/:id/fork kind aside", () => {
     expect(res.chat).not.toHaveProperty("started");
   });
 
+  it("an aside keeps the chat's contentOrigin", async () => {
+    const origin = { provider: "claude-code", id: "prof_origin" };
+    setParent({ contentOrigin: origin });
+    const res = await aside();
+    expect(res.code).toBe(201);
+    expect(res.meta.contentOrigin).toEqual(origin);
+  });
+
   it("stores which repeat of a passage each quote is, and refuses a malformed one", async () => {
     setParent({});
     const res = await aside({ quotes: [{ ...quote(T0, "again"), occurrence: 1 }, quote(T1, "second")] });

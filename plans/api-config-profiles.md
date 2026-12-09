@@ -779,8 +779,9 @@ being switched *from*.
     `talk_to_agent`, job runs (`spawnApiProfile.contentOrigin`, inherited by
     sub-jobs and stamped on step chats), and agent-saved cron and trigger
     actions (`action.contentOrigin`).
-  - Same-engine forks, asides and continuations keep it. A user's hand-off to
-    another engine starts none.
+  - Forks (to the same engine or another one), asides, continuations and
+    Codex native children keep it. A user's move to another engine doesn't
+    unbind the agents in the new chat.
   - `continue_chat` stays within one lineage.
 - **Reads.** The read side of the same policy (`readRefusal`): an MCP tool
   returns another chat's content only when that chat is not bound to a
@@ -793,15 +794,69 @@ being switched *from*.
   - `list_pending_requests` leaves out such a child's pending tool input.
   - Reads in the UI are not affected.
 
+### Round 4
+
+- **Reading taints the reader.** When an agent reads a chat whose content is
+  bound to a contained profile (its own or its `contentOrigin`) from a chat
+  that is not on that profile itself, the reader takes that binding as its own
+  `contentOrigin`, persisted (`taintReaderOnRead`). So the two-hop leak through
+  a read (an allowed open profile reads HIPAA content, then hands it to
+  Default) is refused the same way as the hand-off chain. One chat carries one
+  origin: a reader already bound to a different one is refused. The tools read
+  the origin live, so the binding applies within the same turn. This covers
+  `read_session_messages`, `search_chats`, `get_chat_tree`,
+  `list_pending_requests`, `list_job_runs` and `get_job_run`.
+- **Job runs.** `list_job_runs` and `get_job_run` apply the read policy to a
+  run's `spawnApiProfile` (with its `contentOrigin`). For a caller it refuses,
+  the run's inputs, outputs, title, approval message and step details are
+  withheld (`contentWithheld`); its structure and states stay.
+- **Cost.** `search_chats` and `get_chat_tree` read each row's lineage from
+  one snapshot of the stored records per call (`readPolicyScope`), never a
+  per-row lookup. They skip the filter entirely when nothing can be governed:
+  no named harness profile, and no chat carrying a `contentOrigin`.
+- **An origin naming a deleted profile stays contained for good.** A deleted
+  profile allows nothing, so those chats can't be read by any agent tool, and
+  every agent hand-off from them is refused. This fails closed. Only the user
+  can move such content (switching the chat's own profile doesn't clear its
+  origin). PR 3 shows it as "content from a deleted profile".
+- **Non-route toggles.** `CLAUDE_CODE_USE_POWERSHELL_TOOL`,
+  `CLAUDE_CODE_USE_NATIVE_FILE_SEARCH` and `CLAUDE_CODE_USE_COWORK_PLUGINS`
+  are exempt from the prefix blanking (`CLAUDE_ROUTE_VAR_EXCEPTIONS`).
+  Everything else under the prefixes is still blanked, `CLAUDE_CODE_USE_CCR_V2`
+  included. The CI guard checks each exemption is still a name the CLI reads.
+- **Held messages and voice (`expectedApiProfile`).**
+  - `POST /api/chats/:id/held` accepts `expectedApiProfile`. A mismatch is a
+    409 `api_profile_changed` with `currentApiProfile`.
+  - The chat's profile at hold time is recorded on the item
+    (`apiProfileAtHold`). If the chat is on another profile when the turn
+    comes, the item is not sent: it is handed back `failed` with
+    `blockedReason: "api_profile_changed"` and `currentApiProfile`, and the
+    UI offers Resend or Discard.
+  - `POST /api/voice/transcribe` and `/speech` accept `expectedApiProfile`
+    alongside `chatId`, with the same 409.
+
 ### Residuals
 
-- **Shared stores.** Storage items, artifacts and canvases record no owning
-  chat, so the read rules can't scope them: a contained chat's agent that
-  saves content there makes it readable from any chat.
-- **What a contained policy can't stop.** An agent with Bash can still `curl`
-  content anywhere. Drawlatch proxy tools, `notify_user` and third-party MCP
-  servers are outside the policy too. It guards against accidents and
-  injection steering, not a determined agent.
+- **What a contained policy can't stop.**
+  - An agent with Bash can still `curl` content anywhere.
+  - Drawlatch proxy tools, `notify_user` and third-party MCP servers are
+    outside the policy too.
+  - **Transcript files** (`~/.claude/projects/**`, `$CODEX_HOME/sessions/**`,
+    the pi session dir) are ordinary files: a chat with file-read access can
+    read another chat's transcript with its file tools, whatever the MCP read
+    tools refuse.
+  - **Shared stores** (storage items, artifacts, canvases) record no owning
+    chat. A contained chat's agent that saves content there makes it readable
+    from any chat.
+
+  The policy guards against accidents and injection steering, not a
+  determined agent.
+- **Same-user filesystem access** is OS territory. Anything running as the
+  same user can read files or swap the per-spawn `--settings` file between
+  its write and the spawn (see `protected-paths.ts`).
+- **The route-variable guard** only finds names matching its patterns. A
+  future switch named outside them (say `CLAUDE_CODE_ENABLE_X_PROVIDER`)
+  wouldn't be caught; the prefix rule covers most such additions.
 - **Managed (enterprise policy) Claude Code settings** outrank flag-level
   settings, so a managed `env` would still apply.
 - **pi's own tools** run in the daemon's process and inherit its environment,

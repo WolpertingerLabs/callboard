@@ -261,10 +261,28 @@ export function withNativeCodexChats(stored: Chat[]): Chat[] {
     }
     return undefined;
   };
+  // The content lineage (contentOrigin) follows the same chain.
+  const inheritedOrigin = (metadata: Record<string, unknown>): unknown => {
+    let current = metadata;
+    for (let depth = 0; depth < 32; depth++) {
+      if (current.contentOrigin && typeof current.contentOrigin === "object") return current.contentOrigin;
+      const parent = typeof current.parentChatId === "string" ? current.parentChatId : undefined;
+      const next = parent ? (metaById.get(parent) ?? (bySession.has(parent) ? metaById.get(bySession.get(parent)!.id) : undefined)) : undefined;
+      if (!next || next === current) return undefined;
+      current = next;
+    }
+    return undefined;
+  };
   for (const { metadata } of discovered) {
-    if (!metadata.nativeAgent || (typeof metadata.apiProfileId === "string" && metadata.apiProfileId)) continue;
-    const apiProfileId = inheritedProfile(metadata);
-    if (apiProfileId) metadata.apiProfileId = apiProfileId;
+    if (!metadata.nativeAgent) continue;
+    if (!(typeof metadata.apiProfileId === "string" && metadata.apiProfileId)) {
+      const apiProfileId = inheritedProfile(metadata);
+      if (apiProfileId) metadata.apiProfileId = apiProfileId;
+    }
+    if (!metadata.contentOrigin) {
+      const origin = inheritedOrigin(metadata);
+      if (origin) metadata.contentOrigin = origin;
+    }
   }
   for (const { entry, chat, metadata } of discovered) {
     if (!chat && !metadata.nativeAgent && !anchors.has(entry.sessionId)) continue;

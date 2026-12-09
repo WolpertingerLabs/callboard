@@ -75,8 +75,8 @@ const call = async (tools: Tool[], name: string, args: Record<string, unknown>) 
   if (!tool) throw new Error(`no tool ${name}`);
   return (await tool.handler(args as never)).content.map((c) => c.text ?? "").join("");
 };
-const chatTools = (apiProfileId: string, contentOrigin?: ApiProfileRef) =>
-  buildCallboardToolsSpec(() => "caller-chat", undefined, {
+const chatTools = (apiProfileId: string, contentOrigin?: ApiProfileRef, callerChatId = "caller-chat") =>
+  buildCallboardToolsSpec(() => callerChatId, undefined, {
     provider: "claude-code",
     apiProfileId,
     ...(contentOrigin && { contentOrigin }),
@@ -171,7 +171,9 @@ describe("reading another chat's content", () => {
     }
     // On the profile, or one it allows: read as before.
     expect(await call(chatTools(hipaa.id), "read_session_messages", { chatId: hipaaChat.id })).not.toMatch(/api_profile_contained/);
-    expect(await call(chatTools(x.id), "read_session_messages", { chatId: boundX.id })).not.toMatch(/api_profile_contained/);
+    // An X reader of HIPAA-bound content is allowed (HIPAA allows X), and takes on the binding (see the taint tests).
+    const xReader = chatFileService.createChat(dataDir, "s-x-reader-1", JSON.stringify({ apiProfileId: x.id }));
+    expect(await call(chatTools(x.id, undefined, xReader.id), "read_session_messages", { chatId: boundX.id })).not.toMatch(/api_profile_contained/);
     expect(await call(chatTools("default"), "read_session_messages", { chatId: plain.id })).not.toMatch(/api_profile_contained/);
   });
 
@@ -196,5 +198,82 @@ describe("reading another chat's content", () => {
     expect(JSON.stringify(tree)).toContain(child.id);
     const onHipaa = JSON.parse(await call(chatTools(hipaa.id), "get_chat_tree", { chatId: plain.id, space: "all" }));
     expect(JSON.stringify(onHipaa)).toContain("LINEAGE-SECRET child title");
+  });
+});
+
+describe("reading taints the reader", () => {
+  const hipaaChat = chatFileService.createChat(dataDir, "s-taint-hipaa", JSON.stringify({ apiProfileId: hipaa.id }));
+
+  it("a chat on an allowed profile that reads HIPAA content takes the HIPAA origin, so the two-hop leak through a read is refused", async () => {
+    const reader = chatFileService.createChat(dataDir, "s-taint-reader", JSON.stringify({ apiProfileId: x.id }));
+    expect(await call(chatTools(x.id, undefined, reader.id), "read_session_messages", { chatId: hipaaChat.id })).not.toMatch(/api_profile_contained/);
+    expect(JSON.parse(chatFileService.getChat(reader.id)!.metadata!).contentOrigin).toEqual(HIPAA_ORIGIN);
+    // Same turn (the tools read the origin live) and later turns alike: a hand-off to Default is now refused.
+    expect(await call(chatTools(x.id, undefined, reader.id), "start_chat_session", { prompt: "p", folder: dataDir, apiProfile: "default" })).toMatch(
+      /api_profile_contained/,
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it("a reader on the binding profile itself is not re-stamped; one bound to another origin is refused", async () => {
+    const own = chatFileService.createChat(dataDir, "s-taint-own", JSON.stringify({ apiProfileId: hipaa.id }));
+    await call(chatTools(hipaa.id, undefined, own.id), "read_session_messages", { chatId: hipaaChat.id });
+    expect(JSON.parse(chatFileService.getChat(own.id)!.metadata!)).not.toHaveProperty("contentOrigin");
+    const other = createApiProfile("claude-code", { name: "Lineage other" });
+    updateApiProfile("claude-code", hipaa.id, {
+      allowedHandoffProfiles: [
+        { provider: "claude-code", id: x.id },
+        { provider: "claude-code", id: other.id },
+      ],
+    });
+    const otherOrigin = { provider: "claude-code" as const, id: other.id };
+    const bound = chatFileService.createChat(dataDir, "s-taint-bound-other", JSON.stringify({ apiProfileId: x.id, contentOrigin: otherOrigin }));
+    expect(await call(chatTools(x.id, otherOrigin, bound.id), "read_session_messages", { chatId: hipaaChat.id })).toMatch(/already carries content bound/);
+    expect(JSON.parse(chatFileService.getChat(bound.id)!.metadata!).contentOrigin).toEqual(otherOrigin);
+    updateApiProfile("claude-code", hipaa.id, { allowedHandoffProfiles: [{ provider: "claude-code", id: x.id }] });
+  });
+});
+
+describe("job runs spawned from a governed chat", () => {
+  it("list_job_runs and get_job_run withhold inputs, outputs, title and details from a caller the policy refuses", async () => {
+    store.createJob({
+      id: "lineage-run",
+      name: "lineage run",
+      inputs: [{ key: "task", required: false }],
+      steps: [{ id: "a", type: "agent", prompt: "x", folder: dataDir }],
+    } as never);
+    const runId = (
+      JSON.parse(await call(chatTools(hipaa.id), "spawn_job", { jobId: "lineage-run", inputs: { task: "RUN-SECRET input" } })) as { runId: string }
+    ).runId;
+    store.setRunTitle(runId, "RUN-SECRET title");
+    const fromDefault = JSON.parse(await call(chatTools("default"), "get_job_run", { runId }));
+    expect(JSON.stringify(fromDefault)).not.toMatch(/RUN-SECRET/);
+    expect(fromDefault.run.contentWithheld).toBeDefined();
+    expect(fromDefault.run.status).toBeDefined();
+    const listed = JSON.parse(await call(chatTools("default"), "list_job_runs", { jobId: "lineage-run" }));
+    expect(JSON.stringify(listed)).not.toMatch(/RUN-SECRET/);
+    expect(listed.runs[0]).toMatchObject({ runId, contentWithheld: true });
+    // On the profile: in full.
+    expect(await call(chatTools(hipaa.id), "get_job_run", { runId })).toMatch(/RUN-SECRET input/);
+    expect(await call(chatTools(hipaa.id), "list_job_runs", { jobId: "lineage-run" })).toMatch(/RUN-SECRET title/);
+  });
+});
+
+describe("cost of the read filters", () => {
+  it("search_chats and get_chat_tree never look chats up one by one, and skip the filter when nothing can be governed", async () => {
+    const { readPolicyScope } = await import("./api-profile-choice.js");
+    const plain = chatFileService.createChat(dataDir, "s-cost-plain", JSON.stringify({ title: "COST plain" }));
+    const scan = vi.spyOn(chatFileService, "getChat");
+    try {
+      await call(chatTools("default"), "search_chats", { query: "COST", space: "all" });
+      await call(chatTools("default"), "get_chat_tree", { chatId: plain.id, space: "all" });
+      // Only the requested chat and the caller itself (its space): nothing per row or node,
+      // although every stored chat is a search row here.
+      expect(scan.mock.calls.filter(([id]) => id !== plain.id && id !== "caller-chat")).toEqual([]);
+    } finally {
+      scan.mockRestore();
+    }
+    // With named profiles present, a scope is built; with none and no lineage anywhere, none.
+    expect(readPolicyScope()).toBeDefined();
   });
 });

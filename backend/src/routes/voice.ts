@@ -45,6 +45,7 @@ import { chatFileService } from "../services/chat-file-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { SettingsUnreadableError, apiProfileRefusal, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
 import { isPlainChatId } from "../utils/chat-id.js";
+import { apiProfileChanged, parseExpectedApiProfile } from "../services/expected-api-profile.js";
 import { hasNamedHarnessProfiles } from "../services/api-profiles.js";
 
 const log = createLogger("voice");
@@ -68,7 +69,9 @@ export const voiceRouter = Router();
  * sending a named-profile chat's audio or text to the account-wide key.
  * An unreadable settings file is a 503, never the ambient credentials.
  */
-function voiceSettings(body: unknown): { settings: EffectiveSettings } | { status: 400 | 404 | 409 | 503; error: string; code: string } {
+function voiceSettings(
+  body: unknown,
+): { settings: EffectiveSettings } | { status: 400 | 404 | 409 | 503; error: string; code: string; currentApiProfile?: string } {
   const fields = (body ?? {}) as Record<string, unknown>;
   const raw = fields.chatId;
   try {
@@ -93,6 +96,13 @@ function voiceSettings(body: unknown): { settings: EffectiveSettings } | { statu
     const chat = chatFileService.getChat(raw);
     if (!chat) return { status: 404, error: "Chat not found", code: VOICE_ERROR_CODES.chatNotFound };
     const meta = parseChatMetadata(chat.metadata);
+    // A tab that believes the chat is on another profile (it was switched
+    // elsewhere): refused, so its audio or text never goes to a credential
+    // the user didn't expect.
+    const expected = parseExpectedApiProfile(fields.expectedApiProfile);
+    if ("error" in expected) return { status: 400, error: expected.error, code: "INVALID_EXPECTED_API_PROFILE" };
+    const changed = apiProfileChanged(expected.value, meta);
+    if (changed) return { status: 409, error: changed.error, code: changed.code, currentApiProfile: changed.currentApiProfile };
     return { settings: resolveEffectiveSettings({ kind: "chat", provider: typeof meta.provider === "string" ? meta.provider : undefined, meta }) };
   } catch (error) {
     // A chat on a deleted or misconfigured profile, or a new chat naming an unknown one: never another profile's credential.
@@ -196,7 +206,9 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
   }
   const scoped = voiceSettings(req.body);
   if ("status" in scoped) {
-    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    res
+      .status(scoped.status)
+      .json({ error: scoped.error, code: scoped.code, ...(scoped.currentApiProfile && { currentApiProfile: scoped.currentApiProfile }) });
     return;
   }
 
@@ -285,7 +297,9 @@ voiceRouter.post("/speech", async (req, res) => {
   if (!normalizeSpeechInput(raw)) return void noText();
   const scoped = voiceSettings(req.body);
   if ("status" in scoped) {
-    res.status(scoped.status).json({ error: scoped.error, code: scoped.code });
+    res
+      .status(scoped.status)
+      .json({ error: scoped.error, code: scoped.code, ...(scoped.currentApiProfile && { currentApiProfile: scoped.currentApiProfile }) });
     return;
   }
 

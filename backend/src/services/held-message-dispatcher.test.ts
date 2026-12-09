@@ -40,7 +40,11 @@ const { sessionRegistry } = await import("./session-registry.js");
 /** Chats with no stored record — every other chat here has one (delivery requires it). */
 const noRecord = new Set<string>();
 const { chatFileService } = await import("./chat-file-service.js");
-vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) => (noRecord.has(id) ? null : ({ id } as never)));
+/** Stored metadata, for chats whose record carries some (an API profile stamp). */
+const recordMeta = new Map<string, string>();
+vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) =>
+  noRecord.has(id) ? null : ({ id, ...(recordMeta.has(id) && { metadata: recordMeta.get(id) }) } as never),
+);
 const { initSessionCompletionHandler, handleChatIdle, setIdleDeliveryHook } = await import("./session-completion-handler.js");
 const { initHeldMessageDispatcher, deliverHeld, cancelHeldDelivery, dispatcherDeps, hasTimedOutStart } = await import("./held-message-dispatcher.js");
 const { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } = await import("./held-message-service.js");
@@ -158,6 +162,37 @@ describe("held-message dispatcher", () => {
     });
     expect(heldMessageService.list(id)).toEqual([]);
     expect(sessionRegistry.isStarting(id)).toBe(false);
+  });
+
+  it("does not send a message held on another API profile than the chat is on now: hands it back with the reason", async () => {
+    const id = chat();
+    heldMessageService.add(id, { text: "held on the old profile", apiProfileAtHold: "prof_old" });
+    heldMessageService.add(id, { text: "behind it", apiProfileAtHold: "prof_old" });
+    recordMeta.set(id, JSON.stringify({ apiProfileId: "prof_new" }));
+    await stop(id);
+    expect(startChatTurn).not.toHaveBeenCalled();
+    const [blocked, behind] = heldMessageService.list(id);
+    expect(blocked).toMatchObject({ state: "failed", blockedReason: "api_profile_changed", currentApiProfile: "prof_new", text: "held on the old profile" });
+    // What was queued behind it waits on the user, as after any failed delivery.
+    expect(behind.state).toBe("paused");
+  });
+
+  it("sends a message held on the profile the chat is still on; and one from an older daemon (no recorded profile) as before", async () => {
+    const id = chat();
+    recordMeta.set(id, JSON.stringify({ apiProfileId: "prof_same" }));
+    heldMessageService.add(id, { text: "same", apiProfileAtHold: "prof_same" });
+    await stop(id);
+    expect(startChatTurn).toHaveBeenCalledOnce();
+    const legacy = chat();
+    recordMeta.set(legacy, JSON.stringify({ apiProfileId: "prof_any" }));
+    heldMessageService.add(legacy, { text: "old item" });
+    await stop(legacy);
+    expect(startChatTurn).toHaveBeenCalledTimes(2);
+    // An unstamped chat is on Default.
+    const plain = chat();
+    heldMessageService.add(plain, { text: "default", apiProfileAtHold: "default" });
+    await stop(plain);
+    expect(startChatTurn).toHaveBeenCalledTimes(3);
   });
 
   it("sends one item per idle transition, in order", async () => {

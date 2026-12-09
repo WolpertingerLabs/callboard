@@ -947,8 +947,20 @@ const CLAUDE_CODE_MODEL_VARS = [
 ] as const;
 /** The claude.ai login's variables: left alone in the login's own modes, blanked in every other. */
 const CLAUDE_LOGIN_VARS = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"]);
-/** Matches {@link isClaudeRouteVar} but configures Claude Code, not where it sends anything. */
-const CLAUDE_ROUTE_VAR_EXCEPTIONS = new Set(["ANTHROPIC_CONFIG_DIR"]);
+/**
+ * Matches {@link isClaudeRouteVar}'s prefixes but configures Claude Code, not
+ * where it sends a request: blanking them would only cost a named-profile
+ * chat features. Each was checked against the bundled CLI. Anything not
+ * listed under those prefixes stays blanked (fail safe), so a new provider
+ * switch is never let through by accident. `CLAUDE_CODE_USE_CCR_V2` is not
+ * here: it changes the transport to Claude Code's remote backend.
+ */
+export const CLAUDE_ROUTE_VAR_EXCEPTIONS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_CONFIG_DIR",
+  "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+  "CLAUDE_CODE_USE_NATIVE_FILE_SEARCH",
+  "CLAUDE_CODE_USE_COWORK_PLUGINS",
+]);
 
 /**
  * Whether `name` can choose where Claude Code sends a request, or with which

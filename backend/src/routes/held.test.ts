@@ -91,6 +91,20 @@ beforeEach(() => {
 });
 
 describe("POST /:id/held", () => {
+  it("records the chat's profile on the item; a stale expectedApiProfile is refused before anything is held", async () => {
+    const id = runningChat(JSON.stringify({ apiProfileId: "prof_new" }));
+    const stale = await call(hold, { id }, { text: "x", expectedApiProfile: "prof_old" });
+    expect(stale).toMatchObject({ status: 409, body: { code: "api_profile_changed", currentApiProfile: "prof_new" } });
+    expect((await call(list, { id })).body.heldMessages).toEqual([]);
+    const ok = await call(hold, { id }, { text: "x", expectedApiProfile: "prof_new" });
+    expect(ok.status).toBe(201);
+    expect(ok.body.heldMessage.apiProfileAtHold).toBe("prof_new");
+    // Omitted: held as before, the profile still recorded (Default when unstamped).
+    const plain = runningChat();
+    expect((await call(hold, { id: plain }, { text: "y" })).body.heldMessage.apiProfileAtHold).toBe("default");
+    expect((await call(hold, { id: plain }, { text: "y", expectedApiProfile: "HIPAA" })).status).toBe(400);
+  });
+
   it("holds a message on a running chat and returns the list", async () => {
     const id = runningChat();
     const state = await call(hold, { id }, { text: "after", images: [{ id: IMG, originalName: "dir/a.png" }], model: "opus", maxTurns: 3 });

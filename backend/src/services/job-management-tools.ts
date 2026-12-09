@@ -11,14 +11,14 @@ import { assertJobReasoningEfforts } from "./job-reasoning-validation.js";
  * Agent sessions get them only on the "callboard" server (claude.ts skips
  * them on callboard-tools there) so each session sees exactly one copy.
  */
-import { jobDefinitionContainmentRefusal } from "./api-profile-choice.js";
+import { jobDefinitionContainmentRefusal, readPolicyScope, type ContentSource } from "./api-profile-choice.js";
 import { z } from "zod";
 import { defineTool } from "../agents/ports/tools.js";
 import type { AnyToolDefinition } from "../agents/ports/tools.js";
 import { listJobs, getJob, createJob, updateJob, deleteJob, listRuns, getRun, JobValidationError } from "./job-store.js";
 import { spawnJobRun, respondToApproval, cancelRun, pauseRun, resumeRun, retryRunStep, assertRunWithinPrincipal } from "./job-runner.js";
 import { chatFileService } from "./chat-file-service.js";
-import type { JobDefinition, JobPrincipal, JobRun, JobRunStatus } from "shared";
+import type { JobDefinition, JobPrincipal, JobRun, JobRunListItem, JobRunStatus } from "shared";
 import type { DefaultPermissions } from "shared/types/index.js";
 import { guardUnattendedTools } from "./permission-ceiling.js";
 
@@ -38,6 +38,14 @@ export interface JobToolsContext {
   getChatId?: () => string;
   /** The calling chat's engine and API profile — recorded on a spawned run for its same-engine steps. */
   getApiProfile?: () => JobRun["spawnApiProfile"] | undefined;
+  /**
+   * Whether the calling chat may read content bound to a profile (the read
+   * side of contentPolicy, see api-profile-choice.ts makeReadAdmitter). A run
+   * spawned from a chat bound to a contained profile has its inputs, outputs,
+   * title, approval message and step details withheld from callers it refuses.
+   * Absent ⇒ every run reads in full.
+   */
+  admitRead?: (target: ContentSource) => string | undefined;
   /**
    * Live read of the calling session's effective permissions. Job steps run
    * allow-all, so the tools in {@link JOB_UNATTENDED_TOOLS} are refused unless
@@ -198,6 +206,49 @@ function condenseRun(run: JobRun) {
     createdAt: run.createdAt,
     ...(run.endedAt && { endedAt: run.endedAt }),
   };
+}
+
+/**
+ * Whether `run`'s content is withheld from this caller: the run was spawned
+ * from a chat bound to a contained profile (`spawnApiProfile`, with its
+ * `contentOrigin`) the caller isn't on or allowed by. Its inputs are that
+ * chat's content and its steps ran on that profile.
+ */
+function runWithheld(run: JobRun | null, ctx: JobToolsContext): boolean {
+  if (!run?.spawnApiProfile || !ctx.admitRead) return false;
+  const { provider, apiProfileId, contentOrigin } = run.spawnApiProfile;
+  return !!ctx.admitRead({ provider, apiProfileId, contentOrigin });
+}
+
+/** A condensed run with its content (inputs, outputs, approval message, step details) withheld; structure and states stay. */
+function withholdRunContent(run: ReturnType<typeof condenseRun>) {
+  const { inputs: _inputs, outputs: _outputs, ...rest } = run as ReturnType<typeof condenseRun> & { outputs?: unknown };
+  void _inputs;
+  void _outputs;
+  const activeStep = rest.activeStep && {
+    ...rest.activeStep,
+    approvalMessage: undefined,
+    ...(rest.activeStep.parallel && {
+      parallel: {
+        ...rest.activeStep.parallel,
+        branches: Object.fromEntries(Object.entries(rest.activeStep.parallel.branches).map(([id, b]) => [id, { ...b, detail: undefined }])),
+      },
+    }),
+  };
+  return {
+    ...rest,
+    ...(activeStep && { activeStep }),
+    history: rest.history.map(({ outputs: _o, detail: _d, ...h }) => (void _o, void _d, h)),
+    contentWithheld:
+      "This run was spawned from a chat whose content is kept on an API profile this chat isn't on: its inputs, outputs and messages are withheld.",
+  };
+}
+
+/** A run listing row with its agent-written title withheld. */
+function withholdListItem(item: JobRunListItem): JobRunListItem & { contentWithheld: true } {
+  const { title: _title, ...rest } = item;
+  void _title;
+  return { ...rest, contentWithheld: true };
 }
 
 /** Build the job management tool set with the caller's attribution baked in. */
@@ -400,7 +451,10 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       },
       async (args) => {
         try {
-          const runs = listRuns({ jobId: args.jobId, status: args.status as JobRunStatus | undefined, limit: args.limit ?? 20 });
+          const listed = listRuns({ jobId: args.jobId, status: args.status as JobRunStatus | undefined, limit: args.limit ?? 20 });
+          // Nothing can be governed (no named profiles, no lineage): no per-run reads.
+          const runs =
+            readPolicyScope() && ctx.admitRead ? listed.map((item) => (runWithheld(getRun(item.runId), ctx) ? withholdListItem(item) : item)) : listed;
           return { content: [{ type: "text" as const, text: JSON.stringify({ runs }) }] };
         } catch (err: any) {
           return jobError(err);
@@ -417,7 +471,8 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
       async (args) => {
         const run = getRun(args.runId);
         if (!run) return error(`Job run "${args.runId}" not found`);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ run: condenseRun(run) }) }] };
+        const condensed = condenseRun(run);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ run: runWithheld(run, ctx) ? withholdRunContent(condensed) : condensed }) }] };
       },
     ),
 

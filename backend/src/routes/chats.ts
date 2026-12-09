@@ -1720,9 +1720,10 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     ...(model && { model }),
     ...inheritedChatFields(meta),
     ...(forkProfileId !== DEFAULT_API_PROFILE_ID && { apiProfileId: forkProfileId }),
-    // Same engine, same conversation: the same content lineage. A hand-off to
-    // another engine is the user's explicit move and starts none.
-    ...(!isHandoff && meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
+    // The same content, so the same lineage. Kept across a hand-off to another
+    // engine too: the user moved the chat, but agents in the new chat stay
+    // bound by the profile its content came from.
+    ...(meta.contentOrigin && { contentOrigin: meta.contentOrigin }),
     ...(asideSpec && {
       // None for an aside at the latest message: `forkedAt` alone places its marker.
       ...(asideSpec.quotes.length > 0 && { asideQuotes: asideSpec.quotes }),
