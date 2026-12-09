@@ -50,6 +50,7 @@ vi.mock("../api", async (importOriginal) => ({
         ? [
             { role: "user", type: "text", content: "first question", timestamp: Q1 },
             { role: "assistant", type: "text", content: "first answer", timestamp: A1 },
+            ...(session.renders ? RENDER_MESSAGES : []),
           ]
         : [
             { role: "user", type: "text", content: "why so?", timestamp: "2026-01-01T11:00:00.000Z" },
@@ -67,7 +68,33 @@ vi.mock("../api", async (importOriginal) => ({
   stopChat: vi.fn(async () => ({ stopped: true })),
   deleteDraft: vi.fn(async () => ({})),
 }));
-const session = vi.hoisted(() => ({ metadataVersion: 0, treeFails: false }));
+const session = vi.hoisted(() => ({ metadataVersion: 0, treeFails: false, renders: false }));
+/** With `session.renders`: an artifact and an image after the first answer, at message indices 2–5. */
+const RENDER_MESSAGES = vi.hoisted(() => {
+  const pair = (id: string, toolName: string, payload: unknown) => [
+    { role: "assistant", type: "tool_use", toolUseId: id, toolName, content: "{}", timestamp: "2026-01-01T10:00:03.000Z" },
+    { role: "user", type: "tool_result", toolUseId: id, content: JSON.stringify(payload), timestamp: "2026-01-01T10:00:04.000Z" },
+  ];
+  return [
+    ...pair("r1", "mcp__callboard-tools__render_artifact", {
+      type: "render_artifact",
+      artifact_id: "notes",
+      version: 1,
+      name: "Notes",
+      content_type: "markdown",
+      storage_access: "none",
+      display_mode: "fullscreen",
+    }),
+    ...pair("r2", "mcp__callboard-tools__render_file", {
+      type: "render_file",
+      file_path: "/tmp/chart.png",
+      media_type: "image",
+      mime_type: "image/png",
+      display_mode: "fullscreen",
+      file_size: 10,
+    }),
+  ];
+});
 vi.mock("../contexts/SessionContext", () => ({
   // AsideListButton reads the poll's awaiting set.
   useSessionContext: () => ({ awaitingChatIds: new Set<string>() }),
@@ -163,6 +190,7 @@ let consoleError: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   session.metadataVersion = 0;
   session.treeFails = false;
+  session.renders = false;
   treeChildren = [
     node("aside-1", { role: "aside", title: "Aside: why so?", forkedAt: A1, asideQuotes: [{ timestamp: A1, role: "assistant", text: "first" }] }),
   ];
@@ -600,4 +628,45 @@ describe("main-chat re-renders leave the panel alone", () => {
     fireEvent.scroll(scroller);
     expect(await within(panel()).findByTitle("Scroll to bottom and resume auto-scroll")).toBeTruthy();
   });
+});
+
+it("the main header lists the chat's artifacts and opens its gallery; the aside panel's bar has neither, and nothing opens by itself", async () => {
+  session.renders = true;
+  render(page("/chat/original?aside=aside-1"));
+  const artifacts = await screen.findByRole("button", { name: "1 artifact in this chat" });
+  const gallery = await screen.findByRole("button", { name: "Open the gallery: 1 image or video in this chat" });
+  // display_mode "fullscreen" on both results: still nothing opened itself.
+  expect(screen.queryByRole("dialog", { name: "Media viewer" })).toBeNull();
+  // The aside panel's bar carries neither button.
+  await within(panel()).findByText("because of reasons");
+  expect(within(panel()).queryByRole("button", { name: /artifacts? in this chat/ })).toBeNull();
+  expect(within(panel()).queryByRole("button", { name: /Open the gallery/ })).toBeNull();
+  expect(screen.getAllByRole("button", { name: /artifacts? in this chat/ })).toHaveLength(1);
+
+  // Picking the artifact scrolls its row into view and flashes it.
+  fireEvent.click(artifacts);
+  fireEvent.click(within(screen.getByRole("menu", { name: "Artifacts of this chat" })).getByRole("menuitem", { name: /Notes/ }));
+  const row = document.querySelector<HTMLElement>('[data-message-index="2"]')!;
+  expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+  expect(row.style.outline).toContain("var(--accent)");
+
+  // The gallery button opens the chat-wide viewer at the newest image.
+  fireEvent.click(gallery);
+  expect(screen.getByRole("dialog", { name: "Media viewer" })).toBeTruthy();
+});
+
+it("the header's gallery count and artifacts list follow a chat switch", async () => {
+  session.renders = true;
+  render(page("/chat/original"));
+  await screen.findByRole("button", { name: "Open the gallery: 1 image or video in this chat" });
+  await screen.findByRole("button", { name: "1 artifact in this chat" });
+
+  // One Chat instance across /chat/:id: the gallery and the list must not carry the old chat's media.
+  fireEvent.click(screen.getByRole("button", { name: "sidebar: other chat" }));
+  await screen.findByText("because of reasons");
+  await waitFor(() => expect(screen.queryByRole("button", { name: /Open the gallery/ })).toBeNull());
+  expect(screen.queryByRole("button", { name: /artifacts? in this chat/ })).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "sidebar: this chat" }));
+  expect(await screen.findByRole("button", { name: "Open the gallery: 1 image or video in this chat" })).toBeTruthy();
 });

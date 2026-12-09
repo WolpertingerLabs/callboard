@@ -339,7 +339,7 @@ export function buildCallboardToolsSpec(
           display_mode: z
             .enum(["inline", "fullscreen"])
             .optional()
-            .describe("inline = compact view in chat flow; fullscreen = expanded modal view (default: inline)"),
+            .describe("Legacy hint, accepted and ignored: the render always appears inline in the chat, and the user opens it fullscreen themselves."),
           caption: z.string().optional().describe("Optional caption shown below the rendered media"),
           untrusted: z
             .boolean()

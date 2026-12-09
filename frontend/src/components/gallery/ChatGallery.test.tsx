@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useRef, useState, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { ChatGalleryProvider, sortByDocumentOrder, useGalleryItem } from "./ChatGallery";
+import { ChatGalleryProvider, sortByDocumentOrder, useGalleryCount, useGalleryItem, useOpenLatestInGallery } from "./ChatGallery";
 import { ImageThumbnails } from "../MessageBubble";
 import MediaRenderer, { type RenderFileData } from "../MediaRenderer";
 
@@ -275,53 +275,97 @@ describe("MediaRenderer in the chat gallery", () => {
     expect(within(dialog()).queryByRole("button", { name: "Next item" })).toBeNull();
   });
 
-  it("display_mode fullscreen opens the gallery at that image, with siblings before and after it", () => {
-    // The images after it register in effects that run after its own
-    // auto-open; the list must still include them.
+  it("display_mode fullscreen never opens the gallery by itself", () => {
     render(
       <Chat>
         <ImageThumbnails imageIds={["before"]} />
-        <MediaRenderer data={media({ display_mode: "fullscreen", caption: "Auto" })} />
-        <ImageThumbnails imageIds={["after1", "after2"]} />
+        <MediaRenderer data={media({ display_mode: "fullscreen", caption: "Hint" })} />
       </Chat>,
     );
-    expect(counter()).toBe("2 / 4");
-    fireEvent.click(within(dialog()).getByRole("button", { name: "Next item" }));
-    expect(currentSrc()).toBe("/api/images/after1");
-  });
-
-  it("a fullscreen image that streams in does not take over an open viewer", () => {
-    const { rerender } = render(
-      <Chat>
-        <ImageThumbnails key="a" imageIds={["a", "b"]} />
-      </Chat>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Open image 2 of 2" }));
-    expect(counter()).toBe("2 / 2");
-    rerender(
-      <Chat>
-        <ImageThumbnails key="a" imageIds={["a", "b"]} />
-        <MediaRenderer key="m" data={media({ display_mode: "fullscreen", caption: "Late" })} />
-      </Chat>,
-    );
-    expect(counter()).toBe("2 / 2");
-    expect(currentSrc()).toBe("/api/images/b");
-  });
-
-  it("closing an auto-opened viewer does not refocus the composer", () => {
-    render(
-      <>
-        <textarea aria-label="composer" autoFocus />
-        <Chat>
-          <MediaRenderer data={media({ display_mode: "fullscreen", caption: "Auto" })} />
-        </Chat>
-      </>,
-    );
-    // The composer had focus when the viewer opened itself.
-    expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: "Close viewer" }));
-    fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement).not.toBe(screen.getByLabelText("composer"));
+    // It is in the gallery all the same, for the user to open.
+    loadMedia();
+    fireEvent.click(screen.getByTitle("Fullscreen"));
+    expect(counter()).toBe("2 / 2");
+  });
+
+  it("outside a chat, display_mode fullscreen opens no viewer either", () => {
+    render(<MediaRenderer data={media({ display_mode: "fullscreen", caption: "Hint" })} />);
+    expect(screen.getAllByAltText("Hint")).toHaveLength(1);
+  });
+
+  describe("header access (useGalleryCount, useOpenLatestInGallery)", () => {
+    function Header() {
+      const count = useGalleryCount();
+      const openLatest = useOpenLatestInGallery();
+      const ref = useRef<HTMLButtonElement>(null);
+      return (
+        <button ref={ref} type="button" onClick={() => openLatest?.(ref.current)}>
+          {`gallery ${count}`}
+        </button>
+      );
+    }
+
+    it("counts registered items as they mount and unmount", () => {
+      const { rerender } = render(
+        <Chat>
+          <Header />
+          <ImageThumbnails key="a" imageIds={["a", "b"]} />
+        </Chat>,
+      );
+      expect(screen.getByRole("button", { name: "gallery 2" })).toBeTruthy();
+      rerender(
+        <Chat>
+          <Header />
+          <ImageThumbnails key="a" imageIds={["a", "b"]} />
+          <MediaRenderer key="m" data={media({ caption: "Late" })} />
+        </Chat>,
+      );
+      expect(screen.getByRole("button", { name: "gallery 3" })).toBeTruthy();
+      rerender(
+        <Chat>
+          <Header />
+        </Chat>,
+      );
+      expect(screen.getByRole("button", { name: "gallery 0" })).toBeTruthy();
+    });
+
+    it("media behind the untrusted gate doesn't count until it is shown", () => {
+      render(
+        <Chat>
+          <Header />
+          <MediaRenderer data={media({ untrusted: true, caption: "Gated" })} />
+        </Chat>,
+      );
+      expect(screen.getByRole("button", { name: "gallery 0" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "View anyway" }));
+      expect(screen.getByRole("button", { name: "gallery 1" })).toBeTruthy();
+    });
+
+    it("opens at the newest item in document order, and returns focus to the header button", () => {
+      render(
+        <Chat>
+          <Header />
+          <ImageThumbnails imageIds={["first", "second"]} />
+          <ImageThumbnails imageIds={["newest"]} />
+        </Chat>,
+      );
+      const header = screen.getByRole("button", { name: "gallery 3" });
+      header.focus();
+      fireEvent.click(header);
+      expect(counter()).toBe("3 / 3");
+      expect(currentSrc()).toBe("/api/images/newest");
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(header);
+    });
+
+    it("without a provider: a zero count and nothing to open", () => {
+      render(<Header />);
+      expect(screen.getByRole("button", { name: "gallery 0" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "gallery 0" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
   });
 
   describe("video", () => {
@@ -449,27 +493,6 @@ describe("MediaRenderer in the chat gallery", () => {
       for (const v of inline) expect(pauseSpy.mock.contexts).toContain(v);
     });
 
-    it("an auto-open that yields to an open viewer pauses nothing", () => {
-      const { rerender } = render(
-        <Chat>
-          <ImageThumbnails key="pic" imageIds={["pic"]} />
-          <MediaRenderer key="a" data={clip()} />
-        </Chat>,
-      );
-      fireEvent.click(screen.getByRole("button", { name: "Open image" }));
-      pauseSpy.mockClear();
-      rerender(
-        <Chat>
-          <ImageThumbnails key="pic" imageIds={["pic"]} />
-          <MediaRenderer key="a" data={clip()} />
-          <MediaRenderer key="late" data={clip({ file_path: "/tmp/late.mp4", display_mode: "fullscreen" })} />
-        </Chat>,
-      );
-      expect(counter()).toBe("1 / 2"); // the viewer it opened as, not taken over
-      expect(currentSrc()).toBe("/api/images/pic");
-      expect(pauseSpy).not.toHaveBeenCalled();
-    });
-
     it("a video slide becoming current pauses the inline videos again", () => {
       render(
         <Chat>
@@ -500,15 +523,15 @@ describe("MediaRenderer in the chat gallery", () => {
       expect(play).not.toHaveBeenCalled();
     });
 
-    it("display_mode fullscreen opens the gallery at that video", () => {
+    it("display_mode fullscreen never opens the gallery at a video by itself", () => {
       render(
         <Chat>
           <ImageThumbnails imageIds={["before"]} />
           <MediaRenderer data={clip({ display_mode: "fullscreen" })} />
         </Chat>,
       );
-      expect(counter()).toBe("2 / 2");
-      expect(currentVideo()!.getAttribute("src")).toBe(clipSrc);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(pauseSpy).not.toHaveBeenCalled();
     });
   });
 

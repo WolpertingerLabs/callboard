@@ -364,7 +364,10 @@ export function buildStorageArtifactTools(): AnyToolDefinition[] {
             "With storage_key: the access this render asks for (default: the artifact's declared access). readwrite needs File Write; read needs only File Read",
           ),
         caption: z.string().optional().describe("Optional caption shown below the artifact"),
-        display_mode: z.enum(["inline", "fullscreen"]).optional().describe("inline = compact view in chat flow; fullscreen = expanded modal view"),
+        display_mode: z
+          .enum(["inline", "fullscreen"])
+          .optional()
+          .describe("Legacy hint, accepted and ignored: the render always appears inline in the chat, and the user opens it fullscreen themselves."),
       },
       async (args) =>
         guard("render_artifact", () => {

@@ -224,7 +224,10 @@ export default function ArtifactRenderer({
   onAccessChange,
   owner = USER_OWNER,
 }: ArtifactRendererProps) {
-  const [expanded, setExpanded] = useState(!fill && data.display_mode === "fullscreen");
+  // Always starts inline. `display_mode` is still accepted on the wire, but a
+  // render never opens itself: the user opens it (here, or by finding it from
+  // the chat header's artifacts list).
+  const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(true);
   // Keyed by the result they belong to, so switching result (another version,
   // another grant) starts clean instead of inheriting the last one's state.
@@ -418,8 +421,10 @@ export default function ArtifactRenderer({
       case "markdown":
         return (
           <div
+            data-testid="artifact-markdown-scroll"
             style={{
-              padding: "8px 16px",
+              // Room on every side, more where the document has the screen.
+              padding: isModal || fill ? "24px 28px" : "16px 20px",
               maxHeight: isModal ? "85vh" : fill ? undefined : 600,
               height: fill ? "100%" : undefined,
               boxSizing: "border-box",
@@ -428,7 +433,10 @@ export default function ArtifactRenderer({
               color: "var(--text)",
             }}
           >
-            {markdown !== null && <MarkdownRenderer content={markdown} />}
+            {/* Document styling (MarkdownRenderer.css): the global reset leaves lists unindented and lines tight. */}
+            {markdown !== null && (
+              <MarkdownRenderer content={markdown} className={isModal || fill ? "artifact-markdown artifact-markdown-wide" : "artifact-markdown"} />
+            )}
           </div>
         );
       default:

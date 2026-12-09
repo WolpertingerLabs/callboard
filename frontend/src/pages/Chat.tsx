@@ -96,6 +96,9 @@ import { ASIDE_PARAM, useChatViewKey } from "../hooks/useChatViewKey";
 import AsidePanel from "../components/AsidePanel";
 import ErrorBoundary from "../components/ErrorBoundary";
 import AsideListButton from "../components/AsideListButton";
+import RenderListButton from "../components/RenderListButton";
+import GalleryHeaderButton from "../components/GalleryHeaderButton";
+import { collectChatRenders } from "../utils/chatRenders";
 import { hasMarkerSlot } from "../utils/forkMarkers";
 import MessageQuoteSelection from "../components/MessageQuoteSelection";
 import QuoteTray from "../components/QuoteTray";
@@ -117,7 +120,7 @@ import {
   isRestartContinueMessage,
   summarizeRestartBriefing,
 } from "../utils/continueAfterInterrupt";
-import { useMessageNavigation } from "../hooks/useMessageNavigation";
+import { flashMessage, useMessageNavigation } from "../hooks/useMessageNavigation";
 import { useStableStarred, useStarredMessages, useStarredNavigation } from "../hooks/useStarredMessages";
 import { resolveStarred, starKeysByIndex } from "../utils/starredMessages";
 import StarredMessageNavigator from "../components/StarredMessageNavigator";
@@ -4720,6 +4723,19 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   } = useMessageNavigation(messages, chatContainerRef, { latchNow, unlatch, suppressRelatchRef });
   const starNav = useStarredNavigation(id, starredInTranscript, chatContainerRef, { unlatch, suppressRelatchRef });
 
+  // The header's artifacts list: the renders among the loaded messages.
+  const chatRenders = useMemo(() => collectChatRenders(displayItems), [displayItems]);
+  // Scroll to a render and flash it — unlatched, like the to-do jump, so
+  // auto-scroll doesn't pull the user back to the bottom.
+  const handleRenderSelect = useCallback(
+    (index: number) => {
+      if (!flashMessage(chatContainerRef.current, index)) return;
+      suppressRelatchRef.current = true;
+      unlatch();
+    },
+    [unlatch],
+  );
+
   const [draftSuccessCallback, setDraftSuccessCallback] = useState<(() => void) | null>(null);
   const [draftImages, setDraftImages] = useState<File[]>([]);
   const [draftKeptImages, setDraftKeptImages] = useState<QueueItemImage[]>([]);
@@ -5019,6 +5035,14 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       <AsideListButton asides={asides} openId={asideId} onOpen={(chatId, returnFocus) => openAside(chatId, { returnFocus })} onEmphasize={setHoveredAsides} />
     ) : null;
 
+  // The artifacts list and the gallery button: the main chat's header only,
+  // and only in the chat view, where the transcript they point into is mounted.
+  // GalleryHeaderButton renders nothing while the gallery is empty.
+  const showRenderButtons = !embedded && !!id && viewMode === "chat";
+  const renderListButton =
+    showRenderButtons && chatRenders.length > 0 ? <RenderListButton renders={chatRenders} onSelect={handleRenderSelect} compact={isMobile} /> : null;
+  const galleryButton = showRenderButtons ? <GalleryHeaderButton /> : null;
+
   const page = (
     <div ref={pageLayoutRef} className="chat-layout" style={{ height: "100%", display: "flex", flexDirection: "column", flex: 1, minWidth: 0 }}>
       {embedded ? (
@@ -5207,6 +5231,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
 
               {asideListButton}
 
+              {renderListButton}
+
+              {galleryButton}
+
               {messageNavGroup}
 
               {hasTodoList && (
@@ -5363,6 +5391,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           {viewModeSwitcher}
 
           {asideListButton}
+
+          {renderListButton}
+
+          {galleryButton}
 
           {messageNavGroup}
 
@@ -5611,10 +5643,12 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 )}
               </>
             ) : (
-              /* EXISTING CHAT MODE: Message list. One image gallery spans the
-                 whole transcript, so the viewer swipes across messages. */
+              /* EXISTING CHAT MODE: Message list. The image gallery (provided
+                 around the whole page, so the header's gallery button can read
+                 and open it) spans the transcript, so the viewer swipes across
+                 messages. */
               <ServeChatContext.Provider value={id}>
-                <ChatGalleryProvider resetKey={id}>
+                <>
                   {messages.length === 0 && !streaming && (
                     <div
                       style={{
@@ -5789,7 +5823,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     resendAllLabel={`Resend all on ${profileName(currentApiProfile)}`}
                   />
                   <div ref={bottomRef} />
-                </ChatGalleryProvider>
+                </>
               </ServeChatContext.Provider>
             )}
           </div>
@@ -6350,12 +6384,17 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     </div>
   );
 
+  // One gallery per chat page, around the header as well as the transcript:
+  // the header's gallery button reads its count and opens it. The embedded
+  // aside chat is its own page with its own gallery.
+  const galleryPage = <ChatGalleryProvider resetKey={id}>{page}</ChatGalleryProvider>;
+
   // The panel's own chat: and nothing in it opens a panel inside the panel.
   if (embedded)
     return (
       <AsideContext.Provider value={null}>
         <ReadAloudScope.Provider value={readAloudScope}>
-          <ReadAloudChat.Provider value={id ? voiceScope : undefined}>{page}</ReadAloudChat.Provider>
+          <ReadAloudChat.Provider value={id ? voiceScope : undefined}>{galleryPage}</ReadAloudChat.Provider>
         </ReadAloudScope.Provider>
       </AsideContext.Provider>
     );
@@ -6367,7 +6406,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     <AsideContext.Provider value={id ? asideActions : null}>
       <div className="chat-page" style={{ height: "100%", display: "flex", minWidth: 0 }}>
         <ReadAloudScope.Provider value={readAloudScope}>
-          <ReadAloudChat.Provider value={id ? voiceScope : undefined}>{page}</ReadAloudChat.Provider>
+          <ReadAloudChat.Provider value={id ? voiceScope : undefined}>{galleryPage}</ReadAloudChat.Provider>
         </ReadAloudScope.Provider>
         {asideId && id && !asideInvalid && embeddedOptions && (
           <AsidePanel

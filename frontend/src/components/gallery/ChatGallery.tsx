@@ -1,4 +1,16 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import ImageLightbox, { type LightboxItem } from "./ImageLightbox";
 
 /**
@@ -15,9 +27,13 @@ import ImageLightbox, { type LightboxItem } from "./ImageLightbox";
  * Order is the DOM's, sorted when the viewer opens — no message-index
  * bookkeeping, and a thumbnail and a rendered image in the same message come
  * out in the order they are drawn. That order is snapshotted for the life of
- * the viewer, so an image streaming in cannot shift the one being looked at,
- * and an auto-opening (display_mode: "fullscreen") image that streams in
- * while the viewer is open does not take it over.
+ * the viewer, so an image streaming in cannot shift the one being looked at.
+ * Nothing opens the viewer but the user: `display_mode: "fullscreen"` on a
+ * render is accepted and ignored.
+ *
+ * The chat header reads how many items are registered (`useGalleryCount`,
+ * an external store, so only its subscriber re-renders) and opens the viewer
+ * at the newest one (`useOpenLatestInGallery`).
  *
  * Only mounted images take part. The transcript is not virtualized today; if
  * it ever is, images scrolled out of the DOM will simply be absent from the
@@ -31,12 +47,14 @@ interface GalleryEntry extends LightboxItem {
 interface GalleryApi {
   /** Add an image; returns its unregister function. */
   register(entry: GalleryEntry): () => void;
-  /**
-   * Open the viewer at the image registered for `el`. `auto` marks an open
-   * nobody tapped for (display_mode: "fullscreen"): it yields to a viewer that
-   * is already open, and returns focus nowhere on close.
-   */
-  open(el: HTMLElement, opts?: { auto?: boolean }): void;
+  /** Open the viewer at the image registered for `el`; focus goes back to that image's control on close. */
+  open(el: HTMLElement): void;
+  /** Open the viewer at the last registered item in document order; focus goes back to `returnFocusTo`. No-op when empty. */
+  openLatest(returnFocusTo: HTMLElement | null): void;
+  /** For `useSyncExternalStore`: notified whenever an item registers or unregisters. */
+  subscribe(listener: () => void): () => void;
+  /** How many items are registered now. */
+  count(): number;
 }
 
 const GalleryContext = createContext<GalleryApi | null>(null);
@@ -78,11 +96,7 @@ export function ChatGalleryProvider({ children, resetKey }: { children: ReactNod
   const entries = useRef(new Map<HTMLElement, GalleryEntry>());
   const nextId = useRef(0);
   const [session, setSession] = useState<GallerySession | null>(null);
-  /** Whether a viewer is showing, for `open` (which must stay stable) to read. */
-  const viewerOpen = useRef(false);
-  useLayoutEffect(() => {
-    viewerOpen.current = !!session?.items;
-  });
+  const listeners = useRef(new Set<() => void>());
 
   // The provider outlives a chat switch (the page reuses one Chat instance
   // across /chat/:id), so the open viewer — still showing the old chat's
@@ -94,9 +108,9 @@ export function ChatGalleryProvider({ children, resetKey }: { children: ReactNod
     setSession(null);
   }
 
-  // Build the snapshot one commit after the request. An image that opens
-  // itself on mount does so from its own mount effect, before the effects of
-  // the images after it have registered them; React may also run a state
+  // Build the snapshot one commit after the request. An open requested from
+  // an effect can run before the effects of the images after it have
+  // registered them; React may also run a state
   // updater eagerly at the setState call, so the list can't be taken there
   // either. By this layout effect every image of the requesting commit is in
   // `entries`, and it runs before paint, so a tap still opens in one frame.
@@ -141,30 +155,46 @@ export function ChatGalleryProvider({ children, resetKey }: { children: ReactNod
     entries.current.forEach(({ el }) => el.querySelectorAll("video").forEach((v) => v.pause()));
   }, []);
 
-  const api = useMemo<GalleryApi>(
-    () => ({
+  const api = useMemo<GalleryApi>(() => {
+    const notify = () => listeners.current.forEach((l) => l());
+    const start = (el: HTMLElement, returnFocusTo: HTMLElement | null | undefined) => {
+      pauseInlineVideos();
+      setSession({ id: ++nextId.current, el, items: null, startIndex: 0, returnFocusTo });
+    };
+    return {
       register(entry) {
         entries.current.set(entry.el, entry);
+        notify();
         return () => {
           // A re-registration for the same element (changed src) replaced
           // this entry already; don't remove its successor.
-          if (entries.current.get(entry.el) === entry) entries.current.delete(entry.el);
+          if (entries.current.get(entry.el) === entry) {
+            entries.current.delete(entry.el);
+            notify();
+          }
         };
       },
-      open(el, opts) {
-        const auto = !!opts?.auto;
-        // An auto-open yields to a viewer already showing — and then pauses nothing.
-        if (auto && viewerOpen.current) return;
-        pauseInlineVideos();
-        // An auto-open restores focus nowhere: what was focused is usually the
-        // composer, and focusing it on close would pop the phone keyboard.
-        const returnFocusTo = auto ? null : focusTarget(el);
-        const id = ++nextId.current;
-        setSession((prev) => (auto && prev?.items ? prev : { id, el, items: null, startIndex: 0, returnFocusTo }));
+      open(el) {
+        start(el, focusTarget(el));
       },
-    }),
-    [pauseInlineVideos],
-  );
+      openLatest(returnFocusTo) {
+        const sorted = sortByDocumentOrder([...entries.current.values()].filter((e) => e.el.isConnected));
+        const last = sorted[sorted.length - 1];
+        if (last) start(last.el, returnFocusTo);
+      },
+      subscribe(listener) {
+        listeners.current.add(listener);
+        return () => listeners.current.delete(listener);
+      },
+      // Connected entries only, as openLatest takes them: an image removed in
+      // this commit stays registered until its passive cleanup runs.
+      count: () => {
+        let n = 0;
+        entries.current.forEach(({ el }) => el.isConnected && n++);
+        return n;
+      },
+    };
+  }, [pauseInlineVideos]);
 
   return (
     <GalleryContext.Provider value={api}>
@@ -183,9 +213,19 @@ export function ChatGalleryProvider({ children, resetKey }: { children: ReactNod
   );
 }
 
-/** Whether a `ChatGalleryProvider` is above — i.e. images and videos here open the chat-wide viewer. */
-export function useHasChatGallery(): boolean {
-  return useContext(GalleryContext) !== null;
+const noSubscribe = () => () => {};
+const zero = () => 0;
+
+/** How many images and videos the chat gallery above holds (0 without one). Re-renders only the caller. */
+export function useGalleryCount(): number {
+  const api = useContext(GalleryContext);
+  return useSyncExternalStore(api?.subscribe ?? noSubscribe, api?.count ?? zero);
+}
+
+/** Opens the chat gallery above at its newest item, or null without one. */
+export function useOpenLatestInGallery(): ((returnFocusTo: HTMLElement | null) => void) | null {
+  const api = useContext(GalleryContext);
+  return api ? api.openLatest : null;
 }
 
 /**
@@ -195,12 +235,11 @@ export function useHasChatGallery(): boolean {
  * is still behind MediaRenderer's untrusted-content gate. An image that is
  * still loading registers: the viewer loads it itself.
  *
- * Returns the function that opens the gallery at this image (`"auto"` for an
- * open nobody tapped for — see `GalleryApi.open`), or `null` when there is no
+ * Returns the function that opens the gallery at this image, or `null` when there is no
  * `ChatGalleryProvider` above (or `item` is null); callers then fall back to a
  * viewer of their own.
  */
-export function useGalleryItem(ref: RefObject<HTMLElement>, item: LightboxItem | null): ((mode?: "auto") => void) | null {
+export function useGalleryItem(ref: RefObject<HTMLElement>, item: LightboxItem | null): (() => void) | null {
   const api = useContext(GalleryContext);
   const enabled = item !== null;
   const src = item?.src;
@@ -219,8 +258,8 @@ export function useGalleryItem(ref: RefObject<HTMLElement>, item: LightboxItem |
   return useMemo(
     () =>
       api && enabled
-        ? (mode?: "auto") => {
-            if (ref.current) api.open(ref.current, { auto: mode === "auto" });
+        ? () => {
+            if (ref.current) api.open(ref.current);
           }
         : null,
     [api, enabled, ref],
