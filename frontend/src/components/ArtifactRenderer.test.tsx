@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { StrictMode } from "react";
 import { render, screen, cleanup, fireEvent, waitFor, act } from "@testing-library/react";
 import ArtifactRenderer from "./ArtifactRenderer";
+import { injectCss, readCss } from "../testing/cssCascade";
 import { artifactLookup, chatPolicyLookup, judgeRender } from "./artifactGrant";
 import { BRIDGE_HELLO, BRIDGE_INIT, BRIDGE_REPLY, BRIDGE_REQUEST, type BridgeStorageApi } from "./artifactBridge";
 import { ARTIFACT_BRIDGE_READ_RECHECK_MS, ARTIFACT_BRIDGE_WRITE_RECHECK_MS } from "../api";
@@ -105,7 +106,8 @@ function hello(frame: HTMLIFrameElement, token = tokenOf(frame)): FakePort {
   return port;
 }
 
-const request = (port: FakePort, token: string, body: Record<string, unknown>) => port.onmessage?.({ data: { __callboard: BRIDGE_REQUEST, token, ...body } } as MessageEvent);
+const request = (port: FakePort, token: string, body: Record<string, unknown>) =>
+  port.onmessage?.({ data: { __callboard: BRIDGE_REQUEST, token, ...body } } as MessageEvent);
 const sent = (port: FakePort) => port.postMessage.mock.calls.map((c) => c[0]);
 
 beforeEach(() => {
@@ -243,7 +245,12 @@ describe("ArtifactRenderer — the grant is re-checked against the artifact as i
   it.each<[string, () => void, Partial<RenderArtifactToolResult>, RegExp]>([
     ["deleted", () => h.getArtifact.mockRejectedValue(new Error("Artifact not found: cramhouse")), {}, /"cramhouse" no longer exists/],
     ["unreachable", () => h.getArtifact.mockRejectedValue(new Error("Failed to fetch")), {}, /could not check the artifact \(Failed to fetch\)/],
-    ["version pruned", () => h.getArtifact.mockResolvedValue(artifact({ versions: [{ version: 60, created: "c", size: 1, sha256: SHA }] })), {}, /no longer kept/],
+    [
+      "version pruned",
+      () => h.getArtifact.mockResolvedValue(artifact({ versions: [{ version: 60, created: "c", size: 1, sha256: SHA }] })),
+      {},
+      /no longer kept/,
+    ],
     [
       "deleted and recreated (same version number, different bytes)",
       () => h.getArtifact.mockResolvedValue(artifact({ versions: [{ version: 3, created: "c", size: 1, sha256: "b".repeat(64) }] })),
@@ -340,13 +347,24 @@ describe("ArtifactRenderer — fullscreen is the same frame", () => {
     expect(port.close).not.toHaveBeenCalled();
   });
 
-  it("display_mode fullscreen opens on the same single frame", async () => {
+  it("display_mode fullscreen no longer opens by itself: the render starts inline", async () => {
     const { container } = render(<ArtifactRenderer data={{ ...base, display_mode: "fullscreen" }} bridgeApi={api()} />);
-    await frameOf(container);
-    expect(document.querySelectorAll("iframe")).toHaveLength(1);
+    fireEvent.load(await frameOf(container));
+    expect(screen.getByTestId("artifact-frame-box").style.position).toBe("");
+    expect(screen.queryByTestId("artifact-fullscreen-backdrop")).toBeNull();
+    // The user can still open it.
+    fireEvent.click(screen.getByTitle("Fullscreen"));
     expect(screen.getByTestId("artifact-frame-box").style.position).toBe("fixed");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(document.querySelectorAll("iframe")).toHaveLength(1);
+  });
+
+  it("a markdown artifact with display_mode fullscreen stays inline too", async () => {
+    h.getArtifact.mockResolvedValue(artifact({ contentType: "markdown" }));
+    h.getArtifactVersionSource.mockResolvedValue("# Notes");
+    render(<ArtifactRenderer data={{ ...base, content_type: "markdown", display_mode: "fullscreen" }} />);
+    await screen.findByRole("heading", { name: "Notes" });
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.getAllByRole("heading", { name: "Notes" })).toHaveLength(1);
   });
 });
 
@@ -391,6 +409,66 @@ describe("ArtifactRenderer — other types", () => {
     expect(h.getArtifactVersionSource).toHaveBeenCalledWith("cramhouse", 3, SHA);
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.querySelector("script")).toBeNull();
+  });
+
+  describe("markdown document styling", () => {
+    // jsdom doesn't load imported CSS, so the real stylesheets are injected:
+    // index.css (whose reset zeroes list padding) and MarkdownRenderer.css.
+    let removeCss = () => {};
+    beforeEach(() => {
+      removeCss = injectCss(readCss("index.css"), readCss("components/MarkdownRenderer.css")).remove;
+    });
+    afterEach(() => removeCss());
+
+    const doc = [
+      "# Title",
+      "",
+      "Intro paragraph.",
+      "",
+      ...Array.from({ length: 12 }, (_, i) => `${i + 1}. Step ${i + 1}`),
+      "",
+      "- Outer",
+      "  - Inner",
+      "    - Innermost",
+      "",
+      "> quoted",
+    ].join("\n");
+
+    async function renderDoc(props: Partial<Parameters<typeof ArtifactRenderer>[0]> = {}) {
+      h.getArtifact.mockResolvedValue(artifact({ contentType: "markdown" }));
+      h.getArtifactVersionSource.mockResolvedValue(doc);
+      const utils = render(<ArtifactRenderer data={{ ...base, content_type: "markdown" }} {...props} />);
+      await screen.findByRole("heading", { name: "Title" });
+      return utils;
+    }
+
+    it("indents ordered (10+ items) and nested lists, spaces lines, and pads the box", async () => {
+      const { container } = await renderDoc();
+      const root = container.querySelector<HTMLElement>(".artifact-markdown")!;
+      expect(root).toBeTruthy();
+      expect(getComputedStyle(root).lineHeight).toBe("1.65");
+      const ol = root.querySelector("ol")!;
+      expect(ol.querySelectorAll(":scope > li")).toHaveLength(12);
+      // Wide enough for a two- (and three-) digit marker; the reset would leave 0.
+      expect(getComputedStyle(ol).paddingLeft).toBe("2.25em");
+      const lists = root.querySelectorAll("ul");
+      expect(lists).toHaveLength(3);
+      for (const ul of lists) expect(getComputedStyle(ul).paddingLeft).toBe("2.25em");
+      expect(getComputedStyle(root.querySelector("p")!).marginBottom).toBe("0.9em");
+      expect(screen.getByTestId("artifact-markdown-scroll").style.padding).toBe("16px 20px");
+    });
+
+    it("the fullscreen modal and the standalone page get a centred, roomier column", async () => {
+      await renderDoc();
+      fireEvent.click(screen.getByTitle("Fullscreen"));
+      const modalRoot = document.querySelectorAll<HTMLElement>(".artifact-markdown")[1];
+      expect(modalRoot.classList.contains("artifact-markdown-wide")).toBe(true);
+      cleanup();
+
+      await renderDoc({ fill: true });
+      expect(document.querySelector(".artifact-markdown")!.classList.contains("artifact-markdown-wide")).toBe(true);
+      expect(screen.getByTestId("artifact-markdown-scroll").style.padding).toBe("24px 28px");
+    });
   });
 
   it("honours a maxWidth override for the settings pane", () => {
@@ -489,7 +567,6 @@ describe("ArtifactRenderer — the live grant and the port's lifetime", () => {
   });
 });
 
-
 /**
  * A render in a chat runs on that chat's authority: before mounting and on
  * every re-check its grant is capped by the chat's live permissions
@@ -529,7 +606,11 @@ describe("ArtifactRenderer — a render in a chat is held to that chat's live pe
     request(port, token, { id: "d1", op: "delete", name: "deck.json" });
     request(port, token, { id: "r1", op: "read", name: "deck.json" });
     await waitFor(() => expect(sent(port)).toHaveLength(4));
-    const replies = Object.fromEntries(sent(port).slice(1).map((m) => [m.id, m]));
+    const replies = Object.fromEntries(
+      sent(port)
+        .slice(1)
+        .map((m) => [m.id, m]),
+    );
     expect(replies.w1).toMatchObject({ ok: false });
     expect(replies.d1).toMatchObject({ ok: false });
     expect(replies.r1).toMatchObject({ ok: true, result: "hello" });

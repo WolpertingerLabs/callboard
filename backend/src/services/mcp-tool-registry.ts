@@ -32,7 +32,7 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
       {
         name: "display_mode",
         type: "enum",
-        description: "inline = compact view in chat flow; fullscreen = expanded modal view",
+        description: "Legacy hint, accepted and ignored: the render always appears inline in the chat, and the user opens it fullscreen themselves.",
         required: false,
         enumValues: ["inline", "fullscreen"],
       },
@@ -805,7 +805,7 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
       {
         name: "display_mode",
         type: "enum",
-        description: "inline = compact view in chat flow; fullscreen = expanded modal view",
+        description: "Legacy hint, accepted and ignored: the render always appears inline in the chat, and the user opens it fullscreen themselves.",
         required: false,
         enumValues: ["inline", "fullscreen"],
       },

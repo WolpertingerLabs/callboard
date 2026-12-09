@@ -236,3 +236,104 @@
   font-style: italic;
   vertical-align: middle;
 }
+
+/* A markdown artifact (ArtifactRenderer), read as a document rather than a
+ * chat reply. The global reset in index.css zeroes every margin and padding,
+ * which chat bubbles restore through .message-markdown; an artifact needs the
+ * same and more room: a readable line height, paragraph and heading spacing,
+ * and list indentation wide enough for two- and three-digit markers. Colours
+ * are theme variables only. Blockquotes, rules and code blocks are styled
+ * inline by MarkdownRenderer itself. */
+.artifact-markdown {
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: break-word;
+}
+
+.artifact-markdown > :first-child {
+  margin-top: 0;
+}
+
+.artifact-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.artifact-markdown p {
+  margin: 0 0 0.9em;
+}
+
+.artifact-markdown h1,
+.artifact-markdown h2,
+.artifact-markdown h3,
+.artifact-markdown h4,
+.artifact-markdown h5,
+.artifact-markdown h6 {
+  margin: 1.4em 0 0.6em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.artifact-markdown h1 {
+  font-size: 1.75em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--border);
+}
+
+.artifact-markdown h2 {
+  font-size: 1.4em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid var(--border);
+}
+
+.artifact-markdown h3 {
+  font-size: 1.2em;
+}
+
+.artifact-markdown h4 {
+  font-size: 1.05em;
+}
+
+.artifact-markdown h5,
+.artifact-markdown h6 {
+  font-size: 1em;
+  color: var(--text-muted);
+}
+
+/* 2.25em clears a three-digit ordered marker ("100.") at this font size. */
+.artifact-markdown ul,
+.artifact-markdown ol {
+  margin: 0 0 0.9em;
+  padding-left: 2.25em;
+}
+
+.artifact-markdown li {
+  margin: 0.25em 0;
+}
+
+.artifact-markdown li > p {
+  margin: 0 0 0.4em;
+}
+
+.artifact-markdown li > ul,
+.artifact-markdown li > ol {
+  margin: 0.25em 0;
+}
+
+.artifact-markdown img {
+  max-width: 100%;
+}
+
+.artifact-markdown strong {
+  font-weight: 600;
+}
+
+/* Modal and standalone page: a centred column of readable width. */
+.artifact-markdown-wide {
+  max-width: 76ch;
+  margin: 0 auto;
+}
+
+.artifact-markdown .contains-task-list {
+  list-style: none;
+  padding-left: 1.25em;
+}

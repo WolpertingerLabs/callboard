@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Download, File as FileIcon, ShieldAlert } from "lucide-react";
 import type { RenderFileMediaType } from "shared/types/callboard-ui-tools.js";
 import FullscreenFrame, { FullscreenButton } from "./FullscreenFrame";
-import { useGalleryItem, useHasChatGallery } from "./gallery/ChatGallery";
+import { useGalleryItem } from "./gallery/ChatGallery";
 import { BYTES_UP_TO_GB, formatBytes } from "../utils/formatBytes";
 import { serveChatParam, useServeChat } from "../contexts/ServeChatContext";
 
@@ -102,8 +102,9 @@ export default function MediaRenderer({ data }: MediaRendererProps) {
   // pinch-zoom for images) instead of FullscreenFrame; audio and PDFs keep
   // FullscreenFrame.
   const galleryKind = data.media_type === "image" || data.media_type === "video" ? data.media_type : null;
-  const inGallery = useHasChatGallery() && galleryKind !== null;
-  const [expanded, setExpanded] = useState(data.display_mode === "fullscreen" && !inGallery);
+  // Never opens by itself: `display_mode` is still accepted on the wire but
+  // ignored, so a render can't take over the screen mid-conversation.
+  const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [trustDismissed, setTrustDismissed] = useState(false);
@@ -124,16 +125,6 @@ export default function MediaRenderer({ data }: MediaRendererProps) {
       ? { src: contentUrl, alt: data.caption || fileName, caption: data.caption, referrerPolicy: "no-referrer", kind: galleryKind }
       : null,
   );
-
-  // display_mode "fullscreen" opens the gallery at this media as soon as it
-  // can — on mount, or right after "View anyway" for a gated image — once.
-  // As an "auto" open it never takes over a viewer that is already open.
-  const autoOpenPending = useRef(data.display_mode === "fullscreen" && inGallery);
-  useEffect(() => {
-    if (!autoOpenPending.current || !openInGallery) return;
-    autoOpenPending.current = false;
-    openInGallery("auto");
-  }, [openInGallery]);
 
   const onLoad = () => setLoading(false);
   // Whichever arrives first: some browsers (iOS) may not fetch metadata for
