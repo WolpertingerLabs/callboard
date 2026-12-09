@@ -1,4 +1,5 @@
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
+import { apiProfileNamesById } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
@@ -57,7 +58,7 @@ agentTriggersRouter.get("/", (req: Request, res: Response): void => {
   const alias = req.params.alias as string;
 
   const triggers = listTriggers(alias);
-  res.json({ triggers });
+  res.json({ triggers, apiProfileNames: apiProfileNamesById() });
 });
 
 /** POST /api/agents/:alias/triggers/backtest — test a filter against stored events */
@@ -110,7 +111,7 @@ agentTriggersRouter.get("/:triggerId", (req: Request, res: Response): void => {
     return;
   }
 
-  res.json({ trigger });
+  res.json({ trigger, apiProfileNames: apiProfileNamesById() });
 });
 
 /** POST /api/agents/:alias/triggers — create a new trigger */

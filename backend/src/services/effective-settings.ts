@@ -70,13 +70,29 @@ import {
   type ApiProfileProvider,
   type HarnessApiProfileProvider,
 } from "shared/types/index.js";
-import { getAgentSettings } from "./agent-settings.js";
+import { assertNamedHarnessProfileUsable, getAgentSettings } from "./agent-settings.js";
 import { unreadableSettingsError } from "./settings-read-state.js";
 import { ApiProfileMissingError, activeApiProfileId, apiProfileName, findApiProfile, resolveApiProfileRef } from "./api-profiles.js";
 import { createLogger } from "../utils/logger.js";
 import { recordProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
 
 export { ApiProfileMissingError } from "./api-profiles.js";
+export { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
+import { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
+
+/**
+ * A refusal to run work on an API profile: the profile is missing
+ * ({@link ApiProfileMissingError}), misconfigured ({@link ApiProfileConfigError}),
+ * or nobody chose one for content leaving a named-profile chat
+ * ({@link ApiProfileHandoffError}). Each is a client-correctable condition with
+ * a message safe to show (it never carries a credential) and a stable `code`.
+ */
+export function apiProfileRefusal(error: unknown): { message: string; code: string } | undefined {
+  if (error instanceof ApiProfileMissingError || error instanceof ApiProfileConfigError || error instanceof ApiProfileHandoffError) {
+    return { message: error.message, code: error.code };
+  }
+  return undefined;
+}
 export { effectiveProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
 
 const log = createLogger("effective-settings");
@@ -193,9 +209,13 @@ export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSett
   }
 
   const settings = out as AgentSettings as EffectiveSettings;
-  const resolved: ApiProfileProvenance = { harness, profileId, openRouterProfileId, namedProviders };
+  const profileName = (harness && apiProfileName(base, harness, profileId)) || "Default";
+  const resolved: ApiProfileProvenance = { harness, profileId, profileName, openRouterProfileId, namedProviders };
   recordProvenance(settings, resolved);
-  return { settings, ...resolved, profileName: (harness && apiProfileName(base, harness, profileId)) || "Default" };
+  // A named profile that cannot run as configured refuses here, before any
+  // route or tool acts on it, rather than at spawn after a switch was saved.
+  if (harness && profileId !== DEFAULT_API_PROFILE_ID) assertNamedHarnessProfileUsable(settings, harness, profileName);
+  return { settings, ...resolved };
 }
 
 /**

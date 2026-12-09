@@ -52,7 +52,7 @@ const { transcribeAudio, VoiceNotConfiguredError } = await import("./voice-trans
 const { synthesizeSpeech, ReadAloudNotConfiguredError } = await import("./read-aloud.js");
 const { updateAgentSettings } = await import("./agent-settings.js");
 const { createApiProfile, updateApiProfile, deleteApiProfile, setActiveApiProfile } = await import("./api-profiles.js");
-const { resolveEffectiveSettings, ApiProfileMissingError } = await import("./effective-settings.js");
+const { resolveEffectiveSettings, ApiProfileConfigError, ApiProfileMissingError } = await import("./effective-settings.js");
 const { chatFileService } = await import("./chat-file-service.js");
 const { startChatTurn } = await import("./chat-turn.js");
 const { parseChatMetadata } = await import("../utils/chat-metadata.js");
@@ -313,6 +313,59 @@ describe("a Claude Code chat on the HIPAA profile", () => {
     deleteApiProfile("claude-code", hipaaId);
     reset();
     await expect(turn({ prompt: "after delete", chatId })).rejects.toBeInstanceOf(ApiProfileMissingError);
+    expect([...hipaa.hits, ...regular.hits, ...leaks(openrouter.hits)]).toEqual([]);
+  }, 60_000);
+});
+
+describe("a chat on a named profile, with the daemon's own shell credentials exported", () => {
+  const ambient = {
+    ANTHROPIC_API_KEY: "sk-ant-AMBIENT-9999",
+    ANTHROPIC_BASE_URL: "", // set to the regular stand-in below
+    ANTHROPIC_CUSTOM_HEADERS: "x-ambient-leak: AMBIENT-HEADER",
+    OPENAI_API_KEY: "sk-openai-AMBIENT-8888",
+  };
+  let saved: Record<string, string | undefined> = {};
+  beforeAll(() => {
+    ambient.ANTHROPIC_BASE_URL = regular.url;
+    saved = Object.fromEntries(Object.keys(ambient).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, ambient);
+  });
+  afterAll(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it("sends only the profile's credential to the profile's endpoint: no ambient x-api-key, base URL or header", async () => {
+    // A gateway profile: its own endpoint and bearer token, no API key. Blank
+    // must stay blank, so the exported ANTHROPIC_API_KEY may not join it.
+    const profile = createApiProfile("claude-code", { name: "Gateway" });
+    updateApiProfile("claude-code", profile.id, { fields: { apiBaseUrl: hipaa.url, authToken: "gw-token-4444", disablePromptCaching: true } });
+    reset();
+    const repo = join(root, "repo-ambient");
+    mkdirSync(repo, { recursive: true });
+    const chatId = await turn({ prompt: "ambient-probe", folder: repo, apiProfile: profile.id });
+    await turn({ prompt: "ambient second turn", chatId });
+
+    const sent = messageHits(hipaa.hits);
+    expect(sent.some((h) => h.body.includes("ambient second turn"))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer gw-token-4444");
+      expect(hit.apiKey).toBeUndefined();
+    }
+    expect(JSON.stringify(hipaa.hits)).not.toMatch(/AMBIENT/);
+    expect(regular.hits).toEqual([]);
+    expect(leaks(openrouter.hits)).toEqual([]);
+  }, 120_000);
+
+  it("a profile that would have needed the ambient env refuses before sending anything", async () => {
+    const profile = createApiProfile("claude-code", { name: "Token only" });
+    updateApiProfile("claude-code", profile.id, { fields: { authToken: "gw-token-5555" } });
+    reset();
+    const repo = join(root, "repo-ambient-refused");
+    mkdirSync(repo, { recursive: true });
+    await expect(turn({ prompt: "never sent", folder: repo, apiProfile: profile.id })).rejects.toBeInstanceOf(ApiProfileConfigError);
     expect([...hipaa.hits, ...regular.hits, ...leaks(openrouter.hits)]).toEqual([]);
   }, 60_000);
 });

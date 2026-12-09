@@ -52,6 +52,8 @@ const { synthesizeSpeech, ReadAloudNotConfiguredError, ReadAloudUnsupportedModel
 const { getReadAloudModelsAsync } = await import("../services/openrouter-speech-models.js");
 const { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, MAX_READ_ALOUD_REQUEST_CHARS, READ_ALOUD_NOT_CONFIGURED_MESSAGE } = await import("shared");
 
+const { createApiProfile, deleteApiProfile } = await import("../services/api-profiles.js");
+
 const mockTranscribe = vi.mocked(transcribeAudio);
 const mockModels = vi.mocked(getVoiceModelsAsync);
 const mockSynthesize = vi.mocked(synthesizeSpeech);
@@ -495,5 +497,37 @@ describe("POST /api/voice/speech — header-unsafe model and voice ids", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("x-injected")).toBeNull();
     expect(decodeURIComponent(res.headers.get("x-read-aloud-voice") ?? "")).toBe("evil\r\nX-Injected: 1");
+  });
+});
+
+describe("once a named API profile exists, a request must say whose content it carries", () => {
+  const speak = (body: unknown) =>
+    fetch(server.origin + "/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  it("refuses a request naming neither a chat nor a new chat's engine and profile (a stale tab fails closed)", async () => {
+    const profile = createApiProfile("codex", { name: "Work" });
+    onTestFinished(() => void deleteApiProfile("codex", profile.id));
+    const dictated = await transcribe(formWith(wav()));
+    expect(dictated.status).toBe(400);
+    expect(dictated.body.code).toBe("API_PROFILE_SCOPE_REQUIRED");
+    // An engine alone is not enough: which profile the new chat will be on decides the credential.
+    const engineOnly = await transcribe(formWith(wav(), "audio/wav", { provider: "codex" }));
+    expect(engineOnly.body.code).toBe("API_PROFILE_SCOPE_REQUIRED");
+    const spoken = await speak({ text: "Hello there." });
+    expect(spoken.status).toBe(400);
+    expect(((await spoken.json()) as { code?: string }).code).toBe("API_PROFILE_SCOPE_REQUIRED");
+    expect(mockTranscribe).not.toHaveBeenCalled();
+    expect(mockSynthesize).not.toHaveBeenCalled();
+    expect(mockResolve).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "background" }));
+  });
+
+  it("runs a chat's request on that chat, and a new chat's on its engine and profile", async () => {
+    const profile = createApiProfile("codex", { name: "Work" });
+    onTestFinished(() => void deleteApiProfile("codex", profile.id));
+    expect((await transcribe(formWith(wav(), "audio/wav", { chatId: VOICE_CHAT_ID }))).status).toBe(200);
+    expect((await transcribe(formWith(wav(), "audio/wav", { provider: "codex", apiProfile: "work" }))).status).toBe(200);
+    expect(mockResolve).toHaveBeenCalledWith({ kind: "new-chat", provider: "codex", profile: "work" });
+    expect((await speak({ text: "Hello there.", provider: "codex", apiProfile: profile.id })).status).toBe(200);
+    expect((await speak({ text: "Hello there.", provider: "codex", apiProfile: "No such profile" })).status).toBe(409);
   });
 });

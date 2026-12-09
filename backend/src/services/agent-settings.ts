@@ -35,6 +35,8 @@ import { markUnreadableSettings } from "./settings-read-state.js";
 import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAlias, HarnessProvider } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { effectiveProvenance } from "./settings-provenance.js";
+import { ApiProfileConfigError } from "./api-profile-errors.js";
+import { DEFAULT_API_PROFILE_ID, type HarnessApiProfileProvider } from "shared/types/index.js";
 
 const log = createLogger("agent-settings");
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
@@ -47,6 +49,10 @@ const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
  */
 export const OPENROUTER_ANTHROPIC_BASE_URL = "https://openrouter.ai/api";
 export const OPENROUTER_CODEX_BASE_URL = "https://openrouter.ai/api/v1";
+/** Where Claude Code goes with no base URL. Set explicitly for named profiles, so an ambient ANTHROPIC_BASE_URL can't redirect them. */
+export const ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com";
+/** Where Codex's api-key mode goes with no base URL. Set explicitly for named profiles, for the same reason. */
+export const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 
 // ── Load / Save ─────────────────────────────────────────────────────
 
@@ -500,7 +506,67 @@ export function detectClaudeCodeOpenRouterEnv(): boolean {
  */
 export function isClaudeCodeRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.claudeCodeUseOpenRouter) return false;
-  return Boolean(s.claudeCodeOpenRouterApiKey?.trim()) || detectClaudeCodeOpenRouterEnv();
+  if (s.claudeCodeOpenRouterApiKey?.trim()) return true;
+  // A named profile never borrows the daemon's environment: blank is blank.
+  return !fieldsFromNamedProfile(s, "claude-code") && detectClaudeCodeOpenRouterEnv();
+}
+
+/**
+ * Whether `harness`'s fields in `s` came from a named API profile rather than
+ * the top-level (Default) settings. Such fields never take a credential or an
+ * endpoint from the daemon's environment.
+ */
+export function fieldsFromNamedProfile(s: EffectiveSettings, harness: HarnessApiProfileProvider): boolean {
+  return effectiveProvenance(s)?.namedProviders.includes(harness) ?? false;
+}
+
+/**
+ * The harness whose own profile `s` was resolved for, when that profile is a
+ * named one: a chat (or new chat) on a named profile. Its session env carries
+ * that harness's credentials only, all set explicitly (see getApiEnvOverrides).
+ */
+function isolatedHarness(s: EffectiveSettings): HarnessApiProfileProvider | undefined {
+  const prov = effectiveProvenance(s);
+  return prov?.harness && prov.profileId !== DEFAULT_API_PROFILE_ID ? prov.harness : undefined;
+}
+
+/**
+ * What stops a chat on a named `harness` profile from running, or `undefined`.
+ * Each case is one where the old code would have filled the gap from the
+ * daemon's environment, the Default profile, or a different route:
+ * - a mode that needs a key (OpenRouter routing, Codex api-key, pi) has none;
+ * - subscription via OpenRouter has no linked OpenRouter credential, so the
+ *   login would go straight to Anthropic / OpenAI instead;
+ * - a Claude Code auth token (a gateway credential) has no endpoint, so it
+ *   would follow an ambient ANTHROPIC_BASE_URL or go to Anthropic.
+ */
+export function namedHarnessProfileProblem(s: EffectiveSettings, harness: HarnessApiProfileProvider): string | undefined {
+  if (harness === "claude-code") {
+    if (s.claudeCodeUseOpenRouter)
+      return s.claudeCodeOpenRouterApiKey?.trim() ? undefined : "routes Claude Code through OpenRouter but has no OpenRouter API key";
+    const manual = Boolean(s.apiKey?.trim() || s.authToken?.trim());
+    if (s.claudeCodeSubscriptionViaOpenRouter && !manual && subscriptionRoutingKey(s) === undefined) {
+      return "sends the Claude subscription via OpenRouter but has no OpenRouter credential linked (its OpenRouter credential is None, or the linked one has no key)";
+    }
+    if (s.authToken?.trim() && !s.apiBaseUrl?.trim()) return "has an auth token but no API base URL (set it, e.g. https://api.anthropic.com for Anthropic)";
+    return undefined;
+  }
+  if (harness === "codex") {
+    if (s.codexUseOpenRouter) return s.codexOpenRouterApiKey?.trim() ? undefined : "routes Codex through OpenRouter but has no OpenRouter API key";
+    const mode = s.codexAuthMode ?? "subscription";
+    if (mode === "subscription" && s.codexSubscriptionViaOpenRouter && subscriptionRoutingKey(s) === undefined) {
+      return "sends the ChatGPT subscription via OpenRouter but has no OpenRouter credential linked (its OpenRouter credential is None, or the linked one has no key)";
+    }
+    if (mode === "api-key" && !s.codexApiKey?.trim()) return "is in API-key mode but has no OpenAI API key";
+    return undefined;
+  }
+  return s.piApiKey?.trim() ? undefined : "has no API key (a named pi profile never uses a key from the environment)";
+}
+
+/** Throw {@link ApiProfileConfigError} when {@link namedHarnessProfileProblem} finds one. */
+export function assertNamedHarnessProfileUsable(s: EffectiveSettings, harness: HarnessApiProfileProvider, profileName: string): void {
+  const problem = namedHarnessProfileProblem(s, harness);
+  if (problem) throw new ApiProfileConfigError(harness, profileName, problem);
 }
 
 /**
@@ -643,6 +709,8 @@ export function resolveSessionModel(
  * regular subscription-based login flow) stays in effect.
  */
 export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, string> {
+  const isolated = isolatedHarness(settings);
+  if (isolated) return isolatedProfileEnv(settings, isolated);
   // The legacy model relocation applies to the top-level fields only, which
   // every read has already migrated; this pass is for callers holding a
   // legacy-shaped object. A profile's fields are never legacy — its native
@@ -759,6 +827,84 @@ export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, 
     if (s.codexBaseUrl) env.OPENAI_BASE_URL = s.codexBaseUrl;
   }
 
+  return env;
+}
+
+/** Claude Code's credential and endpoint variables: every one is set, to a value or to "", in an isolated env. */
+const CLAUDE_CODE_CREDENTIAL_VARS = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+] as const;
+/** Codex's (and the OpenAI / OpenRouter key conventions'): likewise. */
+const CODEX_CREDENTIAL_VARS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "OPENROUTER_API_KEY"] as const;
+
+/**
+ * The session env for a chat whose own harness is on a named profile. Unlike
+ * the Default env, which injects only what is set and leaves the daemon's
+ * environment authoritative for the rest, this one:
+ * - sets every credential and endpoint variable of the chat's harness, to the
+ *   profile's value or to "" (so an ambient key, token, base URL or Bedrock /
+ *   Vertex switch can't join or redirect the request);
+ * - names the endpoint outright (the profile's, OpenRouter's or the vendor's);
+ * - blanks the OTHER harnesses' credential variables, so a tool call inside the
+ *   chat (`codex exec`, `curl` with `$ANTHROPIC_API_KEY`) can't reach a Default
+ *   or active profile's account;
+ * - refuses ({@link ApiProfileConfigError}) a profile its mode can't run on.
+ * Chats on Default never get here, so their env is unchanged.
+ */
+function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider): Record<string, string> {
+  assertNamedHarnessProfileUsable(s, harness, effectiveProvenance(s)?.profileName ?? "(unnamed)");
+  const env: Record<string, string> = {};
+  for (const name of [...CLAUDE_CODE_CREDENTIAL_VARS, ...CODEX_CREDENTIAL_VARS]) env[name] = "";
+  env.CODEX_HOME = s.codexHome?.trim() || join(homedir(), ".codex");
+
+  if (harness === "claude-code") {
+    if (s.claudeCodeUseOpenRouter) {
+      env.ANTHROPIC_BASE_URL = s.claudeCodeOpenRouterBaseUrl?.trim() || OPENROUTER_ANTHROPIC_BASE_URL;
+      env.ANTHROPIC_AUTH_TOKEN = s.claudeCodeOpenRouterApiKey!.trim();
+      // The login is not what authenticates here: an ambient OAuth token must not either.
+      env.CLAUDE_CODE_OAUTH_TOKEN = "";
+      const roles = latestAnthropicRoleModels();
+      const set = (name: string, value: string | undefined) => value && (env[name] = value);
+      set("ANTHROPIC_MODEL", s.claudeCodeOpenRouterModel);
+      set("ANTHROPIC_DEFAULT_OPUS_MODEL", s.claudeCodeOpenRouterOpusModel || roles.opus);
+      set("ANTHROPIC_DEFAULT_SONNET_MODEL", s.claudeCodeOpenRouterSonnetModel || roles.sonnet);
+      set("ANTHROPIC_DEFAULT_HAIKU_MODEL", s.claudeCodeOpenRouterHaikuModel || roles.haiku);
+      set("CLAUDE_CODE_SUBAGENT_MODEL", s.claudeCodeOpenRouterSubagentModel || roles.sonnet);
+    } else {
+      const manual = Boolean(s.apiKey?.trim() || s.authToken?.trim());
+      if (s.claudeCodeSubscriptionViaOpenRouter && !manual) {
+        env.ANTHROPIC_BASE_URL = OPENROUTER_ANTHROPIC_BASE_URL;
+        // Only our header: an ambient ANTHROPIC_CUSTOM_HEADERS is not merged in.
+        env.ANTHROPIC_CUSTOM_HEADERS = `x-api-key: ${subscriptionRoutingKey(s)!}`;
+      } else {
+        env.ANTHROPIC_BASE_URL = s.apiBaseUrl?.trim() || ANTHROPIC_DEFAULT_BASE_URL;
+        if (s.apiKey?.trim()) env.ANTHROPIC_API_KEY = s.apiKey.trim();
+        if (s.authToken?.trim()) env.ANTHROPIC_AUTH_TOKEN = s.authToken.trim();
+        if (manual) env.CLAUDE_CODE_OAUTH_TOKEN = "";
+      }
+      if (s.model) env.ANTHROPIC_MODEL = s.model;
+      if (s.defaultOpusModel) env.ANTHROPIC_DEFAULT_OPUS_MODEL = s.defaultOpusModel;
+      if (s.defaultSonnetModel) env.ANTHROPIC_DEFAULT_SONNET_MODEL = s.defaultSonnetModel;
+      if (s.defaultHaikuModel) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = s.defaultHaikuModel;
+      if (s.subagentModel) env.CLAUDE_CODE_SUBAGENT_MODEL = s.subagentModel;
+    }
+    if (s.disablePromptCaching) env.DISABLE_PROMPT_CACHING = "1";
+  } else if (harness === "codex") {
+    if (s.codexUseOpenRouter) env.OPENROUTER_API_KEY = s.codexOpenRouterApiKey!.trim();
+    else if ((s.codexAuthMode ?? "subscription") === "subscription" && s.codexSubscriptionViaOpenRouter) env.OPENROUTER_API_KEY = subscriptionRoutingKey(s)!;
+    else if (s.codexAuthMode === "api-key") {
+      env.OPENAI_API_KEY = s.codexApiKey!.trim();
+      env.OPENAI_BASE_URL = s.codexBaseUrl?.trim() || OPENAI_DEFAULT_BASE_URL;
+    }
+  }
+  // pi runs in-process and takes its key as config (required for a named
+  // profile), so it needs nothing here; its env only blanks the others'.
   return env;
 }
 

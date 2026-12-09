@@ -92,6 +92,11 @@ export const VOICE_ERROR_CODES = {
   chatNotFound: "CHAT_NOT_FOUND",
   // Either route: the settings file exists but could not be read (503).
   settingsUnreadable: "SETTINGS_UNREADABLE",
+  // Either route (400): named API profiles exist, and the request named
+  // neither a chat (`chatId`) nor a new chat's engine and profile
+  // (`provider` + `apiProfile`), so there is no telling whose OpenRouter
+  // credential it may use. A client sends one of them; a stale one gets this.
+  apiProfileScopeRequired: "API_PROFILE_SCOPE_REQUIRED",
   // Read aloud (`POST /api/voice/speech`). `notConfigured` is shared.
   noText: "NO_TEXT",
   textTooLong: "TEXT_TOO_LONG",

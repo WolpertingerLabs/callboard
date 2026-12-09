@@ -2222,6 +2222,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
           provider: providerKind,
           // Same live model-override read as the callboard-tools spec above.
           getModel: () => chatFileService.getModelOverride(trackingId),
+          // This turn's API profile: the agent tools keep a named profile's
+          // content on it (see api-profile-choice.ts).
+          apiProfileId: effectiveProvenance(agentSettings)?.profileId ?? DEFAULT_API_PROFILE_ID,
           // Same ceiling as callboard-tools: an agent chat a user started with
           // "ask" must not start or schedule allow-all runs.
           getPermissions: getDefaultPermissions,

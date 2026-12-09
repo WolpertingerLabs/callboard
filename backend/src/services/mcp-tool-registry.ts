@@ -315,7 +315,12 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
         description: "Override the chat's explicit-completion requirement for this message (omit to inherit)",
         required: false,
       },
-      { name: "apiProfile", type: "string", description: "Switch the chat to this API profile (name or id) from this message on", required: false },
+      {
+        name: "apiProfile",
+        type: "string",
+        description: "Not accepted: only the user can change a chat's API profile (passing it is an error)",
+        required: false,
+      },
     ],
     serverName: "callboard-tools",
     serverLabel: "Callboard Tools",

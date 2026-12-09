@@ -25,6 +25,9 @@ import { getAgentSettings, updateAgentSettingsWith } from "./agent-settings.js";
 
 export const API_PROFILE_NAME_MAX = 60;
 
+/** What a generated profile id looks like (`prof_<hex>`); no name may look like one. */
+const PROFILE_ID_SHAPE = /^prof_/i;
+
 const PROVIDER_LABELS: Record<ApiProfileProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi", openrouter: "OpenRouter" };
 
 export function apiProfileProviderLabel(provider: ApiProfileProvider): string {
@@ -122,6 +125,15 @@ export function apiProfilesListing(settings: AgentSettings): ApiProfilesListing 
   return { profiles, active };
 }
 
+/**
+ * Whether any Claude Code, Codex or pi profile other than Default exists.
+ * Reads the stored settings. (An unreadable file reads as none; every caller
+ * resolves settings next, and that refuses it.)
+ */
+export function hasNamedHarnessProfiles(settings: AgentSettings = getAgentSettings()): boolean {
+  return (["claude-code", "codex", "pi"] as const).some((provider) => listApiProfiles(settings, provider).length > 0);
+}
+
 /** The listing, from the stored settings. For callers that hold no settings read. */
 export function currentApiProfilesListing(): ApiProfilesListing {
   return apiProfilesListing(getAgentSettings());
@@ -158,6 +170,9 @@ function checkName(settings: AgentSettings, provider: ApiProfileProvider, raw: u
   if (lower === DEFAULT_API_PROFILE_ID || lower === defaultApiProfileLabel(settings, provider).toLowerCase()) {
     throw new ApiProfileWriteError(`"${name}" is the name of the Default profile. Pick another name.`, 409);
   }
+  // Refs are looked up by id first, so a name shaped like an id could be
+  // shadowed by (or shadow) a real profile's id. Ids are "prof_<hex>".
+  if (PROFILE_ID_SHAPE.test(name)) throw new ApiProfileWriteError(`"${name}" looks like a profile id. Pick a name that doesn't start with "prof_".`);
   if (listApiProfiles(settings, provider).some((p) => p.id !== exceptId && p.name.trim().toLowerCase() === lower)) {
     throw new ApiProfileWriteError(`There is already a ${PROVIDER_LABELS[provider]} profile named "${name}".`, 409);
   }

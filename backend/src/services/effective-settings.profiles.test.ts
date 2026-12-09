@@ -16,10 +16,11 @@ const dataDir = mkdtempSync(join(tmpdir(), "callboard-effective-profiles-"));
 process.env.CALLBOARD_DATA_DIR = dataDir;
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
-const { ApiProfileMissingError, effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings } = await import("./effective-settings.js");
+const { ApiProfileConfigError, ApiProfileHandoffError, ApiProfileMissingError, effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings } =
+  await import("./effective-settings.js");
 const { getApiEnvOverrides } = await import("./agent-settings.js");
 const { isOpenRouterUtilityCompletionEnabled } = await import("./openrouter-completion.js");
-const { childApiProfile, resolveJobSessionApiProfile } = await import("./api-profile-choice.js");
+const { childApiProfile, continueAcrossProfilesRefusal, resolveJobSessionApiProfile } = await import("./api-profile-choice.js");
 
 const profile = <P extends ApiProfile["fields"]>(id: string, name: string, fields: P, openRouterProfileId?: string): ApiProfile =>
   ({ id, name, fields, ...(openRouterProfileId && { openRouterProfileId }), createdAt: "", updatedAt: "" }) as ApiProfile;
@@ -135,6 +136,7 @@ describe("which profile a scope runs on", () => {
     expect(effectiveProvenance(s)).toEqual({
       harness: "claude-code",
       profileId: "cc_hipaa",
+      profileName: "HIPAA",
       openRouterProfileId: "none",
       namedProviders: ["claude-code", "openrouter"],
     });
@@ -160,8 +162,9 @@ describe("a named profile replaces every field of its provider: blank stays blan
     const env = getApiEnvOverrides(chat(undefined, "cc_linked"));
     expect(env.DISABLE_PROMPT_CACHING).toBeUndefined();
     expect(env.ANTHROPIC_API_KEY).toBe("sk-ant-linked");
-    // No base URL in the profile ⇒ none injected, not Default's gateway.
-    expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
+    // No base URL in the profile ⇒ Anthropic's, named outright: not Default's
+    // gateway, and not whatever ANTHROPIC_BASE_URL the daemon was started with.
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://api.anthropic.com");
   });
 
   it("Claude Code: a profile's native model beside routing is not relocated as a legacy setting", () => {
@@ -180,8 +183,9 @@ describe("a named profile replaces every field of its provider: blank stays blan
     expect(s.codexSandboxMode).toBe("workspace-write");
     const env = getApiEnvOverrides(s);
     expect(env.OPENROUTER_API_KEY).toBe("sk-or-codex");
-    expect(env.OPENAI_API_KEY).toBeUndefined();
-    expect(env.OPENAI_BASE_URL).toBeUndefined();
+    // Set to "" rather than left out: an ambient value must not survive the merge.
+    expect(env.OPENAI_API_KEY).toBe("");
+    expect(env.OPENAI_BASE_URL).toBe("");
   });
 
   it("pi: the profile's provider, key, endpoint and its own prompt-cache switch", () => {
@@ -248,7 +252,7 @@ describe("the OpenRouter credential of a chat on a named profile", () => {
     );
   });
 
-  it("subscription via OpenRouter in a named profile sends the linked profile's key, and is inert with none", () => {
+  it("subscription via OpenRouter in a named profile sends the linked profile's key, and refuses with none", () => {
     const linked: AgentSettings = {
       ...base,
       apiProfiles: {
@@ -261,30 +265,156 @@ describe("the OpenRouter credential of a chat on a named profile", () => {
     };
     const on = getApiEnvOverrides(resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: { apiProfileId: "sub_linked" } }, linked));
     expect(on.ANTHROPIC_CUSTOM_HEADERS).toContain("x-api-key: sk-or-hipaa-utility");
-    const off = getApiEnvOverrides(resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: { apiProfileId: "sub_none" } }, linked));
-    expect(off.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
-    expect(off.ANTHROPIC_BASE_URL).toBeUndefined();
-    expect(JSON.stringify(off)).not.toContain("sk-or-default");
+    expect(on.ANTHROPIC_BASE_URL).toBe("https://openrouter.ai/api");
+    // With no OpenRouter credential the login would go straight to Anthropic:
+    // a different destination, so the chat is refused rather than run there.
+    expect(() => resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: { apiProfileId: "sub_none" } }, linked)).toThrow(ApiProfileConfigError);
+    expect(() => resolveEffectiveSettings({ kind: "new-chat", provider: undefined, profile: "Sub none" }, linked)).toThrow(/no OpenRouter credential linked/);
+  });
+
+  it("Codex subscription via OpenRouter in a named profile refuses without a linked credential", () => {
+    const s: AgentSettings = {
+      ...base,
+      apiProfiles: {
+        ...base.apiProfiles,
+        codex: [
+          profile("cx_sub_none", "Codex sub none", { codexAuthMode: "subscription", codexSubscriptionViaOpenRouter: true }),
+          profile("cx_sub_linked", "Codex sub linked", { codexAuthMode: "subscription", codexSubscriptionViaOpenRouter: true }, "or_hipaa"),
+        ],
+      },
+    };
+    expect(() => resolveEffectiveSettings({ kind: "chat", provider: "codex", meta: { provider: "codex", apiProfileId: "cx_sub_none" } }, s)).toThrow(
+      ApiProfileConfigError,
+    );
+    const env = getApiEnvOverrides(
+      resolveEffectiveSettings({ kind: "chat", provider: "codex", meta: { provider: "codex", apiProfileId: "cx_sub_linked" } }, s),
+    );
+    expect(env.OPENROUTER_API_KEY).toBe("sk-or-hipaa-utility");
   });
 });
 
 describe("children and job steps", () => {
   // childApiProfile and resolveJobSessionApiProfile resolve against the stored
   // settings; these cases only use the choice logic, which needs no profile.
-  it("a start_chat_session child on the same engine inherits the caller's profile; another engine uses its active one", () => {
+  it("a start_chat_session child on the same engine inherits the caller's profile; another engine needs one named when the caller's is", () => {
     expect(childApiProfile(undefined, "claude-code", "claude-code", "default")).toMatchObject({ ok: true, id: "default", source: "inherited" });
-    expect(childApiProfile(undefined, "codex", "claude-code", "cc_x")).toMatchObject({ ok: true, id: "default", source: "active" });
+    // From Default, another engine's active profile, as before.
+    expect(childApiProfile(undefined, "codex", "claude-code", "default")).toMatchObject({ ok: true, id: "default", source: "active" });
+    // From a named profile, refused unless the caller names one.
+    expect(childApiProfile(undefined, "codex", "claude-code", "cc_x")).toMatchObject({ ok: false, error: "api_profile_handoff_refused" });
+    expect(childApiProfile(undefined, "codex", "claude-code", "cc_x")).toMatchObject({ message: expect.stringMatching(/Pass `apiProfile`/) });
+    expect(childApiProfile("default", "codex", "claude-code", "cc_x")).toMatchObject({ ok: true, id: "default", source: "explicit" });
     expect(childApiProfile(undefined, "claude-code", "claude-code", "cc_missing")).toMatchObject({ ok: false });
     expect(childApiProfile("default", "claude-code", "claude-code", "cc_missing")).toMatchObject({ ok: true, source: "explicit" });
   });
 
-  it("a job step: its own, then the job default on the default provider, then the spawning chat's on its provider", () => {
+  it("a job step: its own, then the spawning chat's on its engine, then the job default on the default provider", () => {
     expect(resolveJobSessionApiProfile({ apiProfile: "Step" }, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "chat" }, "claude-code")).toBe(
       "Step",
     );
-    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "chat" }, "claude-code")).toBe("Job");
-    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "codex", apiProfileId: "chat" }, "codex")).toBe("chat");
+    // The spawner's profile outranks the job's default on the same engine.
+    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "chat" }, "claude-code")).toBe("chat");
+    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "default" }, "claude-code")).toBe("default");
+    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, undefined, "claude-code")).toBe("Job");
     expect(resolveJobSessionApiProfile({}, { provider: "codex", apiProfile: "Job" }, undefined, "claude-code")).toBeUndefined();
-    expect(resolveJobSessionApiProfile({}, {}, { provider: "pi", apiProfileId: "chat" }, "codex")).toBeUndefined();
+    // Another engine than a Default spawner's: its active profile, as before.
+    expect(resolveJobSessionApiProfile({}, {}, { provider: "pi", apiProfileId: "default" }, "codex")).toBeUndefined();
+    // Another engine than a named spawner's: refused unless something names a profile for it.
+    expect(() => resolveJobSessionApiProfile({}, {}, { provider: "pi", apiProfileId: "chat" }, "codex")).toThrow(ApiProfileHandoffError);
+    expect(resolveJobSessionApiProfile({ apiProfile: "Step" }, {}, { provider: "pi", apiProfileId: "chat" }, "codex")).toBe("Step");
+    expect(resolveJobSessionApiProfile({}, { provider: "codex", apiProfile: "Job" }, { provider: "pi", apiProfileId: "chat" }, "codex")).toBe("Job");
+  });
+
+  it("continuing another chat: allowed between Default chats and within one profile, refused across a named one", () => {
+    const cc = (apiProfileId?: string) => ({ provider: "claude-code", apiProfileId });
+    expect(continueAcrossProfilesRefusal(cc(), cc())).toBeUndefined();
+    expect(continueAcrossProfilesRefusal(cc("default"), { provider: "codex", apiProfileId: undefined })).toBeUndefined();
+    expect(continueAcrossProfilesRefusal(cc("cc_hipaa"), cc("cc_hipaa"))).toBeUndefined();
+    // From a named profile into Default or another profile.
+    expect(continueAcrossProfilesRefusal(cc("cc_hipaa"), cc())).toMatch(/send this chat's content off its profile/);
+    expect(continueAcrossProfilesRefusal(cc("cc_hipaa"), cc("cc_linked"))).toBeDefined();
+    // From Default (or an unknown caller) into a named-profile chat.
+    expect(continueAcrossProfilesRefusal(cc(), cc("cc_hipaa"))).toMatch(/which this chat is not on/);
+    expect(continueAcrossProfilesRefusal(undefined, cc("cc_hipaa"))).toBeDefined();
+    expect(continueAcrossProfilesRefusal(undefined, cc())).toBeUndefined();
+    // Same id on another engine is not the same profile.
+    expect(continueAcrossProfilesRefusal(cc("cc_hipaa"), { provider: "codex", apiProfileId: "cc_hipaa" })).toBeDefined();
+  });
+});
+
+describe("a chat on a named profile never takes a credential or endpoint it did not name", () => {
+  const withProfiles = (cc: ApiProfile[] = [], codex: ApiProfile[] = [], pi: ApiProfile[] = []): AgentSettings => ({
+    ...base,
+    apiProfiles: { ...base.apiProfiles, "claude-code": cc, codex, pi },
+  });
+  const named = (s: AgentSettings, provider: string | undefined, apiProfileId: string) =>
+    resolveEffectiveSettings({ kind: "chat", provider, meta: { ...(provider && { provider }), apiProfileId } }, s);
+
+  it("sets every Claude Code credential and endpoint variable, blank ones to empty, so an ambient one can't join", () => {
+    const env = getApiEnvOverrides(
+      named(withProfiles([profile("gw", "Gateway", { apiBaseUrl: "https://gw.example", authToken: "gw-token" })]), undefined, "gw"),
+    );
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: "https://gw.example",
+      ANTHROPIC_AUTH_TOKEN: "gw-token",
+      ANTHROPIC_API_KEY: "",
+      ANTHROPIC_CUSTOM_HEADERS: "",
+      CLAUDE_CODE_USE_BEDROCK: "",
+      CLAUDE_CODE_USE_VERTEX: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+    });
+  });
+
+  it("refuses an auth token with no endpoint, rather than follow an ambient ANTHROPIC_BASE_URL or go to Anthropic", () => {
+    expect(() => named(withProfiles([profile("tok", "Token only", { authToken: "t" })]), undefined, "tok")).toThrow(ApiProfileConfigError);
+    expect(() => named(withProfiles([profile("tok", "Token only", { authToken: "t" })]), undefined, "tok")).toThrow(/no API base URL/);
+  });
+
+  it("refuses OpenRouter routing with no stored key, even when the daemon's env routes through OpenRouter", () => {
+    const saved = process.env.ANTHROPIC_BASE_URL;
+    process.env.ANTHROPIC_BASE_URL = "https://openrouter.ai/api";
+    try {
+      const s = withProfiles([profile("or_nokey", "OR no key", { claudeCodeUseOpenRouter: true })]);
+      expect(() => named(s, undefined, "or_nokey")).toThrow(/no OpenRouter API key/);
+      // Default keeps its env door.
+      expect(
+        getApiEnvOverrides(resolveEffectiveSettings({ kind: "chat", provider: undefined, meta: {} }, { ...s, claudeCodeUseOpenRouter: true }))
+          .ANTHROPIC_API_KEY,
+      ).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.ANTHROPIC_BASE_URL;
+      else process.env.ANTHROPIC_BASE_URL = saved;
+    }
+  });
+
+  it("refuses a keyless Codex api-key profile and a keyless pi profile", () => {
+    expect(() => named(withProfiles([], [profile("cx_nokey", "No key", { codexAuthMode: "api-key" })]), "codex", "cx_nokey")).toThrow(/no OpenAI API key/);
+    expect(() => named(withProfiles([], [], [profile("pi_nokey", "pi no key", { piProviderId: "anthropic" })]), "pi", "pi_nokey")).toThrow(
+      /never uses a key from the environment/,
+    );
+  });
+
+  it("Codex api-key mode names its endpoint: the profile's, or OpenAI's", () => {
+    const env = getApiEnvOverrides(named(withProfiles([], [profile("cx_key", "Key", { codexAuthMode: "api-key", codexApiKey: "sk-p" })]), "codex", "cx_key"));
+    expect(env).toMatchObject({ OPENAI_API_KEY: "sk-p", OPENAI_BASE_URL: "https://api.openai.com/v1", OPENROUTER_API_KEY: "", CODEX_API_KEY: "" });
+  });
+
+  it("a Claude Code chat on a named profile carries none of Codex's credentials; a Codex chat none of Claude Code's", () => {
+    const cc = getApiEnvOverrides(chat(undefined, "cc_hipaa"));
+    expect(cc).toMatchObject({ OPENAI_API_KEY: "", OPENAI_BASE_URL: "", CODEX_API_KEY: "" });
+    expect(JSON.stringify(cc)).not.toMatch(/sk-openai-regular|openai-regular\.example|sk-ant-regular/);
+    const cx = getApiEnvOverrides(chat("codex", "cx_or"));
+    expect(cx).toMatchObject({ ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "", ANTHROPIC_CUSTOM_HEADERS: "" });
+    expect(JSON.stringify(cx)).not.toMatch(/sk-ant-regular|regular\.example|sk-openai-regular/);
+    // Unchanged for Default chats: one env for both harnesses, as before profiles.
+    const dflt = getApiEnvOverrides(chat(undefined));
+    expect(dflt).toMatchObject({
+      ANTHROPIC_API_KEY: "sk-ant-regular",
+      OPENAI_API_KEY: "sk-openai-regular",
+      OPENAI_BASE_URL: "https://openai-regular.example/v1",
+    });
+    expect(dflt.CLAUDE_CODE_USE_BEDROCK).toBeUndefined();
+    const dfltCodex = getApiEnvOverrides(chat("codex"));
+    expect(dfltCodex).toMatchObject({ ANTHROPIC_API_KEY: "sk-ant-regular", OPENAI_API_KEY: "sk-openai-regular" });
   });
 });

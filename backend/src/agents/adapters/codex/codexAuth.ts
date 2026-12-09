@@ -19,6 +19,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { EffectiveSettings } from "../../../services/effective-settings.js";
+import { effectiveProvenance } from "../../../services/settings-provenance.js";
 
 /**
  * "Route the ChatGPT subscription through OpenRouter". Defined in
@@ -115,5 +116,7 @@ export function detectCodexOpenRouterEnv(): boolean {
 export function isCodexRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.codexUseOpenRouter) return false;
   if (s.codexOpenRouterApiKey?.trim()) return true;
+  // A named profile never borrows an ambient OpenRouter setup: blank is blank.
+  if (effectiveProvenance(s)?.namedProviders.includes("codex")) return false;
   return Boolean(s.codexOpenRouterBaseUrl?.trim()) && detectCodexOpenRouterEnv();
 }

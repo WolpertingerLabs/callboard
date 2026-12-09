@@ -349,3 +349,46 @@ describe("continue_chat — Codex target under an explicit sandbox setting", () 
     expect(sender.calls).toHaveLength(1);
   });
 });
+
+describe("continue_chat and API profiles", () => {
+  /** continue_chat as built for a caller chat on `provider` and `apiProfileId`. */
+  const continueAs = (apiProfileId: string | undefined, provider: "claude-code" | "codex" = "claude-code") => {
+    const spec = buildCallboardToolsSpec(() => CALLER_CHAT_ID, undefined, { includeJobTools: false, provider, ...(apiProfileId && { apiProfileId }) });
+    return spec.tools.find((t) => t.name === "continue_chat") as ToolDefinition<any>;
+  };
+
+  it("never changes a chat's profile: apiProfile is refused and nothing is sent", async () => {
+    const sender = stubSender();
+    existingChatMeta = { apiProfileId: "prof_hipaa" };
+    const result = payload(await continueAs("prof_hipaa").handler({ chatId: CHILD_CHAT_ID, prompt: "carry on", apiProfile: "default" }));
+    expect(result).toMatchObject({ ok: false, error: "api_profile_switch_refused" });
+    expect(result.message).toMatch(/only the user can/);
+    expect(sender.calls).toEqual([]);
+  });
+
+  it("refuses to continue a chat on another profile from a chat on a named one", async () => {
+    const sender = stubSender();
+    existingChatMeta = {};
+    const result = payload(await continueAs("prof_hipaa").handler({ chatId: CHILD_CHAT_ID, prompt: "carry on" }));
+    expect(result).toMatchObject({ ok: false, error: "api_profile_handoff_refused" });
+    expect(sender.calls).toEqual([]);
+  });
+
+  it("refuses to continue a chat on a named profile from a chat not on it", async () => {
+    const sender = stubSender();
+    existingChatMeta = { apiProfileId: "prof_hipaa" };
+    for (const caller of [continueAs(undefined), continueAs("default"), continueAs("prof_other"), continueAs("prof_hipaa", "codex")]) {
+      expect(payload(await caller.handler({ chatId: CHILD_CHAT_ID, prompt: "carry on" }))).toMatchObject({ ok: false, error: "api_profile_handoff_refused" });
+    }
+    expect(sender.calls).toEqual([]);
+  });
+
+  it("continues within one profile, and between Default chats, as before", async () => {
+    const sender = stubSender();
+    existingChatMeta = { apiProfileId: "prof_hipaa" };
+    expect(payload(await continueAs("prof_hipaa").handler({ chatId: CHILD_CHAT_ID, prompt: "same profile" }))).toMatchObject({ status: "continued" });
+    existingChatMeta = {};
+    expect(payload(await continueAs("default").handler({ chatId: CHILD_CHAT_ID, prompt: "both default" }))).toMatchObject({ status: "continued" });
+    expect(sender.calls).toHaveLength(2);
+  });
+});
