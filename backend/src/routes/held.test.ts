@@ -282,7 +282,7 @@ describe("POST /:id/held/resume", () => {
     expect(handleChatIdle).toHaveBeenCalledTimes(1);
   });
 
-  it("with only blocked items, resume re-queues nothing and runs no idle handling (no block cycle)", async () => {
+  it("with only blocked items, resume re-queues nothing and the item stays failed (no block cycle); idle handling still runs as on main", async () => {
     const id = runningChat(JSON.stringify({ apiProfileId: "prof_new" }));
     const only = heldMessageService.add(id, { text: "only", apiProfileAtHold: "prof_old" }).id;
     heldMessageService.claimNext(id);
@@ -290,9 +290,13 @@ describe("POST /:id/held/resume", () => {
     handleChatIdle.mockClear();
     for (let i = 0; i < 2; i++) {
       const state = await call(resume, { id });
-      expect(state.body).toMatchObject({ resumed: 0, blocked: 1, started: false });
+      expect(state.body).toMatchObject({ resumed: 0, blocked: 1 });
+      expect(byId(state.body, only)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+      expect(heldMessageService.hasQueued(id)).toBe(false);
     }
-    expect(handleChatIdle).not.toHaveBeenCalled();
+    // Called unconditionally (it also delivers completion callbacks); with
+    // nothing queued it has no held message to send.
+    expect(handleChatIdle).toHaveBeenCalledTimes(2);
   });
 
   it("kicks an idle chat that already has queued items, as before API profiles", async () => {
