@@ -44,6 +44,7 @@ const state = vi.hoisted(() => ({
   running: false,
   startedAt: 1,
   metadata: "{}",
+  held: [] as unknown[],
   voiceScope: undefined as unknown,
 }));
 
@@ -62,7 +63,7 @@ vi.mock("../api", async (importOriginal) => ({
     { role: "assistant", type: "text", content: "first answer", timestamp: A1 },
   ]),
   getPending: vi.fn(async () => null),
-  getActivity: vi.fn(async () => ({ activities: [], conditionWatch: null, awaitingChildren: 0, heldMessages: [] })),
+  getActivity: vi.fn(async () => ({ activities: [], conditionWatch: null, awaitingChildren: 0, heldMessages: state.held })),
   markAsRead: vi.fn(async () => ({})),
   getSlashCommandsAndPlugins: vi.fn(async () => ({ slashCommands: [], plugins: [] })),
   getSystemInfo: vi.fn(async () => ({})),
@@ -169,6 +170,7 @@ beforeEach(() => {
   state.running = false;
   state.startedAt = 1;
   state.metadata = "{}";
+  state.held = [];
   state.voiceScope = undefined;
   replies = {};
   resetQuoteTraysForTests();
@@ -494,6 +496,85 @@ describe("another device's run (round 4)", () => {
       window.dispatchEvent(new CustomEvent("callboard:api-profile-changed", { detail: { chatId: "original" } }));
     });
     await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
+  });
+});
+
+describe("held messages held back for a profile change (#699 resume)", () => {
+  const blocked = (id: string, text: string) => ({
+    id,
+    chatId: "original",
+    text,
+    createdAt: "",
+    state: "failed",
+    apiProfileAtHold: "prof_hipaa",
+    blockedReason: "api_profile_changed",
+    currentApiProfile: "default",
+  });
+  const CONTAINED = {
+    ...LISTING,
+    profiles: {
+      ...LISTING.profiles,
+      "claude-code": [
+        { id: "default", name: "Regular", contentPolicy: "open" },
+        { id: "prof_hipaa", name: "HIPAA", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [] },
+      ],
+    },
+  };
+
+  it("Resend all, from a contained profile: the stronger confirm; accepted, resume with acceptApiProfile = the profile shown", async () => {
+    const api = await import("../api");
+    vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: CONTAINED as typeof LISTING }));
+    try {
+      state.held = [blocked("h1", "PHI-1"), blocked("h2", "PHI-2")];
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+      await open();
+      const resendAll = await screen.findByRole("button", { name: "Resend all on Regular" });
+      fireEvent.click(resendAll);
+      expect(confirm).toHaveBeenCalledWith(
+        "HIPAA is a contained profile. Resending 2 held messages on Regular sends them, with this chat's history, outside HIPAA. Continue?",
+      );
+      expect(posts("/api/chats/original/held/resume")).toEqual([]);
+      confirm.mockReturnValue(true);
+      replies["POST /api/chats/original/held/resume"] = [{ status: 200, body: { resumed: 2, blocked: 0, started: true, heldMessages: [] } }];
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resend all on Regular" }));
+      });
+      await waitFor(() => expect(posts("/api/chats/original/held/resume")).toEqual([{ acceptApiProfile: "default" }]));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Resend all on Regular" })).toBeNull());
+    } finally {
+      vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: LISTING }));
+    }
+  });
+
+  it("from an open profile: a plain confirm naming where they were held; a stale view is refused (409) and explained", async () => {
+    const { getChat } = await import("../api");
+    state.held = [blocked("h1", "PHI-1"), blocked("h2", "PHI-2")];
+    vi.spyOn(window, "confirm").mockImplementation((text) => {
+      expect(text).toBe("Resend 2 held messages on the Regular API profile? They were held on HIPAA.");
+      return true;
+    });
+    await open();
+    replies["POST /api/chats/original/held/resume"] = [
+      { status: 409, body: { error: "changed", code: "api_profile_changed", currentApiProfile: "prof_hipaa" } },
+    ];
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Resend all on Regular" }));
+    });
+    expect(await screen.findByText(/switched to the HIPAA API profile elsewhere, so nothing was resent/)).toBeTruthy();
+    await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
+  });
+
+  it("a plain Resume says how many stayed held for the profile change", async () => {
+    state.held = [blocked("h1", "PHI-1"), { id: "h3", chatId: "original", text: "paused one", createdAt: "", state: "paused" }];
+    await open();
+    replies["POST /api/chats/original/held/resume"] = [
+      { status: 200, body: { resumed: 1, blocked: 1, started: false, heldMessages: [blocked("h1", "PHI-1")] } },
+    ];
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Resume queue" }));
+    });
+    expect(await screen.findByText(/1 message stayed held — the chat's API profile changed since it was held/)).toBeTruthy();
   });
 });
 

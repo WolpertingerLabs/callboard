@@ -1276,7 +1276,12 @@ export class HeldRequestError extends Error {
 
 async function heldRequestError(res: Response, fallback: string): Promise<HeldRequestError> {
   const body = await res.json().catch(() => ({}));
-  return new HeldRequestError(errorBodyMessage(body, fallback), res.status, typeof body?.code === "string" ? body.code : undefined);
+  return new HeldRequestError(
+    errorBodyMessage(body, fallback),
+    res.status,
+    typeof body?.code === "string" ? body.code : undefined,
+    typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+  );
 }
 
 export interface HoldMessageBody {
@@ -1351,8 +1356,40 @@ export async function deleteHeldMessage(id: string, heldId: string): Promise<Hel
  * Re-queue paused and failed held messages; if the chat is idle the first is
  * sent now (`started`).
  */
-export async function resumeHeldMessages(id: string): Promise<{ resumed: number; started: boolean; heldMessages: HeldMessage[] }> {
-  return request(`/chats/${seg(id)}/held/resume`, { method: "POST", error: "Failed to resume held messages" });
+export interface ResumeHeldResult {
+  resumed: number;
+  /**
+   * Items held on another API profile than the chat is on now: a plain resume
+   * leaves them failed (`blockedReason: "api_profile_changed"`). Absent from
+   * daemons that predate it — read as 0.
+   */
+  blocked: number;
+  started: boolean;
+  heldMessages: HeldMessage[];
+}
+
+/**
+ * Re-queue the paused and failed held messages. `acceptApiProfile` — the
+ * chat's current profile, as this tab shows it — also resends the ones held
+ * back for a profile change, on that profile (every item is re-stamped to it);
+ * a stale one is refused ({@link HeldRequestError} `api_profile_changed`, 409),
+ * a malformed one 400 `INVALID_EXPECTED_API_PROFILE`.
+ */
+export async function resumeHeldMessages(id: string, opts: { acceptApiProfile?: string } = {}): Promise<ResumeHeldResult> {
+  const res = await fetch(`${BASE}/chats/${seg(id)}/held/resume`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts.acceptApiProfile ? { acceptApiProfile: opts.acceptApiProfile } : {}),
+  });
+  if (!res.ok) throw await heldRequestError(res, "Failed to resume held messages");
+  const data = (await res.json()) as Partial<ResumeHeldResult>;
+  return {
+    resumed: typeof data.resumed === "number" ? data.resumed : 0,
+    blocked: typeof data.blocked === "number" ? data.blocked : 0,
+    started: !!data.started,
+    heldMessages: Array.isArray(data.heldMessages) ? data.heldMessages : [],
+  };
 }
 
 /**

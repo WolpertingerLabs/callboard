@@ -24,6 +24,15 @@ export interface HeldMessageListProps {
   onResume: () => void;
   /** A profile id's name, for an item held back because the chat's profile changed. */
   profileNameOf?: (profileId: string) => string;
+  /**
+   * Resend every paused or failed item on the chat's current profile — the
+   * ones held back for a profile change, and those paused behind them (which
+   * a plain Resume would hold back too). Offered when one is held back and
+   * more than one would go.
+   */
+  onResendAll?: () => void;
+  /** The button's label, naming that profile ("Resend all on HIPAA"). */
+  resendAllLabel?: string;
 }
 
 /**
@@ -86,7 +95,18 @@ export function heldSummary(items: readonly HeldMessage[]): string {
   return `${items.length} held message${items.length === 1 ? "" : "s"}: ${parts.join(", ")}`;
 }
 
-export default function HeldMessageList({ items, busyIds, resuming = false, onSendNow, onEdit, onRemove, onResume, profileNameOf }: HeldMessageListProps) {
+export default function HeldMessageList({
+  items,
+  busyIds,
+  resuming = false,
+  onSendNow,
+  onEdit,
+  onRemove,
+  onResume,
+  profileNameOf,
+  onResendAll,
+  resendAllLabel = "Resend all",
+}: HeldMessageListProps) {
   // The live region stays mounted while the list is empty: one that appears
   // together with its first content is not reliably announced.
   const liveRegion = (
@@ -99,6 +119,9 @@ export default function HeldMessageList({ items, busyIds, resuming = false, onSe
   // A message held back for a profile change is resent or discarded, not
   // re-queued: the queue would only hold it back again.
   const canResume = items.some((item) => (item.state === "paused" || item.state === "failed") && !heldProfileBlock(item));
+  const blockedCount = items.filter((item) => heldProfileBlock(item)).length;
+  const waitingCount = items.filter((item) => item.state === "paused" || item.state === "failed").length;
+  const canResendAll = !!onResendAll && blockedCount > 0 && waitingCount > 1;
   return (
     <section aria-label="Held messages" style={{ display: "flex", flexDirection: "column", gap: 4, margin: "6px 0" }}>
       {liveRegion}
@@ -175,11 +198,24 @@ export default function HeldMessageList({ items, busyIds, resuming = false, onSe
           </article>
         );
       })}
-      {canResume && (
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button type="button" style={actionStyle(resuming)} disabled={resuming} onClick={onResume} title="Queue the paused messages again">
-            Resume queue
-          </button>
+      {(canResume || canResendAll) && (
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+          {canResendAll && (
+            <button
+              type="button"
+              style={actionStyle(resuming)}
+              disabled={resuming}
+              onClick={onResendAll}
+              title="Send every paused or held-back message on the chat's current API profile"
+            >
+              {resendAllLabel}
+            </button>
+          )}
+          {canResume && (
+            <button type="button" style={actionStyle(resuming)} disabled={resuming} onClick={onResume} title="Queue the paused messages again">
+              Resume queue
+            </button>
+          )}
         </div>
       )}
     </section>

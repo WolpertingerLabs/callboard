@@ -63,3 +63,18 @@ it("delete and resume hit their routes", async () => {
   expect(await resumeHeldMessages("c")).toMatchObject({ resumed: 1, started: true });
   expect(String(fetcher.mock.calls[0][0])).toMatch(/\/chats\/c\/held\/resume$/);
 });
+
+it("resume: blocked is read (0 from an older daemon); acceptApiProfile is sent; a stale or malformed one is a coded refusal", async () => {
+  let fetcher = answering(200, { resumed: 0, started: false, heldMessages: [] });
+  expect(await resumeHeldMessages("c")).toEqual({ resumed: 0, blocked: 0, started: false, heldMessages: [] });
+  expect(JSON.parse(String(fetcher.mock.calls[0][1].body))).toEqual({});
+  fetcher = answering(200, { resumed: 2, blocked: 0, started: true, heldMessages: [] });
+  expect(await resumeHeldMessages("c", { acceptApiProfile: "prof_hipaa" })).toMatchObject({ resumed: 2, blocked: 0 });
+  expect(JSON.parse(String(fetcher.mock.calls[0][1].body))).toEqual({ acceptApiProfile: "prof_hipaa" });
+  answering(409, { error: "changed", code: "api_profile_changed", currentApiProfile: "default" });
+  const stale = await resumeHeldMessages("c", { acceptApiProfile: "prof_hipaa" }).catch((err: unknown) => err);
+  expect(stale).toBeInstanceOf(HeldRequestError);
+  expect(stale).toMatchObject({ status: 409, code: "api_profile_changed", currentApiProfile: "default" });
+  answering(400, { error: "bad", code: "INVALID_EXPECTED_API_PROFILE" });
+  await expect(resumeHeldMessages("c", { acceptApiProfile: "x" })).rejects.toMatchObject({ status: 400, code: "INVALID_EXPECTED_API_PROFILE" });
+});

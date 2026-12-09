@@ -4299,18 +4299,78 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     [id, markHeldBusy, applyHeld, heldTakeFailure],
   );
 
+  /** A resume refused for the chat's profile: re-read it, and say what happened. */
+  const heldResumeRefusal = useCallback((chatId: string, err: unknown): string => {
+    if (err instanceof HeldRequestError && err.code === API_PROFILE_CHANGED) {
+      refreshChatMetaRef.current(chatId);
+      return apiProfileRefusalTextRef.current(err).replace("so nothing was sent", "so nothing was resent");
+    }
+    if (err instanceof HeldRequestError && err.code === "INVALID_EXPECTED_API_PROFILE") {
+      refreshChatMetaRef.current(chatId);
+      return "This tab couldn't name the chat's API profile, so nothing was resent. Reload the chat and try again.";
+    }
+    return errorMessage(err, "Couldn't resume the held messages");
+  }, []);
+  /** "N messages stayed held — …": what a resume left behind for a profile change. */
+  const blockedHeldNote = (blocked: number) =>
+    `${blocked} message${blocked === 1 ? "" : "s"} stayed held — the chat's API profile changed since ${blocked === 1 ? "it was" : "they were"} held. Resend or discard ${blocked === 1 ? "it" : "them"} below.`;
   const handleHeldResume = useCallback(async () => {
     if (!id) return;
     const chatId = id;
     setHeldResuming(true);
     try {
-      applyHeld(chatId, (await resumeHeldMessages(chatId)).heldMessages);
+      const result = await resumeHeldMessages(chatId);
+      applyHeld(chatId, result.heldMessages);
+      if (result.blocked > 0) {
+        refreshChatMetaRef.current(chatId);
+        setHeldError({ chatId, message: blockedHeldNote(result.blocked) });
+      }
     } catch (err) {
-      setHeldError({ chatId, message: errorMessage(err, "Couldn't resume the held messages") });
+      setHeldError({ chatId, message: heldResumeRefusal(chatId, err) });
     } finally {
       setHeldResuming(false);
     }
-  }, [id, applyHeld]);
+  }, [id, applyHeld, heldResumeRefusal]);
+
+  /**
+   * Resend every held message the daemon held back for a profile change, on
+   * the chat's current profile (`acceptApiProfile`) — after a confirm naming
+   * where they were held and where they go, the stronger one when that was a
+   * contained profile. A stale view is refused by the daemon (409).
+   */
+  const handleHeldResendAll = useCallback(async () => {
+    if (!id) return;
+    const chatId = id;
+    // Every item a resume with acceptApiProfile sends: the ones held back for
+    // the profile change and those paused behind them.
+    if (!heldMessages.some((item) => heldProfileBlock(item))) return;
+    const blockedItems = heldMessages.filter((item) => item.state === "paused" || item.state === "failed");
+    const target = currentApiProfile;
+    const targetName = profileName(target);
+    const heldOn = [...new Set(blockedItems.map((item) => item.apiProfileAtHold).filter((p): p is string => !!p))];
+    const contained = heldOn
+      .map((from) => leavesContainedProfile(profileListing, { provider: chatProvider, id: from }, { provider: chatProvider, id: target }))
+      .find((name): name is string => !!name);
+    const n = blockedItems.length;
+    const what = `${n} held message${n === 1 ? "" : "s"}`;
+    const ok = window.confirm(
+      contained
+        ? `${contained} is a contained profile. Resending ${what} on ${targetName} sends ${n === 1 ? "it" : "them"}, with this chat's history, outside ${contained}. Continue?`
+        : `Resend ${what} on the ${targetName} API profile?${heldOn.length > 0 ? ` ${n === 1 ? "It was" : "They were"} held on ${heldOn.map(profileName).join(", ")}.` : ""}`,
+    );
+    if (!ok) return;
+    setHeldResuming(true);
+    try {
+      const result = await resumeHeldMessages(chatId, { acceptApiProfile: target });
+      applyHeld(chatId, result.heldMessages);
+      setHeldError((current) => (current?.chatId === chatId ? null : current));
+      if (result.blocked > 0) setHeldError({ chatId, message: blockedHeldNote(result.blocked) });
+    } catch (err) {
+      setHeldError({ chatId, message: heldResumeRefusal(chatId, err) });
+    } finally {
+      setHeldResuming(false);
+    }
+  }, [id, heldMessages, currentApiProfile, profileListing, chatProvider, applyHeld, heldResumeRefusal]);
 
   /**
    * The composer's send menu (and its shortcuts): the other ways to send what
@@ -5709,6 +5769,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     onRemove={handleHeldRemove}
                     onResume={handleHeldResume}
                     profileNameOf={profileName}
+                    onResendAll={handleHeldResendAll}
+                    resendAllLabel={`Resend all on ${profileName(currentApiProfile)}`}
                   />
                   <div ref={bottomRef} />
                 </ChatGalleryProvider>

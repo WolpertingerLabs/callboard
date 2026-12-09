@@ -150,3 +150,24 @@ describe("a held message the daemon held back because the chat's API profile cha
     expect(within(cards()[0]).getByRole("button", { name: "Send now" })).toBeTruthy();
   });
 });
+
+describe("Resend all on the current profile", () => {
+  const blocked = (id: string): HeldMessage => ({ ...held(id, "failed"), blockedReason: "api_profile_changed", currentApiProfile: "default" });
+  it("is offered when more than one message is held back for a profile change", () => {
+    const onResendAll = vi.fn();
+    renderList([blocked("a"), blocked("b")], { onResendAll, resendAllLabel: "Resend all on Regular" });
+    fireEvent.click(screen.getByRole("button", { name: "Resend all on Regular" }));
+    expect(onResendAll).toHaveBeenCalledTimes(1);
+  });
+  it("also when one is held back and another is paused behind it (the daemon pauses the rest of the queue)", () => {
+    renderList([blocked("a"), held("b", "paused", { reason: "An earlier held message couldn't be sent." })], {
+      onResendAll: vi.fn(),
+      resendAllLabel: "Resend all on Regular",
+    });
+    expect(screen.getByRole("button", { name: "Resend all on Regular" })).toBeTruthy();
+  });
+  it("not for a single one (its own Resend does it)", () => {
+    renderList([blocked("a"), held("b", "queued")], { onResendAll: vi.fn(), resendAllLabel: "Resend all on Regular" });
+    expect(screen.queryByRole("button", { name: "Resend all on Regular" })).toBeNull();
+  });
+});
