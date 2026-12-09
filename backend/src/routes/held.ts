@@ -182,23 +182,43 @@ heldRouter.post("/:id/held", (req, res) => {
 heldRouter.post("/:id/held/resume", async (req, res) => {
   // #swagger.tags = ['Stream']
   // #swagger.summary = 'Resume held messages'
-  // #swagger.description = 'Re-queues every paused or failed held message. If the chat is idle, the first one is sent now; otherwise they go out when the current turn ends.'
+  // #swagger.description = 'Re-queues paused and failed held messages. If the chat is idle, the first one is sent now; otherwise they go out when the current turn ends. A message held on another API profile than the chat is on now is never re-queued by a plain resume: it stays (or becomes) failed with blockedReason "api_profile_changed" and currentApiProfile, and is counted in `blocked`. To send those on the chat\'s current profile, pass acceptApiProfile: the chat\'s current profile id (or "default"); every held item is then re-stamped to it and resumed. A stale acceptApiProfile is 409 api_profile_changed.'
   /* #swagger.parameters['id'] = { in: 'path', required: true, type: 'string', description: 'Chat ID' } */
-  /* #swagger.responses[200] = { description: "{ resumed, started, heldMessages } — how many items were re-queued, whether a turn was started now, and the list after" } */
+  /* #swagger.requestBody = {
+    required: false,
+    content: { "application/json": { schema: { type: "object", properties: {
+      acceptApiProfile: { type: "string", description: "The chat's current API profile id (or \"default\"): resend every held message on it. Must match the chat's stored profile." }
+    } } } }
+  } */
+  /* #swagger.responses[200] = { description: "{ resumed, blocked, started, heldMessages } — how many items were re-queued, how many stayed blocked by an API-profile change, whether a turn was started now, and the list after" } */
+  /* #swagger.responses[400] = { description: "A malformed acceptApiProfile (code INVALID_EXPECTED_API_PROFILE)" } */
+  /* #swagger.responses[409] = { description: "acceptApiProfile is not the chat's current profile: { code: \"api_profile_changed\", currentApiProfile }" } */
   /* #swagger.responses[500] = { description: "The chat's held messages could not be read" } */
   const chatId = req.params.id;
+  const accept = parseExpectedApiProfile(req.body?.acceptApiProfile);
+  if ("error" in accept)
+    return res.status(400).json({ error: accept.error.replace("expectedApiProfile", "acceptApiProfile"), code: "INVALID_EXPECTED_API_PROFILE" });
+  const meta = parseChatMetadata((chatFileService.getChat(chatId) ?? findChatForStatus(chatId))?.metadata);
+  const currentApiProfile = storedApiProfile(meta);
+  // Accepting a profile the chat is no longer on would send to the wrong one too.
+  const stale = apiProfileChanged(accept.value, meta);
+  if (stale) return res.status(409).json(stale);
   // A throw here (an unreadable held file — resume refuses to overwrite it)
   // would otherwise reach Express 5's default handler as an HTML 500; this
   // answers with the JSON error the client reads, and logs it.
   try {
-    const resumed = heldMessageService.resume(chatId);
+    const { resumed, blocked } = heldMessageService.resume(chatId, {
+      currentApiProfile,
+      ...(accept.value !== undefined && { acceptApiProfile: accept.value }),
+    });
     // Through the completion handler, not the dispatcher directly: under its
     // per-chat guard, and followed by completion callbacks — so a callback that
     // became ready while a resumed delivery was being refused is still sent,
     // rather than waiting for some unrelated session to stop. Refuses a running
-    // or starting chat itself.
-    const started = await handleChatIdle(chatId);
-    res.json({ resumed, started, heldMessages: heldMessageService.list(chatId) });
+    // or starting chat itself. Only when something was re-queued: a resume
+    // that left everything blocked has nothing to start.
+    const started = resumed > 0 ? await handleChatIdle(chatId) : false;
+    res.json({ resumed, blocked, started, heldMessages: heldMessageService.list(chatId) });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     log.error(`POST /${chatId}/held/resume failed: ${message}`);

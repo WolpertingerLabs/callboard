@@ -53,6 +53,8 @@ export const PAUSE_REASON_STOPPED = "You stopped the run.";
 export const PAUSE_REASON_STOPPED_MID_SEND = "Stopped as it was being sent — it may already appear in the chat.";
 export const PAUSE_REASON_RESTARTED = "The daemon restarted.";
 export const PAUSE_REASON_BLOCKED = "An earlier held message couldn't be sent.";
+/** Why an item held on another API profile than the chat is on now was not sent. */
+export const HELD_PROFILE_CHANGED_REASON = "The chat was switched to another API profile after this was held, so it wasn't sent.";
 
 function fileFor(chatId: string): string {
   if (!isValidHeldChatId(chatId)) throw new Error(`Invalid chat id for held messages: ${JSON.stringify(chatId)}`);
@@ -194,6 +196,11 @@ export class HeldMessageService {
     if (!item) return undefined;
     Object.assign(item, patch);
     if (item.state === "queued" || item.state === "delivering") delete item.reason;
+    // Leaving failed: the block reason no longer describes it.
+    if (item.state !== "failed") {
+      delete item.blockedReason;
+      delete item.currentApiProfile;
+    }
     write(chatId, items);
     return item;
   }
@@ -213,17 +220,50 @@ export class HeldMessageService {
   }
 
   /** Every `paused` or `failed` item → `queued`. Returns how many changed. */
-  resume(chatId: string): number {
+  resume(chatId: string, opts: { currentApiProfile?: string; acceptApiProfile?: string } = {}): { resumed: number; blocked: number } {
     const items = read(chatId, true);
-    let changed = 0;
+    let resumed = 0;
+    let blocked = 0;
+    let changed = false;
     for (const item of items) {
+      if (item.state === "delivering") continue;
+      if (opts.acceptApiProfile !== undefined) {
+        // The user's explicit "Resend on <profile>": every item is now for that profile.
+        if (item.apiProfileAtHold !== undefined && item.apiProfileAtHold !== opts.acceptApiProfile) changed = true;
+        item.apiProfileAtHold = opts.acceptApiProfile;
+        if (item.blockedReason || item.currentApiProfile) changed = true;
+        delete item.blockedReason;
+        delete item.currentApiProfile;
+      }
       if (item.state !== "paused" && item.state !== "failed") continue;
+      // A plain resume never sends a message to a profile its author didn't
+      // send it to: an item held on another profile than the chat is on now
+      // stays (or becomes) failed with the reason, rather than being queued
+      // only for the dispatcher to block it again, one per resume.
+      const stale =
+        opts.acceptApiProfile === undefined &&
+        (item.blockedReason !== undefined ||
+          (opts.currentApiProfile !== undefined && item.apiProfileAtHold !== undefined && item.apiProfileAtHold !== opts.currentApiProfile));
+      if (stale) {
+        if (item.state !== "failed" || item.blockedReason === undefined || (opts.currentApiProfile && item.currentApiProfile !== opts.currentApiProfile)) {
+          item.state = "failed";
+          item.reason = HELD_PROFILE_CHANGED_REASON;
+          item.blockedReason = "api_profile_changed";
+          if (opts.currentApiProfile !== undefined) item.currentApiProfile = opts.currentApiProfile;
+          changed = true;
+        }
+        blocked++;
+        continue;
+      }
       item.state = "queued";
       delete item.reason;
-      changed++;
+      delete item.blockedReason;
+      delete item.currentApiProfile;
+      resumed++;
+      changed = true;
     }
-    if (changed > 0) write(chatId, items);
-    return changed;
+    if (changed) write(chatId, items);
+    return { resumed, blocked };
   }
 
   /**

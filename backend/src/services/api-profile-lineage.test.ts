@@ -140,6 +140,16 @@ describe("contentOrigin: a contained profile's policy follows its content", () =
     expect(sent).toEqual([]);
   });
 
+  it("a Default chat carrying a contained origin can't save a job naming a profile the origin doesn't allow", async () => {
+    const def = JSON.stringify({
+      id: "origin-save",
+      name: "origin save",
+      steps: [{ id: "s", type: "agent", prompt: "x", folder: dataDir, apiProfile: "default" }],
+    });
+    expect(await call(chatTools("default", HIPAA_ORIGIN), "create_job", { definition_json: def })).toMatch(/api_profile_contained/);
+    expect(await call(chatTools("default"), "create_job", { definition_json: def })).toMatch(/"created":true/);
+  });
+
   it("agent-saved automations carry the origin", async () => {
     await call(agentTools(x.id, HIPAA_ORIGIN), "create_cron_job", { name: "n", schedule: "0 3 * * *", prompt: "p" });
     const { listCronJobs } = await import("./agent-cron-jobs.js");
@@ -256,6 +266,57 @@ describe("job runs spawned from a governed chat", () => {
     // On the profile: in full.
     expect(await call(chatTools(hipaa.id), "get_job_run", { runId })).toMatch(/RUN-SECRET input/);
     expect(await call(chatTools(hipaa.id), "list_job_runs", { jobId: "lineage-run" })).toMatch(/RUN-SECRET title/);
+  });
+});
+
+describe("job runs whose steps ran on a contained profile", () => {
+  /** A finished step of `runId` whose chat ran on HIPAA, with outputs, and the run's outputs carrying them. */
+  function addHipaaStep(runId: string, title?: string) {
+    const stepChat = chatFileService.createChat(dataDir, `s-step-${runId}`, JSON.stringify({ apiProfileId: hipaa.id }));
+    const run = store.getRun(runId)!;
+    run.history.push({
+      stepId: "a",
+      stepType: "agent",
+      attempt: 1,
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      chatId: stepChat.id,
+      result: "completed",
+      outputs: { r: "STEP-SECRET output" },
+      detail: "STEP-SECRET detail",
+    } as never);
+    run.outputs = { r: "STEP-SECRET output" };
+    store.saveRun(run);
+    if (title) store.setRunTitle(runId, title);
+  }
+
+  it.each([
+    ["spawned from the UI (no spawning chat)", () => runner.spawnJobRun("lineage-steps", { task: "UI input" }).runId],
+    [
+      "spawned by a Default chat",
+      async () =>
+        (JSON.parse(await call(chatTools("default"), "spawn_job", { jobId: "lineage-steps", inputs: { task: "UI input" } })) as { runId: string }).runId,
+    ],
+  ])("%s: the HIPAA step's outputs and details, the run's outputs and its title are withheld from a Default caller", async (_how, spawn) => {
+    if (!store.getJob("lineage-steps")) {
+      store.createJob({
+        id: "lineage-steps",
+        name: "lineage steps",
+        inputs: [{ key: "task", required: false }],
+        steps: [{ id: "a", type: "agent", prompt: "x", folder: dataDir }],
+      } as never);
+    }
+    const runId = await spawn();
+    addHipaaStep(runId, "STEP-SECRET title");
+    const fromDefault = JSON.parse(await call(chatTools("default"), "get_job_run", { runId }));
+    expect(JSON.stringify(fromDefault)).not.toMatch(/STEP-SECRET/);
+    expect(fromDefault.run.contentWithheld).toMatch(/ran on an API profile/);
+    // The spawning content (inputs) is not the step's: it stays.
+    expect(fromDefault.run.inputs).toEqual({ task: "UI input" });
+    const listed = JSON.parse(await call(chatTools("default"), "list_job_runs", { jobId: "lineage-steps" }));
+    expect(JSON.stringify(listed)).not.toMatch(/STEP-SECRET/);
+    // On HIPAA: in full.
+    expect(await call(chatTools(hipaa.id), "get_job_run", { runId })).toMatch(/STEP-SECRET output/);
   });
 });
 
