@@ -126,7 +126,7 @@ describe("heldSummary", () => {
 
 describe("a held message the daemon held back because the chat's API profile changed", () => {
   it("says so, naming the profile the chat is on now, and offers Resend there or Discard", () => {
-    const item = { ...held("b", "paused"), blockedReason: "api_profile_changed", currentApiProfile: "prof_hipaa" } as HeldMessage;
+    const item: HeldMessage = { ...held("b", "failed"), blockedReason: "api_profile_changed", currentApiProfile: "prof_hipaa" };
     const handlers = renderList([item], { profileNameOf: (id) => (id === "prof_hipaa" ? "HIPAA" : id) });
     const [card] = cards();
     expect(line(card)).toBe("Not sent · this chat was switched to the HIPAA API profile after you held it");
@@ -134,10 +134,12 @@ describe("a held message the daemon held back because the chat's API profile cha
     expect(handlers.onSendNow).toHaveBeenCalledWith(item);
     fireEvent.click(within(card).getByRole("button", { name: "Discard" }));
     expect(handlers.onRemove).toHaveBeenCalledWith(item);
+    // Not re-queued: the queue would only hold it back again.
+    expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
   });
 
   it("without the profile named, still says why, and Resend goes on the chat's current one", () => {
-    renderList([{ ...held("c", "paused"), blockedReason: "api_profile_changed" } as HeldMessage]);
+    renderList([{ ...held("c", "failed"), blockedReason: "api_profile_changed" }]);
     const [card] = cards();
     expect(line(card)).toBe("Not sent · this chat was switched to another API profile after you held it");
     expect(within(card).getByRole("button", { name: "Resend" })).toBeTruthy();

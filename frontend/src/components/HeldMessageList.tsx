@@ -28,14 +28,13 @@ export interface HeldMessageListProps {
 
 /**
  * A held message the daemon would not release because the chat was switched
- * to another API profile after it was held (#699: `blockedReason:
- * "api_profile_changed"`, with the profile the chat is on now). Read
- * leniently, so a daemon without the field shows items as before.
+ * to another API profile after it was held (`blockedReason:
+ * "api_profile_changed"`, with the profile the chat is on now). A daemon
+ * without the field shows items as before.
  */
 export function heldProfileBlock(item: HeldMessage): { currentApiProfile?: string } | null {
-  const extra = item as HeldMessage & { blockedReason?: unknown; currentApiProfile?: unknown };
-  if (extra.blockedReason !== "api_profile_changed") return null;
-  return typeof extra.currentApiProfile === "string" && extra.currentApiProfile ? { currentApiProfile: extra.currentApiProfile } : {};
+  if (item.blockedReason !== "api_profile_changed") return null;
+  return item.currentApiProfile ? { currentApiProfile: item.currentApiProfile } : {};
 }
 
 /**
@@ -97,7 +96,9 @@ export default function HeldMessageList({ items, busyIds, resuming = false, onSe
   );
   if (items.length === 0) return liveRegion;
   const queued = items.filter((item) => item.state === "queued");
-  const canResume = items.some((item) => item.state === "paused" || item.state === "failed");
+  // A message held back for a profile change is resent or discarded, not
+  // re-queued: the queue would only hold it back again.
+  const canResume = items.some((item) => (item.state === "paused" || item.state === "failed") && !heldProfileBlock(item));
   return (
     <section aria-label="Held messages" style={{ display: "flex", flexDirection: "column", gap: 4, margin: "6px 0" }}>
       {liveRegion}
