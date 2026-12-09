@@ -16,8 +16,15 @@ import {
   type JobDefinitionPayload,
   type JobRun,
 } from "shared/types/index.js";
-import { ApiProfileHandoffError, ApiProfileMissingError, apiProfileRefusal, resolveApiProfileSelection, type EffectiveSettings } from "./effective-settings.js";
-import { currentApiProfilesListing, resolveApiProfileRefNow } from "./api-profiles.js";
+import {
+  ApiProfileContainedError,
+  ApiProfileHandoffError,
+  ApiProfileMissingError,
+  apiProfileRefusal,
+  resolveApiProfileSelection,
+  type EffectiveSettings,
+} from "./effective-settings.js";
+import { currentApiProfilesListing, handoffAllowed, resolveApiProfileRefNow } from "./api-profiles.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
 
 const engine = (provider: string | undefined) => provider || "claude-code";
@@ -42,6 +49,67 @@ export function implicitHandoffError(source: { provider: string | undefined; api
     `This chat runs on the API profile "${sourceProfileLabel(source.provider, source.apiProfileId)}", and ${destination} would run on a profile nobody chose for it, ` +
       "so its content was not sent. Pass `apiProfile` (a profile name or id of the destination's engine; list_api_profiles names them) to choose where it runs.",
   );
+}
+
+/**
+ * Refuse ({@link ApiProfileContainedError}) content leaving a chat on a
+ * contained profile, on an agent's initiative, for a profile that profile
+ * doesn't allow (see `ApiProfileContentPolicy`). `target.profileId` is the
+ * destination's resolved id. A source on Default, or off any engine with
+ * profiles, passes.
+ */
+export function assertHandoffAllowed(
+  source: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  target: { provider: string | undefined; profileId: string },
+  destination: string,
+): void {
+  if (!source || !isNamedApiProfile(source.apiProfileId)) return;
+  const from = apiProfileProviderForHarness(engine(source.provider));
+  const to = apiProfileProviderForHarness(engine(target.provider));
+  if (!from || !to) return;
+  if (handoffAllowed({ provider: from, id: source.apiProfileId! }, { provider: to, id: target.profileId })) return;
+  throw new ApiProfileContainedError(sourceProfileLabel(source.provider, source.apiProfileId!), destination);
+}
+
+/**
+ * Why a job definition written from a chat on a contained profile may not be
+ * saved, or `undefined`: a profile named in `defaults` or on a step that the
+ * chat's profile doesn't allow. Steps naming none are fine: spawned from that
+ * chat they inherit its profile, and spawned by the user it's the user's call.
+ */
+export function jobDefinitionContainmentRefusal(
+  caller: { provider: string | undefined; apiProfileId: string | undefined } | undefined,
+  def: Pick<JobDefinitionPayload, "defaults" | "steps">,
+): ApiProfileContainedError | undefined {
+  if (!caller || !isNamedApiProfile(caller.apiProfileId)) return undefined;
+  const defaultProvider = def.defaults?.provider;
+  const named: { provider: string | undefined; ref: string; where: string }[] = [];
+  if (typeof def.defaults?.apiProfile === "string" && def.defaults.apiProfile.trim())
+    named.push({ provider: defaultProvider, ref: def.defaults.apiProfile, where: "the job's default profile" });
+  for (const step of def.steps ?? []) {
+    const st = step as unknown as Record<string, unknown>;
+    const nodes = [st, ...(Array.isArray(st.branches) ? (st.branches as Record<string, unknown>[]) : [])];
+    for (const node of nodes) {
+      if (typeof node.apiProfile === "string" && node.apiProfile.trim()) {
+        named.push({ provider: (node.provider as string | undefined) ?? defaultProvider, ref: node.apiProfile, where: `job step "${String(node.id)}"` });
+      }
+    }
+  }
+  for (const { provider, ref, where } of named) {
+    let profileId: string;
+    try {
+      profileId = pinApiProfileRef(provider, ref);
+    } catch {
+      continue; // an unknown profile is the definition's own validation error
+    }
+    try {
+      assertHandoffAllowed(caller, { provider, profileId }, where);
+    } catch (err) {
+      if (err instanceof ApiProfileContainedError) return err;
+      throw err;
+    }
+  }
+  return undefined;
 }
 
 export type ChildProfileChoice =
@@ -71,6 +139,12 @@ export function childApiProfile(
     }
     const profile = explicit ?? inherited;
     const selection = resolveApiProfileSelection({ kind: "new-chat", provider: childProvider, ...(profile && { profile }) });
+    // A contained caller's content may only go to its own profile or one it allows.
+    assertHandoffAllowed(
+      { provider: callerProvider, apiProfileId: callerProfileId },
+      { provider: childProvider, profileId: selection.profileId },
+      `a session on ${engine(childProvider)}`,
+    );
     return {
       ok: true,
       id: selection.profileId,
@@ -118,11 +192,11 @@ export function continueAcrossProfilesRefusal(
 
 /**
  * Which API profile a step session runs on, by name or id, or `undefined` for
- * the provider's active profile. In order: the step's own; the spawning chat's
- * when the step is on its engine (so a HIPAA chat's inputs stay on HIPAA even
- * when the job names another default); the job default when the step is on
- * the job's default provider (profiles belong to one provider, like model
- * ids). Throws {@link ApiProfileHandoffError} when the run was spawned from a
+ * the provider's active profile. In order: the step's own; a NAMED spawning
+ * chat's when the step is on its engine (so a HIPAA chat's inputs stay on
+ * HIPAA even when the job names another default); the job default when the
+ * step is on the job's default provider (profiles belong to one provider,
+ * like model ids); a Default spawning chat's on its engine. Throws {@link ApiProfileHandoffError} when the run was spawned from a
  * chat on a named profile and a step on another engine names no profile.
  */
 export function resolveJobSessionApiProfile(
@@ -132,8 +206,12 @@ export function resolveJobSessionApiProfile(
   provider: string,
 ): string | undefined {
   if (step.apiProfile?.trim()) return step.apiProfile.trim();
-  if (spawned && engine(spawned.provider) === engine(provider)) return spawned.apiProfileId;
+  const sameEngine = spawned !== undefined && engine(spawned.provider) === engine(provider);
+  // A named spawner keeps its inputs on its profile, over the job's default;
+  // a Default spawner doesn't outrank the job author's explicit choice.
+  if (sameEngine && isNamedApiProfile(spawned!.apiProfileId)) return spawned!.apiProfileId;
   if (defaults.apiProfile?.trim() && provider === engine(defaults.provider)) return defaults.apiProfile.trim();
+  if (sameEngine) return spawned!.apiProfileId;
   if (spawned && isNamedApiProfile(spawned.apiProfileId)) throw implicitHandoffError(spawned, `this job step on ${engine(provider)}`);
   return undefined;
 }
@@ -243,6 +321,19 @@ export function pinJobDefinitionApiProfiles<T extends Pick<JobDefinitionPayload,
     return out as unknown as typeof step;
   });
   return { input: { ...input, ...(defaults && { defaults }), steps }, errors };
+}
+
+/** Every API profile reference (as stored: usually an id) in a job's defaults, steps and parallel branches. */
+export function jobApiProfileRefs(def: Pick<JobDefinitionPayload, "defaults" | "steps">): string[] {
+  const refs = new Set<string>();
+  if (typeof def.defaults?.apiProfile === "string") refs.add(def.defaults.apiProfile);
+  for (const step of def.steps ?? []) {
+    const st = step as unknown as Record<string, unknown>;
+    for (const node of [st, ...(Array.isArray(st.branches) ? (st.branches as Record<string, unknown>[]) : [])]) {
+      if (typeof node.apiProfile === "string") refs.add(node.apiProfile);
+    }
+  }
+  return [...refs];
 }
 
 /**

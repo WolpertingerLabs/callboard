@@ -18,7 +18,7 @@ afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
 const { ApiProfileConfigError, ApiProfileHandoffError, ApiProfileMissingError, effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings } =
   await import("./effective-settings.js");
-const { getApiEnvOverrides } = await import("./agent-settings.js");
+const { getApiEnvOverrides, namedProfileClaudeFlagEnv } = await import("./agent-settings.js");
 const { isOpenRouterUtilityCompletionEnabled } = await import("./openrouter-completion.js");
 const { childApiProfile, continueAcrossProfilesRefusal, resolveJobSessionApiProfile } = await import("./api-profile-choice.js");
 
@@ -303,9 +303,11 @@ describe("children and job steps", () => {
     // From a named profile, refused unless the caller names one.
     expect(childApiProfile(undefined, "codex", "claude-code", "cc_x")).toMatchObject({ ok: false, error: "api_profile_handoff_refused" });
     expect(childApiProfile(undefined, "codex", "claude-code", "cc_x")).toMatchObject({ message: expect.stringMatching(/Pass `apiProfile`/) });
-    expect(childApiProfile("default", "codex", "claude-code", "cc_x")).toMatchObject({ ok: true, id: "default", source: "explicit" });
+    // Naming one is not enough from a contained profile (absent policy ⇒ contained): see the containment tests.
+    expect(childApiProfile("default", "codex", "claude-code", "cc_x")).toMatchObject({ ok: false, error: "api_profile_contained" });
     expect(childApiProfile(undefined, "claude-code", "claude-code", "cc_missing")).toMatchObject({ ok: false });
-    expect(childApiProfile("default", "claude-code", "claude-code", "cc_missing")).toMatchObject({ ok: true, source: "explicit" });
+    // A caller on a deleted profile is treated as contained too.
+    expect(childApiProfile("default", "claude-code", "claude-code", "cc_missing")).toMatchObject({ ok: false, error: "api_profile_contained" });
   });
 
   it("a job step: its own, then the spawning chat's on its engine, then the job default on the default provider", () => {
@@ -314,7 +316,10 @@ describe("children and job steps", () => {
     );
     // The spawner's profile outranks the job's default on the same engine.
     expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "chat" }, "claude-code")).toBe("chat");
-    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "default" }, "claude-code")).toBe("default");
+    // A Default spawner doesn't outrank the job author's explicit default...
+    expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, { provider: "claude-code", apiProfileId: "default" }, "claude-code")).toBe("Job");
+    // ...but its profile is still what a step with nothing else inherits.
+    expect(resolveJobSessionApiProfile({}, {}, { provider: "claude-code", apiProfileId: "default" }, "claude-code")).toBe("default");
     expect(resolveJobSessionApiProfile({}, { apiProfile: "Job" }, undefined, "claude-code")).toBe("Job");
     expect(resolveJobSessionApiProfile({}, { provider: "codex", apiProfile: "Job" }, undefined, "claude-code")).toBeUndefined();
     // Another engine than a Default spawner's: its active profile, as before.
@@ -377,6 +382,47 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
       if (saved === undefined) delete process.env.ANTHROPIC_BASE_URL;
       else process.env.ANTHROPIC_BASE_URL = saved;
     }
+  });
+
+  it("never sends the claude.ai login to a host other than Anthropic's", () => {
+    const gw = withProfiles([profile("gw_nokey", "Gateway, no key", { apiBaseUrl: "https://gw.example" })]);
+    expect(() => named(gw, undefined, "gw_nokey")).toThrow(ApiProfileConfigError);
+    expect(() => named(gw, undefined, "gw_nokey")).toThrow(/send the Claude subscription login to that host/);
+    // Lookalikes are not Anthropic.
+    for (const url of [
+      "http://api.anthropic.com",
+      "https://api.anthropic.com.evil.example",
+      "https://api.anthropic.com/proxy",
+      "https://api.anthropic.com:8443",
+    ]) {
+      expect(() => named(withProfiles([profile("look", "Lookalike", { apiBaseUrl: url })]), undefined, "look")).toThrow(ApiProfileConfigError);
+    }
+    // The login against Anthropic itself is fine, and keeps its token.
+    const official = getApiEnvOverrides(named(withProfiles([profile("off", "Official", { apiBaseUrl: "https://api.anthropic.com/" })]), undefined, "off"));
+    expect(official.ANTHROPIC_BASE_URL).toBe("https://api.anthropic.com/");
+    expect(official.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    // With a key or token the login is never used: its token is blanked, in the process env and at flag level.
+    for (const fields of [{ apiBaseUrl: "https://gw.example", apiKey: "k" }, { apiBaseUrl: "https://gw.example", authToken: "t" }, { authToken: "t" }]) {
+      const s = named(withProfiles([profile("kt", "Key or token", fields)]), undefined, "kt");
+      expect(getApiEnvOverrides(s).CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+      expect(namedProfileClaudeFlagEnv(s)!.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+    }
+  });
+
+  it("the flag-level env sets every credential, endpoint and model variable; only named Claude Code chats get one", () => {
+    const flag = namedProfileClaudeFlagEnv(chat(undefined, "cc_hipaa"))!;
+    expect(flag).toMatchObject({
+      ANTHROPIC_BASE_URL: "https://hipaa.example/api",
+      ANTHROPIC_AUTH_TOKEN: "sk-or-hipaa",
+      ANTHROPIC_API_KEY: "",
+      ANTHROPIC_CUSTOM_HEADERS: "",
+      CLAUDE_CODE_USE_BEDROCK: "",
+      ANTHROPIC_SMALL_FAST_MODEL: "",
+      DISABLE_PROMPT_CACHING: "1",
+    });
+    for (const name of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) expect(typeof flag[name]).toBe("string");
+    expect(namedProfileClaudeFlagEnv(chat(undefined))).toBeUndefined();
+    expect(namedProfileClaudeFlagEnv(chat("codex", "cx_or"))).toBeUndefined();
   });
 
   it("refuses OpenRouter routing with no stored key, even when the daemon's env routes through OpenRouter", () => {

@@ -121,11 +121,13 @@ describe("reading", () => {
   it("GET /profiles lists names and ids only, also to an API key", async () => {
     const { status, body } = await call("GET", "/profiles", undefined, "apiKey");
     expect(status).toBe(200);
+    // Default is always open; a named profile with no stored policy reads as contained.
     expect(body.profiles["claude-code"]).toEqual([
-      { id: "default", name: "Default" },
-      { id: "prof_a", name: "Alpha", openRouterProfileId: "none" },
-      { id: "prof_b", name: "Beta", openRouterProfileId: "none" },
+      { id: "default", name: "Default", contentPolicy: "open" },
+      { id: "prof_a", name: "Alpha", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [] },
+      { id: "prof_b", name: "Beta", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [] },
     ]);
+    expect(body.profiles.openrouter[0]).toEqual({ id: "default", name: "Default" });
     expect(body.active).toEqual({ "claude-code": "default", codex: "default", pi: "default", openrouter: "default" });
   });
 });
@@ -314,10 +316,47 @@ describe("active, rename, delete and usage", () => {
 
   it("renames Default without changing its id, and frees the name again when cleared", async () => {
     const { body } = await call("PUT", "/profiles/claude-code/default-label", { label: "Regular" });
-    expect(body.profiles["claude-code"][0]).toEqual({ id: "default", name: "Regular" });
+    expect(body.profiles["claude-code"][0]).toEqual({ id: "default", name: "Regular", contentPolicy: "open" });
     expect((await call("POST", "/profiles/claude-code", { name: "regular" })).status).toBe(409);
     await call("PUT", "/profiles/claude-code/default-label", { label: "" });
     expect(onDisk().defaultApiProfileLabels).toBeUndefined();
+  });
+
+  it("content policy: new profiles are contained; the policy and hand-off list are editable, validated and listed", async () => {
+    const created = await call("POST", "/profiles/codex", { name: "Policy test" });
+    expect(created.body).toMatchObject({ contentPolicy: "contained", allowedHandoffProfiles: [] });
+    const id = created.body.id as string;
+    const put = (body: object) => call("PUT", `/profiles/codex/${id}`, body);
+    expect((await put({ contentPolicy: "open" })).body.contentPolicy).toBe("open");
+    expect((await put({ contentPolicy: "leaky" })).status).toBe(400);
+    const allowed = await put({
+      allowedHandoffProfiles: [
+        { provider: "claude-code", id: "prof_a" },
+        { provider: "pi", id: "default" },
+        { provider: "codex", id },
+      ],
+    });
+    // The profile itself is implied, so it isn't stored.
+    expect(allowed.body.allowedHandoffProfiles).toEqual([
+      { provider: "claude-code", id: "prof_a" },
+      { provider: "pi", id: "default" },
+    ]);
+    expect((await put({ allowedHandoffProfiles: [{ provider: "claude-code", id: "prof_gone" }] })).status).toBe(404);
+    expect((await put({ allowedHandoffProfiles: [{ provider: "openrouter", id: "prof_or" }] })).status).toBe(400);
+    expect((await put({ allowedHandoffProfiles: "prof_a" })).status).toBe(400);
+    expect((await call("PUT", "/profiles/openrouter/prof_or", { contentPolicy: "open" })).status).toBe(400);
+    const listed = (await call("GET", "/profiles")).body.profiles.codex.find((p: { id: string }) => p.id === id);
+    expect(listed).toMatchObject({
+      contentPolicy: "open",
+      allowedHandoffProfiles: [
+        { provider: "claude-code", id: "prof_a" },
+        { provider: "pi", id: "default" },
+      ],
+    });
+    // A duplicate keeps its source's policy.
+    expect((await call("POST", "/profiles/codex", { name: "Policy copy", copyFrom: id })).body).toMatchObject({ contentPolicy: "open" });
+    // Writes stay session-only.
+    expect((await call("PUT", `/profiles/codex/${id}`, { contentPolicy: "contained" }, "apiKey")).status).toBeGreaterThanOrEqual(401);
   });
 
   it("counts the chats on a profile for the delete confirm", async () => {

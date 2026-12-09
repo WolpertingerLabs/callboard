@@ -654,6 +654,63 @@ look like ids (`prof_…`).
   utility path, the agent tools) has a test that fails when the line is
   removed; each was checked by removing it.
 
+### Security review round 2
+
+- **Claude Code's own settings files.** Claude Code applies the `env` and
+  credential helpers of the user's `settings.json`, and of a trusted repo's
+  `.claude/settings.json`, over its process env. So a named-profile chat also
+  gets flag-level settings (`--settings`, which outranks both), from the
+  `api-profile` spawn contributor (`api-profile-spawn.ts`, after the repo
+  lockdown in `claude.ts`):
+  - `env` with every credential, endpoint and model variable of the profile
+    (`namedProfileClaudeFlagEnv`), blank ones as `""`;
+  - every credential helper (`apiKeyHelper`, `awsCredentialExport`,
+    `awsAuthRefresh`, `gcpAuthRefresh`, `otelHeadersHelper`,
+    `proxyAuthHelper`) set to `""`. Checked on the real CLI that the flag
+    value switches off a user-level helper.
+
+  Utility completions (`quickCompletion`, `runChatModelCompletion`) load no
+  settings files (`settingSources: []`), so they need nothing more.
+- **The claude.ai login only goes to Anthropic.** A named Claude Code profile
+  with a base URL other than `https://api.anthropic.com`, no key or token and
+  no OpenRouter routing is refused (`ApiProfileConfigError`): the login would
+  authenticate to that host. With a key or token, `CLAUDE_CODE_OAUTH_TOKEN`
+  is blanked in the process env and at flag level.
+- **Codex's global `config.toml`.** For a named Codex profile in a native
+  mode, `-c openai_base_url` (the ChatGPT backend for the login, the profile's
+  or OpenAI's endpoint for a key) and `-c chatgpt_base_url` are passed on the
+  command line, which outranks `config.toml` (checked with the real binary).
+- **Content policy** (`ApiProfile.contentPolicy`, `allowedHandoffProfiles`):
+  - Every new named harness profile is `"contained"`. An absent policy on a
+    named profile reads as contained, and Default is always `"open"`. A
+    duplicate keeps its source's policy.
+  - From a chat on a contained profile, every destination an agent starts or
+    saves must be that profile or one in its `allowedHandoffProfiles` (any
+    engine, `{ provider, id }`, Default allowed by id `"default"`). That
+    covers `start_chat_session`, `deploy_agent` and `talk_to_agent`, the
+    profiles named in a job definition it writes (`create_job`,
+    `update_job`), and every step of a run it spawns, sub-jobs included,
+    checked when the step starts. Its cron jobs and triggers are stamped with
+    its own profile.
+  - Naming anything else is refused with `api_profile_contained`.
+  - User actions through session-authenticated routes are not affected:
+    switching the chat, forking it, starting a new chat.
+  - **This guards against accidents and prompt-injection steering, not a
+    determined agent.** An agent with Bash can still `curl` content anywhere,
+    and drawlatch proxy tools, `notify_user`, MCP servers and the residual
+    reads below are outside it.
+- **Job precedence:** only a *named* spawning chat outranks a job's
+  `defaults.apiProfile` on its engine. A Default spawner no longer overrides
+  the job author's choice.
+- **Scope gates:** voice and read aloud take `provider` + `apiProfile` only for
+  an engine with profiles. Executing a draft for a new chat
+  (`POST /api/queue/:id/execute-now`) is refused with 409
+  `API_PROFILE_SCOPE_REQUIRED` once named profiles exist, because drafts don't
+  carry a profile yet (PR 3).
+- **Job export** carries `apiProfileNames` (id → name) for the profiles the
+  job references. An import whose profile id doesn't exist here names the
+  profile it wanted.
+
 ### Residuals (pre-existing, not changed here)
 
 - **Reading another chat.** `read_session_messages`, `get_chat_view` and a

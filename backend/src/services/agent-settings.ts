@@ -52,8 +52,21 @@ export const OPENROUTER_ANTHROPIC_BASE_URL = "https://openrouter.ai/api";
 export const OPENROUTER_CODEX_BASE_URL = "https://openrouter.ai/api/v1";
 /** Where Claude Code goes with no base URL. Set explicitly for named profiles, so an ambient ANTHROPIC_BASE_URL can't redirect them. */
 export const ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com";
+
+/** Whether `url` is Anthropic's own API endpoint (the only host the claude.ai login is for). */
+export function isOfficialAnthropicUrl(url: string): boolean {
+  try {
+    const u = new URL(url.trim());
+    return u.protocol === "https:" && u.hostname === "api.anthropic.com" && (u.port === "" || u.port === "443") && (u.pathname === "/" || u.pathname === "");
+  } catch {
+    return false;
+  }
+}
 /** Where Codex's api-key mode goes with no base URL. Set explicitly for named profiles, for the same reason. */
 export const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
+/** Where Codex sends a ChatGPT-login turn, and its account endpoints: pinned for named profiles so a global config.toml can't redirect the login. */
+export const CHATGPT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
+export const CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/";
 
 // ── Load / Save ─────────────────────────────────────────────────────
 
@@ -605,6 +618,12 @@ export function namedHarnessProfileProblem(s: EffectiveSettings, harness: Harnes
     if (s.claudeCodeSubscriptionViaOpenRouter && !manual && subscriptionRoutingKey(s) === undefined) {
       return "sends the Claude subscription via OpenRouter but has no OpenRouter credential linked (its OpenRouter credential is None, or the linked one has no key)";
     }
+    // No key, no token and no routing: the claude.ai login authenticates, and
+    // that login is only for Anthropic. Sent to any other base URL it would
+    // hand the subscription's credential to that host.
+    if (!manual && !s.claudeCodeSubscriptionViaOpenRouter && s.apiBaseUrl?.trim() && !isOfficialAnthropicUrl(s.apiBaseUrl)) {
+      return "has a custom API base URL but no API key or auth token, so it would send the Claude subscription login to that host (add the endpoint's key or token, or clear the base URL)";
+    }
     return undefined;
   }
   if (harness === "codex") {
@@ -896,6 +915,37 @@ const CLAUDE_CODE_CREDENTIAL_VARS = [
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
 ] as const;
+/** Claude Code's model variables; a named profile sets every one (blank ones to "") at flag level. */
+const CLAUDE_CODE_MODEL_VARS = [
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+] as const;
+
+/**
+ * The `env` a Claude Code chat on a named profile passes as **flag-level**
+ * settings (`--settings`), or `undefined` for any other chat. The process env
+ * alone is not enough: Claude Code applies the `env` of the user's
+ * `settings.json` (and a trusted repo's `.claude/settings.json`) over its
+ * process env, so a regular gateway configured there would take a HIPAA
+ * chat's requests. Flag-level settings outrank both. Every credential,
+ * endpoint and model variable is set, blank ones to "".
+ */
+export function namedProfileClaudeFlagEnv(settings: EffectiveSettings): Record<string, string> | undefined {
+  if (isolatedHarness(settings) !== "claude-code") return undefined;
+  const env = getApiEnvOverrides(settings);
+  const out: Record<string, string> = {};
+  for (const name of [...CLAUDE_CODE_CREDENTIAL_VARS, "CLAUDE_CODE_OAUTH_TOKEN", ...CLAUDE_CODE_MODEL_VARS]) {
+    if (name === "CLAUDE_CODE_OAUTH_TOKEN" && env[name] === undefined) continue; // the login, in the login's own modes
+    out[name] = env[name] ?? "";
+  }
+  if (env.DISABLE_PROMPT_CACHING) out.DISABLE_PROMPT_CACHING = env.DISABLE_PROMPT_CACHING;
+  return out;
+}
+
 /** Codex's (and the OpenAI / OpenRouter key conventions'): likewise. */
 const CODEX_CREDENTIAL_VARS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "OPENROUTER_API_KEY"] as const;
 

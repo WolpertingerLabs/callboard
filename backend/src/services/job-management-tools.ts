@@ -11,6 +11,7 @@ import { assertJobReasoningEfforts } from "./job-reasoning-validation.js";
  * Agent sessions get them only on the "callboard" server (claude.ts skips
  * them on callboard-tools there) so each session sees exactly one copy.
  */
+import { jobDefinitionContainmentRefusal } from "./api-profile-choice.js";
 import { z } from "zod";
 import { defineTool } from "../agents/ports/tools.js";
 import type { AnyToolDefinition } from "../agents/ports/tools.js";
@@ -107,7 +108,7 @@ const JOB_SCHEMA_DOC = `A job definition is JSON:
   "name": "Display Name",
   "description": "...",
   "inputs": [{ "key": "task", "label": "Task", "type": "string"|"text", "required": true, "default": "..." }],
-  "defaults": { "folder": "/abs/path", "provider": "claude-code"|"codex", "model": "model-id" (applies only to steps on the default provider, or a cross-harness alias), "apiProfile": "API profile name or id, stored as the id" (applies only to steps on the default provider; the spawning chat's own profile outranks it; see list_api_profiles), "agentAlias": "name", "spaceId": "space id — files the run's chats into that space when the run has no root card; a run on a card follows the card's space" },
+  "defaults": { "folder": "/abs/path", "provider": "claude-code"|"codex", "model": "model-id" (applies only to steps on the default provider, or a cross-harness alias), "apiProfile": "API profile name or id, stored as the id" (applies only to steps on the default provider; a spawning chat on a named profile outranks it; see list_api_profiles), "agentAlias": "name", "spaceId": "space id — files the run's chats into that space when the run has no root card; a run on a card follows the card's space" },
   "limits": { "maxTotalSessions": 50, "maxDurationHours": 168 },
   "steps": [ ...ordered steps... ],
   "outputs": { "<key>": "{{steps.<stepId>.outputs.<key>}}" } (optional — run-level outputs, resolved when a run succeeds; each referenced step must run on every successful path. A value that is exactly one {{ref}} keeps the referenced value's native type. Harvested by "job" steps in parent jobs.)
@@ -115,7 +116,7 @@ const JOB_SCHEMA_DOC = `A job definition is JSON:
 Each step has { "id": "slug", "type": ..., "next": "<stepId>|end" (optional — defaults to the following step) } plus type-specific fields.
 Prompt/message fields support {{inputs.<key>}}, {{steps.<stepId>.outputs.<key>}}, {{run.id}} templating.
 Step types:
-- "agent": spawn a session to do work. Fields: prompt (required), outputs (array of required output keys the session must report via its complete_job_step tool), folder, provider, model, effort, apiProfile (API profile name or id, stored as the id; omitted ⇒ the spawning chat's profile on its provider, else defaults.apiProfile on the default provider, else the provider's active one — but a run spawned from a chat on a named profile fails a step on another engine that names none), agentAlias, maxTurns, retry { attempts, backoffSeconds }, requireExplicitCompletion (boolean — re-prompt the session to keep working if it ends without calling complete_job_step, before retry/fail handling).
+- "agent": spawn a session to do work. Fields: prompt (required), outputs (array of required output keys the session must report via its complete_job_step tool), folder, provider, model, effort, apiProfile (API profile name or id, stored as the id; omitted ⇒ a named spawning chat's profile on its provider, else defaults.apiProfile on the default provider, else the spawning chat's (Default) profile on its provider, else the provider's active one — but a run spawned from a chat on a named profile fails a step on another engine that names none, and from a chat on a contained profile any step on a profile it doesn't allow fails (api_profile_contained)), agentAlias, maxTurns, retry { attempts, backoffSeconds }, requireExplicitCompletion (boolean — re-prompt the session to keep working if it ends without calling complete_job_step, before retry/fail handling).
 - "approval": pause until the user approves/rejects in Callboard (no agent or tool can approve). Fields: message (required), notify (default true — sends an off-platform notification), timeoutHours, onReject ("fail" default or stepId), onTimeout ("fail"; a job written through these tools may not route an approval timeout to a step).
 - "poll": re-check until done. Fields: prompt (required — checker must report verdict "done"|"not_yet"), intervalMinutes (required), maxAttempts (required), outputs, onTimeout, plus session fields like agent.
 - "wait_event": sleep until a drawlatch event matches. Fields: filter { source?, eventType?, conditions?: [{ field, operator: equals|contains|matches|exists|not_exists, value }] }, timeoutMinutes, onTimeout.
@@ -271,6 +272,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
           await assertJobReasoningEfforts(input);
           const refusal = await jobSpaceToolRefusal(ctx, input);
           if (refusal) return error(refusal);
+          // From a chat on a contained API profile, no step may name a profile it doesn't allow.
+          const contained = jobDefinitionContainmentRefusal(ctx.getApiProfile?.(), input);
+          if (contained) return error(`${contained.message} (${contained.code})`);
           const job = createJob(
             {
               ...input,
@@ -313,6 +317,9 @@ function buildUnguardedJobTools(ctx: JobToolsContext): AnyToolDefinition[] {
           // Where the job already landed is the operator's (or was checked when written); anything new is checked.
           const refusal = await jobSpaceToolRefusal(ctx, input, getJob(args.jobId) ?? undefined);
           if (refusal) return error(refusal);
+          // From a chat on a contained API profile, no step may name a profile it doesn't allow.
+          const contained = jobDefinitionContainmentRefusal(ctx.getApiProfile?.(), input);
+          if (contained) return error(`${contained.message} (${contained.code})`);
           // The writer's principal replaces the job's: an agent rewriting an
           // operator job does not inherit the operator's authority.
           // Nor its gate routes: only the user's own save lets a gate time out onward.

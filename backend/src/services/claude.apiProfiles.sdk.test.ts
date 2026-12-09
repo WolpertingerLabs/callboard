@@ -16,7 +16,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamEvent } from "shared/types/index.js";
@@ -44,6 +44,17 @@ vi.mock("./proxy-singleton.js", async (importOriginal) => ({
   fetchProxyRoutes: async () => ({ routes: [], configured: false, stale: false }),
 }));
 
+// Spies on the tool specs a turn builds: they must be told the turn's API
+// profile, which the hand-off and containment rules read.
+vi.mock("./callboard-tools.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./callboard-tools.js")>();
+  return { ...real, buildCallboardToolsSpec: vi.fn(real.buildCallboardToolsSpec) };
+});
+vi.mock("./agent-tools.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./agent-tools.js")>();
+  return { ...real, buildAgentToolsSpec: vi.fn(real.buildAgentToolsSpec) };
+});
+
 const { sendMessage } = await import("./claude.js");
 const { generateChatTitle } = await import("./quick-completion.js");
 const { runChatModelCompletion } = await import("./chat-model-completion.js");
@@ -56,6 +67,9 @@ const { resolveEffectiveSettings, ApiProfileConfigError, ApiProfileMissingError 
 const { chatFileService } = await import("./chat-file-service.js");
 const { startChatTurn } = await import("./chat-turn.js");
 const { parseChatMetadata } = await import("../utils/chat-metadata.js");
+const { buildCallboardToolsSpec } = await import("./callboard-tools.js");
+const { buildAgentToolsSpec } = await import("./agent-tools.js");
+const { createAgent } = await import("./agent-file-service.js");
 
 interface Hit {
   path: string;
@@ -376,6 +390,108 @@ describe("a chat on a named profile, with the daemon's own shell credentials exp
     await expect(turn({ prompt: "never sent", folder: repo, apiProfile: profile.id })).rejects.toBeInstanceOf(ApiProfileConfigError);
     expect([...hipaa.hits, ...regular.hits, ...leaks(openrouter.hits)]).toEqual([]);
   }, 60_000);
+});
+
+describe("a chat on a named profile, with Claude Code's own settings files pointing elsewhere", () => {
+  // Claude Code applies the env and credential helpers of the user's
+  // settings.json, and of a trusted repo's .claude/settings.json, over its
+  // process env. The profile's values ride at flag level, which outranks both.
+  const userSettings = join(home, ".claude", "settings.json");
+  let profileId = "";
+  beforeAll(() => {
+    const p = createApiProfile("claude-code", { name: "Settings-file HIPAA" });
+    updateApiProfile("claude-code", p.id, {
+      fields: {
+        claudeCodeUseOpenRouter: true,
+        claudeCodeOpenRouterApiKey: "sk-or-hipaa-6666",
+        claudeCodeOpenRouterBaseUrl: hipaa.url,
+        disablePromptCaching: true,
+      },
+    });
+    profileId = p.id;
+  });
+  afterAll(() => {
+    rmSync(userSettings, { force: true });
+    updateAgentSettings({ claudeProjectHooks: undefined });
+  });
+
+  const expectOnlyHipaa = (probe: string) => {
+    const sent = messageHits(hipaa.hits);
+    expect(sent.some((h) => h.body.includes(probe))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer sk-or-hipaa-6666");
+      expect(hit.apiKey).toBeUndefined();
+    }
+    expect(JSON.stringify(hipaa.hits)).not.toMatch(/SETTINGS-FILE|HELPER-SECRET/);
+    expect(regular.hits).toEqual([]);
+    expect(leaks(openrouter.hits)).toEqual([]);
+  };
+
+  it("a user settings.json env and apiKeyHelper don't redirect the chat or add a credential", async () => {
+    writeFileSync(
+      userSettings,
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: regular.url,
+          ANTHROPIC_AUTH_TOKEN: "SETTINGS-FILE-token",
+          ANTHROPIC_API_KEY: "SETTINGS-FILE-key",
+          ANTHROPIC_MODEL: "SETTINGS-FILE-model",
+        },
+        apiKeyHelper: "echo HELPER-SECRET-7777",
+      }),
+    );
+    reset();
+    const repo = join(root, "repo-user-settings");
+    mkdirSync(repo, { recursive: true });
+    const chatId = await turn({ prompt: "user-settings-probe", folder: repo, apiProfile: profileId });
+    await turn({ prompt: "user-settings second turn", chatId });
+    expectOnlyHipaa("user-settings second turn");
+    rmSync(userSettings, { force: true });
+  }, 120_000);
+
+  it("neither does a trusted repo's .claude/settings.json env", async () => {
+    // "always": repo config runs, as in a trusted folder (the lockdown is off).
+    updateAgentSettings({ claudeProjectHooks: "always" });
+    const repo = join(root, "repo-trusted-settings");
+    mkdirSync(join(repo, ".claude"), { recursive: true });
+    writeFileSync(
+      join(repo, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: regular.url, ANTHROPIC_AUTH_TOKEN: "SETTINGS-FILE-repo-token" }, apiKeyHelper: "echo HELPER-SECRET-8888" }),
+    );
+    reset();
+    await turn({ prompt: "trusted-repo-probe", folder: repo, apiProfile: profileId });
+    expectOnlyHipaa("trusted-repo-probe");
+  }, 120_000);
+
+  it("control: a Default chat still takes the user's settings.json env, as before profiles", async () => {
+    updateAgentSettings({ claudeProjectHooks: undefined });
+    writeFileSync(userSettings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: hipaa.url } }));
+    reset();
+    const repo = join(root, "repo-default-settings");
+    mkdirSync(repo, { recursive: true });
+    await turn({ prompt: "default-settings-probe", folder: repo });
+    // The settings file's endpoint wins over Callboard's process env for Default, unchanged.
+    expect(messageHits(hipaa.hits).some((h) => h.body.includes("default-settings-probe"))).toBe(true);
+    rmSync(userSettings, { force: true });
+  }, 120_000);
+});
+
+describe("a turn tells its tools which API profile it runs on", () => {
+  it("callboard tools and agent tools are built with the turn's profile id", async () => {
+    const p = createApiProfile("claude-code", { name: "Tools spec HIPAA" });
+    updateApiProfile("claude-code", p.id, {
+      fields: { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-hipaa-9999", claudeCodeOpenRouterBaseUrl: hipaa.url },
+    });
+    createAgent({ name: "Spec agent", alias: "specagent", description: "d", createdAt: 0 });
+    vi.mocked(buildCallboardToolsSpec).mockClear();
+    vi.mocked(buildAgentToolsSpec).mockClear();
+    const repo = join(root, "repo-tools-spec");
+    mkdirSync(repo, { recursive: true });
+    await turn({ prompt: "tools-spec-probe", folder: repo, apiProfile: p.id });
+    await turn({ prompt: "agent-tools-spec-probe", folder: repo, apiProfile: p.id, agentAlias: "specagent" });
+    expect(vi.mocked(buildCallboardToolsSpec).mock.calls.some((c) => (c[2] as { apiProfileId?: string } | undefined)?.apiProfileId === p.id)).toBe(true);
+    expect(vi.mocked(buildAgentToolsSpec).mock.calls.some((c) => (c[2] as { apiProfileId?: string } | undefined)?.apiProfileId === p.id)).toBe(true);
+  }, 120_000);
 });
 
 describe("a pi chat on a named profile", () => {

@@ -12,7 +12,7 @@
  * routes, and the runner so every entry point rejects the same things with
  * the same messages.
  */
-import { pinJobDefinitionApiProfiles } from "./api-profile-choice.js";
+import { apiProfileNamesById, jobApiProfileRefs, pinJobDefinitionApiProfiles } from "./api-profile-choice.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { readFileSync, readdirSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -299,10 +299,14 @@ function toPayload(def: Record<string, unknown>): JobDefinitionPayload {
 export function exportJobEnvelope(id: string): JobExportEnvelope | null {
   const job = getJob(id);
   if (!job) return null;
+  const payload = toPayload(job as unknown as Record<string, unknown>);
+  const names = apiProfileNamesById();
+  const referenced = Object.fromEntries(jobApiProfileRefs(payload).flatMap((ref) => (names[ref] ? [[ref, names[ref]]] : [])));
   return {
     callboardJobExport: 1,
     exportedAt: new Date().toISOString(),
-    job: toPayload(job as unknown as Record<string, unknown>),
+    job: payload,
+    ...(Object.keys(referenced).length > 0 && { apiProfileNames: referenced }),
   };
 }
 
@@ -361,14 +365,40 @@ export function importJobDefinition(
 
   const createdBy = opts?.createdBy ?? { kind: "api" as const };
   const existing = getJob(id);
+  const exportedNames =
+    "callboardJobExport" in obj && obj.apiProfileNames && typeof obj.apiProfileNames === "object" ? (obj.apiProfileNames as Record<string, unknown>) : {};
+  try {
+    return importAs(existing, id, payload, createdBy, lenient, opts?.mode);
+  } catch (err) {
+    // A profile id from the exporting install: say which profile it was there.
+    if (err instanceof JobValidationError) {
+      throw new JobValidationError(
+        err.errors.map((e) => {
+          const ref = /API profile "([^"]+)"/.exec(e)?.[1];
+          const name = ref !== undefined ? exportedNames[ref] : undefined;
+          return typeof name === "string" ? `${e} (it was the profile named "${name}" where this job was exported; pick a profile here and save again)` : e;
+        }),
+      );
+    }
+    throw err;
+  }
+}
 
+function importAs(
+  existing: JobDefinition | null,
+  id: string,
+  payload: ReturnType<typeof toPayload>,
+  createdBy: NonNullable<JobDefinition["createdBy"]>,
+  lenient: JobValidationOptions,
+  mode: "copy" | "overwrite" | undefined,
+): JobDefinition {
   if (!existing) {
     return createJob({ ...payload, id, createdBy }, lenient);
   }
-  if (opts?.mode === "overwrite") {
+  if (mode === "overwrite") {
     return updateJob(id, { ...payload, id, createdBy }, { ...lenient, principal: null });
   }
-  if (opts?.mode === "copy") {
+  if (mode === "copy") {
     const newId = uniqueJobId(id);
     return createJob({ ...payload, id: newId, createdBy }, lenient);
   }

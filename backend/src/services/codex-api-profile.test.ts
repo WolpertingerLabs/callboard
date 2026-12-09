@@ -56,6 +56,8 @@ const base: AgentSettings = {
         codexOpenRouterModel: "openai/gpt-hipaa",
       }),
       profile("cx_keyless", { codexAuthMode: "api-key" }),
+      profile("cx_login", { codexAuthMode: "subscription" }),
+      profile("cx_key", { codexAuthMode: "api-key", codexApiKey: "sk-openai-mine" }),
     ],
   },
 };
@@ -108,11 +110,25 @@ describe("a Codex chat on a named profile", () => {
     await expect(sdkOptionsFor("cx_keyless")).rejects.toThrow(/is in API-key mode but has no OpenAI API key/);
   });
 
+  it("a native-mode profile pins its endpoints on the command line, so a global config.toml can't redirect it", async () => {
+    const login = (await sdkOptionsFor("cx_login")).codexOpts.config;
+    expect(login).toMatchObject({
+      model_provider: "openai",
+      openai_base_url: "https://chatgpt.com/backend-api/codex",
+      chatgpt_base_url: "https://chatgpt.com/backend-api/",
+    });
+    const key = await sdkOptionsFor("cx_key");
+    expect(key.codexOpts.config).toMatchObject({ model_provider: "openai", openai_base_url: "https://api.openai.com/v1" });
+    expect(key.codexOpts.baseUrl).toBe("https://api.openai.com/v1");
+  });
+
   it("control: a Default chat runs api-key mode on Default's key and endpoint", async () => {
     const { codexOpts, model } = await sdkOptionsFor();
     expect(codexOpts.apiKey).toBe("sk-openai-regular");
     expect(codexOpts.baseUrl).toBe("https://openai-regular.example/v1");
     expect(model).toBe("gpt-regular");
     expect(codexOpts.config?.model_providers).toBeUndefined();
+    // Default leaves the user's config.toml in charge, as before profiles.
+    for (const key of ["model_provider", "openai_base_url", "chatgpt_base_url"]) expect(codexOpts.config).not.toHaveProperty(key);
   });
 });

@@ -267,6 +267,8 @@ export type {
   ApiProfilesListing,
   HarnessApiProfileProvider,
   OpenRouterProfileLink,
+  ApiProfileContentPolicy,
+  ApiProfileRef,
 } from "./agentSettings.js";
 export {
   SECRET_SETTING_FIELDS,

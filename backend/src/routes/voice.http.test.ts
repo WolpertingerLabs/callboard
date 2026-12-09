@@ -513,6 +513,10 @@ describe("once a named API profile exists, a request must say whose content it c
     // An engine alone is not enough: which profile the new chat will be on decides the credential.
     const engineOnly = await transcribe(formWith(wav(), "audio/wav", { provider: "codex" }));
     expect(engineOnly.body.code).toBe("API_PROFILE_SCOPE_REQUIRED");
+    // A provider that is not an engine with profiles names no scope either.
+    const mock = await speak({ text: "Hello there.", provider: "mock", apiProfile: "anything" });
+    expect(mock.status).toBe(400);
+    expect(((await mock.json()) as { code?: string }).code).toBe("API_PROFILE_SCOPE_REQUIRED");
     const spoken = await speak({ text: "Hello there." });
     expect(spoken.status).toBe(400);
     expect(((await spoken.json()) as { code?: string }).code).toBe("API_PROFILE_SCOPE_REQUIRED");
