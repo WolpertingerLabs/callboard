@@ -2201,6 +2201,13 @@ export interface SystemInfo {
    * key is set. Absent on servers older than read aloud — treat as false.
    */
   readAloudAvailable?: boolean;
+  /**
+   * True when the server supports per-chat API profiles (`GET
+   * /api/agent-settings/profiles` and `apiProfile` on sends). Absent on older
+   * servers: a 404 from the profile listing then means "no profiles here", not
+   * a proxy fault.
+   */
+  apiProfiles?: boolean;
 }
 
 /**
