@@ -322,6 +322,26 @@ describe("POST /api/chats/:id/fork cross-harness handoff", () => {
     expect(chosen.meta.apiProfileId).toBeUndefined();
   });
 
+  it("expectedApiProfile: a stale tab's fork, handoff or aside is refused before anything is written; a match forks", async () => {
+    setParent({ apiProfileId: "prof_new" });
+    for (const body of [
+      { expectedApiProfile: "prof_old" },
+      { expectedApiProfile: "default", provider: "codex", apiProfile: "default" },
+      { expectedApiProfile: "prof_old", kind: "aside", forkAtLatest: true, prompt: "q", timestamp: undefined },
+    ]) {
+      const res = await fork(body);
+      expect(res.code).toBe(409);
+      expect(res.meta).toMatchObject({ code: "api_profile_changed", currentApiProfile: "prof_new" });
+      expect(calls.forkSession).toEqual([]);
+      expect(calls.seedSession).toEqual([]);
+    }
+    expect((await fork({ expectedApiProfile: "prof_x/../y" })).code).toBe(400);
+    // Omitted, or matching: forks as before.
+    setParent({});
+    expect((await fork({ expectedApiProfile: "default" })).code).toBe(201);
+    expect((await fork({})).code).toBe(201);
+  });
+
   it("rejects an unknown target harness", async () => {
     setParent({});
     const res = await fork({ provider: "gpt-at-home" });

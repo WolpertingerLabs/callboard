@@ -1,4 +1,5 @@
 import { bindChatView, ChatViewError } from "../services/chat-view.js";
+import { apiProfileChanged, parseExpectedApiProfile } from "../services/expected-api-profile.js";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
 import { apiProfileRefusal, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
@@ -35,6 +36,7 @@ import { cancelHeldDelivery } from "../services/held-message-dispatcher.js";
 import { listPendingForParent } from "../services/session-callbacks.js";
 import type { ChatActivityResponse } from "shared/types/index.js";
 import { chatFileService } from "../services/chat-file-service.js";
+import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { isValidAlias } from "../services/agent-file-service.js";
 
 const log = createLogger("stream");
@@ -481,14 +483,16 @@ streamRouter.post("/:id/message", async (req, res) => {
             model: { type: "string", description: "Model to persist for this chat. Claude Code chats: an Anthropic model alias (opus, sonnet, haiku, opusplan) or full model ID. Other harnesses: whatever model identifier that harness accepts. Empty string clears the per-chat override and reverts to the global default." },
             effort: { type: "string", enum: ["persistent", "ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", ""], description: "Reasoning-effort level to persist for this chat. Only honored for harnesses that take one (codex, pi); ignored otherwise. Omit to leave the existing effort untouched; pass empty string to clear the per-chat override." },
             requireExplicitCompletion: { type: "boolean", description: "Override the explicit-completion requirement for this message only. Omit to inherit the persisted setting of the chat." },
-            apiProfile: { type: "string", description: "Switch the chat to this API profile (id or name of its provider's profiles, or \"default\") from this message on; persisted. Omit to keep the chat's profile. Unknown profile: 400 (code api_profile_missing)." }
+            apiProfile: { type: "string", description: "Switch the chat to this API profile (id or name of its provider's profiles, or \"default\") from this message on; persisted. Omit to keep the chat's profile. Unknown profile: 400 (code api_profile_missing)." ,
+            expectedApiProfile: { type: "string", description: "The profile id (or \"default\") the client believes the chat is on; with apiProfile, the profile being switched from. A mismatch is refused before anything happens: 409 { code: \"api_profile_changed\", currentApiProfile }. Omit for no check." }
           }
         }
       }
     }
   } */
   /* #swagger.responses[200] = { description: "SSE stream opening with a server_info frame, then message_update, permission_request, message_complete, and message_error events" } */
-  /* #swagger.responses[400] = { description: "Missing prompt (and no imageIds)" } */
+  /* #swagger.responses[400] = { description: "Missing prompt (and no imageIds), or a malformed expectedApiProfile" } */
+  /* #swagger.responses[409] = { description: "expectedApiProfile differs from the chat's profile (code api_profile_changed, with currentApiProfile), among other conflicts" } */
   const { prompt: rawPrompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, apiProfile } = req.body;
   log.debug(`POST /${req.params.id}/message — chatId=${req.params.id}, promptLen=${rawPrompt?.length || 0}, images=${imageIds?.length || 0}`);
   const prompt: string = rawPrompt || "";
@@ -501,6 +505,15 @@ streamRouter.post("/:id/message", async (req, res) => {
   } catch (error) {
     if (error instanceof ChatViewError) return res.status(400).json({ code: "CHAT_VIEW_INVALID", error: error.message });
     throw error;
+  }
+  // The profile the client believes this chat is on: a stale tab is refused
+  // here, before startChatTurn marks the chat starting or writes anything.
+  const expected = parseExpectedApiProfile(req.body.expectedApiProfile);
+  if ("error" in expected) return res.status(400).json({ error: expected.error, code: "INVALID_EXPECTED_API_PROFILE" });
+  if (expected.value !== undefined) {
+    const stored = chatFileService.getChat(req.params.id);
+    const changed = apiProfileChanged(expected.value, parseChatMetadata(stored?.metadata));
+    if (changed) return res.status(409).json(changed);
   }
 
   try {
