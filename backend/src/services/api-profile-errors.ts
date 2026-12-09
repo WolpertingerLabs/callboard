@@ -42,3 +42,19 @@ export class ApiProfileHandoffError extends Error {
     this.name = "ApiProfileHandoffError";
   }
 }
+
+/**
+ * An agent asked to move a contained profile's content to a profile that
+ * profile doesn't allow (`contentPolicy: "contained"`, not in its
+ * `allowedHandoffProfiles`). Only the user can move it, through the UI.
+ */
+export class ApiProfileContainedError extends Error {
+  readonly code = "api_profile_contained";
+  constructor(sourceName: string, destination: string) {
+    super(
+      `This chat runs on the API profile "${sourceName}", which keeps its content on that profile: ${destination} must run on "${sourceName}" ` +
+        "(or a profile it allows in Settings → API), so nothing was sent. Omit apiProfile to use this chat's profile, or ask the user to move the work.",
+    );
+    this.name = "ApiProfileContainedError";
+  }
+}

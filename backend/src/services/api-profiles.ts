@@ -19,6 +19,9 @@ import {
   type ApiProfileProvider,
   type ApiProfileSummary,
   type ApiProfilesListing,
+  type ApiProfileContentPolicy,
+  type ApiProfileRef,
+  type HarnessApiProfileProvider,
   type OpenRouterProfileLink,
 } from "shared";
 import { getAgentSettings, updateAgentSettingsWith } from "./agent-settings.js";
@@ -116,9 +119,21 @@ export function apiProfilesListing(settings: AgentSettings): ApiProfilesListing 
     const named: ApiProfileSummary[] = listApiProfiles(settings, provider).map((p) => ({
       id: p.id,
       name: p.name,
-      ...(provider !== "openrouter" && { openRouterProfileId: p.openRouterProfileId ?? OPENROUTER_LINK_NONE }),
+      ...(provider !== "openrouter" && {
+        openRouterProfileId: p.openRouterProfileId ?? OPENROUTER_LINK_NONE,
+        contentPolicy: p.contentPolicy ?? "contained",
+        // Entries naming a deleted profile are dropped from the listing.
+        allowedHandoffProfiles: (p.allowedHandoffProfiles ?? []).filter(
+          (r) => r.id === DEFAULT_API_PROFILE_ID || findApiProfile(settings, r.provider, r.id) !== undefined,
+        ),
+      }),
     }));
-    profiles[provider] = [{ id: DEFAULT_API_PROFILE_ID, name: defaultApiProfileLabel(settings, provider) }, ...named];
+    const dflt: ApiProfileSummary = {
+      id: DEFAULT_API_PROFILE_ID,
+      name: defaultApiProfileLabel(settings, provider),
+      ...(provider !== "openrouter" && { contentPolicy: "open" }),
+    };
+    profiles[provider] = [dflt, ...named];
     const current = activeApiProfileId(settings, provider);
     active[provider] = current === DEFAULT_API_PROFILE_ID || findApiProfile(settings, provider, current) ? current : DEFAULT_API_PROFILE_ID;
   }
@@ -179,6 +194,52 @@ function checkName(settings: AgentSettings, provider: ApiProfileProvider, raw: u
   return name;
 }
 
+function checkContentPolicy(provider: ApiProfileProvider, value: unknown): ApiProfileContentPolicy {
+  if (provider === "openrouter") throw new ApiProfileWriteError("OpenRouter profiles have no content policy; set it on the engine's profile.");
+  if (value !== "contained" && value !== "open") throw new ApiProfileWriteError('contentPolicy must be "contained" or "open".');
+  return value;
+}
+
+function checkHandoffList(settings: AgentSettings, provider: ApiProfileProvider, selfId: string, value: unknown): ApiProfileRef[] {
+  if (provider === "openrouter") throw new ApiProfileWriteError("OpenRouter profiles have no hand-off list; set it on the engine's profile.");
+  if (!Array.isArray(value)) throw new ApiProfileWriteError("allowedHandoffProfiles must be a list of { provider, id }.");
+  const out: ApiProfileRef[] = [];
+  for (const entry of value) {
+    const ref = entry as Partial<ApiProfileRef> | null;
+    const target = ref && typeof ref === "object" ? ref.provider : undefined;
+    if (!ref || !isHarnessProvider(target) || typeof ref.id !== "string") {
+      throw new ApiProfileWriteError('Each entry of allowedHandoffProfiles must be { provider: "claude-code" | "codex" | "pi", id }.');
+    }
+    if (ref.id !== DEFAULT_API_PROFILE_ID && !findApiProfile(settings, target, ref.id)) {
+      throw new ApiProfileWriteError(`allowedHandoffProfiles names a ${PROVIDER_LABELS[target]} profile that does not exist.`, 404);
+    }
+    if (target === provider && ref.id === selfId) continue; // the profile itself is always allowed
+    if (!out.some((r) => r.provider === target && r.id === ref.id)) out.push({ provider: target, id: ref.id });
+  }
+  return out;
+}
+
+const isHarnessProvider = (value: unknown): value is HarnessApiProfileProvider => value === "claude-code" || value === "codex" || value === "pi";
+
+/**
+ * Whether content may leave a chat on `provider`'s profile `id` for `target`
+ * on an agent's initiative. Default is open; a named profile is contained
+ * unless set to "open" (absent ⇒ contained), and a contained one allows only
+ * itself and its `allowedHandoffProfiles` (entries naming a deleted profile
+ * allow nothing). A profile that no longer exists is treated as contained
+ * with no list: its chats can't run anyway.
+ */
+export function handoffAllowed(
+  source: { provider: HarnessApiProfileProvider; id: string },
+  target: { provider: HarnessApiProfileProvider; id: string },
+): boolean {
+  if (source.id === DEFAULT_API_PROFILE_ID) return true;
+  if (source.provider === target.provider && source.id === target.id) return true;
+  const profile = findApiProfile(getAgentSettings(), source.provider, source.id);
+  if (profile?.contentPolicy === "open") return true;
+  return (profile?.allowedHandoffProfiles ?? []).some((r) => r.provider === target.provider && r.id === target.id);
+}
+
 function checkLink(settings: AgentSettings, provider: ApiProfileProvider, link: unknown): OpenRouterProfileLink {
   if (provider === "openrouter") throw new ApiProfileWriteError("OpenRouter profiles do not link another OpenRouter profile.");
   if (link === "none" || link === "active" || link === DEFAULT_API_PROFILE_ID) return link;
@@ -218,6 +279,9 @@ export function createApiProfile<P extends ApiProfileProvider>(provider: P, inpu
     const name = checkName(settings, provider, input.name);
     let fields: ApiProfile<P>["fields"] = {};
     let link: OpenRouterProfileLink | undefined = provider === "openrouter" ? undefined : OPENROUTER_LINK_NONE;
+    // Every new named harness profile starts contained (a copy keeps its source's policy).
+    let policy: Pick<ApiProfile, "contentPolicy" | "allowedHandoffProfiles"> =
+      provider === "openrouter" ? {} : { contentPolicy: "contained", allowedHandoffProfiles: [] };
     if (input.copyFrom !== undefined && input.copyFrom !== null && input.copyFrom !== "") {
       if (typeof input.copyFrom !== "string") throw new ApiProfileWriteError("copyFrom must be a profile id.");
       if (input.copyFrom === DEFAULT_API_PROFILE_ID) {
@@ -231,11 +295,14 @@ export function createApiProfile<P extends ApiProfileProvider>(provider: P, inpu
         const source = findApiProfile(settings, provider, input.copyFrom);
         if (!source) throw new ApiProfileWriteError(`There is no ${PROVIDER_LABELS[provider]} profile to copy with that id.`, 404);
         fields = { ...source.fields };
-        if (provider !== "openrouter") link = source.openRouterProfileId ?? OPENROUTER_LINK_NONE;
+        if (provider !== "openrouter") {
+          link = source.openRouterProfileId ?? OPENROUTER_LINK_NONE;
+          policy = { contentPolicy: source.contentPolicy ?? "contained", allowedHandoffProfiles: [...(source.allowedHandoffProfiles ?? [])] };
+        }
       }
     }
     const now = new Date().toISOString();
-    created = { id: newProfileId(), name, fields, ...(link && { openRouterProfileId: link }), createdAt: now, updatedAt: now };
+    created = { id: newProfileId(), name, fields, ...(link && { openRouterProfileId: link }), ...policy, createdAt: now, updatedAt: now };
     return withProfiles(settings, provider, [...listApiProfiles(settings, provider), created]);
   });
   return created;
@@ -249,7 +316,7 @@ export function createApiProfile<P extends ApiProfileProvider>(provider: P, inpu
 export function updateApiProfile<P extends ApiProfileProvider>(
   provider: P,
   id: string,
-  patch: { name?: unknown; fields?: ApiProfile<P>["fields"]; openRouterProfileId?: unknown },
+  patch: { name?: unknown; fields?: ApiProfile<P>["fields"]; openRouterProfileId?: unknown; contentPolicy?: unknown; allowedHandoffProfiles?: unknown },
 ): ApiProfile<P> {
   let updated!: ApiProfile<P>;
   updateAgentSettingsWith((settings) => {
@@ -266,6 +333,8 @@ export function updateApiProfile<P extends ApiProfileProvider>(
       ...current,
       ...(patch.name !== undefined && { name: checkName(settings, provider, patch.name, id) }),
       ...(patch.openRouterProfileId !== undefined && { openRouterProfileId: checkLink(settings, provider, patch.openRouterProfileId) }),
+      ...(patch.contentPolicy !== undefined && { contentPolicy: checkContentPolicy(provider, patch.contentPolicy) }),
+      ...(patch.allowedHandoffProfiles !== undefined && { allowedHandoffProfiles: checkHandoffList(settings, provider, id, patch.allowedHandoffProfiles) }),
       fields: fields as ApiProfile<P>["fields"],
       updatedAt: new Date().toISOString(),
     };

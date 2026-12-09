@@ -77,8 +77,8 @@ import { createLogger } from "../utils/logger.js";
 import { recordProvenance, type ApiProfileProvenance } from "./settings-provenance.js";
 
 export { ApiProfileMissingError } from "./api-profiles.js";
-export { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
-import { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-errors.js";
+export { ApiProfileConfigError, ApiProfileContainedError, ApiProfileHandoffError } from "./api-profile-errors.js";
+import { ApiProfileConfigError, ApiProfileContainedError, ApiProfileHandoffError } from "./api-profile-errors.js";
 
 /**
  * A refusal to run work on an API profile: the profile is missing
@@ -88,7 +88,12 @@ import { ApiProfileConfigError, ApiProfileHandoffError } from "./api-profile-err
  * a message safe to show (it never carries a credential) and a stable `code`.
  */
 export function apiProfileRefusal(error: unknown): { message: string; code: string } | undefined {
-  if (error instanceof ApiProfileMissingError || error instanceof ApiProfileConfigError || error instanceof ApiProfileHandoffError) {
+  if (
+    error instanceof ApiProfileMissingError ||
+    error instanceof ApiProfileConfigError ||
+    error instanceof ApiProfileHandoffError ||
+    error instanceof ApiProfileContainedError
+  ) {
     return { message: error.message, code: error.code };
   }
   return undefined;

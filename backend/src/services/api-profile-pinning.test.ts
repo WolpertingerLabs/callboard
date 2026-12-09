@@ -96,3 +96,25 @@ describe("pinning", () => {
     expect(resolveApiProfileRefNow("pi", "PI NAMED")).toBe(p.id);
   });
 });
+
+describe("job export and import", () => {
+  it("the export names the profiles the job references; an import missing one says which it wanted", async () => {
+    const { exportJobEnvelope, importJobDefinition, JobValidationError } = await import("./job-store.js");
+    const { deleteApiProfile } = await import("./api-profiles.js");
+    const travelling = createApiProfile("claude-code", { name: "Travelling HIPAA" });
+    createJob({ id: "export-me", name: "Export me", steps: [{ id: "a", type: "agent", prompt: "x", apiProfile: "travelling hipaa" }] } as never);
+    const envelope = exportJobEnvelope("export-me")!;
+    expect(envelope.apiProfileNames).toEqual({ [travelling.id]: "Travelling HIPAA" });
+    expect(JSON.stringify(envelope)).not.toMatch(/sk-|apiKey/);
+
+    deleteApiProfile("claude-code", travelling.id); // as on another install
+    let caught: unknown;
+    try {
+      importJobDefinition(envelope, { mode: "copy" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(JobValidationError);
+    expect((caught as InstanceType<typeof JobValidationError>).errors.join("\n")).toMatch(/the profile named "Travelling HIPAA" where this job was exported/);
+  });
+});

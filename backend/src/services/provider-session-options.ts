@@ -26,7 +26,7 @@ import {
   type CodexSandboxWorkspaceWrite,
 } from "./codex-execution-route.js";
 import { resolveReasoningTarget } from "./reasoning-capabilities.js";
-import { OPENAI_DEFAULT_BASE_URL, fieldsFromNamedProfile, getCodexExecutablePath } from "./agent-settings.js";
+import { CHATGPT_BASE_URL, CHATGPT_CODEX_BASE_URL, OPENAI_DEFAULT_BASE_URL, fieldsFromNamedProfile, getCodexExecutablePath } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { probeCodexSandboxProfile } from "./codex-sandbox-probe.js";
 import {
@@ -192,7 +192,13 @@ export async function buildCodexExtras(ctx: ProviderOptionsContext & { codexRout
       (agentSettings.codexBaseUrl?.trim() || (namedProfile && OPENAI_DEFAULT_BASE_URL)) && {
         baseUrl: agentSettings.codexBaseUrl?.trim() || OPENAI_DEFAULT_BASE_URL,
       }),
-    ...(namedProfile && !useOpenRouter && !subscriptionViaOpenRouter && { pinNativeProvider: true }),
+    ...(namedProfile &&
+      !useOpenRouter &&
+      !subscriptionViaOpenRouter && {
+        pinNativeProvider: true,
+        nativeBaseUrl: authMode === "api-key" ? agentSettings.codexBaseUrl?.trim() || OPENAI_DEFAULT_BASE_URL : CHATGPT_CODEX_BASE_URL,
+        chatgptBaseUrl: CHATGPT_BASE_URL,
+      }),
     ...(requestedModel && { model: requestedModel }),
     ...(agentSettings.codexSandboxMode && { sandboxMode: agentSettings.codexSandboxMode }),
     ...(chatEffort && { reasoningEffort: chatEffort }),

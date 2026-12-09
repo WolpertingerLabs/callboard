@@ -287,6 +287,12 @@ export interface JobExportEnvelope {
   callboardJobExport: 1;
   exportedAt: string;
   job: JobDefinitionPayload;
+  /**
+   * The names, where it was exported, of the API profiles the job references
+   * (it stores ids, which mean nothing on another install). Informational: an
+   * import whose profile id doesn't exist names the profile it wanted.
+   */
+  apiProfileNames?: Record<string, string>;
 }
 
 export type JobRunStatus = "running" | "waiting_approval" | "waiting_event" | "waiting_child" | "sleeping" | "paused" | "succeeded" | "failed" | "cancelled";

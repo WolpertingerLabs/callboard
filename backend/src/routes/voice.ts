@@ -24,6 +24,7 @@ import {
   MAX_VOICE_UPLOAD_BYTES,
   READ_ALOUD_HEADERS,
   VOICE_ERROR_CODES,
+  apiProfileProviderForHarness,
   type ReadAloudModelsResponse,
   type TranscribeResponse,
   type VoiceModelsResponse,
@@ -74,7 +75,10 @@ function voiceSettings(body: unknown): { settings: EffectiveSettings } | { statu
     if (raw === undefined || raw === "") {
       const provider = typeof fields.provider === "string" && fields.provider ? fields.provider : undefined;
       const apiProfile = typeof fields.apiProfile === "string" && fields.apiProfile.trim() ? fields.apiProfile : undefined;
-      if (provider && apiProfile) return { settings: resolveEffectiveSettings({ kind: "new-chat", provider, profile: apiProfile }) };
+      // Only an engine with API profiles names a scope; anything else would
+      // resolve with no harness and fall back to the active OpenRouter profile.
+      const harness = provider ? apiProfileProviderForHarness(provider) : undefined;
+      if (harness && apiProfile) return { settings: resolveEffectiveSettings({ kind: "new-chat", provider, profile: apiProfile }) };
       if (hasNamedHarnessProfiles()) {
         return {
           status: 400,

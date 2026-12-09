@@ -2,8 +2,8 @@ import { resolveJobSessionFolder } from "./job-session-folder.js";
 import { runLandingSpace } from "./job-space-scope.js";
 import { protectedFolderRefusal } from "./protected-paths.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
-import { resolveJobSessionApiProfile } from "./api-profile-choice.js";
+import { effectiveProvenance, resolveEffectiveSettings } from "./effective-settings.js";
+import { assertHandoffAllowed, resolveJobSessionApiProfile } from "./api-profile-choice.js";
 /**
  * Job runner — the deterministic state machine behind job runs.
  *
@@ -1262,11 +1262,11 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   // none — see resolveJobSessionModel.
   const apiProfile = resolveJobSessionApiProfile(sessionFields ?? {}, defaults, run.spawnApiProfile, provider);
   // A profile that no longer exists fails the step here, like any other spawn error.
-  const model = resolveJobSessionModel(
-    sessionFields ?? {},
-    defaults,
-    resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) }),
-  );
+  const stepSettings = resolveEffectiveSettings({ kind: "new-chat", provider, ...(apiProfile && { profile: apiProfile }) });
+  // A run spawned from a chat on a contained profile keeps that chat's
+  // content on it: a step (or sub-job step) on another profile fails here.
+  assertHandoffAllowed(run.spawnApiProfile, { provider, profileId: effectiveProvenance(stepSettings)?.profileId ?? "default" }, `job step "${stepId}"`);
+  const model = resolveJobSessionModel(sessionFields ?? {}, defaults, stepSettings);
 
   const promptIterable = toPromptIterable(prompt);
 

@@ -891,8 +891,40 @@ export interface ApiProfile<P extends ApiProfileProvider = ApiProfileProvider> {
   fields: Partial<Pick<AgentSettings, ApiProfileField<P>>>;
   /** Harness profiles only. See {@link OpenRouterProfileLink}. */
   openRouterProfileId?: OpenRouterProfileLink;
+  /**
+   * Harness profiles only. Whether a chat's agent may move content off this
+   * profile on its own (MCP and agent tools: child chats, agent sessions, job
+   * steps, saved automations). Absent ⇒ `"contained"`. See
+   * {@link ApiProfileContentPolicy}.
+   */
+  contentPolicy?: ApiProfileContentPolicy;
+  /**
+   * Harness profiles only. With `contentPolicy: "contained"`: the other
+   * profiles (any engine) an agent may still hand this profile's content to.
+   * The profile itself is always allowed.
+   */
+  allowedHandoffProfiles?: ApiProfileRef[];
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * What an agent on a chat may do with that chat's content, by itself:
+ * - `"contained"` (every new named profile): a session, job step or saved
+ *   automation an MCP or agent tool starts from the chat runs on this same
+ *   profile or one in `allowedHandoffProfiles`; naming any other is refused
+ *   (`api_profile_contained`). Moving content elsewhere stays a user action
+ *   (switch the chat, fork it, start a new chat). This guards against
+ *   accidents and prompt-injection steering, not a determined agent: Bash,
+ *   curl, proxy tools and notifications can still send content out.
+ * - `"open"`: any profile may be named explicitly. Default is always open.
+ */
+export type ApiProfileContentPolicy = "contained" | "open";
+
+/** One profile of one engine: what `allowedHandoffProfiles` lists. `id` may be {@link DEFAULT_API_PROFILE_ID}. */
+export interface ApiProfileRef {
+  provider: HarnessApiProfileProvider;
+  id: string;
 }
 
 export type ApiProfiles = { [P in ApiProfileProvider]?: ApiProfile<P>[] };
@@ -903,6 +935,10 @@ export interface ApiProfileSummary {
   name: string;
   /** Harness profiles only. */
   openRouterProfileId?: OpenRouterProfileLink;
+  /** Harness profiles only: the profile's content policy (Default is always `"open"`). */
+  contentPolicy?: ApiProfileContentPolicy;
+  /** Harness profiles only, with `"contained"`: the profiles its content may be handed to. */
+  allowedHandoffProfiles?: ApiProfileRef[];
 }
 
 /** `GET /api/agent-settings/profiles`: what the new-chat picker and `list_api_profiles` read. No secrets. */

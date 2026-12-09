@@ -40,6 +40,7 @@ import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermi
 import type { PermissionRequestGate } from "./claude-session-options.js";
 import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
+import { apiProfileContributor } from "./api-profile-spawn.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
@@ -2408,6 +2409,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     },
     [
       repoConfigContributor,
+      // A named API profile's credentials, endpoint and models at flag level,
+      // and no credential helpers: after the lockdown, so it wins over it.
+      apiProfileContributor(() => agentSettings),
       // Deny rules for Callboard's control files, and the refusal of a folder inside one.
       protectedPathsContributor,
       policyAskContributor({

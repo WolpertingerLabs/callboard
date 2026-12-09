@@ -248,7 +248,7 @@ apiProfilesRouter.put("/:provider/default-label", requireSessionAuth, (req: Requ
 apiProfilesRouter.put("/:provider/:id", requireSessionAuth, (req: Request<{ provider: string; id: string }>, res: Response): void => {
   // #swagger.tags = ['Agent Settings']
   // #swagger.summary = 'Edit an API profile'
-  // #swagger.description = 'Body: { name?, fields?, openRouterProfileId? }. Each key in fields replaces that field ("" or null clears it). A credential sent back as the exact mask GET returned for THIS profile keeps the stored value.'
+  // #swagger.description = 'Body: { name?, fields?, openRouterProfileId?, contentPolicy?, allowedHandoffProfiles? }. contentPolicy ("contained" | "open", harness profiles only; new profiles are "contained") and allowedHandoffProfiles ([{ provider, id }], profiles a contained profile\'s agent may still hand content to) are not secret. Each key in fields replaces that field ("" or null clears it). A credential sent back as the exact mask GET returned for THIS profile keeps the stored value.'
   const provider = providerParam(req, res);
   if (!provider) return;
   const id = req.params.id;
@@ -269,6 +269,8 @@ apiProfilesRouter.put("/:provider/:id", requireSessionAuth, (req: Request<{ prov
       ...(body.name !== undefined && { name: body.name }),
       fields: normalized.fields as ApiProfile["fields"],
       ...(body.openRouterProfileId !== undefined && { openRouterProfileId: body.openRouterProfileId }),
+      ...(body.contentPolicy !== undefined && { contentPolicy: body.contentPolicy }),
+      ...(body.allowedHandoffProfiles !== undefined && { allowedHandoffProfiles: body.allowedHandoffProfiles }),
     });
     const after = getAgentSettings();
     refreshAfter(provider, before, after);

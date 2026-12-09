@@ -128,6 +128,15 @@ export interface CodexOptionsExtras {
    * named.
    */
   pinNativeProvider?: boolean;
+  /**
+   * With {@link pinNativeProvider}: the endpoint passed as `-c openai_base_url`
+   * (the ChatGPT backend for the login, the profile's or OpenAI's for a key)
+   * and `-c chatgpt_base_url`. Command-line overrides outrank the user's global
+   * config.toml, which could otherwise send the chat (and the stored login)
+   * to another host.
+   */
+  nativeBaseUrl?: string;
+  chatgptBaseUrl?: string;
   /** Default model, e.g. "gpt-6.2-sol". Overrides a top-level `options.model`. */
   model?: string;
   /**
@@ -812,7 +821,12 @@ export function translateCodexOptions(options: Record<string, unknown>): CodexTr
     if (extras.baseUrl) codexOpts.baseUrl = extras.baseUrl;
   }
   if (extras.pinNativeProvider && !extras.useOpenRouter && !extras.subscriptionViaOpenRouter) {
-    codexOpts.config = { ...codexOpts.config, model_provider: "openai" };
+    codexOpts.config = {
+      ...codexOpts.config,
+      model_provider: "openai",
+      ...(extras.nativeBaseUrl && { openai_base_url: extras.nativeBaseUrl }),
+      ...(extras.chatgptBaseUrl && { chatgpt_base_url: extras.chatgptBaseUrl }),
+    };
   }
 
   // ── system prompt → temp model_instructions_file ─────────────────
