@@ -18,8 +18,8 @@
  * rate is documented nowhere), so a model whose formats exclude mp3 is listed
  * with `mp3: false` and refused before anything is billed.
  */
-import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type AgentSettings, type ReadAloudModelInfo } from "shared";
-import { getAgentSettings } from "./agent-settings.js";
+import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
@@ -118,8 +118,8 @@ export async function getReadAloudModelsAsync(): Promise<ReadAloudModelInfo[]> {
 }
 
 /** The configured read-aloud model slug, else {@link DEFAULT_READ_ALOUD_MODEL}. */
-export function resolveReadAloudModel(settings?: AgentSettings): string {
-  const configured = (settings ?? getAgentSettings()).openRouterTtsModel;
+export function resolveReadAloudModel(settings: EffectiveSettings): string {
+  const configured = settings.openRouterTtsModel;
   return (typeof configured === "string" ? configured.trim() : "") || DEFAULT_READ_ALOUD_MODEL;
 }
 
@@ -161,7 +161,7 @@ export async function lookupReadAloudModel(id: string, signal?: AbortSignal): Pr
  */
 export async function resolveReadAloudVoice(
   model: string,
-  settings: AgentSettings,
+  settings: EffectiveSettings,
   signal?: AbortSignal,
   info?: ReadAloudModelInfo | null,
 ): Promise<string | null> {

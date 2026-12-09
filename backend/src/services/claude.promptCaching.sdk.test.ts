@@ -13,6 +13,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamEvent } from "shared/types/index.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const root = mkdtempSync(join(tmpdir(), "callboard-promptcache-"));
 const home = join(root, "home");
@@ -200,10 +203,10 @@ describe.each([
   it("the one-shot completions (titles, branch names; summaries on the chat's model)", async () => {
     updateAgentSettings({ disablePromptCaching });
     requests = [];
-    await quickCompletion({ prompt: "quick-probe" });
+    await quickCompletion(withSettings({ prompt: "quick-probe" }));
     expectWire();
     requests = [];
-    await runChatModelCompletion({ provider: "claude-code", prompt: "summary-probe" });
+    await runChatModelCompletion(withSettings({ provider: "claude-code", prompt: "summary-probe" }));
     expectWire();
   }, 90_000);
 

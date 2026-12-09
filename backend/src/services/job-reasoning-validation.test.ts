@@ -22,9 +22,9 @@ describe("job reasoning configuration", () => {
       ],
     });
     expect(validate.mock.calls.map(([input]) => input)).toEqual([
-      { provider: "codex", model: "astra", effort: "ultra", cwd: homedir() },
-      { provider: "codex", model: "luna", effort: "max", cwd: homedir() },
-      { provider: "pi", model: "other", effort: "high", cwd: homedir() },
+      { provider: "codex", model: "astra", effort: "ultra", cwd: homedir(), settings: expect.anything() },
+      { provider: "codex", model: "luna", effort: "max", cwd: homedir(), settings: expect.anything() },
+      { provider: "pi", model: "other", effort: "high", cwd: homedir(), settings: expect.anything() },
     ]);
   });
   it("reports the invalid step without mutating input", async () => {
@@ -75,7 +75,7 @@ it("validates known injected OR routing without a project, even for templated fo
   await expect(assertJobReasoningEfforts(definition)).rejects.toThrow("not supported by OpenRouter");
   definition.steps[0].effort = "high";
   await assertJobReasoningEfforts(definition);
-  expect(validate).toHaveBeenCalledWith({ provider: "codex", model: undefined, effort: "high" });
+  expect(validate).toHaveBeenCalledWith({ provider: "codex", model: undefined, effort: "high", settings: expect.anything() });
 });
 it("treats a subscription routed through OpenRouter as native: native efforts pass, validation waits for the folder", async () => {
   // Not the injected-OpenRouter path above: the run keeps native reasoning

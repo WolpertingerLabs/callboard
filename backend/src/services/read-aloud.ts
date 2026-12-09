@@ -40,7 +40,7 @@ import {
   READ_ALOUD_SERVER_BUDGET_MS,
   type ReadAloudCacheStatus,
 } from "shared";
-import { getAgentSettings } from "./agent-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
 import { lookupReadAloudModel, resolveReadAloudModel, resolveReadAloudVoice } from "./openrouter-speech-models.js";
@@ -274,6 +274,8 @@ export interface SynthesizeSpeechRequest {
   text: string;
   /** Caller cancellation. Stops new chunks; started ones finish into the cache. */
   signal?: AbortSignal;
+  /** The settings of the chat whose message this is, when the request named one; else background. */
+  settings?: EffectiveSettings;
 }
 
 export interface SynthesizeSpeechResult {
@@ -305,7 +307,7 @@ const deadlineTimeout = () => new OpenRouterAbortError(`Read aloud exceeded its 
 /** Synthesize `text`. See the module comment. */
 export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<SynthesizeSpeechResult> {
   const deadline = Date.now() + READ_ALOUD_SERVER_BUDGET_MS;
-  const settings = getAgentSettings();
+  const settings = req.settings ?? resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" });
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new ReadAloudNotConfiguredError();
   if (req.signal?.aborted) throw callerAbort();

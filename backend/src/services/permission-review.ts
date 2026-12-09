@@ -35,6 +35,7 @@
 import { homedir } from "node:os";
 import type { PermissionCategory } from "../agents/permissions/ToolPermissionPolicy.js";
 import { quickCompletion, type QuickCompletionOptions, type QuickCompletionResult } from "./quick-completion.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { redactToolInputForReview } from "./tool-input-redaction.js";
 
@@ -244,6 +245,11 @@ export interface ReviewOptions {
   timeoutMs?: number;
   /** Injected in tests. Defaults to {@link quickCompletion}. */
   complete?: (opts: QuickCompletionOptions) => Promise<QuickCompletionResult>;
+  /**
+   * The reviewed chat's own settings. The reviewer is sent the chat's tool call
+   * and task, so it runs on the chat's credentials and endpoint, never another's.
+   */
+  settings: EffectiveSettings;
 }
 
 /**
@@ -253,7 +259,7 @@ export interface ReviewOptions {
  * Tool-less by construction: `quickCompletion` passes `tools: []` and only its
  * own `return_result` capture tool, with `cwd` set to a throwaway temp dir.
  */
-export async function reviewToolCall(req: ReviewRequest, opts: ReviewOptions = {}): Promise<ReviewVerdict> {
+export async function reviewToolCall(req: ReviewRequest, opts: ReviewOptions): Promise<ReviewVerdict> {
   const timeoutMs = opts.timeoutMs ?? REVIEW_TIMEOUT_MS;
   const complete = opts.complete ?? quickCompletion;
   if (opts.signal?.aborted) return { verdict: "escalate", reason: "Review skipped: the tool call was cancelled.", failure: "aborted" };
@@ -275,7 +281,15 @@ export async function reviewToolCall(req: ReviewRequest, opts: ReviewOptions = {
 
   try {
     const result = await Promise.race([
-      complete({ prompt: buildReviewPrompt(req), systemPrompt: SYSTEM_PROMPT, model: "sonnet", effort: "low", tools: [], signal: controller.signal }),
+      complete({
+        prompt: buildReviewPrompt(req),
+        systemPrompt: SYSTEM_PROMPT,
+        model: "sonnet",
+        effort: "low",
+        tools: [],
+        signal: controller.signal,
+        settings: opts.settings,
+      }),
       cancelled,
     ]);
     if (result === "cancelled" || ended) {

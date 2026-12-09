@@ -55,11 +55,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentSettings, DefaultPermissions, EffortLevel } from "shared/types/index.js";
+import type { DefaultPermissions, EffortLevel } from "shared/types/index.js";
 import { getAgentProvider, getSessionProvider } from "../agents/factory.js";
 import type { InternalProviderKind } from "../agents/ports/AgentProvider.js";
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
-import { getAgentSettings, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
@@ -92,6 +93,8 @@ export interface ChatModelCompletionOptions {
   systemPrompt?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** The chat's own settings (effective-settings.ts): the run goes where the chat's turns go. */
+  settings: EffectiveSettings;
 }
 
 export class ChatModelCompletionError extends Error {}
@@ -101,7 +104,7 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
   const { provider } = opts;
   if (opts.signal?.aborted) throw new ChatModelCompletionError("Cancelled before it started");
 
-  const agentSettings = getAgentSettings();
+  const agentSettings = opts.settings;
   const workDir = mkdtempSync(join(tmpdir(), "callboard-chat-completion-"));
   const abortController = new AbortController();
   const onAbort = () => abortController.abort();
@@ -157,7 +160,7 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
 async function addHarnessOptions(
   options: Record<string, unknown>,
   opts: ChatModelCompletionOptions,
-  agentSettings: AgentSettings,
+  agentSettings: EffectiveSettings,
   workDir: string,
 ): Promise<void> {
   const { provider } = opts;

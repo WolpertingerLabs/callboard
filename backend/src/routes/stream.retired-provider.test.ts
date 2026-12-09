@@ -190,7 +190,7 @@ describe("model-aware effort validation before writes", () => {
     expect(response.status).toBe(400);
     expect(response.json?.error).toContain("ultra");
     expect(metadataWrites).toEqual([]);
-    expect(validateEffort).toHaveBeenCalledWith({ cwd: chatRecord!.folder, provider: "codex", model: "luna", effort: "ultra" });
+    expect(validateEffort).toHaveBeenCalledWith({ cwd: chatRecord!.folder, provider: "codex", model: "luna", effort: "ultra", settings: expect.anything() });
   });
   it.each(["max", "ultra"])("persists validated %s verbatim", async (effort) => {
     setChat({ provider: "codex", model: "astra" });
@@ -200,7 +200,7 @@ describe("model-aware effort validation before writes", () => {
   it("clears stale efforts explicitly while changing models", async () => {
     setChat({ provider: "codex", model: "astra", effort: "ultra" });
     await post({ model: "luna", effort: "" });
-    expect(validateEffort).toHaveBeenCalledWith({ cwd: chatRecord!.folder, provider: "codex", model: "luna", effort: "" });
+    expect(validateEffort).toHaveBeenCalledWith({ cwd: chatRecord!.folder, provider: "codex", model: "luna", effort: "", settings: expect.anything() });
     // `effort: undefined` must be present (it is what clears the stored value
     // once JSON.stringify drops it), hence toStrictEqual.
     expect(metadataWrites).toHaveLength(1);

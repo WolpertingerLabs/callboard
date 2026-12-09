@@ -32,6 +32,7 @@ import { z } from "zod";
 import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
 import { isOpenRouterUtilityCompletionEnabled, resolveUtilityModel, runOpenRouterCompletion } from "./openrouter-completion.js";
@@ -66,6 +67,13 @@ export interface QuickCompletionOptions {
    * Claude Code branch aborts the SDK subprocess. A cancelled call rejects.
    */
   signal?: AbortSignal;
+  /**
+   * The settings this completion runs with — which backend, which key, which
+   * endpoint. A completion made on a chat's behalf (its title, branch name,
+   * permission review) passes that chat's settings; work for no chat passes
+   * the background scope. See effective-settings.ts.
+   */
+  settings: EffectiveSettings;
 }
 
 export interface QuickCompletionResult {
@@ -132,12 +140,12 @@ const RETURN_RESULT_INSTRUCTION =
  * For interactive agent sessions, use claude.ts / sendMessage() instead.
  */
 export async function quickCompletion(opts: QuickCompletionOptions): Promise<QuickCompletionResult> {
-  const { prompt, systemPrompt, model = "haiku", tools = [], effort = "low", signal } = opts;
+  const { prompt, systemPrompt, model = "haiku", tools = [], effort = "low", signal, settings } = opts;
 
-  if (isOpenRouterUtilityCompletionEnabled()) {
-    const orModel = resolveUtilityModel(model);
+  if (isOpenRouterUtilityCompletionEnabled(settings)) {
+    const orModel = resolveUtilityModel(model, settings);
     log.debug(`quickCompletion — backend=openrouter, model=${orModel}, effort=${effort}`);
-    return runOpenRouterCompletion({ prompt, systemPrompt, model: orModel, effort, ...(signal && { signal }) });
+    return runOpenRouterCompletion({ prompt, systemPrompt, model: orModel, effort, settings, ...(signal && { signal }) });
   }
   if (signal?.aborted) throw new Error("quickCompletion cancelled before it started");
 
@@ -225,7 +233,7 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
           // routing Claude Code through OpenRouter had that override applied to
           // their chats but NOT to their titles and branch names — those quietly
           // went to whatever the ambient environment pointed at.
-          ...getApiEnvOverrides(),
+          ...getApiEnvOverrides(settings),
           // Prevent "cannot be launched inside another Claude Code session" errors
           CLAUDECODE: undefined,
         },
@@ -294,11 +302,12 @@ function timeout(ms: number): Promise<undefined> {
  * Uses the haiku tier for speed and cost-efficiency.
  * Returns null if generation fails (callers should fall back to a truncated message).
  */
-export async function generateChatTitle(firstMessage: string): Promise<string | null> {
+export async function generateChatTitle(firstMessage: string, settings: EffectiveSettings): Promise<string | null> {
   try {
     const truncated = firstMessage.length > 500 ? firstMessage.slice(0, 500) + "..." : firstMessage;
 
     const result = await quickCompletion({
+      settings,
       prompt: truncated,
       systemPrompt:
         "Name the point of the request below, in as few words as possible (3-8) — specific, not generic. " +
@@ -332,9 +341,10 @@ export async function generateChatTitle(firstMessage: string): Promise<string | 
  * conversation, not about what the model will accept, and it belongs with the
  * code that can see the message boundaries.
  */
-export async function generateChatTitleFromTranscript(transcript: string): Promise<string | null> {
+export async function generateChatTitleFromTranscript(transcript: string, settings: EffectiveSettings): Promise<string | null> {
   try {
     const result = await quickCompletion({
+      settings,
       prompt: transcript,
       systemPrompt:
         "Name the point of the conversation below, in as few words as possible (3-8); its middle may have been abridged. " +
@@ -361,11 +371,12 @@ export async function generateChatTitleFromTranscript(transcript: string): Promi
  *
  * Uses the haiku tier for speed. Returns null on failure.
  */
-export async function generateBranchName(request: string): Promise<string | null> {
+export async function generateBranchName(request: string, settings: EffectiveSettings): Promise<string | null> {
   try {
     const truncated = request.length > 500 ? request.slice(0, 500) + "..." : request;
 
     const result = await quickCompletion({
+      settings,
       prompt: truncated,
       systemPrompt:
         "Generate a git branch name for the request below. " +
@@ -437,12 +448,12 @@ export type ThemeGenerationResult =
  * neither can read the server log. A caller told only "it failed" retries blind,
  * at the cost of two model calls, against a problem it cannot see.
  */
-export async function generateThemeCSS(name: string, description: string): Promise<ThemeGenerationResult> {
+export async function generateThemeCSS(name: string, description: string, settings: EffectiveSettings): Promise<ThemeGenerationResult> {
   let feedback = "";
   let last: ThemeGenerationFailure = { reason: "malformed", detail: "no attempt was made" };
 
   for (let attempt = 1; attempt <= THEME_GENERATION_ATTEMPTS; attempt++) {
-    const outcome = await generateThemeAttempt(name, description, feedback);
+    const outcome = await generateThemeAttempt(name, description, feedback, settings);
 
     if (outcome.ok) {
       if (outcome.corrections.length > 0) {
@@ -469,11 +480,12 @@ export async function generateThemeCSS(name: string, description: string): Promi
 
 type ThemeAttempt = { ok: true; theme: CustomTheme; corrections: Correction[]; dropped: string[] } | ({ ok: false } & ThemeGenerationFailure);
 
-async function generateThemeAttempt(name: string, description: string, feedback: string): Promise<ThemeAttempt> {
+async function generateThemeAttempt(name: string, description: string, feedback: string, settings: EffectiveSettings): Promise<ThemeAttempt> {
   try {
     const variableList = THEME_VARIABLE_NAMES.map((v) => `"${v}"`).join(", ");
 
     const result = await quickCompletion({
+      settings,
       prompt: `Create a theme called "${name}" based on this description: ${description}${feedback}`,
       systemPrompt:
         `You are a UI theme designer. Generate CSS variable values for a web application theme. ` +

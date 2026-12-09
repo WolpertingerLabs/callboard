@@ -21,7 +21,10 @@ writeFileSync(join(repoDir, "a.txt"), "hello\n");
 afterAll(() => rmSync(repoDir, { recursive: true, force: true }));
 
 const handler = (path: string) =>
-  (gitRouter as any).stack.find((layer: any) => layer.route?.path === path && layer.route.methods.get).route.stack[0].handle as (req: Request, res: Response) => void;
+  (gitRouter as any).stack.find((layer: any) => layer.route?.path === path && layer.route.methods.get).route.stack[0].handle as (
+    req: Request,
+    res: Response,
+  ) => void;
 
 function call(path: string, query: Record<string, string>): { status: number; body: any } {
   const out = { status: 200, body: undefined as any };
@@ -58,5 +61,26 @@ describe("/api/git input validation", () => {
     const out = call("/diff/file/raw", { folder: repoDir, filename: "a.txt" });
     expect(out.status).toBe(200);
     expect(String(out.body)).toBe("hello\n");
+  });
+});
+
+describe("POST /api/git/generate-branch-name", () => {
+  const post = (gitRouter as any).stack.find((layer: any) => layer.route?.path === "/generate-branch-name" && layer.route.methods.post).route.stack[0]
+    .handle as (req: Request, res: Response) => Promise<void>;
+
+  it.each([["not-a-harness"], [42], [null], [""]])("answers 400 for a present but non-routable provider (%j), before any model call", async (provider) => {
+    const out = { status: 200, body: undefined as any };
+    const res = {
+      status(code: number) {
+        out.status = code;
+        return res;
+      },
+      json(body: unknown) {
+        out.body = body;
+        return res;
+      },
+    };
+    await post({ body: { prompt: "add a login page", provider } } as unknown as Request, res as unknown as Response);
+    expect(out).toEqual({ status: 400, body: { error: "Unknown provider" } });
   });
 });

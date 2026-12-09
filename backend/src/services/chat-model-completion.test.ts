@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+/** Runs with the (mocked) stored settings, as the scope-less default did. */
+const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const queries = vi.hoisted(() => [] as { kind: string; req: any }[]);
 const deleted = vi.hoisted(() => [] as string[]);
@@ -49,7 +52,7 @@ describe("runChatModelCompletion", () => {
       { type: "text", content: "part two" },
       { type: "result", status: "success" },
     ];
-    const text = await runChatModelCompletion({ provider: "claude-code", model: "planner", prompt: "summarise", systemPrompt: "You summarise." });
+    const text = await runChatModelCompletion(withSettings({ provider: "claude-code", model: "planner", prompt: "summarise", systemPrompt: "You summarise." }));
     expect(text).toBe("part one\n\npart two");
     const { kind, req } = queries[0]!;
     expect(kind).toBe("claude-code");
@@ -72,7 +75,7 @@ describe("runChatModelCompletion", () => {
       { type: "session_started", sessionId: "rollout-1" },
       { type: "text", content: "summary" },
     ];
-    await runChatModelCompletion({ provider: "codex", model: "gpt-5.5", prompt: "p" });
+    await runChatModelCompletion(withSettings({ provider: "codex", model: "gpt-5.5", prompt: "p" }));
     const codex = queries[0]!.req.options.codex;
     expect(codex).toMatchObject({ model: "gpt-5.5", permissions: { fileRead: "deny", codeExecution: "deny" }, lockdown: { mcpServerNames: ["github"] } });
     // A global sandbox setting never reaches the tool-less run.
@@ -84,13 +87,13 @@ describe("runChatModelCompletion", () => {
 
   it("refuses a Codex run whose MCP servers it cannot enumerate", async () => {
     route.value = { route: "unknown", injectedOpenRouter: false };
-    await expect(runChatModelCompletion({ provider: "codex", prompt: "p" })).rejects.toThrow(/MCP servers/);
+    await expect(runChatModelCompletion(withSettings({ provider: "codex", prompt: "p" }))).rejects.toThrow(/MCP servers/);
     expect(queries).toHaveLength(0);
     route.value = { route: "codex", injectedOpenRouter: false, mcpServerNames: ["github"] };
   });
 
   it("fails with the provider's reason when no text comes back", async () => {
     script.events = [{ type: "result", status: "error", reason: "invalid model" }];
-    await expect(runChatModelCompletion({ provider: "pi", prompt: "p" })).rejects.toThrow(/invalid model/);
+    await expect(runChatModelCompletion(withSettings({ provider: "pi", prompt: "p" }))).rejects.toThrow(/invalid model/);
   });
 });

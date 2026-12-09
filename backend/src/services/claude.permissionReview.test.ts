@@ -15,6 +15,7 @@ import { ToolPermissionPolicy } from "../agents/permissions/ToolPermissionPolicy
 import { buildCanUseTool, getPendingRequest, respondToPermission, type PermissionReviewHooks } from "./claude.js";
 import { pendingRequestRequiresHuman, pendingRequests } from "./pending-requests.js";
 import type { ReviewVerdict } from "./permission-review.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const FULL_ASK: DefaultPermissions = {
   fileRead: "ask",
@@ -36,6 +37,7 @@ function setup(opts: { settings: PermissionReviewSettings; verdict?: ReviewVerdi
   const hooks: PermissionReviewHooks = {
     getSettings: () => opts.settings,
     getParentChatId: () => opts.parent,
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     getTaskExcerpt: () => "Chat title: fix the build",
     reviewer,
@@ -194,6 +196,7 @@ describe("buildCanUseTool — review chain", () => {
     const hooks: PermissionReviewHooks = {
       getSettings: () => ({ modelReview: true, parentAnswers: false }),
       getParentChatId: () => undefined,
+      getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
       cwd: "/repo",
       reviewer: (req, opts) =>
         reviewToolCall(req, {
@@ -234,6 +237,7 @@ describe("buildCanUseTool — review chain", () => {
       {
         getSettings: () => ({ modelReview: true, parentAnswers: true }),
         getParentChatId: () => "p",
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/",
         reviewer,
       },
@@ -249,7 +253,13 @@ describe("review settings are live during a new chat's first run", () => {
     let trackingId = "new-123";
     let stored = JSON.stringify({ modelReview: true });
     const store = { getChat: vi.fn(() => null), getChatBySessionId: vi.fn((id: string) => (id === "sess-1" ? ({ metadata: stored } as never) : null)) };
-    const read = liveChatMetadataReader({ isNewChat: true, getTrackingId: () => trackingId, hasRecord: () => trackingId !== "new-123", initialMetadata: { modelReview: true }, store });
+    const read = liveChatMetadataReader({
+      isNewChat: true,
+      getTrackingId: () => trackingId,
+      hasRecord: () => trackingId !== "new-123",
+      initialMetadata: { modelReview: true },
+      store,
+    });
 
     expect(read()).toEqual({ modelReview: true });
     expect(store.getChatBySessionId).not.toHaveBeenCalled(); // temp id: no lookup at all
@@ -268,7 +278,14 @@ describe("review settings are live during a new chat's first run", () => {
     });
     const broken = { getChat: vi.fn(() => ({ metadata: "{not json" }) as never), getChatBySessionId: vi.fn() };
     expect(
-      liveChatMetadataReader({ isNewChat: false, hasRecord: () => true, chatId: "c1", getTrackingId: () => "c1", initialMetadata: { modelReview: true }, store: broken })(),
+      liveChatMetadataReader({
+        isNewChat: false,
+        hasRecord: () => true,
+        chatId: "c1",
+        getTrackingId: () => "c1",
+        initialMetadata: { modelReview: true },
+        store: broken,
+      })(),
     ).toEqual({ modelReview: true });
   });
 });
@@ -295,6 +312,7 @@ describe("settings re-read and strict fallback", () => {
       {
         getSettings,
         getParentChatId: () => "parent-1",
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/repo",
         reviewer,
         notifyParent,
@@ -366,7 +384,8 @@ describe("settings re-read and strict fallback", () => {
     const { liveChatMetadataReader } = await import("./claude.js");
     const store = { getChat: vi.fn(() => null), getChatBySessionId: vi.fn(() => null) };
     const read = liveChatMetadataReader({
-      isNewChat: false, hasRecord: () => true,
+      isNewChat: false,
+      hasRecord: () => true,
       chatId: "gone",
       getTrackingId: () => "gone",
       initialMetadata: { modelReview: false },
@@ -374,7 +393,14 @@ describe("settings re-read and strict fallback", () => {
       strict: true,
     });
     expect(() => read()).toThrow();
-    const lenient = liveChatMetadataReader({ isNewChat: false, hasRecord: () => true, chatId: "gone", getTrackingId: () => "gone", initialMetadata: { modelReview: false }, store });
+    const lenient = liveChatMetadataReader({
+      isNewChat: false,
+      hasRecord: () => true,
+      chatId: "gone",
+      getTrackingId: () => "gone",
+      initialMetadata: { modelReview: false },
+      store,
+    });
     expect(lenient()).toEqual({ modelReview: false });
   });
 });

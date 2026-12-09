@@ -15,8 +15,7 @@
  * harness through OpenRouter, each with its own key and its own wire format.
  * This one is the OpenAI-compatible v1 API that the account-wide key uses.
  */
-import { getAgentSettings } from "./agent-settings.js";
-import type { AgentSettings } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 
 /** OpenRouter's OpenAI-compatible API root, used when nothing is configured. */
 export const OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
@@ -27,8 +26,8 @@ export const OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
  * slashes on the configured value are trimmed so `https://host/v1/` and
  * `https://host/v1` behave identically.
  */
-export function resolveOpenRouterApiUrl(path: string, settings?: AgentSettings): string {
-  const configured = (settings ?? getAgentSettings()).openRouterBaseUrl?.trim();
+export function resolveOpenRouterApiUrl(path: string, settings: EffectiveSettings): string {
+  const configured = settings.openRouterBaseUrl?.trim();
   const base = (configured || OPENROUTER_DEFAULT_BASE_URL).replace(/\/+$/, "");
   return `${base}${path}`;
 }

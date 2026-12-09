@@ -18,7 +18,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentSettings } from "../../../services/agent-settings.js";
+import type { EffectiveSettings } from "../../../services/effective-settings.js";
 
 /**
  * "Route the ChatGPT subscription through OpenRouter". Defined in
@@ -27,7 +27,6 @@ import { getAgentSettings } from "../../../services/agent-settings.js";
  */
 export { isCodexSubscriptionRoutedThroughOpenRouter } from "../../../services/agent-settings.js";
 import { resolveCodexHome } from "./sessionParser.js";
-import type { AgentSettings } from "shared";
 
 /** Which credential source backs the configured-state, or `null` when none. */
 export type CodexAuthSource = "api-key" | "auth.json" | "config.toml" | null;
@@ -45,14 +44,7 @@ function tomlDeclaresProvider(content: string): boolean {
  * config.toml when both exist — it's the canonical `codex login` output and
  * matches the built-in `openai` provider's auth path.
  */
-export function getCodexAuthSource(): CodexAuthSource {
-  let settings;
-  try {
-    settings = getAgentSettings();
-  } catch {
-    return null;
-  }
-
+export function getCodexAuthSource(settings: EffectiveSettings): CodexAuthSource {
   if (settings.codexAuthMode === "api-key") {
     return settings.codexApiKey?.trim() ? "api-key" : null;
   }
@@ -120,8 +112,7 @@ export function detectCodexOpenRouterEnv(): boolean {
  * no other way to honor it — a base URL typed into Settings that loses to
  * $OPENAI_BASE_URL is a setting that does nothing.
  */
-export function isCodexRoutedThroughOpenRouter(settings?: AgentSettings): boolean {
-  const s = settings ?? getAgentSettings();
+export function isCodexRoutedThroughOpenRouter(s: EffectiveSettings): boolean {
   if (!s.codexUseOpenRouter) return false;
   if (s.codexOpenRouterApiKey?.trim()) return true;
   return Boolean(s.codexOpenRouterBaseUrl?.trim()) && detectCodexOpenRouterEnv();

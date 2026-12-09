@@ -68,7 +68,7 @@ describe.each([
     const action = { type: "start_session", provider: "codex", model: "luna", effort: "max", folder: "/ignored-legacy-folder" };
     const result = await request("post", action);
     expect(result.status).toBe(201);
-    expect(stubs.validate).toHaveBeenCalledWith({ ...action, cwd: "/agent-workspace" });
+    expect(stubs.validate).toHaveBeenCalledWith({ ...action, cwd: "/agent-workspace", settings: expect.anything() });
     expect(stubs.create.mock.calls[0][1].action).toEqual(action);
   });
 });

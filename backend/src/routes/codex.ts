@@ -8,6 +8,7 @@ import { Router } from "express";
 import { getVisibleCodexModelsAsync } from "../services/codex-models.js";
 
 import { resolveReasoningCapability } from "../services/reasoning-capabilities.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 
 export const codexRouter = Router();
 
@@ -27,6 +28,8 @@ codexRouter.get("/reasoning", async (req, res) => {
         cwd: typeof req.query.cwd === "string" ? req.query.cwd : undefined,
         provider: typeof req.query.provider === "string" ? req.query.provider : undefined,
         model: typeof req.query.model === "string" ? req.query.model : undefined,
+        // The picker describes a chat about to be started on this provider.
+        settings: resolveEffectiveSettings({ kind: "new-chat", provider: typeof req.query.provider === "string" ? req.query.provider : undefined }),
       }),
     );
   } catch (err: unknown) {

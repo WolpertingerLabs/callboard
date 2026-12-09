@@ -34,12 +34,8 @@ import type { EngineBinaryOverride, EngineCredentials, EngineInstallCapability, 
 import { getCodexAuthSource, isCodexRoutedThroughOpenRouter, isCodexSubscriptionRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
 import { DEFAULT_PI_PROVIDER_ID } from "../agents/adapters/pi/optionsAdapter.js";
 import { createLogger } from "../utils/logger.js";
-import {
-  getAgentSettings,
-  getCodexExecutableOverride,
-  isClaudeCodeRoutedThroughOpenRouter,
-  isClaudeCodeSubscriptionRoutedThroughOpenRouter,
-} from "./agent-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
+import { getCodexExecutableOverride, isClaudeCodeRoutedThroughOpenRouter, isClaudeCodeSubscriptionRoutedThroughOpenRouter } from "./agent-settings.js";
 import { resetClaudeBinaryCache, resolveClaudeBinary, type ClaudeBinaryResolution } from "./claude-binary.js";
 import { EXPECTED_CODEX_CLI_VERSION } from "../agents/adapters/codex/sessionParser.js";
 import { bundledPackageVersion as readPackageVersion } from "../utils/package-version.js";
@@ -518,8 +514,15 @@ export const CODEX_SUBSCRIPTION_VIA_OPENROUTER_NOTE = `${SUBSCRIPTION_VIA_OPENRO
  * `services/claude-auth-status.ts`.
  */
 export async function claudeCodeCredentials(): Promise<EngineCredentials> {
+  // The status card describes what a chat started now, naming no profile, would use.
+  let settings: EffectiveSettings | undefined;
   try {
-    if (isClaudeCodeRoutedThroughOpenRouter()) {
+    settings = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
+  } catch {
+    settings = undefined;
+  }
+  try {
+    if (settings && isClaudeCodeRoutedThroughOpenRouter(settings)) {
       // Both of that predicate's doors are named, because only one of them puts
       // a credential in the env: with no stored key it returns true off
       // `detectClaudeCodeOpenRouterEnv` alone, and `getApiEnvOverrides` then
@@ -533,7 +536,7 @@ export async function claudeCodeCredentials(): Promise<EngineCredentials> {
 
   let subscriptionViaOpenRouter = false;
   try {
-    subscriptionViaOpenRouter = isClaudeCodeSubscriptionRoutedThroughOpenRouter();
+    subscriptionViaOpenRouter = settings !== undefined && isClaudeCodeSubscriptionRoutedThroughOpenRouter(settings);
   } catch {
     // Settings unreadable — report the SDK's answer undecorated.
   }
@@ -580,16 +583,16 @@ async function sdkClaudeCodeCredentials(): Promise<EngineCredentials> {
 }
 
 /** Codex credentials — the same three paths `/api/system-info`'s `codexConfigured` reports, plus OpenRouter routing. */
-function codexCredentials(): EngineCredentials {
+function codexCredentials(settings: EffectiveSettings | undefined): EngineCredentials {
   let source: string | null = null;
   try {
-    source = getCodexAuthSource();
+    source = settings ? getCodexAuthSource(settings) : null;
   } catch {
     source = null;
   }
 
   try {
-    if (isCodexRoutedThroughOpenRouter()) {
+    if (settings && isCodexRoutedThroughOpenRouter(settings)) {
       // Same two doors as the Claude Code row above, differently reached: this
       // predicate's env half is an endpoint override plus a detected env, and
       // there `getApiEnvOverrides` sets no OPENROUTER_API_KEY — the injected
@@ -601,7 +604,7 @@ function codexCredentials(): EngineCredentials {
   }
 
   try {
-    if (isCodexSubscriptionRoutedThroughOpenRouter()) {
+    if (settings && isCodexSubscriptionRoutedThroughOpenRouter(settings)) {
       // `requires_openai_auth` uses auth.json's bearer — a config.toml-only
       // setup has no ChatGPT login to forward.
       if (source === "auth.json") return { configured: true, source: "auth.json via OpenRouter", note: CODEX_SUBSCRIPTION_VIA_OPENROUTER_NOTE };
@@ -688,9 +691,9 @@ export async function getEngineStatuses(opts: { refresh?: boolean; capability?: 
 }
 
 async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]> {
-  let settings;
+  let settings: EffectiveSettings | undefined;
   try {
-    settings = getAgentSettings();
+    settings = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
   } catch {
     settings = undefined;
   }
@@ -824,7 +827,7 @@ async function assembleEngineStatuses(refresh: boolean): Promise<EngineStatus[]>
     ...versionFields(codexEffectiveVersion, CODEX_SDK_PACKAGE),
     ...(drift ? { drift } : {}),
     ...(sandboxProfile ? { sandboxProfile } : {}),
-    credentials: codexCredentials(),
+    credentials: codexCredentials(settings),
   });
 
   // pi — an in-process library. Nothing to install, nothing to point

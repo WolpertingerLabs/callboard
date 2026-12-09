@@ -1,6 +1,7 @@
 import { resolveJobSessionFolder } from "./job-session-folder.js";
 import { resolveJobSessionModel } from "./job-session-model.js";
-import { getAgentSettings, resolveSessionModel } from "./agent-settings.js";
+import { resolveSessionModel } from "./agent-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { isCodexRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
 import { OPENROUTER_REASONING_EFFORTS } from "shared/types/reasoning.js";
 import { assertReasoningEffort } from "./reasoning-capabilities.js";
@@ -22,10 +23,14 @@ export async function assertJobReasoningEfforts(raw: unknown): Promise<void> {
     }
     if (step.type !== "agent" && step.type !== "poll") return;
     try {
+      const provider = (step.provider ?? defaults.provider ?? "claude-code") as string;
+      // Each step will start a chat on its own harness.
+      const settings = resolveEffectiveSettings({ kind: "new-chat", provider });
       const input = {
-        provider: (step.provider ?? defaults.provider ?? "claude-code") as string,
-        model: resolveJobSessionModel(step as { provider?: string; model?: string }, defaults as { provider?: string; model?: string }),
+        provider,
+        model: resolveJobSessionModel(step as { provider?: string; model?: string }, defaults as { provider?: string; model?: string }, settings),
         effort: step.effort,
+        settings,
       };
       const folder = resolveJobSessionFolder(step, defaults);
       if (folder.includes("{{")) {
@@ -46,7 +51,7 @@ export async function assertJobReasoningEfforts(raw: unknown): Promise<void> {
  * Codex project configuration in the daemon cwd as a substitute. Validate only
  * context-independent constraints here; sendMessage revalidates the actual run.
  */
-async function assertPendingContextEffort(input: { provider: string; model?: string; effort?: unknown }): Promise<void> {
+async function assertPendingContextEffort(input: { provider: string; model?: string; effort?: unknown; settings: EffectiveSettings }): Promise<void> {
   if (input.effort === undefined || input.effort === "") return;
   if (typeof input.effort !== "string" || ![...OPENROUTER_REASONING_EFFORTS, "ultra", "persistent"].includes(input.effort)) {
     throw new Error(`Unknown reasoning effort "${String(input.effort)}". Choose a supported effort or clear it.`);
@@ -57,7 +62,7 @@ async function assertPendingContextEffort(input: { provider: string; model?: str
     await assertReasoningEffort(input);
     return;
   }
-  const settings = getAgentSettings();
+  const { settings } = input;
   if (isCodexRoutedThroughOpenRouter(settings)) {
     // Explicit Callboard OR injection pins the endpoint ahead of project config.
     if (!(OPENROUTER_REASONING_EFFORTS as readonly string[]).includes(input.effort)) {

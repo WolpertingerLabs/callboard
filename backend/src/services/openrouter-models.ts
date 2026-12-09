@@ -31,8 +31,9 @@
  */
 import type { OpenRouterModelInfo } from "shared/types/index.js";
 import { parseOpenRouterReasoning } from "shared/types/reasoning.js";
-import { getAgentSettings } from "./agent-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
+import { provideAnthropicRoleModels, type AnthropicRoleModels } from "./anthropic-role-models.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("openrouter-models");
@@ -102,7 +103,7 @@ async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRout
     // try so that a bad configured endpoint fails like any other fetch failure:
     // this function is contracted never to reject, since callers treat its
     // promise as the cache itself.
-    const url = endpoint ?? resolveOpenRouterApiUrl("/models");
+    const url = endpoint ?? resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
     log.info(`Fetching OpenRouter models from ${url}...`);
 
     const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -134,7 +135,9 @@ async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRout
           ...(typeof m.pricing?.input_cache_write === "string" ? { cacheWritePrice: m.pricing.input_cache_write } : {}),
           supportedParameters: m.supported_parameters ?? [],
           ...(typeof contextLength === "number" && contextLength > 0 ? { contextLength } : {}),
-          ...(Array.isArray(m.architecture?.input_modalities) ? { inputModalities: m.architecture.input_modalities.filter((x): x is string => typeof x === "string") } : {}),
+          ...(Array.isArray(m.architecture?.input_modalities)
+            ? { inputModalities: m.architecture.input_modalities.filter((x): x is string => typeof x === "string") }
+            : {}),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -177,7 +180,7 @@ function isFresh(entry: OpenRouterModelsCache): boolean {
 function checkCacheEndpoint(): void {
   let endpoint: string;
   try {
-    endpoint = resolveOpenRouterApiUrl("/models");
+    endpoint = resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
   } catch {
     endpoint = "invalid-endpoint";
   }
@@ -235,12 +238,9 @@ function ensureOpenRouterModels(opts?: { force?: boolean }): Promise<OpenRouterM
  */
 function isOpenRouterInUse(): boolean {
   try {
-    const s = getAgentSettings();
+    const s = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
     const configured = [s.claudeCodeOpenRouterApiKey, s.openRouterApiKey, s.codexOpenRouterApiKey];
-    return (
-      Boolean(s.claudeCodeUseOpenRouter || s.codexUseOpenRouter) ||
-      configured.some((key) => typeof key === "string" && key.trim().length > 0)
-    );
+    return Boolean(s.claudeCodeUseOpenRouter || s.codexUseOpenRouter) || configured.some((key) => typeof key === "string" && key.trim().length > 0);
   } catch (err) {
     // `getAgentSettings` reads from disk. An uncaught throw here would be an
     // uncaught exception in a timer callback — i.e. a dead daemon — so skipping
@@ -380,7 +380,7 @@ function compareVersions(a: string, b: string): number {
  * match; absent when the catalog is empty/unwarmed. Drives the Claude-Code-via-
  * OpenRouter role-model defaults (Settings → API and the env builder).
  */
-export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): { opus?: string; sonnet?: string; haiku?: string } {
+export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): AnthropicRoleModels {
   const list = models ?? getOpenRouterModelsSnapshot();
   const result: { opus?: string; sonnet?: string; haiku?: string } = {};
   for (const role of ["opus", "sonnet", "haiku"] as const) {
@@ -396,6 +396,9 @@ export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): { 
   }
   return result;
 }
+
+// The settings store reads the role defaults through the leaf module, not this one — see anthropic-role-models.ts.
+provideAnthropicRoleModels(() => getLatestAnthropicRoleModels());
 
 /**
  * Invalidate and re-fetch the models cache. Useful after the base URL changes.

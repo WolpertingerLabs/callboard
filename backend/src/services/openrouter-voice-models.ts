@@ -17,8 +17,8 @@
  * interval. Nothing synchronous reads it, and the only readers (Settings → API
  * and a transcription request) can wait.
  */
-import { DEFAULT_VOICE_MODEL, type AgentSettings, type VoiceModelInfo, type VoiceModelKind } from "shared";
-import { getAgentSettings } from "./agent-settings.js";
+import { DEFAULT_VOICE_MODEL, type VoiceModelInfo, type VoiceModelKind } from "shared";
+import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS, getOpenRouterModelsAsync } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
@@ -55,8 +55,8 @@ export async function getVoiceModelsAsync(): Promise<VoiceModelInfo[]> {
 }
 
 /** The configured voice model slug, else {@link DEFAULT_VOICE_MODEL}. */
-export function resolveVoiceModel(settings?: AgentSettings): string {
-  const configured = (settings ?? getAgentSettings()).openRouterVoiceModel;
+export function resolveVoiceModel(settings: EffectiveSettings): string {
+  const configured = settings.openRouterVoiceModel;
   return (typeof configured === "string" ? configured.trim() : "") || DEFAULT_VOICE_MODEL;
 }
 

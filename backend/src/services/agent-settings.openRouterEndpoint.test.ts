@@ -5,9 +5,11 @@
  * lands on ANTHROPIC_BASE_URL (covered here); the Codex side lands on the
  * injected config.toml provider block (covered in the codex optionsAdapter test).
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import { getApiEnvOverrides, migrateOpenRouterRoutingModels, migrateOpenRouterUtilityCompletions, OPENROUTER_ANTHROPIC_BASE_URL } from "./agent-settings.js";
 import type { AgentSettings } from "shared";
+import { effectiveSettingsForTest } from "./effective-settings.js";
+import { provideAnthropicRoleModels } from "./anthropic-role-models.js";
 
 /** Settings with Claude-Code-via-OpenRouter routing satisfied (toggle + key). */
 const routed = (extra?: Partial<AgentSettings>): AgentSettings => ({
@@ -19,7 +21,7 @@ const routed = (extra?: Partial<AgentSettings>): AgentSettings => ({
 
 describe("getApiEnvOverrides — Claude Code → OpenRouter endpoint", () => {
   it("defaults ANTHROPIC_BASE_URL to OpenRouter's Anthropic gateway", () => {
-    const env = getApiEnvOverrides(routed());
+    const env = getApiEnvOverrides(effectiveSettingsForTest(routed()));
     expect(env.ANTHROPIC_BASE_URL).toBe(OPENROUTER_ANTHROPIC_BASE_URL);
     // The key rides as the bearer token and the API key is forced empty so an
     // inherited subscription key can't shadow it.
@@ -28,37 +30,43 @@ describe("getApiEnvOverrides — Claude Code → OpenRouter endpoint", () => {
   });
 
   it("honors an explicit claudeCodeOpenRouterBaseUrl override", () => {
-    const env = getApiEnvOverrides(routed({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" }));
+    const env = getApiEnvOverrides(effectiveSettingsForTest(routed({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" })));
     expect(env.ANTHROPIC_BASE_URL).toBe("https://eu.openrouter.ai/api");
   });
 
   it("trims the override and falls back to the default when it is blank", () => {
-    expect(getApiEnvOverrides(routed({ claudeCodeOpenRouterBaseUrl: "  https://eu.openrouter.ai/api  " })).ANTHROPIC_BASE_URL).toBe(
+    expect(getApiEnvOverrides(effectiveSettingsForTest(routed({ claudeCodeOpenRouterBaseUrl: "  https://eu.openrouter.ai/api  " }))).ANTHROPIC_BASE_URL).toBe(
       "https://eu.openrouter.ai/api",
     );
-    expect(getApiEnvOverrides(routed({ claudeCodeOpenRouterBaseUrl: "   " })).ANTHROPIC_BASE_URL).toBe(OPENROUTER_ANTHROPIC_BASE_URL);
+    expect(getApiEnvOverrides(effectiveSettingsForTest(routed({ claudeCodeOpenRouterBaseUrl: "   " }))).ANTHROPIC_BASE_URL).toBe(OPENROUTER_ANTHROPIC_BASE_URL);
   });
 
   it("overrides the manual apiBaseUrl field when routing is on", () => {
-    const env = getApiEnvOverrides(routed({ apiBaseUrl: "https://manual.example/api", claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" }));
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest(routed({ apiBaseUrl: "https://manual.example/api", claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" })),
+    );
     expect(env.ANTHROPIC_BASE_URL).toBe("https://eu.openrouter.ai/api");
   });
 
   it("ignores the override when routing is off — the manual field stands", () => {
-    const env = getApiEnvOverrides({
-      proxyMode: "local",
-      apiBaseUrl: "https://manual.example/api",
-      claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
-    });
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest({
+        proxyMode: "local",
+        apiBaseUrl: "https://manual.example/api",
+        claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
+      }),
+    );
     expect(env.ANTHROPIC_BASE_URL).toBe("https://manual.example/api");
   });
 
   it("ignores the override when there are no credentials at all", () => {
-    const env = getApiEnvOverrides({
-      proxyMode: "local",
-      claudeCodeUseOpenRouter: true,
-      claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
-    });
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest({
+        proxyMode: "local",
+        claudeCodeUseOpenRouter: true,
+        claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
+      }),
+    );
     expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
   });
 });
@@ -92,26 +100,34 @@ describe("getApiEnvOverrides — Claude Code routed by the ambient environment",
   });
 
   it("honors the endpoint override with no stored key — the env supplies the credential", () => {
-    const env = getApiEnvOverrides(envRouted({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" }));
+    const env = getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" })));
     expect(env.ANTHROPIC_BASE_URL).toBe("https://eu.openrouter.ai/api");
   });
 
   it("leaves the endpoint alone when the override is blank", () => {
     // Not "reset it to OpenRouter's global URL" — the env picked an endpoint and
     // nothing in Settings contradicts it.
-    expect(getApiEnvOverrides(envRouted()).ANTHROPIC_BASE_URL).toBeUndefined();
-    expect(getApiEnvOverrides(envRouted({ claudeCodeOpenRouterBaseUrl: "   " })).ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(getApiEnvOverrides(effectiveSettingsForTest(envRouted())).ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterBaseUrl: "   " }))).ANTHROPIC_BASE_URL).toBeUndefined();
   });
 
   it("never touches the auth vars it has no replacement for", () => {
-    const env = getApiEnvOverrides(envRouted({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" }));
+    const env = getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api" })));
     // Forcing ANTHROPIC_API_KEY="" here would blank the env's own credential.
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
   });
 
   it("injects the routed model overrides the user set, and invents none they didn't", () => {
-    const env = getApiEnvOverrides(envRouted({ claudeCodeOpenRouterModel: "anthropic/claude-opus-4.8" }));
+    // A warm catalog, so "invents none" is tested rather than true by default:
+    // with no lookup registered there would be nothing to invent from.
+    provideAnthropicRoleModels(() => ({ opus: "anthropic/claude-opus-9", sonnet: "anthropic/claude-sonnet-9", haiku: "anthropic/claude-haiku-9" }));
+    onTestFinished(() => provideAnthropicRoleModels(() => ({})));
+    // The same catalog does fill a stored-key config's blank roles.
+    expect(getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterApiKey: "sk-or-test" }))).ANTHROPIC_DEFAULT_OPUS_MODEL).toBe(
+      "anthropic/claude-opus-9",
+    );
+    const env = getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterModel: "anthropic/claude-opus-4.8" })));
     expect(env.ANTHROPIC_MODEL).toBe("anthropic/claude-opus-4.8");
     // The catalog role defaults are a stored-key convenience; against an
     // env-supplied key they would silently displace the user's own
@@ -121,17 +137,19 @@ describe("getApiEnvOverrides — Claude Code routed by the ambient environment",
   });
 
   it("still ignores everything when the toggle is off", () => {
-    const env = getApiEnvOverrides({
-      proxyMode: "local",
-      claudeCodeUseOpenRouter: false,
-      claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
-      apiBaseUrl: "https://manual.example/api",
-    });
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest({
+        proxyMode: "local",
+        claudeCodeUseOpenRouter: false,
+        claudeCodeOpenRouterBaseUrl: "https://eu.openrouter.ai/api",
+        apiBaseUrl: "https://manual.example/api",
+      }),
+    );
     expect(env.ANTHROPIC_BASE_URL).toBe("https://manual.example/api");
   });
 
   it("a stored key still wins outright — default endpoint, forced auth", () => {
-    const env = getApiEnvOverrides(envRouted({ claudeCodeOpenRouterApiKey: "sk-or-test" }));
+    const env = getApiEnvOverrides(effectiveSettingsForTest(envRouted({ claudeCodeOpenRouterApiKey: "sk-or-test" })));
     expect(env.ANTHROPIC_BASE_URL).toBe(OPENROUTER_ANTHROPIC_BASE_URL);
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe("sk-or-test");
     expect(env.ANTHROPIC_API_KEY).toBe("");
@@ -162,7 +180,7 @@ describe("getApiEnvOverrides — mode-specific model overrides", () => {
   };
 
   it("injects the OpenRouter slugs when routed", () => {
-    const env = getApiEnvOverrides({ ...bothModes, claudeCodeUseOpenRouter: true });
+    const env = getApiEnvOverrides(effectiveSettingsForTest({ ...bothModes, claudeCodeUseOpenRouter: true }));
     expect(env.ANTHROPIC_MODEL).toBe("anthropic/claude-opus-4.8");
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("anthropic/claude-opus-4.8");
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("anthropic/claude-sonnet-4.6");
@@ -171,7 +189,7 @@ describe("getApiEnvOverrides — mode-specific model overrides", () => {
   });
 
   it("injects the native ids when not routed, on the very same settings", () => {
-    const env = getApiEnvOverrides({ ...bothModes, claudeCodeUseOpenRouter: false });
+    const env = getApiEnvOverrides(effectiveSettingsForTest({ ...bothModes, claudeCodeUseOpenRouter: false }));
     expect(env.ANTHROPIC_MODEL).toBe("opus");
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-4-7");
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-4-6");
@@ -187,31 +205,35 @@ describe("getApiEnvOverrides — mode-specific model overrides", () => {
     // claimed as blank — so nothing should reach ANTHROPIC_MODEL. (An empty
     // string is "claimed", which is what stops the legacy migration from
     // relocating the native values on top of a deliberate blank.)
-    const env = getApiEnvOverrides({
-      proxyMode: "local",
-      claudeCodeUseOpenRouter: true,
-      claudeCodeOpenRouterApiKey: "sk-or-test",
-      model: "opus",
-      claudeCodeOpenRouterModel: "",
-    });
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest({
+        proxyMode: "local",
+        claudeCodeUseOpenRouter: true,
+        claudeCodeOpenRouterApiKey: "sk-or-test",
+        model: "opus",
+        claudeCodeOpenRouterModel: "",
+      }),
+    );
     expect(env.ANTHROPIC_MODEL).toBeUndefined();
   });
 
   it("never leaks an OpenRouter slug into the native env", () => {
-    const env = getApiEnvOverrides({
-      proxyMode: "local",
-      claudeCodeUseOpenRouter: false,
-      claudeCodeOpenRouterModel: "anthropic/claude-opus-4.8",
-      claudeCodeOpenRouterSonnetModel: "anthropic/claude-sonnet-4.6",
-    });
+    const env = getApiEnvOverrides(
+      effectiveSettingsForTest({
+        proxyMode: "local",
+        claudeCodeUseOpenRouter: false,
+        claudeCodeOpenRouterModel: "anthropic/claude-opus-4.8",
+        claudeCodeOpenRouterSonnetModel: "anthropic/claude-sonnet-4.6",
+      }),
+    );
     expect(env.ANTHROPIC_MODEL).toBeUndefined();
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBeUndefined();
   });
 
   it("falls back to the manual auth fields only when not routed", () => {
     const manual: AgentSettings = { proxyMode: "local", apiKey: "sk-ant-manual", authToken: "bearer-manual" };
-    expect(getApiEnvOverrides(manual).ANTHROPIC_API_KEY).toBe("sk-ant-manual");
-    const routedEnv = getApiEnvOverrides({ ...manual, claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-test" });
+    expect(getApiEnvOverrides(effectiveSettingsForTest(manual)).ANTHROPIC_API_KEY).toBe("sk-ant-manual");
+    const routedEnv = getApiEnvOverrides(effectiveSettingsForTest({ ...manual, claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-test" }));
     expect(routedEnv.ANTHROPIC_API_KEY).toBe("");
     expect(routedEnv.ANTHROPIC_AUTH_TOKEN).toBe("sk-or-test");
   });
@@ -241,9 +263,9 @@ describe("migrateOpenRouterRoutingModels", () => {
 
   it("preserves the routed setup end-to-end, and leaves the native env clean", () => {
     // The whole point: the routed session still gets its slugs...
-    expect(getApiEnvOverrides(legacyRouted).ANTHROPIC_MODEL).toBe("anthropic/claude-opus-4.8");
+    expect(getApiEnvOverrides(effectiveSettingsForTest(legacyRouted)).ANTHROPIC_MODEL).toBe("anthropic/claude-opus-4.8");
     // ...and toggling off no longer sends an `anthropic/*` slug to api.anthropic.com.
-    const nativeEnv = getApiEnvOverrides({ ...migrateOpenRouterRoutingModels(legacyRouted), claudeCodeUseOpenRouter: false });
+    const nativeEnv = getApiEnvOverrides(effectiveSettingsForTest({ ...migrateOpenRouterRoutingModels(legacyRouted), claudeCodeUseOpenRouter: false }));
     expect(nativeEnv.ANTHROPIC_MODEL).toBeUndefined();
   });
 

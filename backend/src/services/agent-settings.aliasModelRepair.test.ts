@@ -24,7 +24,7 @@
  * (`vitest.setup.node.ts`), because "persisted" is a claim about that file.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSettings } from "shared";
@@ -61,6 +61,7 @@ vi.mock("fs", async (importOriginal) => {
 
 import { getAgentSettings, getApiEnvOverrides, readAgentSettings, updateAgentSettings } from "./agent-settings.js";
 import { resolveUtilityModel } from "./openrouter-completion.js";
+import { resolveEffectiveSettings } from "./effective-settings.js";
 
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
 
@@ -114,8 +115,8 @@ describe("alias names saved in OpenRouter-only model fields", () => {
       openRouterModelAliases: { planner: SLUG },
     });
 
-    expect(getApiEnvOverrides().ANTHROPIC_MODEL).toBe(SLUG);
-    expect(resolveUtilityModel("haiku")).toBe(SLUG);
+    expect(getApiEnvOverrides(resolveEffectiveSettings({ kind: "background" })).ANTHROPIC_MODEL).toBe(SLUG);
+    expect(resolveUtilityModel("haiku", resolveEffectiveSettings({ kind: "background" }))).toBe(SLUG);
   });
 
   it("are repaired from the cross-harness registry once the legacy map has been retired, case-insensitively", () => {
@@ -425,10 +426,19 @@ describe("saving a linked settings file", () => {
   it("creates the target of a symlink that points at nothing yet, and keeps the link", () => {
     symlinkSync(real(), SETTINGS_FILE);
 
-    updateAgentSettings({ codexModel: "first" });
+    updateAgentSettings({ codexModel: "first" }, { createThroughDanglingLink: true });
 
     expect(lstatSync(SETTINGS_FILE).isSymbolicLink()).toBe(true);
     expect(readReal().codexModel).toBe("first");
+  });
+
+  it("refuses to create that target without the explicit opt-in (an incidental write)", () => {
+    symlinkSync(real(), SETTINGS_FILE);
+
+    expect(() => updateAgentSettings({ codexModel: "first" })).toThrow(/could not be read.*nothing was saved/);
+
+    expect(lstatSync(SETTINGS_FILE).isSymbolicLink()).toBe(true);
+    expect(existsSync(real())).toBe(false);
   });
 
   it("keeps a hard-linked file linked: both names see the new value", () => {

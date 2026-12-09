@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { themeFileService } from "../services/theme-file-service.js";
 import { generateThemeCSS } from "../services/quick-completion.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 import { prepareThemeWrite, describeFailures, UnsafeThemeValueError } from "../services/theme-write.js";
 import type { PreparedThemeWrite } from "../services/theme-write.js";
 import type { CustomTheme } from "shared/types/index.js";
@@ -119,7 +120,7 @@ themesRouter.post("/generate", async (req: Request, res: Response): Promise<void
   }
 
   try {
-    const result = await generateThemeCSS(name.trim(), description);
+    const result = await generateThemeCSS(name.trim(), description, resolveEffectiveSettings({ kind: "background", ifUnreadable: "refuse" }));
     if (!result.ok) {
       // Which pairings, not just that there were some — the settings page can
       // show them, and a caller that can see the clash can describe its way out

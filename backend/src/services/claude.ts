@@ -61,6 +61,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { resumeProxyCaller, stampNewChatIdentity } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
@@ -491,6 +492,13 @@ export interface PermissionReviewHooks {
   /** The chat's direct parent (metadata `parentChatId`), if any. */
   getParentChatId: () => string | undefined;
   cwd: string;
+  /**
+   * The chat's own settings, resolved per review (see ReviewOptions.settings).
+   * A function, not a value: a run can last hours, and a settings change (a
+   * rotated key, utility routing turned off, a profile switch) must apply to
+   * the next review, as the review-chain settings above do.
+   */
+  getApiSettings: () => EffectiveSettings;
   /** Short excerpt of what the chat is doing, for the reviewer. Cheap or absent. */
   getTaskExcerpt?: () => string | undefined;
   /** Injected in tests; defaults to {@link reviewToolCall}. */
@@ -787,7 +795,19 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
           }
           const before = settings;
           auditTrace = beginAudit("model", excerpt);
-          verdict = await reviewer({ toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) }, { signal });
+          // Resolved per review, so a settings change mid-run applies here.
+          let apiSettings: EffectiveSettings | undefined;
+          try {
+            apiSettings = review.getApiSettings();
+          } catch (err) {
+            log.warn(`[PERM-DIAG] Could not resolve API settings for review of ${toolName}: ${(err as Error).message}`);
+          }
+          verdict = apiSettings
+            ? await reviewer(
+                { toolName, input: reviewInput, cwd: review.cwd, category, ...(excerpt && { taskExcerpt: excerpt }) },
+                { signal, settings: apiSettings },
+              )
+            : { verdict: "escalate", reason: "The chat's API settings could not be read, so the reviewer did not run.", failure: "error" };
           auditVerdict = verdict;
           if (signal.aborted) return audited({ behavior: "deny", message: "Aborted" }, "aborted");
           // The review can take up to a minute. Re-read: a user who turned
@@ -986,6 +1006,43 @@ export function liveChatMetadataReader(ctx: {
     }
     return ctx.initialMetadata;
   };
+}
+
+/**
+ * A chat's settings for calls made on its behalf during a run (permission
+ * reviews, the title): each call resolves afresh, from the settings file and
+ * the chat's live metadata, so a change made mid-run — a rotated key, utility
+ * routing turned off, a profile switch — applies to the next call. Matches the
+ * live re-read of the review-chain settings themselves.
+ */
+export function liveApiSettingsResolver(provider: string | undefined, readLiveMetadata: () => Record<string, unknown>): () => EffectiveSettings {
+  return () => resolveEffectiveSettings({ kind: "chat", provider, meta: readLiveMetadata() });
+}
+
+/**
+ * Generate a chat's title off the stream loop. The settings are resolved
+ * inside the chain, so a resolver that throws (an unreadable settings file:
+ * `SettingsUnreadableError`) rejects this promise instead of throwing out of
+ * the loop that called it. Title generation is non-critical: every failure
+ * resolves to "no title". Resolves to the title it saved, if any.
+ */
+export function generateTitleInBackground(
+  titleSource: string,
+  resolveSettings: () => EffectiveSettings,
+  save: (title: string) => void,
+  generate: typeof generateChatTitle = generateChatTitle,
+): Promise<string | null> {
+  return Promise.resolve()
+    .then(() => generate(titleSource, resolveSettings()))
+    .then((title) => {
+      if (!title) return null;
+      save(title);
+      return title;
+    })
+    .catch((err) => {
+      log.debug(`Title generation skipped: ${(err as Error)?.message ?? err}`);
+      return null;
+    });
 }
 
 export interface SendMessageOptions {
@@ -1254,6 +1311,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // checking, resolve it once here and hand the same answer to the adapter
   // options below; with no effort the adapter block is the only consumer.
   let codexRoute: CodexExecutionRoute | undefined;
+  // The settings this whole turn runs with — resolved once, for this chat (or
+  // the chat being created), and handed to every probe, env builder and
+  // per-harness options builder below. Nothing past this point reads the
+  // global settings for an API, credential or model field.
+  let agentSettings: EffectiveSettings;
 
   if (opts.chatId) {
     // Existing chat flow — check file storage first, then fall back to filesystem.
@@ -1299,8 +1361,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Stored settings are revalidated on the execution path: refused only when
     // the catalog knows the model and rules the effort out, never because a
     // probe could not answer — see assertStoredReasoningEffort.
-    if (initialMetadata.provider === "codex" && initialMetadata.effort) codexRoute = await resolveCodexExecutionRoute(getAgentSettings(), folder);
-    await assertStoredReasoningEffort({ ...initialMetadata, cwd: folder, codexRoute });
+    agentSettings = resolveEffectiveSettings({ kind: "chat", provider: initialMetadata.provider, meta: initialMetadata });
+    if (initialMetadata.provider === "codex" && initialMetadata.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
+    await assertStoredReasoningEffort({ ...initialMetadata, cwd: folder, codexRoute, settings: agentSettings });
     assertChatContextUnchanged(expectedContext, chatFileService.getChat(chat.id));
     assertNativeAgentControllable(opts.chatId, ownershipExpectation);
     if (!storedChat) {
@@ -1336,8 +1399,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     // Every route/tool/runner that hands a new chat here validated the explicit
     // selection fail-closed already; this pass only guards against a stored
     // automation setting the catalog has since ruled out.
-    if (opts.provider === "codex" && opts.effort) codexRoute = await resolveCodexExecutionRoute(getAgentSettings(), folder);
-    await assertStoredReasoningEffort({ provider: opts.provider, model: opts.model, effort: opts.effort, cwd: folder, codexRoute });
+    agentSettings = resolveEffectiveSettings({ kind: "new-chat", provider: opts.provider });
+    if (opts.provider === "codex" && opts.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
+    await assertStoredReasoningEffort({ provider: opts.provider, model: opts.model, effort: opts.effort, cwd: folder, codexRoute, settings: agentSettings });
     initialMetadata = {
       ...(defaultPermissions && { defaultPermissions }),
       // Who besides the human may answer an "ask" — stored beside
@@ -1691,6 +1755,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     chatId: opts.chatId,
     initialMetadata,
   });
+  // The chat's settings for a call made on its behalf later in the run (its
+  // permission reviews, its title), resolved at call time from the live record
+  // so a settings or profile change applies to the next call. The turn itself
+  // keeps `agentSettings`: its process was spawned with that env.
+  const resolveLiveApiSettings = liveApiSettingsResolver(initialMetadata.provider, readLiveMetadata);
 
   // Stored records are normalized on read: a legacy record may lack
   // `browserControl`/`computerControl`/`sandboxControl`, and absence must read as deny, never as "not set".
@@ -1807,6 +1876,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       return answeringParentFor(parent, childCreatedAt);
     },
     cwd: folder,
+    getApiSettings: resolveLiveApiSettings,
     getTaskExcerpt: () => {
       const title = readLiveMetadata().title;
       return (
@@ -2051,7 +2121,6 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   }
 
   // ── Proxy tools: injected for ALL sessions (regular + agent) ──
-  const agentSettings = getAgentSettings();
   // The agent's resolved caller alias, looked up once: it is both the agent's
   // drawlatch identity below and the MCP_KEY_ALIAS stamped further down.
   const agentConfig = opts.agentAlias ? getAgent(opts.agentAlias) : undefined;
@@ -2797,19 +2866,14 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
                       : null;
                   if (titleSource) {
                     const chatId = trackingId;
-                    generateChatTitle(titleSource)
-                      .then((title) => {
-                        if (title) {
-                          chatFileService.updateChatMetadata(chatId, { title });
-                          log.debug(`Generated title for chat ${chatId}: "${title}"`);
-                          // No card-side write: the card's title defaults to
-                          // the chat title, so this one call covers both —
-                          // only a card whose metadata.card.title was set
-                          // explicitly diverges, and that is the point of
-                          // setting it.
-                        }
-                      })
-                      .catch(() => {}); // Title generation is non-critical
+                    // No card-side write: the card's title defaults to the chat
+                    // title, so this one call covers both — only a card whose
+                    // metadata.card.title was set explicitly diverges, and
+                    // that is the point of setting it.
+                    void generateTitleInBackground(titleSource, resolveLiveApiSettings, (title) => {
+                      chatFileService.updateChatMetadata(chatId, { title });
+                      log.debug(`Generated title for chat ${chatId}: "${title}"`);
+                    });
                   }
                 }
               } else {

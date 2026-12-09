@@ -1,6 +1,7 @@
 import { bindChatView, ChatViewError } from "../services/chat-view.js";
 import { isRetiredProvider, RETIRED_PROVIDER_LABELS } from "../agents/ports/AgentProvider.js";
 import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 import { assertNativeAgentStoppable } from "../services/codex-native-agents.js";
 import { Router } from "express";
 import { NOTHING_TO_SEND, startChatTurn } from "../services/chat-turn.js";
@@ -206,8 +207,11 @@ streamRouter.post("/new/message", async (req, res) => {
     return res.status(409).json({ error: "Creating the chat was cancelled.", code: "cancelled" });
   };
 
+  // The settings the chat being created will run with — for the effort check
+  // and for the branch name generated from its prompt.
+  const newChatSettings = resolveEffectiveSettings({ kind: "new-chat", provider: isRoutableProvider(provider) ? provider : undefined });
   try {
-    await assertReasoningEffort({ provider: isRoutableProvider(provider) ? provider : undefined, model, effort, cwd: folder });
+    await assertReasoningEffort({ provider: isRoutableProvider(provider) ? provider : undefined, model, effort, cwd: folder, settings: newChatSettings });
   } catch (error) {
     creation?.end();
     return res.status(400).json({ error: (error as Error).message });
@@ -241,7 +245,7 @@ streamRouter.post("/new/message", async (req, res) => {
           // images has nothing to name it from, so the generator is skipped
           // and the fallback below applies.
           const source = titleSourceFor(prompt, hasAttachments(imageIds) ? attachmentNamesOf(imageIds) : []);
-          if (source) generated = await generateBranchName(source);
+          if (source) generated = await generateBranchName(source, newChatSettings);
         } catch (err: any) {
           log.warn(`Auto-generate branch name failed: ${err.message}`);
         }

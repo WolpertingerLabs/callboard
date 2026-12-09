@@ -28,6 +28,7 @@ import { getCommandsAndPluginsForDirectory, getAllCommandsForDirectory, resolveS
 import { getAllAppPluginsData } from "../services/app-plugins.js";
 import { getGitInfo, resolveWorktreeToMainRepoCached, type GitInfo } from "../utils/git.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 import { SessionRoutingError } from "../agents/ports/SessionProvider.js";
 import { readChatSessionMessages, withSessionProvider, withSessionProviderMeta, findChat } from "../utils/chat-lookup.js";
 import { buildChatTree, buildLineageIndex, getParentChatId, paginateTreeRows, walkToRootId } from "../services/chat-lineage.js";
@@ -1596,8 +1597,13 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     // inherited one is a stored value the source chat resumes with today, so it
     // is checked the way resume checks it: refused only when the catalog knows
     // the model rules it out, not because the route probe could not answer.
-    if (req.body.effort !== undefined) await assertReasoningEffort({ provider: targetKind, model, effort: req.body.effort, cwd: chat.folder });
-    else await assertStoredReasoningEffort({ provider: targetKind, model, effort, cwd: chat.folder });
+    // A same-harness fork continues the source chat, so it is judged with the
+    // source's settings; a handoff is a new chat on the target harness.
+    const settings = isHandoff
+      ? resolveEffectiveSettings({ kind: "new-chat", provider: targetKind })
+      : resolveEffectiveSettings({ kind: "chat", provider: providerKind, meta });
+    if (req.body.effort !== undefined) await assertReasoningEffort({ provider: targetKind, model, effort: req.body.effort, cwd: chat.folder, settings });
+    else await assertStoredReasoningEffort({ provider: targetKind, model, effort, cwd: chat.folder, settings });
   } catch (error) {
     return res.status(400).json({ error: (error as Error).message, code: FORK_TARGET_INVALID });
   }
@@ -2268,6 +2274,7 @@ chatsRouter.post("/:id/compress/preview", async (req, res) => {
       model: typeof source.meta.model === "string" ? source.meta.model : undefined,
       effort: source.meta.effort,
       signal: abort.signal,
+      settings: resolveEffectiveSettings({ kind: "chat", provider: source.providerKind, meta: source.meta }),
     });
     res.json({ summary, chunks, fingerprint, provider: source.providerKind, ...(source.meta.model && { model: source.meta.model }) });
   } catch (error: any) {
@@ -3049,7 +3056,7 @@ chatsRouter.post("/:id/regenerate-title", async (req, res) => {
       return res.status(422).json({ error: "This chat has no readable conversation to title" });
     }
 
-    const title = await generateChatTitleFromTranscript(transcript);
+    const title = await generateChatTitleFromTranscript(transcript, resolveEffectiveSettings({ kind: "chat", provider: meta.provider, meta }));
     if (!title) {
       return res.status(502).json({ error: "Could not generate a title for this chat — try again" });
     }

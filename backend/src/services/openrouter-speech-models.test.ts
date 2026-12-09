@@ -27,6 +27,7 @@ import {
   resolveReadAloudVoice,
 } from "./openrouter-speech-models.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const mockResolveUrl = vi.mocked(resolveOpenRouterApiUrl);
 
@@ -207,9 +208,9 @@ describe("cache lifetime", () => {
 
 describe("resolveReadAloudModel", () => {
   it("uses the configured slug, trimmed, else the default", () => {
-    expect(resolveReadAloudModel({ proxyMode: "local", openRouterTtsModel: " deepgram/aura-2 " })).toBe("deepgram/aura-2");
-    expect(resolveReadAloudModel({ proxyMode: "local", openRouterTtsModel: "  " })).toBe(DEFAULT_READ_ALOUD_MODEL);
-    expect(resolveReadAloudModel({ proxyMode: "local" })).toBe(DEFAULT_READ_ALOUD_MODEL);
+    expect(resolveReadAloudModel(effectiveSettingsForTest({ proxyMode: "local", openRouterTtsModel: " deepgram/aura-2 " }))).toBe("deepgram/aura-2");
+    expect(resolveReadAloudModel(effectiveSettingsForTest({ proxyMode: "local", openRouterTtsModel: "  " }))).toBe(DEFAULT_READ_ALOUD_MODEL);
+    expect(resolveReadAloudModel(effectiveSettingsForTest({ proxyMode: "local" }))).toBe(DEFAULT_READ_ALOUD_MODEL);
   });
 });
 
@@ -243,28 +244,30 @@ describe("resolveReadAloudVoice", () => {
   const settings = (extra?: Partial<AgentSettings>): AgentSettings => ({ proxyMode: "local", ...extra });
 
   it("sends a configured voice verbatim (trimmed), without a lookup", async () => {
-    expect(await resolveReadAloudVoice("deepgram/aura-2", settings({ openRouterTtsVoice: " luna " }))).toBe("luna");
+    expect(await resolveReadAloudVoice("deepgram/aura-2", effectiveSettingsForTest(settings({ openRouterTtsVoice: " luna " })))).toBe("luna");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("answers af_heart for the default model without a lookup", async () => {
-    expect(await resolveReadAloudVoice(DEFAULT_READ_ALOUD_MODEL, settings({ openRouterTtsVoice: "  " }))).toBe(DEFAULT_READ_ALOUD_VOICE);
+    expect(await resolveReadAloudVoice(DEFAULT_READ_ALOUD_MODEL, effectiveSettingsForTest(settings({ openRouterTtsVoice: "  " })))).toBe(
+      DEFAULT_READ_ALOUD_VOICE,
+    );
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("answers another model's first listed voice", async () => {
-    expect(await resolveReadAloudVoice("deepgram/aura-2", settings())).toBe("asteria");
+    expect(await resolveReadAloudVoice("deepgram/aura-2", effectiveSettingsForTest(settings()))).toBe("asteria");
   });
 
   it("answers null (omit voice) for unknown voices, an unlisted slug, or a listing that did not load", async () => {
-    expect(await resolveReadAloudVoice("fish-audio/s1", settings())).toBeNull();
-    expect(await resolveReadAloudVoice("someone/custom", settings())).toBeNull();
+    expect(await resolveReadAloudVoice("fish-audio/s1", effectiveSettingsForTest(settings()))).toBeNull();
+    expect(await resolveReadAloudVoice("someone/custom", effectiveSettingsForTest(settings()))).toBeNull();
   });
 
   it("uses an already-looked-up entry rather than looking again", async () => {
     const info = { id: "z/z", name: "z", voices: ["zed"], defaultVoice: "zed", formats: ["mp3"], mp3: true };
-    expect(await resolveReadAloudVoice("z/z", settings(), undefined, info)).toBe("zed");
-    expect(await resolveReadAloudVoice("z/z", settings(), undefined, null)).toBeNull();
+    expect(await resolveReadAloudVoice("z/z", effectiveSettingsForTest(settings()), undefined, info)).toBe("zed");
+    expect(await resolveReadAloudVoice("z/z", effectiveSettingsForTest(settings()), undefined, null)).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -13,6 +13,7 @@ import { pendingRequests } from "./pending-requests.js";
 import type { ReviewVerdict } from "./permission-review.js";
 import { REVIEW_REQUESTED_EVENT, REVIEW_RESULT_EVENT, startReviewAudit, type PermissionAuditHooks } from "./permission-review-audit.js";
 import { __auditQueueLength, __resetAuditLogForTests, emitAuditRecord, type AuditRecordInput } from "./audit-log.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const FULL_ASK: DefaultPermissions = {
   fileRead: "ask",
@@ -214,6 +215,7 @@ async function run(s: Scenario, variant: AuditVariant | "ordering", opts: { inpu
       return settings;
     },
     getParentChatId: () => s.parent,
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     getTaskExcerpt: opts.excerpt ?? (() => "Chat title: fix the build"),
     reviewer,
@@ -352,6 +354,7 @@ describe("audit records of a screened ask", () => {
       {
         getSettings: () => ({ modelReview: true, parentAnswers: true }),
         getParentChatId: () => undefined,
+        getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
         cwd: "/repo",
         getTaskExcerpt: () => "Chat title: fix the build",
         reviewer,

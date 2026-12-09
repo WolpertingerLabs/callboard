@@ -12,6 +12,7 @@ import { canSplitCodexUiTools, codexUiAliasPresence, resolveCodexExecutionRoute 
 import { translateCodexOptions } from "./optionsAdapter.js";
 import { buildCodexToolServer, type CodexToolServerHandle } from "./toolAdapter.js";
 import { skipWithoutCodexCli } from "../../../__tests__/codex-cli.js";
+import { effectiveSettingsForTest } from "../../../services/effective-settings.js";
 
 // These read the real CLI's effective config; without a runnable CLI they skip.
 const noCli = skipWithoutCodexCli("directUiPolicy.test.ts");
@@ -169,7 +170,7 @@ describe.skipIf(noCli)("native config/read never widens availability or escapes 
     async (_name, policy) => {
       await writeFile(join(home, "config.toml"), base + server + policy + "\n");
       const before = await readConfig();
-      const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+      const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
       expect(route.route).toBe("codex");
       expect(route.directUiPolicy).toBeUndefined();
       expect(route.directUiNamespaces).toBeUndefined();
@@ -206,7 +207,7 @@ describe.skipIf(noCli)("native config/read never widens availability or escapes 
     await writeFile(join(project, ".codex", "config.toml"), server + 'disabled_tools=["render_file","set_chat_title"]\n');
     const before = await readConfig([], project);
     expect((before.mcp_servers as Record<string, Config>)["callboard-tools"].disabled_tools).toEqual(["render_file", "set_chat_title"]);
-    const route = await resolveCodexExecutionRoute({ codexHome: home }, project);
+    const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), project);
     expect(route.directUiPolicy).toBeUndefined();
     const { codexOpts } = translateCodexOptions({
       cwd: project,
@@ -221,7 +222,7 @@ describe.skipIf(noCli)("native config/read never widens availability or escapes 
 
   it("still splits the no-policy control while preserving the user's code-mode list", async () => {
     await writeFile(join(home, "config.toml"), base);
-    const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(route.directUiPolicy).toBe("unconfigured");
     const { codexOpts } = translateCodexOptions({
       mcpServers: { "callboard-tools": handle },
@@ -289,7 +290,7 @@ describe.skipIf(noCli)("native reserved alias merge semantics — SDK-captured a
         ...(mode === "configured-alternate" ? { codexAuthMode: "api-key", codexBaseUrl: "https://openrouter.ai/api/v1" } : {}),
         ...(mode === "injected-alternate" ? { codexUseOpenRouter: true, codexOpenRouterApiKey: "synthetic-not-a-key" } : {}),
       };
-      const route = await resolveCodexExecutionRoute(settings, home);
+      const route = await resolveCodexExecutionRoute(effectiveSettingsForTest(settings), home);
       expect(route.uiAliasPresence).toEqual({ "callboard-ui": alias === "callboard-ui", callboard_ui: alias === "callboard_ui" });
       expect(route.directUiPolicy).toBeUndefined();
       expect(JSON.stringify(route)).not.toContain("retain-me");
@@ -369,7 +370,7 @@ describe.skipIf(noCli)("the user's own Codex-config MCP servers (code execution 
 
   it("are disabled by name in the SDK's real arguments, and callboard's own server stays", async () => {
     await writeFile(join(home, "config.toml"), base + userServer);
-    const route = await resolveCodexExecutionRoute({ codexHome: home }, home);
+    const route = await resolveCodexExecutionRoute(effectiveSettingsForTest({ codexHome: home }), home);
     expect(route.mcpServerNames).toContain("user-db");
     const options = (permissions: typeof ask | typeof ALLOW_ALL) =>
       translateCodexOptions({

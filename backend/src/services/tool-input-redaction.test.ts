@@ -34,6 +34,7 @@ import { buildReviewPrompt, detectHardStop } from "./permission-review.js";
 import { startReviewAudit } from "./permission-review-audit.js";
 import type { AuditRecordInput } from "./audit-log.js";
 import { REDACTED, redactToolInputForReview } from "./tool-input-redaction.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const SECRET = "hunter2-correct-horse";
 const FULL_ASK: DefaultPermissions = {
@@ -97,6 +98,7 @@ function setup(hookAskOverride?: { reason: string }) {
   const hooks: PermissionReviewHooks = {
     getSettings: () => ({ modelReview: true, parentAnswers: true }),
     getParentChatId: () => "parent-1",
+    getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
     reviewer,
     notifyParent: vi.fn(),

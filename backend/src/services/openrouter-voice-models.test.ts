@@ -33,6 +33,7 @@ import {
 } from "./openrouter-voice-models.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { getOpenRouterModelsAsync } from "./openrouter-models.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const mockResolveUrl = vi.mocked(resolveOpenRouterApiUrl);
 const mockChatCatalog = vi.mocked(getOpenRouterModelsAsync);
@@ -186,12 +187,12 @@ describe("cache lifetime", () => {
 
 describe("resolveVoiceModel", () => {
   it("uses the configured slug, trimmed", () => {
-    expect(resolveVoiceModel({ proxyMode: "local", openRouterVoiceModel: "  openai/whisper-1 " })).toBe("openai/whisper-1");
+    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "  openai/whisper-1 " }))).toBe("openai/whisper-1");
   });
 
   it("falls back to the default when blank or absent", () => {
-    expect(resolveVoiceModel({ proxyMode: "local" })).toBe(DEFAULT_VOICE_MODEL);
-    expect(resolveVoiceModel({ proxyMode: "local", openRouterVoiceModel: "   " })).toBe(DEFAULT_VOICE_MODEL);
+    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local" }))).toBe(DEFAULT_VOICE_MODEL);
+    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "   " }))).toBe(DEFAULT_VOICE_MODEL);
   });
 });
 

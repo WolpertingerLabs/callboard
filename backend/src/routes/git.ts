@@ -10,6 +10,8 @@ import {
   validateFolderPath,
 } from "../utils/git.js";
 import { generateBranchName } from "../services/quick-completion.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { isRoutableProvider } from "../agents/ports/AgentProvider.js";
 import { buildGitOverview } from "../services/git-overview.js";
 import { buildChatPrs } from "../services/chat-prs.js";
 import { setSandboxedContentHeaders } from "../utils/served-content.js";
@@ -205,20 +207,27 @@ gitRouter.post("/generate-branch-name", async (req, res) => {
           type: "object",
           required: ["prompt"],
           properties: {
-            prompt: { type: "string", description: "Natural language description to generate a branch name from" }
+            prompt: { type: "string", description: "Natural language description to generate a branch name from" },
+            provider: { type: "string", description: "Harness of the chat the branch is for. Optional; the prompt is sent with the settings that chat will run with." }
           }
         }
       }
     }
   } */
   /* #swagger.responses[200] = { description: "Generated branch name" } */
-  /* #swagger.responses[400] = { description: "Missing prompt" } */
+  /* #swagger.responses[400] = { description: "Missing prompt, or a provider that is not a routable harness" } */
   /* #swagger.responses[500] = { description: "Failed to generate branch name" } */
-  const { prompt } = req.body;
+  const { prompt, provider } = req.body;
   if (!prompt) return res.status(400).json({ error: "prompt is required" });
+  // Absent means Claude Code. A provider that is present but not one a chat
+  // can run on is refused rather than read as absent, which would send the
+  // prompt with Claude Code's settings instead of that chat's.
+  if (provider !== undefined && !isRoutableProvider(provider)) return res.status(400).json({ error: "Unknown provider" });
 
   try {
-    const branchName = await generateBranchName(prompt);
+    // The prompt is the new chat's, so it goes where that chat's turns will go.
+    const settings = resolveEffectiveSettings({ kind: "new-chat", provider });
+    const branchName = await generateBranchName(prompt, settings);
     if (!branchName) {
       return res.status(500).json({ error: "Failed to generate branch name" });
     }

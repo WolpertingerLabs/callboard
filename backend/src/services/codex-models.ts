@@ -1,6 +1,6 @@
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { isCodexRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
-import type { AgentSettings } from "shared";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 /**
  * Codex Models Service — caches the live Codex model catalog reported by the
  * installed Codex CLI.
@@ -32,7 +32,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { CodexModelInfo } from "shared/types/index.js";
-import { getAgentSettings, getApiEnvOverrides, getCodexExecutablePath, resolveModelAlias } from "./agent-settings.js";
+import { getApiEnvOverrides, getCodexExecutablePath, resolveModelAlias } from "./agent-settings.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("codex-models");
@@ -222,7 +222,12 @@ async function fetchCodexModels(): Promise<CodexModelsCache> {
     const args = [...argsPrefix, "debug", "models"];
     log.info(`Fetching Codex models via ${[command, ...args].join(" ")}...`);
 
-    const env = { ...sanitizeInheritedAgentEnv(process.env), ...getApiEnvOverrides() };
+    // One shared catalog, so it is fetched as background work: with the
+    // settings a chat naming no profile would run with.
+    const env = {
+      ...sanitizeInheritedAgentEnv(process.env),
+      ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" })),
+    };
     const { stdout } = await execFileAsync(command, args, {
       env,
       timeout: REFRESH_TIMEOUT_MS,
@@ -367,7 +372,7 @@ export function codexCatalogWarning(model: string | undefined, catalog: Pick<Cod
  *   never lists them, so the native catalog has no say. (Subscription-via-
  *   OpenRouter keeps native model ids, so it is still checked.)
  */
-export function cachedCodexCatalogWarning(model: string | undefined, settings: AgentSettings = getAgentSettings()): string | null {
+export function cachedCodexCatalogWarning(model: string | undefined, settings: EffectiveSettings): string | null {
   if (!model || isCodexRoutedThroughOpenRouter(settings)) return null;
   const resolved = resolveModelAlias(model, "codex", settings);
   if (!resolved) return null;

@@ -31,6 +31,7 @@ vi.mock("node:child_process", () => {
 });
 
 vi.mock("./agent-settings.js", () => ({
+  getAgentSettings: vi.fn(() => ({ proxyMode: "local" })),
   getApiEnvOverrides: vi.fn(() => ({})),
   getCodexExecutablePath: vi.fn(() => "/usr/bin/codex"),
 }));

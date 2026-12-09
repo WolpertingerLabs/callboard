@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSettings, DefaultPermissions } from "shared";
 import type { CodexExecutionRoute } from "./codex-execution-route.js";
+import { effectiveSettingsForTest } from "./effective-settings.js";
 
 // Every case hands buildCodexExtras its route; the resolver only runs for the
 // one retry after a failed probe, and answers from this queue.
@@ -30,7 +31,7 @@ beforeEach(() => {
 });
 
 const ctx = (agentSettings: AgentSettings, codexRoute: CodexExecutionRoute) => ({
-  agentSettings,
+  agentSettings: effectiveSettingsForTest(agentSettings),
   folder: "/tmp",
   chatModel: undefined,
   chatEffort: undefined,
