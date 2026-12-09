@@ -1451,6 +1451,28 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     const count = upTo ? messages.filter((m) => !m.timestamp || m.timestamp <= upTo).length : messages.length;
     return confirmLeavingContained(contained, count, targetName);
   };
+  /**
+   * The confirm before resending held messages on the chat's current profile
+   * (Resend all, or one message's Resend): the stronger wording when any was
+   * held on a contained profile the current one isn't (nor one it allows),
+   * else a plain one naming where they were held. `true` to go ahead.
+   */
+  const confirmResendHeldRef = useRef<(items: readonly HeldMessage[]) => boolean>(() => true);
+  confirmResendHeldRef.current = (items) => {
+    const target = currentApiProfile;
+    const targetName = profileName(target);
+    const heldOn = [...new Set(items.map((item) => item.apiProfileAtHold).filter((p): p is string => !!p))];
+    const contained = heldOn
+      .map((from) => leavesContainedProfile(profileListing, { provider: chatProvider, id: from }, { provider: chatProvider, id: target }))
+      .find((name): name is string => !!name);
+    const n = items.length;
+    const what = `${n} held message${n === 1 ? "" : "s"}`;
+    return window.confirm(
+      contained
+        ? `${contained} is a contained profile. Resending ${what} on ${targetName} sends ${n === 1 ? "it" : "them"}, with this chat's history, outside ${contained}. Continue?`
+        : `Resend ${what} on the ${targetName} API profile?${heldOn.length > 0 ? ` ${n === 1 ? "It was" : "They were"} held on ${heldOn.map(profileName).join(", ")}.` : ""}`,
+    );
+  };
   /** What sends to this chat carry as `expectedApiProfile`: the profile shown as current (none for an older daemon). */
   const expectedProfileRef = useRef<string | null>(null);
   expectedProfileRef.current = id && profilesStatus !== "unsupported" ? currentApiProfile : null;
@@ -4268,6 +4290,11 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         setHeldError({ chatId, message: sendBlockedReason });
         return;
       }
+      // Held back for a profile change and held on another named profile: the
+      // same confirm as Resend all (count 1). Declining takes nothing back.
+      const block = heldProfileBlock(item);
+      const heldOn = item.apiProfileAtHold;
+      if (block && heldOn && heldOn !== "default" && heldOn !== expectedProfileRef.current && !confirmResendHeldRef.current([item])) return;
       const taken = await takeHeld(chatId, item);
       if (!taken) return;
       if (taken.lost > 0 || currentIdRef.current !== chatId) {
@@ -4346,19 +4373,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     if (!heldMessages.some((item) => heldProfileBlock(item))) return;
     const blockedItems = heldMessages.filter((item) => item.state === "paused" || item.state === "failed");
     const target = currentApiProfile;
-    const targetName = profileName(target);
-    const heldOn = [...new Set(blockedItems.map((item) => item.apiProfileAtHold).filter((p): p is string => !!p))];
-    const contained = heldOn
-      .map((from) => leavesContainedProfile(profileListing, { provider: chatProvider, id: from }, { provider: chatProvider, id: target }))
-      .find((name): name is string => !!name);
-    const n = blockedItems.length;
-    const what = `${n} held message${n === 1 ? "" : "s"}`;
-    const ok = window.confirm(
-      contained
-        ? `${contained} is a contained profile. Resending ${what} on ${targetName} sends ${n === 1 ? "it" : "them"}, with this chat's history, outside ${contained}. Continue?`
-        : `Resend ${what} on the ${targetName} API profile?${heldOn.length > 0 ? ` ${n === 1 ? "It was" : "They were"} held on ${heldOn.map(profileName).join(", ")}.` : ""}`,
-    );
-    if (!ok) return;
+    if (!confirmResendHeldRef.current(blockedItems)) return;
     setHeldResuming(true);
     try {
       const result = await resumeHeldMessages(chatId, { acceptApiProfile: target });
@@ -4370,7 +4385,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     } finally {
       setHeldResuming(false);
     }
-  }, [id, heldMessages, currentApiProfile, profileListing, chatProvider, applyHeld, heldResumeRefusal]);
+  }, [id, heldMessages, currentApiProfile, applyHeld, heldResumeRefusal]);
 
   /**
    * The composer's send menu (and its shortcuts): the other ways to send what
@@ -5769,6 +5784,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     onRemove={handleHeldRemove}
                     onResume={handleHeldResume}
                     profileNameOf={profileName}
+                    currentProfileName={profileName(currentApiProfile)}
                     onResendAll={handleHeldResendAll}
                     resendAllLabel={`Resend all on ${profileName(currentApiProfile)}`}
                   />

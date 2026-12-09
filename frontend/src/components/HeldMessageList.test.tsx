@@ -138,6 +138,14 @@ describe("a held message the daemon held back because the chat's API profile cha
     expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
   });
 
+  it("the Resend label follows the chat's current profile; the line keeps the one at block time", () => {
+    const item: HeldMessage = { ...held("e", "failed"), blockedReason: "api_profile_changed", currentApiProfile: "default" };
+    renderList([item], { profileNameOf: (id) => (id === "default" ? "Regular" : id), currentProfileName: "HIPAA" });
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to the Regular API profile after you held it");
+    expect(within(card).getByRole("button", { name: "Resend on HIPAA" })).toBeTruthy();
+  });
+
   it("without the profile named, still says why, and Resend goes on the chat's current one", () => {
     renderList([{ ...held("c", "failed"), blockedReason: "api_profile_changed" }]);
     const [card] = cards();

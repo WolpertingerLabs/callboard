@@ -24,6 +24,8 @@ export interface HeldMessageListProps {
   onResume: () => void;
   /** A profile id's name, for an item held back because the chat's profile changed. */
   profileNameOf?: (profileId: string) => string;
+  /** The chat's current profile as the page shows it — what a Resend uses — for the Resend button's label. */
+  currentProfileName?: string;
   /**
    * Resend every paused or failed item on the chat's current profile — the
    * ones held back for a profile change, and those paused behind them (which
@@ -104,6 +106,7 @@ export default function HeldMessageList({
   onRemove,
   onResume,
   profileNameOf,
+  currentProfileName,
   onResendAll,
   resendAllLabel = "Resend all",
 }: HeldMessageListProps) {
@@ -132,7 +135,10 @@ export default function HeldMessageList({
         const locked = busy || item.state === "delivering";
         const block = heldProfileBlock(item);
         const failed = item.state === "failed" || !!block;
+        // What happened (the line): the profile the chat was on when the daemon held it back.
         const nowOn = block?.currentApiProfile ? (profileNameOf?.(block.currentApiProfile) ?? block.currentApiProfile) : undefined;
+        // What a Resend does (the button): the profile the chat is on now, as the page shows it.
+        const resendOn = currentProfileName ?? nowOn;
         return (
           <article
             key={item.id}
@@ -182,11 +188,11 @@ export default function HeldMessageList({
                 onClick={() => onSendNow(item)}
                 title={
                   block
-                    ? `Send it now on ${nowOn ? `the ${nowOn} API profile` : "the chat's current API profile"}`
+                    ? `Send it now on ${resendOn ? `the ${resendOn} API profile` : "the chat's current API profile"}`
                     : "Send it now, interrupting the current turn"
                 }
               >
-                {block ? (nowOn ? `Resend on ${nowOn}` : "Resend") : "Send now"}
+                {block ? (resendOn ? `Resend on ${resendOn}` : "Resend") : "Send now"}
               </button>
               <button type="button" style={actionStyle(locked)} disabled={locked} onClick={() => onEdit(item)} title="Take it back into the composer">
                 Edit
