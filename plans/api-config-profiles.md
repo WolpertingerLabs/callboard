@@ -845,9 +845,10 @@ being switched *from*.
     profile is blocked there and then, rather than queued for the dispatcher
     to block one per resume.
   - Everything else is re-queued. The response reports
-    `{ resumed, blocked, started }`, and with nothing re-queued, nothing is
-    started. Resuming again without a change re-blocks nothing new and starts
-    nothing.
+    `{ resumed, blocked, started }`. As before profiles, the idle handler runs
+    whenever anything is queued, so Resume still kicks an idle chat. Blocked
+    items stay `failed` and are never queued, so resuming again without a
+    change re-blocks nothing and repeats no block cycle.
   - `acceptApiProfile: <id | "default">` is the UI's explicit "Resend on
     <profile>". It must equal the chat's current stored profile (otherwise
     409 `api_profile_changed` with `currentApiProfile`, and nothing changes).
@@ -881,6 +882,11 @@ being switched *from*.
   - **Shared stores** (storage items, artifacts, canvases) record no owning
     chat. A contained chat's agent that saves content there makes it readable
     from any chat.
+  - **Job templating carries step outputs between profiles.** A job whose
+    step runs on a contained profile can pass that step's outputs into later
+    steps on other profiles: through `{{steps.X.outputs…}}`, approval
+    messages, or a `job` step's harvested sub-job outputs. Run containment
+    checks only the spawner, not where earlier steps ran.
   - **Other files on disk.**
     - Attachments under `<data>/images/` are passed to sessions by path.
     - `sandbox-deliverables/` holds computer-use output.

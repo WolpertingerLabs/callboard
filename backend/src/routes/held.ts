@@ -215,9 +215,10 @@ heldRouter.post("/:id/held/resume", async (req, res) => {
     // per-chat guard, and followed by completion callbacks — so a callback that
     // became ready while a resumed delivery was being refused is still sent,
     // rather than waiting for some unrelated session to stop. Refuses a running
-    // or starting chat itself. Only when something was re-queued: a resume
-    // that left everything blocked has nothing to start.
-    const started = resumed > 0 ? await handleChatIdle(chatId) : false;
+    // or starting chat itself. Whenever anything is queued, as before API
+    // profiles (a client may use Resume to kick an idle chat): blocked items
+    // stay failed and are never queued, so this can't re-run a block cycle.
+    const started = heldMessageService.hasQueued(chatId) ? await handleChatIdle(chatId) : false;
     res.json({ resumed, blocked, started, heldMessages: heldMessageService.list(chatId) });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);

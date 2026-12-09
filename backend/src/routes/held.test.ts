@@ -271,11 +271,37 @@ describe("POST /:id/held/resume", () => {
     expect(byId(state.body, third)).toMatchObject({ state: "queued" });
     expect(byId(state.body, third)).not.toHaveProperty("blockedReason");
     expect(handleChatIdle).toHaveBeenCalledTimes(1);
-    // Resuming again with nothing changed: nothing to re-queue, nothing started, the same two blocked.
+    // Resuming again with nothing changed: nothing re-queued, the same two
+    // still blocked. The idle handler runs again only because "third" is
+    // still queued (the mock never delivers it); the blocked two stay failed.
     handleChatIdle.mockClear();
     const again = await call(resume, { id });
-    expect(again.body).toMatchObject({ resumed: 0, blocked: 2, started: false });
+    expect(again.body).toMatchObject({ resumed: 0, blocked: 2 });
+    expect(byId(again.body, first)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+    expect(byId(again.body, second)).toMatchObject({ state: "failed", blockedReason: "api_profile_changed" });
+    expect(handleChatIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("with only blocked items, resume re-queues nothing and runs no idle handling (no block cycle)", async () => {
+    const id = runningChat(JSON.stringify({ apiProfileId: "prof_new" }));
+    const only = heldMessageService.add(id, { text: "only", apiProfileAtHold: "prof_old" }).id;
+    heldMessageService.claimNext(id);
+    heldMessageService.markFailed(id, only, "profile changed", { blockedReason: "api_profile_changed", currentApiProfile: "prof_new" });
+    handleChatIdle.mockClear();
+    for (let i = 0; i < 2; i++) {
+      const state = await call(resume, { id });
+      expect(state.body).toMatchObject({ resumed: 0, blocked: 1, started: false });
+    }
     expect(handleChatIdle).not.toHaveBeenCalled();
+  });
+
+  it("kicks an idle chat that already has queued items, as before API profiles", async () => {
+    const id = runningChat();
+    heldMessageService.add(id, { text: "waiting" });
+    handleChatIdle.mockClear();
+    const state = await call(resume, { id });
+    expect(state.body).toMatchObject({ resumed: 0, blocked: 0 });
+    expect(handleChatIdle).toHaveBeenCalledWith(id);
   });
 
   it("acceptApiProfile on the chat's current profile re-stamps every item to it, clears the block, and resumes", async () => {
