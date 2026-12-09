@@ -296,6 +296,16 @@ export const API_PROFILE_CONTAINED = "api_profile_contained";
  * on — or switch the chat back to — a profile the user isn't looking at.
  * `apiProfile` itself is sent only for a switch the user staged.
  */
+/** Fired on `window` when the daemon says a chat's profile changed under this tab (`detail.chatId`), so the page re-reads it. */
+export const API_PROFILE_CHANGED_EVENT = "callboard:api-profile-changed";
+export function notifyApiProfileChanged(chatId: string | undefined): void {
+  if (chatId && typeof window !== "undefined") window.dispatchEvent(new CustomEvent(API_PROFILE_CHANGED_EVENT, { detail: { chatId } }));
+}
+export const VOICE_PROFILE_CHANGED_MESSAGE =
+  "This chat was switched to another API profile elsewhere, so the recording wasn't transcribed. Check the profile, then record again.";
+export const READ_ALOUD_PROFILE_CHANGED_MESSAGE =
+  "This chat was switched to another API profile elsewhere, so it wasn't read aloud. Check the profile, then try again.";
+
 export function apiProfileGuard(expected: string | null | undefined): { expectedApiProfile?: string } {
   return expected ? { expectedApiProfile: expected } : {};
 }
@@ -1256,6 +1266,8 @@ export class HeldRequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    /** With `code: "api_profile_changed"`: the profile the chat is on now. */
+    readonly currentApiProfile?: string,
   ) {
     super(message);
     this.name = "HeldRequestError";
@@ -1274,6 +1286,8 @@ export interface HoldMessageBody {
   model?: string;
   effort?: string;
   maxTurns?: number;
+  /** The profile this tab shows as the chat's current one; see {@link apiProfileGuard}. */
+  expectedApiProfile?: string;
 }
 
 /**
@@ -1307,7 +1321,12 @@ export async function holdMessage(id: string, body: HoldMessageBody): Promise<Ho
   // An old daemon has no such route: Express's own 404, which is not our JSON.
   // A new daemon's 404 is JSON with an `error` ("Chat not found").
   if (res.status === 404 && !(payload && typeof payload.error === "string")) throw new HeldUnsupportedError();
-  throw new HeldRequestError(errorBodyMessage(payload, "Failed to hold the message"), res.status, typeof payload?.code === "string" ? payload.code : undefined);
+  throw new HeldRequestError(
+    errorBodyMessage(payload, "Failed to hold the message"),
+    res.status,
+    typeof payload?.code === "string" ? payload.code : undefined,
+    typeof payload?.currentApiProfile === "string" ? payload.currentApiProfile : undefined,
+  );
 }
 
 /**
@@ -1971,11 +1990,18 @@ export interface VoiceScope {
   chatId?: string;
   provider?: string;
   apiProfile?: string;
+  /**
+   * With `chatId`: the profile this tab shows as the chat's current one. The
+   * daemon refuses (409 `api_profile_changed`) when the chat was switched
+   * elsewhere, so a recording or a read-aloud never goes to a credential the
+   * user isn't looking at. See {@link apiProfileGuard}.
+   */
+  expectedApiProfile?: string;
 }
 
-/** The fields a voice request names its chat by: `chatId`, or `provider` and `apiProfile`. */
+/** The fields a voice request names its chat by: `chatId` (with the guard), or `provider` and `apiProfile`. */
 export function voiceScopeFields(scope: VoiceScope | undefined): Record<string, string> {
-  if (scope?.chatId) return { chatId: scope.chatId };
+  if (scope?.chatId) return { chatId: scope.chatId, ...(scope.expectedApiProfile && { expectedApiProfile: scope.expectedApiProfile }) };
   return { ...(scope?.provider && { provider: scope.provider }), ...(scope?.apiProfile && { apiProfile: scope.apiProfile }) };
 }
 
@@ -2894,7 +2920,16 @@ export async function transcribeAudio(wav: Blob, signal?: AbortSignal, scope?: V
   // credential (its API profile's) — or, for a chat not created yet, to the one
   // the chat will have.
   for (const [key, value] of Object.entries(voiceScopeFields(scope))) form.append(key, value);
-  return request("/voice/transcribe", { method: "POST", body: form, signal, error: "Transcription failed" });
+  const res = await fetch(`${BASE}/voice/transcribe`, { method: "POST", credentials: "include", body: form, ...(signal && { signal }) });
+  if (!res.ok) {
+    const refusal = await ApiCodedError.from(res, "Transcription failed");
+    if (refusal.code === API_PROFILE_CHANGED) {
+      notifyApiProfileChanged(scope?.chatId);
+      throw new ApiCodedError(VOICE_PROFILE_CHANGED_MESSAGE, refusal.status, refusal.code, refusal.currentApiProfile);
+    }
+    throw refusal;
+  }
+  return res.json() as Promise<TranscribeResponse>;
 }
 
 // Read aloud API
@@ -2972,7 +3007,12 @@ export async function synthesizeSpeech(text: string, signal?: AbortSignal, scope
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ReadAloudRequestError(errorBodyMessage(body, "Read aloud failed"), res.status, typeof body?.code === "string" ? body.code : undefined);
+    const code = typeof body?.code === "string" ? body.code : undefined;
+    if (code === API_PROFILE_CHANGED) {
+      notifyApiProfileChanged(scope?.chatId);
+      throw new ReadAloudRequestError(READ_ALOUD_PROFILE_CHANGED_MESSAGE, res.status, code);
+    }
+    throw new ReadAloudRequestError(errorBodyMessage(body, "Read aloud failed"), res.status, code);
   }
   const blob = await res.blob();
   const header = (name: string) => res.headers.get(name);

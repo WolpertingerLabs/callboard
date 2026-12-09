@@ -42,6 +42,7 @@ const LISTING = {
 
 const state = vi.hoisted(() => ({
   running: false,
+  startedAt: 1,
   metadata: "{}",
   voiceScope: undefined as unknown,
 }));
@@ -71,7 +72,7 @@ vi.mock("../api", async (importOriginal) => ({
   fetchApiProfiles: vi.fn(async () => ({ listing: LISTING })),
 }));
 vi.mock("../contexts/SessionContext", () => ({
-  useIsSessionActive: (id?: string) => (id && state.running ? { type: "web", startedAt: 1 } : null),
+  useIsSessionActive: (id?: string) => (id && state.running ? { type: "web", startedAt: state.startedAt } : null),
   useMetadataVersion: () => 0,
 }));
 vi.mock("../components/PromptInput", async (importOriginal) => {
@@ -166,6 +167,7 @@ beforeEach(() => {
   pushFrame = null;
   endMessageStream = null;
   state.running = false;
+  state.startedAt = 1;
   state.metadata = "{}";
   state.voiceScope = undefined;
   replies = {};
@@ -280,7 +282,8 @@ describe("a staged profile switch", () => {
 
   it("is what voice uses: the staged engine and profile, not the chat id", async () => {
     await open();
-    await waitFor(() => expect(state.voiceScope).toEqual({ chatId: "original" }));
+    // An existing chat: by id, with the profile this tab shows as the guard.
+    await waitFor(() => expect(state.voiceScope).toEqual({ chatId: "original", expectedApiProfile: "default" }));
     await stageHipaa();
     await waitFor(() => expect(state.voiceScope).toEqual({ provider: "claude-code", apiProfile: "prof_hipaa" }));
   });
@@ -421,6 +424,76 @@ describe("every send names the profile it was shown (expectedApiProfile), and sw
     await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
     expect(posts("/api/chats/original/fork")[0]).toMatchObject({ expectedApiProfile: "default" });
     await waitFor(() => expect(alert).toHaveBeenCalledWith(expect.stringMatching(/switched to the HIPAA API profile elsewhere/)));
+  });
+});
+
+describe("another device's run (round 4)", () => {
+  it("the reviewer's two-device case: B switches the chat and starts a run; this tab re-reads at the start, so a hold goes on what it shows", async () => {
+    const { getChat } = await import("../api");
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+    const view = await open();
+    expect(screen.getByTestId("api-profile-chip").textContent).toBe("HIPAA");
+    // Device B moves the chat to Regular (Default), then its run starts.
+    state.metadata = "{}";
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    state.running = true;
+    view.rerender(tree());
+    // Re-read at the run's start: the header now says what the chat is on.
+    await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(screen.queryByTestId("api-profile-chip")).toBeNull());
+    replies["POST /api/chats/original/held"] = [{ status: 200, body: { heldMessage: { id: "h1" }, heldMessages: [] } }];
+    type("PHI-72");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "enqueue send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/held")).toHaveLength(1));
+    expect(posts("/api/chats/original/held")[0]).toMatchObject({ text: "PHI-72", expectedApiProfile: "default" });
+  });
+
+  it("back-to-back runs with no idle moment this tab saw (its own stopped run, then B's): the new run still re-reads", async () => {
+    const { getChat } = await import("../api");
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+    state.running = true;
+    const view = await open();
+    expect(screen.getByTestId("api-profile-chip").textContent).toBe("HIPAA");
+    state.metadata = "{}";
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    state.startedAt = 2;
+    view.rerender(tree());
+    await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(screen.queryByTestId("api-profile-chip")).toBeNull());
+  });
+
+  it("a hold from a tab that still shows the old profile is refused (409 api_profile_changed): nothing held, told why, draft kept", async () => {
+    const { getChat } = await import("../api");
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+    const view = await open();
+    state.running = true;
+    view.rerender(tree());
+    await screen.findByRole("button", { name: "enqueue send" });
+    // B's switch lands after this tab's last read.
+    state.metadata = "{}";
+    replies["POST /api/chats/original/held"] = [{ status: 409, body: { error: "changed", code: "api_profile_changed", currentApiProfile: "default" } }];
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    type("PHI-73");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "enqueue send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/held")).toHaveLength(1));
+    expect(posts("/api/chats/original/held")[0]).toMatchObject({ text: "PHI-73", expectedApiProfile: "prof_hipaa" });
+    expect(await screen.findByText(/switched to the Regular API profile elsewhere/)).toBeTruthy();
+    expect((screen.getByLabelText("Composer") as HTMLTextAreaElement).value).toBe("PHI-73");
+    await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
+  });
+
+  it("a voice or read-aloud refusal elsewhere on the page re-reads the chat", async () => {
+    const { getChat } = await import("../api");
+    await open();
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    act(() => {
+      window.dispatchEvent(new CustomEvent("callboard:api-profile-changed", { detail: { chatId: "original" } }));
+    });
+    await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore));
   });
 });
 
@@ -569,7 +642,7 @@ describe("a chat on a contained profile — containment limits agents, not the u
       ],
     },
   };
-  const STRONG = /^HIPAA is a contained profile\. Moving this chat's history \(2 messages\) to (.+) sends it outside HIPAA\. Continue\?$/;
+  const STRONG = /^HIPAA is a contained profile\. Moving this chat's history \(\d+ messages?\) to (.+) sends it outside HIPAA\. Continue\?$/;
   beforeEach(async () => {
     const api = await import("../api");
     vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: CONTAINED as typeof LISTING }));
@@ -607,7 +680,10 @@ describe("a chat on a contained profile — containment limits agents, not the u
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Continue in Codex on Default" }));
     });
-    expect(confirm.mock.calls[0][0]).toMatch(STRONG);
+    // Names the engine, and counts only the history the fork carries (up to the picked message).
+    expect(confirm.mock.calls[0][0]).toBe(
+      "HIPAA is a contained profile. Moving this chat's history (1 message) to Codex · Default sends it outside HIPAA. Continue?",
+    );
     expect(posts("/api/chats/original/fork")).toEqual([]);
     expect(screen.getByRole("dialog")).toBeTruthy();
     confirm.mockReturnValue(true);

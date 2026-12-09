@@ -140,6 +140,33 @@ describe("the profile listing", () => {
     await expect(fetchApiProfiles()).rejects.toThrow(/has API profiles/);
   });
 
+  it("voice and read aloud for an existing chat send its id with the guard; a 409 api_profile_changed is explained and re-reads the chat", async () => {
+    const changed = vi.fn();
+    window.addEventListener("callboard:api-profile-changed", changed);
+    try {
+      const refuse = () =>
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () => ({ ok: false, status: 409, json: async () => ({ error: "changed", code: "api_profile_changed", currentApiProfile: "default" }) })),
+        );
+      refuse();
+      await expect(transcribeAudio(new Blob([]), undefined, { chatId: "c1", expectedApiProfile: "prof_hipaa" })).rejects.toThrow(
+        /switched to another API profile elsewhere, so the recording wasn't transcribed/,
+      );
+      const form = (vi.mocked(fetch).mock.calls[0] as unknown as [string, RequestInit])[1].body as FormData;
+      expect(form.get("chatId")).toBe("c1");
+      expect(form.get("expectedApiProfile")).toBe("prof_hipaa");
+      expect(changed).toHaveBeenCalledTimes(1);
+      refuse();
+      await expect(synthesizeSpeech("hello", undefined, { chatId: "c1", expectedApiProfile: "prof_hipaa" })).rejects.toThrow(/so it wasn't read aloud/);
+      const body = JSON.parse(String((vi.mocked(fetch).mock.calls[0] as unknown as [string, RequestInit])[1].body));
+      expect(body).toMatchObject({ chatId: "c1", expectedApiProfile: "prof_hipaa" });
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener("callboard:api-profile-changed", changed);
+    }
+  });
+
   it("fetchApiProfiles gives up after API_PROFILES_TIMEOUT_MS (10 s) with no answer: a failure, not 'no profiles'", async () => {
     vi.useFakeTimers();
     try {

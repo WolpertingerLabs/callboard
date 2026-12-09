@@ -53,6 +53,7 @@ import {
   apiProfileGuard,
   API_PROFILE_CHANGED,
   API_PROFILE_CONTAINED,
+  API_PROFILE_CHANGED_EVENT,
   ApiCodedError,
   createAside,
   AsidesUnsupportedError,
@@ -83,7 +84,7 @@ import {
   type VoiceScope,
 } from "../api";
 import type { HeldMessage } from "shared/types/index.js";
-import HeldMessageList from "../components/HeldMessageList";
+import HeldMessageList, { heldProfileBlock } from "../components/HeldMessageList";
 import { readChatRouteState, type ChatRouteState } from "../types/chatRouteState";
 import { assignForkMarkers, forksByTimestamp } from "../utils/forkMarkers";
 import { buildQuotedPrompt, quoteFromAsideReply, type MessageQuote } from "../utils/messageQuotes";
@@ -1430,14 +1431,25 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     );
   };
   /** {@link containedProfileLeftBy}'s confirm for a move to `target`; `true` when there is nothing to ask or the user agreed. */
-  const confirmLeavingContainedRef = useRef<(target: { provider: string; id: string }) => boolean>(() => true);
-  confirmLeavingContainedRef.current = (target) => {
+  /**
+   * `upTo`: the timestamp of the message a fork carries the history up to (a
+   * fork "from here", an aside's latest quote), so the count is what actually
+   * moves; omitted, the whole chat.
+   */
+  const confirmLeavingContainedRef = useRef<(target: { provider: string; id: string }, upTo?: string) => boolean>(() => true);
+  confirmLeavingContainedRef.current = (target, upTo) => {
     const contained = containedProfileLeftBy(target);
     if (!contained) return true;
-    const targetName =
+    const profile =
       profileListing?.profiles[apiProfileProviderOf(target.provider)]?.find((p) => p.id === target.id)?.name ??
       (target.id === "default" ? "Default" : target.id);
-    return confirmLeavingContained(contained, messages.length, targetName);
+    // Another engine: say which, "Codex · Default" — a bare "Default" is ambiguous.
+    const targetName =
+      apiProfileProviderOf(target.provider) === profileProvider
+        ? profile
+        : `${FORK_PROVIDER_LABELS[target.provider as ForkProvider] ?? target.provider} · ${profile}`;
+    const count = upTo ? messages.filter((m) => !m.timestamp || m.timestamp <= upTo).length : messages.length;
+    return confirmLeavingContained(contained, count, targetName);
   };
   /** What sends to this chat carry as `expectedApiProfile`: the profile shown as current (none for an older daemon). */
   const expectedProfileRef = useRef<string | null>(null);
@@ -1462,9 +1474,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       pendingApiProfile !== null
         ? { provider: chatProvider, apiProfile: pendingApiProfile }
         : id
-          ? { chatId: id }
+          ? { chatId: id, ...(profilesStatus !== "unsupported" && { expectedApiProfile: currentApiProfile }) }
           : { provider: chatProvider, ...(profileListing && { apiProfile: currentApiProfile }) },
-    [pendingApiProfile, chatProvider, id, profileListing, currentApiProfile],
+    [pendingApiProfile, chatProvider, id, profileListing, currentApiProfile, profilesStatus],
   );
   // A staged switch is done once the chat's stored profile is the staged one —
   // our send carried it and the server saved it. Only then: never because a
@@ -1494,13 +1506,37 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
   }, [id]);
-  const chatRunning = !!id && (streaming || !!globalSessionActive);
-  const chatWasRunningRef = useRef<{ id: string | undefined; running: boolean }>({ id, running: chatRunning });
+  // A held message the daemon held back because the chat's profile changed:
+  // show that profile, so "Resend" goes on what the header says.
+  const heldBlockedCount = heldMessages.filter((item) => heldProfileBlock(item)).length;
   useEffect(() => {
-    const was = chatWasRunningRef.current;
-    chatWasRunningRef.current = { id, running: chatRunning };
-    if (id && was.id === id && was.running && !chatRunning) refreshChatMetaRef.current(id);
-  }, [id, chatRunning]);
+    if (id && heldBlockedCount > 0) refreshChatMetaRef.current(id);
+  }, [id, heldBlockedCount]);
+  // A request below the page (voice, read aloud) was refused because the chat
+  // was switched elsewhere: show its profile as it is now.
+  useEffect(() => {
+    if (!id) return;
+    const onChanged = (e: Event) => {
+      if ((e as CustomEvent<{ chatId?: string }>).detail?.chatId === id) refreshChatMetaRef.current(id);
+    };
+    window.addEventListener(API_PROFILE_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(API_PROFILE_CHANGED_EVENT, onChanged);
+  }, [id]);
+  /**
+   * Which run is going, as far as this tab can tell: the registry's session
+   * (by its start time) when there is one, else this tab's own stream, else
+   * none. A change of it — a run starting, ending, or one run replacing
+   * another with no idle moment this tab saw (its own stopped run, then
+   * another device's) — may follow a switch made elsewhere: another device
+   * switches, then its run starts. "Current" is re-read on every change.
+   */
+  const runIdentity = !id ? "" : globalSessionActive ? `session:${globalSessionActive.startedAt ?? "?"}` : streaming ? "stream" : "";
+  const lastRunIdentityRef = useRef<{ id: string | undefined; run: string }>({ id, run: runIdentity });
+  useEffect(() => {
+    const was = lastRunIdentityRef.current;
+    lastRunIdentityRef.current = { id, run: runIdentity };
+    if (id && was.id === id && was.run !== runIdentity) refreshChatMetaRef.current(id);
+  }, [id, runIdentity]);
   const profileSwitchBlockedRef = useRef<string | undefined>(undefined);
   profileSwitchBlockedRef.current = profileSwitchBlockedReason ?? deletedProfileBlockedReason;
   // Whether the pinned native harness is routed through OpenRouter — flips the
@@ -3895,7 +3931,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         target &&
         target.provider !== chatProvider &&
         target.apiProfile &&
-        !confirmLeavingContainedRef.current({ provider: target.provider, id: target.apiProfile })
+        !confirmLeavingContainedRef.current(
+          { provider: target.provider, id: target.apiProfile },
+          quotes.reduce<string | undefined>((latest, quote) => (!latest || quote.timestamp > latest ? quote.timestamp : latest), undefined),
+        )
       ) {
         return "skipped";
       }
@@ -4072,6 +4111,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           ...(pendingModel !== null && { model: pendingModel }),
           ...(pendingEffort !== null && ["codex", "pi"].includes(chatProvider) && { effort: pendingEffort ?? "" }),
           maxTurns: getMaxTurns(),
+          // The profile this tab shows: the daemon refuses the hold if the
+          // chat was switched elsewhere, and won't release it on another.
+          ...apiProfileGuard(expectedProfileRef.current),
         });
         if (!result.held) {
           // Nothing to wait for: a plain send, if the user is still here to
@@ -4102,6 +4144,12 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         retireOpenDraft();
         applyHeld(chatId, result.heldMessages);
       } catch (err) {
+        if (err instanceof HeldRequestError && (err.code === API_PROFILE_CHANGED || err.code === API_PROFILE_CONTAINED)) {
+          // Nothing was held; the composer still has the message.
+          refreshChatMetaRef.current(chatId);
+          setHeldError({ chatId, message: apiProfileRefusalTextRef.current(err) });
+          return;
+        }
         setHeldError({ chatId, message: errorMessage(err, "Couldn't hold the message") });
       }
     },
@@ -5660,6 +5708,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     onEdit={handleHeldEdit}
                     onRemove={handleHeldRemove}
                     onResume={handleHeldResume}
+                    profileNameOf={profileName}
                   />
                   <div ref={bottomRef} />
                 </ChatGalleryProvider>
@@ -6125,7 +6174,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         onConfirm={({ model, apiProfile }) => {
           const handoff = pendingHandoff;
           // Out of a contained profile: the stronger confirm. Declining keeps the dialog open and forks nothing.
-          if (handoff && apiProfile && !confirmLeavingContainedRef.current({ provider: handoff.provider, id: apiProfile })) return;
+          if (handoff && apiProfile && !confirmLeavingContainedRef.current({ provider: handoff.provider, id: apiProfile }, handoff.timestamp)) return;
           setPendingHandoff(null);
           if (handoff) void runFork(handoff.timestamp, { provider: handoff.provider, ...(model && { model }), ...(apiProfile && { apiProfile }) });
         }}

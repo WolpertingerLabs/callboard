@@ -22,6 +22,20 @@ export interface HeldMessageListProps {
   onRemove: (item: HeldMessage) => void;
   /** Re-queue the paused and failed items. */
   onResume: () => void;
+  /** A profile id's name, for an item held back because the chat's profile changed. */
+  profileNameOf?: (profileId: string) => string;
+}
+
+/**
+ * A held message the daemon would not release because the chat was switched
+ * to another API profile after it was held (#699: `blockedReason:
+ * "api_profile_changed"`, with the profile the chat is on now). Read
+ * leniently, so a daemon without the field shows items as before.
+ */
+export function heldProfileBlock(item: HeldMessage): { currentApiProfile?: string } | null {
+  const extra = item as HeldMessage & { blockedReason?: unknown; currentApiProfile?: unknown };
+  if (extra.blockedReason !== "api_profile_changed") return null;
+  return typeof extra.currentApiProfile === "string" && extra.currentApiProfile ? { currentApiProfile: extra.currentApiProfile } : {};
 }
 
 /**
@@ -73,7 +87,7 @@ export function heldSummary(items: readonly HeldMessage[]): string {
   return `${items.length} held message${items.length === 1 ? "" : "s"}: ${parts.join(", ")}`;
 }
 
-export default function HeldMessageList({ items, busyIds, resuming = false, onSendNow, onEdit, onRemove, onResume }: HeldMessageListProps) {
+export default function HeldMessageList({ items, busyIds, resuming = false, onSendNow, onEdit, onRemove, onResume, profileNameOf }: HeldMessageListProps) {
   // The live region stays mounted while the list is empty: one that appears
   // together with its first content is not reliably announced.
   const liveRegion = (
@@ -92,7 +106,9 @@ export default function HeldMessageList({ items, busyIds, resuming = false, onSe
         const busy = busyIds?.has(item.id) ?? false;
         // Being sent right now: the daemon refuses to give it back.
         const locked = busy || item.state === "delivering";
-        const failed = item.state === "failed";
+        const block = heldProfileBlock(item);
+        const failed = item.state === "failed" || !!block;
+        const nowOn = block?.currentApiProfile ? (profileNameOf?.(block.currentApiProfile) ?? block.currentApiProfile) : undefined;
         return (
           <article
             key={item.id}
@@ -130,21 +146,29 @@ export default function HeldMessageList({ items, busyIds, resuming = false, onSe
                 color: failed ? "var(--error)" : "var(--text-muted)",
               }}
             >
-              <span data-held-line>{heldStateLine(item, position || undefined)}</span>
+              <span data-held-line>
+                {block
+                  ? `Not sent · this chat was switched to ${nowOn ? `the ${nowOn} API profile` : "another API profile"} after you held it`
+                  : heldStateLine(item, position || undefined)}
+              </span>
               <button
                 type="button"
                 style={actionStyle(locked)}
                 disabled={locked}
                 onClick={() => onSendNow(item)}
-                title="Send it now, interrupting the current turn"
+                title={
+                  block
+                    ? `Send it now on ${nowOn ? `the ${nowOn} API profile` : "the chat's current API profile"}`
+                    : "Send it now, interrupting the current turn"
+                }
               >
-                Send now
+                {block ? (nowOn ? `Resend on ${nowOn}` : "Resend") : "Send now"}
               </button>
               <button type="button" style={actionStyle(locked)} disabled={locked} onClick={() => onEdit(item)} title="Take it back into the composer">
                 Edit
               </button>
               <button type="button" style={actionStyle(locked)} disabled={locked} onClick={() => onRemove(item)} title="Remove without sending">
-                Remove
+                {block ? "Discard" : "Remove"}
               </button>
             </div>
           </article>

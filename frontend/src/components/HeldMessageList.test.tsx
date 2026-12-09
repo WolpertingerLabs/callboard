@@ -123,3 +123,28 @@ describe("heldSummary", () => {
     );
   });
 });
+
+describe("a held message the daemon held back because the chat's API profile changed", () => {
+  it("says so, naming the profile the chat is on now, and offers Resend there or Discard", () => {
+    const item = { ...held("b", "paused"), blockedReason: "api_profile_changed", currentApiProfile: "prof_hipaa" } as HeldMessage;
+    const handlers = renderList([item], { profileNameOf: (id) => (id === "prof_hipaa" ? "HIPAA" : id) });
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to the HIPAA API profile after you held it");
+    fireEvent.click(within(card).getByRole("button", { name: "Resend on HIPAA" }));
+    expect(handlers.onSendNow).toHaveBeenCalledWith(item);
+    fireEvent.click(within(card).getByRole("button", { name: "Discard" }));
+    expect(handlers.onRemove).toHaveBeenCalledWith(item);
+  });
+
+  it("without the profile named, still says why, and Resend goes on the chat's current one", () => {
+    renderList([{ ...held("c", "paused"), blockedReason: "api_profile_changed" } as HeldMessage]);
+    const [card] = cards();
+    expect(line(card)).toBe("Not sent · this chat was switched to another API profile after you held it");
+    expect(within(card).getByRole("button", { name: "Resend" })).toBeTruthy();
+  });
+
+  it("an item without the field (an older daemon) shows as before", () => {
+    renderList([held("d", "queued")]);
+    expect(within(cards()[0]).getByRole("button", { name: "Send now" })).toBeTruthy();
+  });
+});
