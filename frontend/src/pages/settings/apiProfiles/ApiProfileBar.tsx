@@ -329,8 +329,8 @@ const HARNESS_LABELS: Record<HarnessApiProfileProvider, string> = { "claude-code
 /**
  * A named harness profile's content policy: "contained" keeps the chat's
  * content on this profile or the ones it allows. Agents (MCP and agent tools)
- * are refused anything else by the daemon, and this UI's profile switch,
- * hand-off and aside pickers offer only those. Each change saves at once,
+ * are refused anything else by the daemon; the user is not limited, but a move
+ * of theirs out of it asks first (plan §12). Each change saves at once,
  * like the OpenRouter link above.
  */
 function ContentPolicyControls({
@@ -372,7 +372,7 @@ function ContentPolicyControls({
       </label>
       <div style={helpStyle}>
         {contained
-          ? `A chat on ${profileName} keeps its content here: its agent can start sessions, jobs and automations only on ${profileName} or a profile allowed below, and the chat's profile switch, hand-off and aside pickers offer only those. This guards against accidents and prompt-injected agents, not a determined one: tools such as Bash or curl can still send content out.`
+          ? `A chat on ${profileName} keeps its content here: its agent can start sessions, jobs and automations only on ${profileName} or a profile allowed below. You can still move a chat elsewhere yourself (switch it, hand it off, ask an aside on another engine); moving it outside these asks first. This guards against accidents and prompt-injected agents, not a determined one: tools such as Bash or curl can still send content out.`
           : `Open: a chat on ${profileName} may hand its content to any profile, including from its agent's tools.`}
       </div>
       {contained && (

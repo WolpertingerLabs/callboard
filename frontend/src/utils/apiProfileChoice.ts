@@ -56,22 +56,34 @@ export function hasProfileChoice(listing: ApiProfilesListing | null, provider: s
 }
 
 /**
- * Where a chat's content on `source` (its engine and profile id) may be moved
- * from the UI — a switch on the same engine, a hand-off or an aside on
- * `targetProvider` — when its profile keeps content contained
- * (`contentPolicy: "contained"`): the profile itself (same engine only) and
- * the profiles it allows (`allowedHandoffProfiles`). `null`: no restriction —
- * an open profile, Default, a profile the listing doesn't have, or a daemon
- * whose listing predates content policies (no `contentPolicy` field).
+ * Whether moving a chat's content from `source` (the engine and profile id it
+ * belongs to) to `target` leaves a contained profile (`contentPolicy:
+ * "contained"`): the target is neither that profile nor one it allows
+ * (`allowedHandoffProfiles`). Returns the contained profile's name, else
+ * `null` — an open profile, Default, a profile the listing doesn't have, or a
+ * daemon whose listing predates content policies.
+ *
+ * Containment limits agents, not the user (plan §12): the UI never hides a
+ * target for it, but a move the user makes out of one asks first, naming it.
  */
-export function allowedTargetProfiles(listing: ApiProfilesListing | null, source: { provider: string; id: string }, targetProvider: string): string[] | null {
+export function leavesContainedProfile(
+  listing: ApiProfilesListing | null,
+  source: { provider: string; id: string },
+  target: { provider: string; id: string },
+): string | null {
   if (!listing || source.id === "default") return null;
   const sourceKey = apiProfileProviderOf(source.provider);
   const profile = listing.profiles[sourceKey]?.find((p) => p.id === source.id);
   if (!profile || profile.contentPolicy !== "contained") return null;
-  const targetKey = apiProfileProviderOf(targetProvider);
-  const allowed = new Set<string>(sourceKey === targetKey ? [source.id] : []);
-  for (const ref of profile.allowedHandoffProfiles ?? []) if (ref.provider === targetKey) allowed.add(ref.id);
-  const targets = listing.profiles[targetKey] ?? [];
-  return targets.filter((p) => allowed.has(p.id)).map((p) => p.id);
+  const targetKey = apiProfileProviderOf(target.provider);
+  if (targetKey === sourceKey && target.id === source.id) return null;
+  if ((profile.allowedHandoffProfiles ?? []).some((ref) => ref.provider === targetKey && ref.id === target.id)) return null;
+  return profile.name;
+}
+
+/** The confirm for a move out of a contained profile; `true` to go ahead. */
+export function confirmLeavingContained(containedName: string, messageCount: number, targetName: string): boolean {
+  return window.confirm(
+    `${containedName} is a contained profile. Moving this chat's history (${messageCount} message${messageCount === 1 ? "" : "s"}) to ${targetName} sends it outside ${containedName}. Continue?`,
+  );
 }

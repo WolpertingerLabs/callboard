@@ -143,7 +143,7 @@ import ProviderBadge from "../components/ProviderBadge";
 import ApiProfileChip from "../components/ApiProfileChip";
 import ApiProfilePicker from "../components/ApiProfilePicker";
 import { API_PROFILES_FAILED_REASON, useApiProfilesState } from "../hooks/useApiProfiles";
-import { allowedTargetProfiles, apiProfileProviderOf, chooseApiProfile } from "../utils/apiProfileChoice";
+import { apiProfileProviderOf, chooseApiProfile, confirmLeavingContained, leavesContainedProfile } from "../utils/apiProfileChoice";
 
 const FORK_PROVIDER_LABELS: Record<ForkProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi" };
 import ToolCallBubble from "../components/ToolCallBubble";
@@ -1414,6 +1414,30 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     }
     const text = typeof refusal.error === "string" ? refusal.error : typeof refusal.message === "string" ? refusal.message : "";
     return text || "The API profile refused this.";
+  };
+  /**
+   * The contained profile a move of this chat's content to `target` would
+   * leave, if any: its `contentOrigin` (where the content came from, when #699
+   * records one) or the profile it runs on. Containment limits agents, not the
+   * user — nothing is hidden for it — but a user's move out of one asks first.
+   */
+  const containedProfileLeftBy = (target: { provider: string; id: string }): string | null => {
+    if (!id) return null;
+    const origin = chatMeta.contentOrigin;
+    return (
+      (origin ? leavesContainedProfile(profileListing, { provider: origin.provider ?? chatProvider, id: origin.id }, target) : null) ??
+      leavesContainedProfile(profileListing, { provider: chatProvider, id: currentApiProfile }, target)
+    );
+  };
+  /** {@link containedProfileLeftBy}'s confirm for a move to `target`; `true` when there is nothing to ask or the user agreed. */
+  const confirmLeavingContainedRef = useRef<(target: { provider: string; id: string }) => boolean>(() => true);
+  confirmLeavingContainedRef.current = (target) => {
+    const contained = containedProfileLeftBy(target);
+    if (!contained) return true;
+    const targetName =
+      profileListing?.profiles[apiProfileProviderOf(target.provider)]?.find((p) => p.id === target.id)?.name ??
+      (target.id === "default" ? "Default" : target.id);
+    return confirmLeavingContained(contained, messages.length, targetName);
   };
   /** What sends to this chat carry as `expectedApiProfile`: the profile shown as current (none for an older daemon). */
   const expectedProfileRef = useRef<string | null>(null);
@@ -3865,6 +3889,16 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         focusComposer?.();
         return "skipped";
       }
+      // Out of a contained profile: asked first (once the aside is otherwise
+      // ready to go); declining sends nothing.
+      if (
+        target &&
+        target.provider !== chatProvider &&
+        target.apiProfile &&
+        !confirmLeavingContainedRef.current({ provider: target.provider, id: target.apiProfile })
+      ) {
+        return "skipped";
+      }
       const setInFlight = (on: boolean) => {
         const next = new Set(asideInFlightForRef.current);
         if (on) next.add(chatId);
@@ -5805,9 +5839,13 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                   value={pendingApiProfile ?? currentApiProfile}
                   onChange={(v) => {
                     if (v === currentApiProfile) return setPendingApiProfile(null);
-                    // Leaving a named profile moves the chat's whole history to the
-                    // new one on the next send: never by a slip of the select.
-                    if (id && currentApiProfile !== "default" && !currentApiProfileDeleted) {
+                    // Leaving a contained profile: the stronger confirm, naming the policy.
+                    const contained = id ? containedProfileLeftBy({ provider: chatProvider, id: v }) : null;
+                    if (contained) {
+                      if (!confirmLeavingContained(contained, messages.length, profileName(v))) return;
+                    } else if (id && currentApiProfile !== "default" && !currentApiProfileDeleted) {
+                      // Leaving a named profile moves the chat's whole history to the
+                      // new one on the next send: never by a slip of the select.
                       const count = messages.length;
                       const ok = window.confirm(
                         `This chat's history (${count} message${count === 1 ? "" : "s"}) will be sent to the ${profileName(v)} API profile with your next message, leaving ${profileName(currentApiProfile)}. Stage this switch?`,
@@ -5816,19 +5854,12 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     }
                     setPendingApiProfile(v);
                   }}
-                  allowedIds={id ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, chatProvider) : null}
                   notice={
                     currentApiProfileDeleted && pendingApiProfile === null
                       ? "This chat's API profile was deleted, so it will not run. Pick a profile to send your next message."
                       : undefined
                   }
-                  hint={
-                    id
-                      ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, chatProvider)
-                        ? `Kept for every later message once you send. ${profileName(currentApiProfile)} keeps its content contained: only the profiles it allows (Settings → API) are offered.`
-                        : "Kept for every later message once you send."
-                      : undefined
-                  }
+                  hint={id ? "Kept for every later message once you send." : undefined}
                 />
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>Applies on your next message.</div>
@@ -5955,9 +5986,6 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     profileListing={profileListing}
                     sourceProfileName={sourceProfileName}
                     onTargetChange={(target) => setTrayAsideProvider(target?.provider ?? null)}
-                    allowedTargetsFor={(provider) =>
-                      id ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, provider) : null
-                    }
                     onAsk={handleAskAside}
                   />
                 ) : undefined
@@ -6093,12 +6121,11 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         from={forkSourceProvider}
         profileListing={profileListing}
         sourceProfileName={sourceProfileName}
-        allowedTargetIds={
-          id && pendingHandoff ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, pendingHandoff.provider) : null
-        }
         onCancel={() => setPendingHandoff(null)}
         onConfirm={({ model, apiProfile }) => {
           const handoff = pendingHandoff;
+          // Out of a contained profile: the stronger confirm. Declining keeps the dialog open and forks nothing.
+          if (handoff && apiProfile && !confirmLeavingContainedRef.current({ provider: handoff.provider, id: apiProfile })) return;
           setPendingHandoff(null);
           if (handoff) void runFork(handoff.timestamp, { provider: handoff.provider, ...(model && { model }), ...(apiProfile && { apiProfile }) });
         }}

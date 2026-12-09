@@ -26,6 +26,13 @@ export interface ChatMeta {
   effort?: EffortLevel;
   /** The chat's API profile id; absent ⇒ the provider's Default profile. */
   apiProfileId?: string;
+  /**
+   * The profile this chat's content came from, when it differs from where it
+   * runs now (a hand-off or a switch out of a contained profile; #699's
+   * `metadata.contentOrigin`). Read leniently — a profile id on the chat's own
+   * engine, or `{ provider, id }` — and absent from daemons that predate it.
+   */
+  contentOrigin?: { provider?: string; id: string };
   /** Present when truthy; still to be run through `normalizePermissions`. */
   defaultPermissions?: DefaultPermissions;
   /** Who besides the human may answer a permission ask. Absent when both are off. */
@@ -43,6 +50,16 @@ export interface ChatMeta {
 }
 
 const NO_META: ChatMeta = { provider: null };
+
+function contentOriginOf(value: unknown): ChatMeta["contentOrigin"] {
+  if (typeof value === "string" && value) return { id: value };
+  if (value && typeof value === "object") {
+    const { provider, id, profileId } = value as { provider?: unknown; id?: unknown; profileId?: unknown };
+    const ref = typeof id === "string" && id ? id : typeof profileId === "string" && profileId ? profileId : undefined;
+    if (ref) return { ...(typeof provider === "string" && provider && { provider }), id: ref };
+  }
+  return undefined;
+}
 
 /** Parse a chat's metadata string once. Never throws. */
 export function parseChatMeta(metadata: string | null | undefined): ChatMeta {
@@ -65,6 +82,7 @@ export function parseChatMeta(metadata: string | null | undefined): ChatMeta {
     treeParentChatId: nonEmpty(meta.parentChatId) ?? nonEmpty(meta.forkedFrom),
     model: str(meta.model),
     apiProfileId: nonEmpty(meta.apiProfileId),
+    contentOrigin: contentOriginOf(meta.contentOrigin),
     effort: str(meta.effort) as EffortLevel | undefined,
     defaultPermissions: (meta.defaultPermissions || undefined) as DefaultPermissions | undefined,
     review:

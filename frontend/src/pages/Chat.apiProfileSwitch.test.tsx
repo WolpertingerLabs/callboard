@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactNode } from "react";
 import Chat from "./Chat";
-import { resetQuoteTraysForTests } from "../hooks/useQuoteTray";
+import { addQuote, resetQuoteTraysForTests } from "../hooks/useQuoteTray";
 
 const Q1 = "2026-01-01T10:00:00.000Z";
 const A1 = "2026-01-01T10:00:01.000Z";
@@ -84,6 +84,7 @@ vi.mock("../components/PromptInput", async (importOriginal) => {
     onSendVariant?: (variant: "enqueue" | "aside", prompt: string, files: File[]) => Promise<void>;
     accessory?: ReactNode;
     onSetValue?: (setter: (value: Update) => void) => void;
+    onSnapshotRequest?: (get: (() => { prompt: string; files: File[] }) | null) => void;
     sendBlockedReason?: string;
     composerNotice?: string;
     menuItems?: { key: string; label: string; title?: string; onClick: () => void }[];
@@ -99,6 +100,9 @@ vi.mock("../components/PromptInput", async (importOriginal) => {
     useEffect(() => {
       props.onSetValue?.(() => (value: Update) => setText(typeof value === "function" ? value(liveRef.current) : value));
     }, [props.onSetValue]);
+    useEffect(() => {
+      props.onSnapshotRequest?.(() => ({ prompt: liveRef.current, files: [] }));
+    }, [props.onSnapshotRequest]);
     const variant = (name: "enqueue" | "aside") => {
       const v = props.sendVariants?.[name];
       if (!v) return null;
@@ -548,7 +552,7 @@ describe("a chat on a deleted profile", () => {
   });
 });
 
-describe("a chat on a contained profile", () => {
+describe("a chat on a contained profile — containment limits agents, not the user", () => {
   const CONTAINED = {
     ...LISTING,
     profiles: {
@@ -565,6 +569,7 @@ describe("a chat on a contained profile", () => {
       ],
     },
   };
+  const STRONG = /^HIPAA is a contained profile\. Moving this chat's history \(2 messages\) to (.+) sends it outside HIPAA\. Continue\?$/;
   beforeEach(async () => {
     const api = await import("../api");
     vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: CONTAINED as typeof LISTING }));
@@ -575,34 +580,94 @@ describe("a chat on a contained profile", () => {
     vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: LISTING }));
   });
 
-  it("the composer's profile switch offers only the profiles it allows (here, none other on its engine), and says why", async () => {
+  it("the composer's switch lists every profile; leaving the contained one asks the stronger confirm, and declining stages nothing", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     await open();
     fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
-    expect(await screen.findByText(/HIPAA keeps its content contained: only the profiles it allows/)).toBeTruthy();
-    const picker = screen.getByLabelText("API profile") as HTMLSelectElement;
-    expect([...picker.options].map((o) => o.value)).toEqual(["prof_hipaa"]);
+    const picker = (await screen.findByLabelText("API profile")) as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.value)).toEqual(["default", "prof_hipaa"]);
+    fireEvent.change(picker, { target: { value: "default" } });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toMatch(STRONG);
+    expect(confirm.mock.calls[0][0]).toContain("to Regular sends it outside HIPAA");
+    expect(screen.getByTestId("api-profile-chip").textContent).toBe("HIPAA");
+    confirm.mockReturnValue(true);
+    fireEvent.change(screen.getByLabelText("API profile"), { target: { value: "default" } });
+    await waitFor(() => expect(screen.getByTestId("api-profile-chip").textContent).toContain("→ Regular"));
   });
 
-  it("a hand-off lists only the allowed profiles of that engine", async () => {
+  it("a hand-off lists every profile; to one it doesn't allow, the stronger confirm — declining forks nothing and keeps the dialog", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     await open();
     fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
     fireEvent.click(screen.getByText("Codex"));
     const picker = (await screen.findByLabelText("Codex API profile")) as HTMLSelectElement;
-    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["prof_cx"]);
-    expect(picker.value).toBe("");
-    expect(screen.getByText(/keeps its content contained\. Choose one of the Codex profiles it allows/)).toBeTruthy();
+    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["default", "prof_cx"]);
+    fireEvent.change(picker, { target: { value: "default" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Continue in Codex on Default" }));
+    });
+    expect(confirm.mock.calls[0][0]).toMatch(STRONG);
+    expect(posts("/api/chats/original/fork")).toEqual([]);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    confirm.mockReturnValue(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Continue in Codex on Default" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
+    expect(posts("/api/chats/original/fork")[0]).toMatchObject({ provider: "codex", apiProfile: "default" });
   });
 
-  it("a hand-off to an engine it allows nothing on is refused, saying where to allow one", async () => {
+  it("a hand-off to a profile it allows doesn't ask", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await open();
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText("Codex"));
+    fireEvent.change(await screen.findByLabelText("Codex API profile"), { target: { value: "prof_cx" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Continue in Codex on Codex HIPAA" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("an aside on another engine, to a profile it doesn't allow, asks the stronger confirm; declining sends nothing", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await open();
+    act(() => {
+      addQuote("original", { id: "q1", messageIndex: 1, timestamp: A1, role: "assistant", text: "first" });
+    });
+    fireEvent.change(await screen.findByLabelText("Aside harness"), { target: { value: "codex" } });
+    fireEvent.change(await screen.findByLabelText("Aside API profile"), { target: { value: "default" } });
+    type("what about this?");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Ask as aside/ }));
+    });
+    expect(confirm.mock.calls[0][0]).toMatch(STRONG);
+    expect(posts("/api/chats/original/fork")).toEqual([]);
+    confirm.mockReturnValue(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Ask as aside/ }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
+    expect(posts("/api/chats/original/fork")[0]).toMatchObject({ kind: "aside", provider: "codex", apiProfile: "default" });
+  });
+
+  it("content that came from a contained profile (#699's contentOrigin) asks too, even on an open one now", async () => {
+    state.metadata = JSON.stringify({ contentOrigin: { provider: "claude-code", id: "prof_hipaa" } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     await open();
     fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
     fireEvent.click(screen.getByText("pi"));
-    expect(await screen.findByText(/allows no pi profile\. To hand it off, allow one in Settings → API/)).toBeTruthy();
-    expect(screen.queryByLabelText("pi API profile")).toBeNull();
-    expect((screen.getByRole("button", { name: "Continue in pi" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Continue in pi on Default" }));
+    });
+    expect(confirm.mock.calls[0]?.[0]).toMatch(/^HIPAA is a contained profile\./);
+    expect(posts("/api/chats/original/fork")).toEqual([]);
   });
 
-  it("a fork the daemon refuses as contained is explained as such", async () => {
+  it("a fork the daemon refuses as contained (an agent-side refusal surfacing here) is explained as such", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
     await open();
     replies["POST /api/chats/original/fork"] = [{ status: 409, body: { error: "contained", code: "api_profile_contained" } }];

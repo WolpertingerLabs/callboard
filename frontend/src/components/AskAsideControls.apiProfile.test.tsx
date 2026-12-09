@@ -76,26 +76,4 @@ describe("AskAsideControls and API profiles", () => {
     view.unmount();
     expect(onTargetChange).toHaveBeenLastCalledWith(null);
   });
-
-  it("a contained source offers only the profiles it allows there, and refuses an engine it allows none on", async () => {
-    const onAsk = vi.fn(async (_options: unknown) => "started" as const);
-    render(
-      <AskAsideControls
-        chatProvider="claude-code"
-        busy={false}
-        profileListing={listing}
-        sourceProfileName="HIPAA"
-        allowedTargetsFor={(provider) => (provider === "codex" ? ["prof_cx"] : [])}
-        onAsk={onAsk}
-      />,
-    );
-    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "codex" } });
-    const picker = (await screen.findByLabelText("Aside API profile")) as HTMLSelectElement;
-    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["prof_cx"]);
-    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "pi" } });
-    expect(screen.queryByLabelText("Aside API profile")).toBeNull();
-    const ask = screen.getByRole("button", { name: /Ask as aside/ }) as HTMLButtonElement;
-    expect(ask.disabled).toBe(true);
-    expect(ask.title).toMatch(/keeps its content contained and allows no pi profile/);
-  });
 });
