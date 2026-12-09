@@ -711,6 +711,26 @@ look like ids (`prof_…`).
   job references. An import whose profile id doesn't exist here names the
   profile it wanted.
 
+### Stale tabs: `expectedApiProfile`
+
+A tab opened before a chat was switched elsewhere would send its stale
+explicit `apiProfile` and switch the chat back, sending its history to the old
+profile. So every request that acts on an existing chat and accepts a profile
+takes an optional `expectedApiProfile`: a profile id (`prof_…`) or `"default"`.
+That is `POST /api/chats/:id/message` and `POST /api/chats/:id/fork`, which
+includes asides and engine hand-offs. For an explicit switch it is the profile
+being switched *from*.
+
+- When it differs from the chat's stored profile (unstamped is `"default"`),
+  the request is refused with 409
+  `{ code: "api_profile_changed", currentApiProfile }` before anything
+  happens: no metadata write, no starting mark, no session stop, no enqueue.
+- A malformed value is 400 `INVALID_EXPECTED_API_PROFILE`.
+- Omitted (older bundles): no check.
+- Rerun, continue, compress and held messages take no profile and always run
+  on the stored one, so they have nothing to check.
+- Helper: `services/expected-api-profile.ts`.
+
 ### Residuals (pre-existing, not changed here)
 
 - **Reading another chat.** `read_session_messages`, `get_chat_view` and a

@@ -1,4 +1,5 @@
 import { collectContentMatches } from "../services/chat-content-search.js";
+import { apiProfileChanged, parseExpectedApiProfile } from "../services/expected-api-profile.js";
 import { deleteSandboxChatData } from "../services/sandbox-desktop.js";
 import { listChatsSnapshot, listChatsSnapshotChecked } from "../services/chats-snapshot.js";
 import { createCardMembership, isNativeRecord } from "../services/card-membership.js";
@@ -1494,6 +1495,8 @@ chatsRouter.post("/:id/fork", async (req, res) => {
             model: { type: "string", description: "Model for the new chat. Required-ish on a harness switch, where the source model id is meaningless to the target." },
             effort: { type: "string", description: "Reasoning effort for the new chat (codex only)." },
             kind: { type: "string", enum: ["fork", "aside"], description: "fork (default) or aside. quotes, prompt, permissions, readOnly, activePlugins, timeZone, forkAtLatest and imageIds are accepted only with aside." },
+            apiProfile: { type: "string", description: "With provider (a fork onto another engine): the API profile (id or name) the new chat runs on. Required from a chat on a named profile." },
+            expectedApiProfile: { type: "string", description: "The profile id (or \"default\") the client believes this chat is on. A mismatch is refused before anything is written: 409 { code: \"api_profile_changed\", currentApiProfile }. Omit for no check." },
             forkAtLatest: { type: "boolean", description: "Aside only: fork at the newest message of this chat instead of at quotes. Omit timestamp and quotes; give a prompt or imageIds." },
             quotes: { type: "array", maxItems: 20, items: { type: "object", required: ["timestamp", "role", "text"], properties: { timestamp: { type: "string" }, role: { type: "string", enum: ["user", "assistant", "system"] }, text: { type: "string", maxLength: 10000 } } }, description: "Aside only, required unless forkAtLatest: the quoted passages. `timestamp` must equal the latest of their timestamps (the fork point)." },
             prompt: { type: "string", maxLength: 20000, description: "Aside only: the question. When given, the first turn is started immediately." },
@@ -1525,12 +1528,18 @@ chatsRouter.post("/:id/fork", async (req, res) => {
     return res.status(400).json({ error: "timestamp is required" });
   }
 
+  const expectedProfile = parseExpectedApiProfile(req.body.expectedApiProfile);
+  if ("error" in expectedProfile) return res.status(400).json({ error: expectedProfile.error, code: "INVALID_EXPECTED_API_PROFILE" });
+
   const chat = findChat(req.params.id, false) as any;
   if (!chat) return res.status(404).json({ error: "Chat not found" });
 
   const source = resolveForkSource(chat);
   if (!source.ok) return res.status(source.status).json({ error: source.error });
   const { meta, providerKind } = source;
+  // A stale tab (the chat's profile changed elsewhere): refused before anything is written or started.
+  const profileChanged = apiProfileChanged(expectedProfile.value, meta);
+  if (profileChanged) return res.status(409).json(profileChanged);
 
   // An aside: everything it carries is checked before anything is written.
   const aside = parseAsideRequest(req.body, typeof requestedTimestamp === "string" ? requestedTimestamp : undefined, meta.defaultPermissions);
