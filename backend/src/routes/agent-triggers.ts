@@ -1,5 +1,4 @@
-import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
-import { apiProfileNamesById } from "../services/api-profile-choice.js";
+import { apiProfileNamesById, prepareActionForSave } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
@@ -11,7 +10,6 @@ import { getAllEvents } from "../services/event-log.js";
 import { resolveAgentKeyAlias } from "../services/agent-settings.js";
 import type { Trigger, TriggerDebounce, TriggerFilter, CronAction, QuietHours } from "shared";
 import { TooManyRegexConditionsError, validateTriggerFilter } from "../services/automation-schema.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
 
 export const agentTriggersRouter = Router({ mergeParams: true });
 
@@ -143,17 +141,12 @@ agentTriggersRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const cronAction: CronAction = action || { type: "start_session" };
-  try {
-    await assertReasoningEffort({
-      ...cronAction,
-      cwd: getAgentWorkspacePath(alias),
-      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider, profile: cronAction.apiProfile }),
-    });
-  } catch (error) {
-    res.status(400).json({ error: (error as Error).message });
+  const prepared = await prepareActionForSave(action || { type: "start_session" }, getAgentWorkspacePath(alias));
+  if (!prepared.ok) {
+    res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
     return;
   }
+  const cronAction: CronAction = prepared.action;
 
   const trigger = createTrigger(alias, {
     name: name.trim(),
@@ -203,16 +196,12 @@ agentTriggersRouter.put("/:triggerId", async (req: Request, res: Response): Prom
   }
 
   if (updates.action !== undefined) {
-    try {
-      await assertReasoningEffort({
-        ...updates.action,
-        cwd: getAgentWorkspacePath(alias),
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: updates.action.provider, profile: updates.action.apiProfile }),
-      });
-    } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+    const prepared = await prepareActionForSave(updates.action, getAgentWorkspacePath(alias));
+    if (!prepared.ok) {
+      res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
       return;
     }
+    updates.action = prepared.action;
   }
 
   // pausedReason is the dispatcher's alone. Resuming the trigger or

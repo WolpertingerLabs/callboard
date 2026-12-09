@@ -591,9 +591,11 @@ function isolatedHarness(s: EffectiveSettings): HarnessApiProfileProvider | unde
  * daemon's environment, the Default profile, or a different route:
  * - a mode that needs a key (OpenRouter routing, Codex api-key, pi) has none;
  * - subscription via OpenRouter has no linked OpenRouter credential, so the
- *   login would go straight to Anthropic / OpenAI instead;
- * - a Claude Code auth token (a gateway credential) has no endpoint, so it
- *   would follow an ambient ANTHROPIC_BASE_URL or go to Anthropic.
+ *   login would go straight to Anthropic / OpenAI instead.
+ * A key or token with no base URL is not refused: there is a sane default (the
+ * vendor's own endpoint), which the env names outright (see isolatedProfileEnv),
+ * so it is still never taken from the daemon's environment. Refused only where
+ * no such default exists.
  */
 export function namedHarnessProfileProblem(s: EffectiveSettings, harness: HarnessApiProfileProvider): string | undefined {
   if (harness === "claude-code") {
@@ -603,7 +605,6 @@ export function namedHarnessProfileProblem(s: EffectiveSettings, harness: Harnes
     if (s.claudeCodeSubscriptionViaOpenRouter && !manual && subscriptionRoutingKey(s) === undefined) {
       return "sends the Claude subscription via OpenRouter but has no OpenRouter credential linked (its OpenRouter credential is None, or the linked one has no key)";
     }
-    if (s.authToken?.trim() && !s.apiBaseUrl?.trim()) return "has an auth token but no API base URL (set it, e.g. https://api.anthropic.com for Anthropic)";
     return undefined;
   }
   if (harness === "codex") {

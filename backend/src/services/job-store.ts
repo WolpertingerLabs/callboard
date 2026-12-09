@@ -897,11 +897,13 @@ export function validateJobDefinition(input: JobDefinitionInput & { id: string }
   // Step-level `outputs` is a string[] (the definition-level `outputs` is a
   // Record) — reject the wrong shape here so the runner's iterations never
   // throw on it.
-  // A profile's existence is checked when the step starts — profiles can be
-  // created and deleted after the job is saved — so only the shape here.
+  // Only the shape here. createJob/updateJob resolve each profile to its id
+  // first (pinJobDefinitionApiProfiles), and the step checks it again when it
+  // starts: profiles can be deleted after the job is saved.
   const checkApiProfile = (label: string, apiProfile: unknown): void => {
     if (apiProfile !== undefined && (typeof apiProfile !== "string" || !apiProfile.trim())) errors.push(`${label}: apiProfile must be a profile name or id`);
   };
+  checkApiProfile("defaults", (input.defaults as { apiProfile?: unknown } | undefined)?.apiProfile);
   const checkStepOutputs = (stepId: string, outputs: unknown): void => {
     if (outputs === undefined) return;
     if (!Array.isArray(outputs) || outputs.some((key) => typeof key !== "string")) {

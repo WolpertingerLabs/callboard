@@ -10,7 +10,8 @@ import {
   validateFolderPath,
 } from "../utils/git.js";
 import { generateBranchName } from "../services/quick-completion.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { SettingsUnreadableError, apiProfileRefusal, resolveEffectiveSettings, type EffectiveSettings } from "../services/effective-settings.js";
+import { hasNamedHarnessProfiles } from "../services/api-profiles.js";
 import { isRoutableProvider } from "../agents/ports/AgentProvider.js";
 import { buildGitOverview } from "../services/git-overview.js";
 import { buildChatPrs } from "../services/chat-prs.js";
@@ -208,25 +209,47 @@ gitRouter.post("/generate-branch-name", async (req, res) => {
           required: ["prompt"],
           properties: {
             prompt: { type: "string", description: "Natural language description to generate a branch name from" },
-            provider: { type: "string", description: "Harness of the chat the branch is for. Optional; the prompt is sent with the settings that chat will run with." }
+            provider: { type: "string", description: "Harness of the chat the branch is for. Optional; the prompt is sent with the settings that chat will run with." },
+            apiProfile: { type: "string", description: "API profile (name or id) the new chat will run on. Required once any named Claude Code, Codex or pi profile exists (400 API_PROFILE_SCOPE_REQUIRED otherwise), so the prompt never goes to a profile the chat is not on." }
           }
         }
       }
     }
   } */
   /* #swagger.responses[200] = { description: "Generated branch name" } */
-  /* #swagger.responses[400] = { description: "Missing prompt, or a provider that is not a routable harness" } */
+  /* #swagger.responses[400] = { description: "Missing prompt, a provider that is not a routable harness, or (once named profiles exist) no apiProfile" } */
+  /* #swagger.responses[409] = { description: "The named API profile does not exist or cannot run as configured" } */
   /* #swagger.responses[500] = { description: "Failed to generate branch name" } */
-  const { prompt, provider } = req.body;
+  const { prompt, provider, apiProfile } = req.body;
   if (!prompt) return res.status(400).json({ error: "prompt is required" });
+  if (apiProfile !== undefined && typeof apiProfile !== "string") return res.status(400).json({ error: "apiProfile must be a string" });
   // Absent means Claude Code. A provider that is present but not one a chat
   // can run on is refused rather than read as absent, which would send the
   // prompt with Claude Code's settings instead of that chat's.
   if (provider !== undefined && !isRoutableProvider(provider)) return res.status(400).json({ error: "Unknown provider" });
 
+  // The prompt is the new chat's, so it goes where that chat's turns will go:
+  // its engine and API profile. Once named profiles exist a request that names
+  // no profile is refused (a tab running an older bundle), never sent on the
+  // active profile, which may not be the one the chat is created on.
+  const profile = typeof apiProfile === "string" && apiProfile.trim() ? apiProfile.trim() : undefined;
+  if (!profile && hasNamedHarnessProfiles()) {
+    return res.status(400).json({
+      error: "Named API profiles exist, so the branch name needs the new chat's apiProfile. Reload the page if this persists.",
+      code: "API_PROFILE_SCOPE_REQUIRED",
+    });
+  }
+  let settings: EffectiveSettings;
   try {
-    // The prompt is the new chat's, so it goes where that chat's turns will go.
-    const settings = resolveEffectiveSettings({ kind: "new-chat", provider });
+    settings = resolveEffectiveSettings({ kind: "new-chat", provider, ...(profile && { profile }) });
+  } catch (err) {
+    const refusal = apiProfileRefusal(err);
+    if (refusal) return res.status(409).json({ error: refusal.message, code: refusal.code });
+    if (err instanceof SettingsUnreadableError) return res.status(503).json({ error: err.message, code: err.code });
+    throw err;
+  }
+
+  try {
     const branchName = await generateBranchName(prompt, settings);
     if (!branchName) {
       return res.status(500).json({ error: "Failed to generate branch name" });

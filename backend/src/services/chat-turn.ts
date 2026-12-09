@@ -150,8 +150,11 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
     } catch (error) {
       // An unreadable settings file is the daemon's state, not a bad request.
       if (error instanceof SettingsUnreadableError) return { ok: false, status: 503, body: { error: error.message, code: error.code } };
+      // The chat's own (stamped) profile is gone or can't run: the same 409
+      // a plain send gets. A profile this request switches to is the
+      // request's problem: 400.
       const refusal = apiProfileRefusal(error);
-      if (refusal) return { ok: false, status: 400, body: { error: refusal.message, code: refusal.code } };
+      if (refusal) return { ok: false, status: switchedProfileId === undefined ? 409 : 400, body: { error: refusal.message, code: refusal.code } };
       return { ok: false, status: 400, body: { error: (error as Error).message } };
     }
   }

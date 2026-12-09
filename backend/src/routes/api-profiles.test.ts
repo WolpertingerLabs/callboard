@@ -205,7 +205,8 @@ describe("creating and duplicating", () => {
   it("duplicating Default copies its keys and its resolved pi prompt-cache switch, and leaves Default alone", async () => {
     const cc = await call("POST", "/profiles/claude-code", { name: "From default", copyFrom: "default" });
     expect(profile("claude-code", cc.body.id).fields).toEqual({ apiKey: DEFAULT_KEY, disablePromptCaching: true });
-    expect(cc.body.openRouterProfileId).toBe("none");
+    // Default runs on the active OpenRouter profile (Default here); the copy links it by id, so it resolves the same.
+    expect(cc.body.openRouterProfileId).toBe("default");
     const pi = await call("POST", "/profiles/pi", { name: "pi copy", copyFrom: "default" });
     expect(profile("pi", pi.body.id).fields).toEqual({ piApiKey: PI_KEY, piDisablePromptCaching: true });
     expect(onDisk().apiKey).toBe(DEFAULT_KEY);

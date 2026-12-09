@@ -45,7 +45,6 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
 import { childApiProfile, continueAcrossProfilesRefusal } from "./api-profile-choice.js";
 import { currentApiProfilesListing } from "./api-profiles.js";
 import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";

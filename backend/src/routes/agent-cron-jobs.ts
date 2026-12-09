@@ -1,5 +1,4 @@
-import { assertReasoningEffort } from "../services/reasoning-capabilities.js";
-import { apiProfileNamesById } from "../services/api-profile-choice.js";
+import { apiProfileNamesById, prepareActionForSave } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { getAgentWorkspacePath } from "../services/agent-file-service.js";
@@ -8,7 +7,6 @@ import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
 
 const log = createLogger("cron-jobs-api");
 
@@ -72,17 +70,12 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const cronAction: CronAction = action || { type: "start_session" };
-  try {
-    await assertReasoningEffort({
-      ...cronAction,
-      cwd: getAgentWorkspacePath(alias),
-      settings: resolveEffectiveSettings({ kind: "new-chat", provider: cronAction.provider, profile: cronAction.apiProfile }),
-    });
-  } catch (error) {
-    res.status(400).json({ error: (error as Error).message });
+  const prepared = await prepareActionForSave(action || { type: "start_session" }, getAgentWorkspacePath(alias));
+  if (!prepared.ok) {
+    res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
     return;
   }
+  const cronAction: CronAction = prepared.action;
 
   const job = createCronJob(alias, {
     name: name.trim(),
@@ -118,16 +111,12 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   }
 
   if (safeUpdates.action !== undefined) {
-    try {
-      await assertReasoningEffort({
-        ...safeUpdates.action,
-        cwd: getAgentWorkspacePath(alias),
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: safeUpdates.action.provider, profile: safeUpdates.action.apiProfile }),
-      });
-    } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+    const prepared = await prepareActionForSave(safeUpdates.action, getAgentWorkspacePath(alias));
+    if (!prepared.ok) {
+      res.status(400).json({ error: prepared.error, ...(prepared.code && { code: prepared.code }) });
       return;
     }
+    safeUpdates.action = prepared.action;
   }
 
   const job = updateCronJob(alias, jobId, safeUpdates);

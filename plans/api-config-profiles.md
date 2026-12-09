@@ -581,9 +581,12 @@ Default chats, and background work, get exactly the env they got before.
   resolution (`ApiProfileConfigError`, code `api_profile_misconfigured`), so a
   route, tool or switch refuses it before anything is saved or sent:
   OpenRouter routing with no key; subscription via OpenRouter with no linked
-  OpenRouter credential (Claude Code and Codex); a Claude Code auth token with
-  no base URL; Codex api-key mode with no key; pi with no key (pi otherwise
-  falls back to its own env lookup).
+  OpenRouter credential (Claude Code and Codex); Codex api-key mode with no
+  key; pi with no key (pi otherwise falls back to its own env lookup). Only
+  where no sane default exists: a Claude Code key or token with no base URL
+  runs on `https://api.anthropic.com`, and a Codex key with no base URL on
+  `https://api.openai.com/v1`, each set explicitly so an ambient base URL
+  still can't redirect it.
 
 ### Hand-offs
 
@@ -617,6 +620,39 @@ store the **id**, so renaming a profile, or deleting one and reusing its name,
 never re-targets an automation. The GET routes for cron jobs, triggers and
 jobs add `apiProfileNames: { [id]: name }` for display. Profile names may not
 look like ids (`prof_…`).
+
+### Correctness review round 1
+
+- **Duplicating Default** links the copy to the OpenRouter profile Default
+  resolves to at copy time (the active one, or `"default"`), by id: never
+  `"none"`, which would drop subscription-via-OpenRouter routing, utility
+  completions, voice and read aloud, and never `"active"`, which could drift.
+  A copy of Default resolves exactly as Default does
+  (`api-profiles.duplicate-default.test.ts`).
+- **Branch names** (`POST /api/git/generate-branch-name`) take the new chat's
+  `apiProfile`, by the voice rule: required (400 `API_PROFILE_SCOPE_REQUIRED`)
+  once a named Claude Code, Codex or pi profile exists; a missing or
+  misconfigured profile is 409 with the profile error's code.
+- **Save-time and import-time effort checks** (job definitions, cron and
+  trigger routes, agent-archive import) run under the step's or action's
+  profile (for a job step: its own, else the job default on the default
+  provider; the spawning chat is not known yet). A profile that doesn't exist
+  or can't run skips the check; the session start refuses it. Saving a cron or
+  trigger action through the routes still needs a resolvable profile, since
+  its id is what is stored (400 `api_profile_missing`); an imported archive is
+  written as is and fails closed at run time.
+- **Codex native children** listed from their rollouts carry their nearest
+  stored ancestor's `apiProfileId`, so work later done on their behalf
+  resolves that profile.
+- **Utility completions for a named Codex or pi chat** run on the chat's own
+  harness (`runChatModelCompletion`) and drop the Claude-Code-shaped `model`
+  tier, `effort` and `tools`: the chat's configured model at its default
+  effort, under a 2-minute timeout.
+- Every plumbing line that carries a profile (fork/aside stamp, continuation
+  and rerun, job step, `spawn_job` from chats and agents, sub-jobs, cron,
+  run-now, triggers, debounced triggers, the preflight fingerprint, the
+  utility path, the agent tools) has a test that fails when the line is
+  removed; each was checked by removing it.
 
 ### Residuals (pre-existing, not changed here)
 
