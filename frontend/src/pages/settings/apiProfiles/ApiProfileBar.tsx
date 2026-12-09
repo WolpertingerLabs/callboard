@@ -10,7 +10,7 @@
  */
 import { useId, useState } from "react";
 import { Layers } from "lucide-react";
-import type { ApiProfileProvider, ApiProfilesListing } from "shared/types/index.js";
+import type { ApiProfileProvider, ApiProfileRef, ApiProfilesListing, HarnessApiProfileProvider } from "shared/types/index.js";
 import { createApiProfile, deleteApiProfile, getApiProfileUsage, setActiveApiProfile, setDefaultApiProfileLabel, updateApiProfile } from "../../../api";
 import ConfirmModal from "../../../components/ConfirmModal";
 import { errorMessage } from "../../../utils/errorMessage";
@@ -59,6 +59,7 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
   const selectId = useId();
   const nameId = useId();
   const linkId = useId();
+  const containedId = useId();
   const [draft, setDraft] = useState<Draft>(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
@@ -258,6 +259,21 @@ export default function ApiProfileBar({ provider, listing, target, onTarget, onC
         </div>
       )}
 
+      {provider !== "openrouter" && !isDefault && current?.contentPolicy !== undefined && (
+        <ContentPolicyControls
+          provider={provider}
+          profileId={target}
+          profileName={current.name}
+          contained={current.contentPolicy === "contained"}
+          allowed={current.allowedHandoffProfiles ?? []}
+          listing={listing}
+          disabled={disabled}
+          checkboxId={containedId}
+          onPolicy={(contentPolicy) => void run(() => updateApiProfile(provider, target, { contentPolicy }))}
+          onAllowed={(allowedHandoffProfiles) => void run(() => updateApiProfile(provider, target, { allowedHandoffProfiles }))}
+        />
+      )}
+
       <div style={{ ...helpStyle, marginTop: 10 }}>
         New chats that name no profile, and background work, use the active profile; existing chats keep the profile they started on. The fields below edit{" "}
         <strong>{current?.name ?? "Default"}</strong>;{" "}
@@ -306,4 +322,74 @@ export function deleteMessage(name: string, usage: { chats: number; linkedProfil
   if (isActive) parts.push("It is the active profile, so Default becomes active.");
   parts.push("Its keys are deleted with it.");
   return parts.join(" ");
+}
+
+const HARNESS_LABELS: Record<HarnessApiProfileProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi" };
+
+/**
+ * A named harness profile's content policy: "contained" keeps the chat's
+ * content on this profile or the ones it allows. Agents (MCP and agent tools)
+ * are refused anything else by the daemon, and this UI's profile switch,
+ * hand-off and aside pickers offer only those. Each change saves at once,
+ * like the OpenRouter link above.
+ */
+function ContentPolicyControls({
+  provider,
+  profileId,
+  profileName,
+  contained,
+  allowed,
+  listing,
+  disabled,
+  checkboxId,
+  onPolicy,
+  onAllowed,
+}: {
+  provider: HarnessApiProfileProvider;
+  profileId: string;
+  profileName: string;
+  contained: boolean;
+  allowed: ApiProfileRef[];
+  listing: ApiProfilesListing;
+  disabled: boolean;
+  checkboxId: string;
+  onPolicy: (policy: "contained" | "open") => void;
+  onAllowed: (allowed: ApiProfileRef[]) => void;
+}) {
+  const isAllowed = (ref: ApiProfileRef) => allowed.some((a) => a.provider === ref.provider && a.id === ref.id);
+  const toggle = (ref: ApiProfileRef) =>
+    onAllowed(isAllowed(ref) ? allowed.filter((a) => !(a.provider === ref.provider && a.id === ref.id)) : [...allowed, ref]);
+  const targets = (Object.keys(HARNESS_LABELS) as HarnessApiProfileProvider[]).flatMap((engine) =>
+    (listing.profiles[engine] ?? [])
+      .filter((p) => !(engine === provider && p.id === profileId))
+      .map((p) => ({ ref: { provider: engine, id: p.id }, name: p.name })),
+  );
+  return (
+    <div style={{ marginTop: 12 }} data-testid="api-profile-content-policy">
+      <label htmlFor={checkboxId} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text)" }}>
+        <input id={checkboxId} type="checkbox" checked={contained} disabled={disabled} onChange={(e) => onPolicy(e.target.checked ? "contained" : "open")} />
+        Keep this profile&rsquo;s content contained
+      </label>
+      <div style={helpStyle}>
+        {contained
+          ? `A chat on ${profileName} keeps its content here: its agent can start sessions, jobs and automations only on ${profileName} or a profile allowed below, and the chat's profile switch, hand-off and aside pickers offer only those. This guards against accidents and prompt-injected agents, not a determined one: tools such as Bash or curl can still send content out.`
+          : `Open: a chat on ${profileName} may hand its content to any profile, including from its agent's tools.`}
+      </div>
+      {contained && (
+        <fieldset style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "8px 10px", marginTop: 8, maxWidth: 420 }}>
+          <legend style={{ fontSize: 12, color: "var(--text-muted)", padding: "0 4px" }}>Profiles its content may also go to</legend>
+          {targets.length === 0 && <div style={helpStyle}>No other profiles yet.</div>}
+          {targets.map(({ ref, name }) => (
+            <label
+              key={`${ref.provider}:${ref.id}`}
+              style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text)", padding: "2px 0" }}
+            >
+              <input type="checkbox" checked={isAllowed(ref)} disabled={disabled} onChange={() => toggle(ref)} />
+              {HARNESS_LABELS[ref.provider]} · {name}
+            </label>
+          ))}
+        </fieldset>
+      )}
+    </div>
+  );
 }

@@ -63,6 +63,14 @@ interface Props {
    * picked, even when that engine has only Default.
    */
   sourceProfileName?: string;
+  /** For a contained source: the profiles of an engine it allows (`allowedTargetProfiles`); `null`: any. */
+  allowedTargetsFor?: (provider: ForkProvider) => string[] | null;
+  /**
+   * The harness the tray is set to (null: the chat's own), as it changes and
+   * null again on unmount — so the composer's aside shortcut can follow it
+   * rather than ask somewhere the tray doesn't show.
+   */
+  onTargetChange?: (target: AsideTarget | null) => void;
   onAsk: (options: AskAsideOptions) => Promise<AskAsideResult>;
 }
 
@@ -130,6 +138,8 @@ export default function AskAsideControls({
   sameEngineBlockedReason,
   profileListing = null,
   sourceProfileName,
+  allowedTargetsFor,
+  onTargetChange,
   onAsk,
 }: Props) {
   const isMobile = useIsMobile();
@@ -137,6 +147,12 @@ export default function AskAsideControls({
   const chip = { ...chipStyle, minHeight: isMobile ? 44 : chipStyle.minHeight, ...(isMobile && { padding: "2px 12px", fontSize: 13 }) };
   const [readOnly, setReadOnly] = useState(getAsideReadOnly);
   const [target, setTarget] = useState<AsideTarget | null>(null);
+  const onTargetChangeRef = useRef(onTargetChange);
+  onTargetChangeRef.current = onTargetChange;
+  useEffect(() => {
+    onTargetChangeRef.current?.(target);
+  }, [target]);
+  useEffect(() => () => onTargetChangeRef.current?.(null), []);
   const [recent, setRecent] = useState(getAsideRecentTarget);
   // Another engine: its profile, starting on its remembered pick or active one, and shown.
   const otherEngine = !!target && target.provider !== chatProvider;
@@ -145,7 +161,8 @@ export default function AskAsideControls({
     otherEngine && profileListing
       ? chooseApiProfile({ listing: profileListing, provider: target!.provider, remembered: getDefaultApiProfiles()[target!.provider] })
       : undefined;
-  const mustPick = otherEngine && sourceProfileName !== undefined && profileListing !== null;
+  const allowedIds = otherEngine ? (allowedTargetsFor?.(target!.provider) ?? null) : null;
+  const mustPick = otherEngine && (sourceProfileName !== undefined || !!allowedIds) && profileListing !== null;
   const targetProfile = otherEngine
     ? mustPick
       ? (pickedProfiles[target!.provider] ?? "")
@@ -154,9 +171,11 @@ export default function AskAsideControls({
   const blockedReason =
     baseBlockedReason ??
     (otherEngine
-      ? mustPick && !targetProfile
-        ? `This chat runs on the ${sourceProfileName} API profile: choose the ${harnessLabel(target!.provider)} API profile for this aside.`
-        : undefined
+      ? allowedIds && allowedIds.length === 0
+        ? `This chat's API profile (${sourceProfileName ?? "current"}) keeps its content contained and allows no ${harnessLabel(target!.provider)} profile. Allow one in Settings → API to ask there.`
+        : mustPick && !targetProfile
+          ? `This chat runs on the ${sourceProfileName} API profile: choose the ${harnessLabel(target!.provider)} API profile for this aside.`
+          : undefined
       : sameEngineBlockedReason);
   const modelId = useId();
   const blockedId = useId();
@@ -249,7 +268,7 @@ export default function AskAsideControls({
           {target.provider === "pi" && <PiModelSelector {...selectorProps} providerId={piProviderId} />}
         </div>
       )}
-      {otherEngine && (mustPick || targetProfile) && (
+      {otherEngine && !(allowedIds && allowedIds.length === 0) && (mustPick || targetProfile) && (
         <div style={{ flex: "1 1 160px", minWidth: 140, maxWidth: 280, fontSize: 12 }}>
           <ApiProfilePicker
             listing={profileListing}
@@ -259,6 +278,7 @@ export default function AskAsideControls({
             notice={!mustPick && pickedProfiles[target!.provider] === undefined ? profileChoice?.notice : undefined}
             label="Aside API profile"
             requirePick={mustPick ? "Choose a profile…" : undefined}
+            allowedIds={allowedIds}
           />
         </div>
       )}

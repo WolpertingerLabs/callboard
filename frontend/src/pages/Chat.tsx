@@ -50,6 +50,10 @@ import {
   deleteDraft,
   fetchDraftImages,
   forkChat,
+  apiProfileGuard,
+  API_PROFILE_CHANGED,
+  API_PROFILE_CONTAINED,
+  ApiCodedError,
   createAside,
   AsidesUnsupportedError,
   AsideRequestError,
@@ -139,7 +143,9 @@ import ProviderBadge from "../components/ProviderBadge";
 import ApiProfileChip from "../components/ApiProfileChip";
 import ApiProfilePicker from "../components/ApiProfilePicker";
 import { API_PROFILES_FAILED_REASON, useApiProfilesState } from "../hooks/useApiProfiles";
-import { apiProfileProviderOf, chooseApiProfile } from "../utils/apiProfileChoice";
+import { allowedTargetProfiles, apiProfileProviderOf, chooseApiProfile } from "../utils/apiProfileChoice";
+
+const FORK_PROVIDER_LABELS: Record<ForkProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi" };
 import ToolCallBubble from "../components/ToolCallBubble";
 import { ChatGalleryProvider } from "../components/gallery/ChatGallery";
 import SandboxDeliveries from "../components/SandboxDeliveries";
@@ -1213,12 +1219,16 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       }
       forkingRef.current = true;
       try {
-        const newChat = await forkChat(id, timestamp, opts);
+        const newChat = await forkChat(id, timestamp, { ...opts, ...apiProfileGuard(expectedProfileRef.current) });
         onChatListRefresh?.();
         navigate(`/chat/${newChat.id}`);
       } catch (err) {
         console.error("Failed to fork chat:", err);
-        window.alert(errorMessage(err, "Failed to fork chat"));
+        if (err instanceof ApiCodedError && (err.code === API_PROFILE_CHANGED || err.code === API_PROFILE_CONTAINED)) {
+          // Switched elsewhere (or contained): nothing was forked. Show the chat as it is now.
+          refreshChatMetaRef.current(id);
+          window.alert(apiProfileRefusalTextRef.current(err));
+        } else window.alert(errorMessage(err, "Failed to fork chat"));
       } finally {
         forkingRef.current = false;
       }
@@ -1388,6 +1398,28 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     pendingApiProfile !== null
       ? `A switch to the ${profileName(pendingApiProfile)} API profile is staged for your next message. Send a message normally to apply it first, or cancel it in the Model menu.`
       : undefined;
+  /**
+   * A profile refusal the daemon gave this chat's last send or fork — switched
+   * elsewhere (`api_profile_changed`), or contained (`api_profile_contained`)
+   * — shown under the composer until the next accepted send.
+   */
+  const [profileNotice, setProfileNotice] = useState<{ chatId: string; message: string } | null>(null);
+  const apiProfileRefusalText = (refusal: { code?: unknown; currentApiProfile?: unknown; error?: unknown; message?: unknown }): string => {
+    if (refusal.code === API_PROFILE_CHANGED) {
+      const now = typeof refusal.currentApiProfile === "string" ? profileName(refusal.currentApiProfile) : "another API profile";
+      return `This chat was switched to the ${now} API profile elsewhere, so nothing was sent. Check the profile before sending again; your message is kept.`;
+    }
+    if (refusal.code === API_PROFILE_CONTAINED) {
+      return "This chat's API profile keeps its content contained, and that target isn't one it allows, so nothing was sent. Allow it in Settings → API (the profile's content policy) to move this chat's content there.";
+    }
+    const text = typeof refusal.error === "string" ? refusal.error : typeof refusal.message === "string" ? refusal.message : "";
+    return text || "The API profile refused this.";
+  };
+  /** What sends to this chat carry as `expectedApiProfile`: the profile shown as current (none for an older daemon). */
+  const expectedProfileRef = useRef<string | null>(null);
+  expectedProfileRef.current = id && profilesStatus !== "unsupported" ? currentApiProfile : null;
+  const apiProfileRefusalTextRef = useRef(apiProfileRefusalText);
+  apiProfileRefusalTextRef.current = apiProfileRefusalText;
   /** A chat whose profile was deleted refuses to run until it is switched: say so before a send is lost. */
   const deletedProfileBlockedReason =
     id && currentApiProfileDeleted && pendingApiProfile === null
@@ -1430,6 +1462,14 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       })
       .catch(() => {});
   };
+  // Back online after a drop (a laptop waking, a flaky tunnel): the chat may
+  // have been switched meanwhile, and no run ending here would tell us.
+  useEffect(() => {
+    if (!id) return;
+    const onOnline = () => refreshChatMetaRef.current(id);
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [id]);
   const chatRunning = !!id && (streaming || !!globalSessionActive);
   const chatWasRunningRef = useRef<{ id: string | undefined; running: boolean }>({ id, running: chatRunning });
   useEffect(() => {
@@ -3225,13 +3265,14 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           if (pendingModel !== null) {
             body.model = pendingModel;
           }
-          // Always the profile the UI shows as next, once the daemon has
-          // profiles: a staged switch, else the chat's current one. Never
-          // "omitted = whatever the server holds", which may be a profile
-          // another tab switched to after this tab last read the chat.
-          // Only an older daemon (no profiles at all) gets none; a listing that
-          // failed to load still names the chat's stored profile.
-          const sentApiProfile = pendingApiProfile ?? (profilesStatus !== "unsupported" ? currentApiProfile : null);
+          // The profile this tab shows as the chat's current one, as a guard
+          // (expectedApiProfile): the daemon refuses, before anything runs,
+          // if the chat was switched elsewhere since this tab read it. A
+          // switch is sent (apiProfile) only when the user staged one. Only an
+          // older daemon (no profiles at all) gets neither.
+          const guardsProfile = profilesStatus !== "unsupported";
+          Object.assign(body, apiProfileGuard(guardsProfile ? currentApiProfile : null));
+          const sentApiProfile = pendingApiProfile;
           if (sentApiProfile !== null) {
             body.apiProfile = sentApiProfile;
           }
@@ -3250,6 +3291,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
             signal: controller.signal,
           });
           answered = true;
+          if (res.ok) setProfileNotice((current) => (current?.chatId === id ? null : current));
           // Accepted: the server has stored the profile the send carried. Show
           // it now (the staged switch is applied, so the chip and the hold
           // block clear for this very run), then confirm from the server.
@@ -3278,6 +3320,22 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
               notFromComposer,
               message: errorData.message || "There are uncommitted changes that would be affected by this branch switch.",
             });
+            setStreaming(false);
+            clearInFlightMessages();
+            resyncAfterRefusal();
+            return;
+          }
+
+          // The chat was switched to another profile elsewhere since this tab
+          // read it (expectedApiProfile): nothing ran. Re-read the chat so the
+          // header shows its profile, say so, and keep the message for a
+          // deliberate fresh send.
+          if (id && (errorData.code === API_PROFILE_CHANGED || errorData.code === API_PROFILE_CONTAINED)) {
+            const refusedForId = id;
+            if (!notFromComposer) promptInputSetValue?.((current) => (current === "" ? prompt : current));
+            onRefused?.();
+            setProfileNotice({ chatId: refusedForId, message: apiProfileRefusalText(errorData) });
+            refreshChatMetaRef.current(refusedForId);
             setStreaming(false);
             clearInFlightMessages();
             resyncAfterRefusal();
@@ -3832,6 +3890,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
             // Another engine: the profile picked for it, shown in the tray.
             ...(target.provider !== chatProvider && target.apiProfile && { apiProfile: target.apiProfile }),
           }),
+          ...apiProfileGuard(expectedProfileRef.current),
           chatView: originatingChatView(),
           activePlugins: activePluginIds,
         });
@@ -3860,7 +3919,16 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         return created.started ? "started" : "created";
       } catch (err) {
         console.error("Failed to create aside:", err);
-        setAsideError({ chatId, message: err instanceof AsidesUnsupportedError ? err.message : errorMessage(err, "Failed to create the aside") });
+        const profileRefusal = err instanceof AsideRequestError && (err.code === API_PROFILE_CHANGED || err.code === API_PROFILE_CONTAINED);
+        if (profileRefusal) refreshChatMetaRef.current(chatId);
+        setAsideError({
+          chatId,
+          message: profileRefusal
+            ? apiProfileRefusalTextRef.current(err)
+            : err instanceof AsidesUnsupportedError
+              ? err.message
+              : errorMessage(err, "Failed to create the aside"),
+        });
         // Only a refusal of the chosen harness/model counts against it.
         return err instanceof AsideRequestError && err.targetRefused ? "refused" : "failed";
       } finally {
@@ -4178,6 +4246,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
    */
   const enqueueOffered =
     !!id && !embedded && !nativeAgent && !isRetiredHarness && !chatJobRunId && (globalSessionActive ? globalSessionActive.type === "web" : streaming);
+  const [trayAsideProvider, setTrayAsideProvider] = useState<ForkProvider | null>(null);
   const asideOffered = !!id && !embedded && !nativeAgent && !isRetiredHarness && messages.length > 0;
   const sendVariants = useMemo<SendVariants | undefined>(() => {
     const variants: SendVariants = {};
@@ -4189,10 +4258,28 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       if (profileBlocked) variants.aside = { enabled: false, reason: profileBlocked, whenUnavailable: "menu" };
       else if (composerLeadsWithCommand) variants.aside = { enabled: false, reason: ASIDE_COMMAND_BLOCKED };
       else if (asideInFlight) variants.aside = { enabled: false, reason: ASIDE_IN_FLIGHT };
+      // The shortcut asks on the chat's own engine; while the tray shows
+      // another, it would ask somewhere other than what is on screen.
+      else if (trayAsideProvider && trayAsideProvider !== chatProvider)
+        variants.aside = {
+          enabled: false,
+          reason: `The aside tray is set to ${FORK_PROVIDER_LABELS[trayAsideProvider]}: ask with its Ask as aside button, or set it back to the chat's engine.`,
+          whenUnavailable: "menu",
+        };
       else variants.aside = { enabled: true };
     }
     return Object.keys(variants).length > 0 ? variants : undefined;
-  }, [enqueueOffered, asideOffered, composerLeadsWithCommand, asideInFlight, ASIDE_IN_FLIGHT, profileSwitchBlockedReason, deletedProfileBlockedReason]);
+  }, [
+    enqueueOffered,
+    asideOffered,
+    composerLeadsWithCommand,
+    asideInFlight,
+    ASIDE_IN_FLIGHT,
+    profileSwitchBlockedReason,
+    deletedProfileBlockedReason,
+    trayAsideProvider,
+    chatProvider,
+  ]);
   const handleSendVariant = useCallback(
     async (variant: SendVariant, prompt: string, files: File[]): Promise<void> => {
       switch (variant) {
@@ -5716,13 +5803,32 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                   listing={profileListing}
                   provider={composerProvider}
                   value={pendingApiProfile ?? currentApiProfile}
-                  onChange={(v) => setPendingApiProfile(v === currentApiProfile ? null : v)}
+                  onChange={(v) => {
+                    if (v === currentApiProfile) return setPendingApiProfile(null);
+                    // Leaving a named profile moves the chat's whole history to the
+                    // new one on the next send: never by a slip of the select.
+                    if (id && currentApiProfile !== "default" && !currentApiProfileDeleted) {
+                      const count = messages.length;
+                      const ok = window.confirm(
+                        `This chat's history (${count} message${count === 1 ? "" : "s"}) will be sent to the ${profileName(v)} API profile with your next message, leaving ${profileName(currentApiProfile)}. Stage this switch?`,
+                      );
+                      if (!ok) return;
+                    }
+                    setPendingApiProfile(v);
+                  }}
+                  allowedIds={id ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, chatProvider) : null}
                   notice={
                     currentApiProfileDeleted && pendingApiProfile === null
                       ? "This chat's API profile was deleted, so it will not run. Pick a profile to send your next message."
                       : undefined
                   }
-                  hint={id ? "Kept for every later message once you send." : undefined}
+                  hint={
+                    id
+                      ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, chatProvider)
+                        ? `Kept for every later message once you send. ${profileName(currentApiProfile)} keeps its content contained: only the profiles it allows (Settings → API) are offered.`
+                        : "Kept for every later message once you send."
+                      : undefined
+                  }
                 />
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>Applies on your next message.</div>
@@ -5848,6 +5954,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     sameEngineBlockedReason={profileSwitchBlockedReason}
                     profileListing={profileListing}
                     sourceProfileName={sourceProfileName}
+                    onTargetChange={(target) => setTrayAsideProvider(target?.provider ?? null)}
+                    allowedTargetsFor={(provider) =>
+                      id ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, provider) : null
+                    }
                     onAsk={handleAskAside}
                   />
                 ) : undefined
@@ -5856,6 +5966,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           }
           disabled={!!nativeAgent || (!id && streaming)}
           sendBlockedReason={composerBlockedReason}
+          composerNotice={profileNotice && profileNotice.chatId === id ? profileNotice.message : undefined}
           sendBlockedAction={
             !id && profilesStatus === "failed" && composerBlockedReason === API_PROFILES_FAILED_REASON ? { label: "Retry", onClick: retryProfiles } : undefined
           }
@@ -5982,6 +6093,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         from={forkSourceProvider}
         profileListing={profileListing}
         sourceProfileName={sourceProfileName}
+        allowedTargetIds={
+          id && pendingHandoff ? allowedTargetProfiles(profileListing, { provider: chatProvider, id: currentApiProfile }, pendingHandoff.provider) : null
+        }
         onCancel={() => setPendingHandoff(null)}
         onConfirm={({ model, apiProfile }) => {
           const handoff = pendingHandoff;

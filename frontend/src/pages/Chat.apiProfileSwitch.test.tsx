@@ -85,6 +85,7 @@ vi.mock("../components/PromptInput", async (importOriginal) => {
     accessory?: ReactNode;
     onSetValue?: (setter: (value: Update) => void) => void;
     sendBlockedReason?: string;
+    composerNotice?: string;
     menuItems?: { key: string; label: string; title?: string; onClick: () => void }[];
     voiceScope?: unknown;
   }) {
@@ -123,6 +124,7 @@ vi.mock("../components/PromptInput", async (importOriginal) => {
       <div>
         {props.accessory}
         {props.sendBlockedReason && <div role="note">{props.sendBlockedReason}</div>}
+        {props.composerNotice && <div data-testid="composer-notice">{props.composerNotice}</div>}
         <textarea aria-label="Composer" value={text} onChange={(e) => setText(e.target.value)} />
         <button type="button" onClick={() => (props.onSend(text), setText(""))}>
           send
@@ -196,8 +198,15 @@ beforeEach(() => {
         };
       }
       if (url === "/api/chats/original/message" && method === "POST") {
-        // Like the daemon: an accepted send stores the profile it named (Default as no stamp).
-        const sent = typeof init?.body === "string" ? (JSON.parse(init.body) as { apiProfile?: string }) : {};
+        // Like the daemon (the expectedApiProfile contract): a send whose
+        // expected profile isn't the stored one is refused before anything
+        // runs; an accepted one stores the profile it switched to (Default as
+        // no stamp).
+        const sent = typeof init?.body === "string" ? (JSON.parse(init.body) as { apiProfile?: string; expectedApiProfile?: string }) : {};
+        const stored = (JSON.parse(state.metadata) as { apiProfileId?: string }).apiProfileId ?? "default";
+        if (sent.expectedApiProfile && sent.expectedApiProfile !== stored) {
+          return json(409, { error: "This chat's API profile changed.", code: "api_profile_changed", currentApiProfile: stored });
+        }
         if (sent.apiProfile) {
           const meta = JSON.parse(state.metadata) as Record<string, unknown>;
           if (sent.apiProfile === "default") delete meta.apiProfileId;
@@ -316,22 +325,24 @@ describe("a staged profile switch", () => {
   });
 });
 
-describe("every send names the profile the UI shows", () => {
-  it("a plain send with nothing staged still carries the chat's profile explicitly", async () => {
+describe("every send names the profile it was shown (expectedApiProfile), and switches only when staged", () => {
+  it("a plain send carries the profile shown as a guard, and no switch", async () => {
     await open();
     type("hello");
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "send" }));
     });
     await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
-    expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "hello", apiProfile: "default" });
+    const body = posts("/api/chats/original/message")[0];
+    expect(body).toMatchObject({ prompt: "hello", expectedApiProfile: "default" });
+    expect(body).not.toHaveProperty("apiProfile");
   });
 
-  it("the reviewer's sequence: HIPAA → switch to Regular → run stopped elsewhere → back to HIPAA sends on HIPAA", async () => {
+  it("the round-2 sequence: HIPAA → switch to Regular → run stopped elsewhere → back to HIPAA sends on HIPAA", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     const { getChat } = await import("../api");
     state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
     const view = await open();
-    // Stage Regular (Default) and send: the switch is applied by that send.
     fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
     fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "default" } });
     expect(screen.getByTestId("api-profile-chip").textContent).toContain("Regular");
@@ -341,20 +352,17 @@ describe("every send names the profile the UI shows", () => {
       fireEvent.click(screen.getByRole("button", { name: "send" }));
     });
     await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
-    expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "REG-11", apiProfile: "default" });
-    // Accepted: applied at once — Regular is Default, so no chip at all, and no
-    // "staged" reason blocking Enqueue Send for this very run — and re-read from the server.
+    expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "REG-11", apiProfile: "default", expectedApiProfile: "prof_hipaa" });
+    // Accepted: applied at once, and re-read from the server.
     await waitFor(() => expect(screen.queryByTestId("api-profile-chip")).toBeNull());
     expect(screen.getByRole("button", { name: "enqueue send" })).toHaveProperty("disabled", false);
     expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore);
-    // The run is stopped from outside this tab: its stream just ends, no completion frame.
     const readsDuring = vi.mocked(getChat).mock.calls.length;
     await act(async () => {
       endMessageStream!();
     });
     await waitFor(() => expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsDuring));
     view.rerender(tree());
-    // Change of mind: HIPAA again. It is a real switch, and the send carries it.
     fireEvent.click(screen.getByRole("button", { name: /^menu Model/ }));
     fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "prof_hipaa" } });
     expect(screen.getByTestId("api-profile-chip").textContent).toContain("HIPAA");
@@ -363,21 +371,74 @@ describe("every send names the profile the UI shows", () => {
       fireEvent.click(screen.getByRole("button", { name: "send" }));
     });
     await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(2));
-    expect(posts("/api/chats/original/message")[1]).toMatchObject({ prompt: "PHI-12", apiProfile: "prof_hipaa" });
+    expect(posts("/api/chats/original/message")[1]).toMatchObject({ prompt: "PHI-12", apiProfile: "prof_hipaa", expectedApiProfile: "default" });
   });
 
-  it("even if this tab's view of the chat is stale, the send names what the UI shows — never 'omitted = whatever the server holds'", async () => {
-    // The server moved the chat to Regular (another tab); this tab still reads HIPAA and shows it.
-    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+  it("round 3, the reconnect case: a tab that missed a switch made elsewhere never switches the chat back — refused, told, draft kept", async () => {
+    const { getChat } = await import("../api");
+    // Tab opens on a Regular chat…
     await open();
-    state.metadata = "{}";
-    expect(screen.getByTestId("api-profile-chip").textContent).toContain("HIPAA");
-    type("PHI-13");
+    expect(screen.queryByTestId("api-profile-chip")).toBeNull();
+    // …loses its connection; another device switches the chat to HIPAA.
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+    const readsBefore = vi.mocked(getChat).mock.calls.length;
+    type("REG-52");
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "send" }));
     });
     await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(1));
-    expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "PHI-13", apiProfile: "prof_hipaa" });
+    const body = posts("/api/chats/original/message")[0];
+    // What it was shown, as a guard — never a switch.
+    expect(body).toMatchObject({ prompt: "REG-52", expectedApiProfile: "default" });
+    expect(body).not.toHaveProperty("apiProfile");
+    // Refused: still HIPAA on the server; the tab says so, shows it, keeps the draft.
+    expect(JSON.parse(state.metadata)).toEqual({ apiProfileId: "prof_hipaa" });
+    expect((await screen.findByTestId("composer-notice")).textContent).toMatch(/switched to the HIPAA API profile elsewhere/);
+    await waitFor(() => expect((screen.getByLabelText("Composer") as HTMLTextAreaElement).value).toBe("REG-52"));
+    expect(vi.mocked(getChat).mock.calls.length).toBeGreaterThan(readsBefore);
+    await waitFor(() => expect(screen.getByTestId("api-profile-chip").textContent).toContain("HIPAA"));
+    // A deliberate fresh send now goes on what it shows, and the notice clears.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "send" }));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/message")).toHaveLength(2));
+    expect(posts("/api/chats/original/message")[1]).toMatchObject({ prompt: "REG-52", expectedApiProfile: "prof_hipaa" });
+    await waitFor(() => expect(screen.queryByTestId("composer-notice")).toBeNull());
+  });
+
+  it("a fork or hand-off carries the guard too, and a refusal is explained and re-reads the chat", async () => {
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await open();
+    replies["POST /api/chats/original/fork"] = [{ status: 409, body: { error: "changed", code: "api_profile_changed", currentApiProfile: "prof_hipaa" } }];
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    await act(async () => {
+      fireEvent.click(screen.getByText("Fork here"));
+    });
+    await waitFor(() => expect(posts("/api/chats/original/fork")).toHaveLength(1));
+    expect(posts("/api/chats/original/fork")[0]).toMatchObject({ expectedApiProfile: "default" });
+    await waitFor(() => expect(alert).toHaveBeenCalledWith(expect.stringMatching(/switched to the HIPAA API profile elsewhere/)));
+  });
+});
+
+describe("leaving a named profile", () => {
+  it("asks first, naming how much history goes where; declining stages nothing", async () => {
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+    fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "default" } });
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/This chat's history \(2 messages\) will be sent to the Regular API profile/));
+    expect(screen.getByTestId("api-profile-chip").textContent).toBe("HIPAA");
+    confirm.mockReturnValue(true);
+    fireEvent.change(screen.getByLabelText("API profile"), { target: { value: "default" } });
+    await waitFor(() => expect(screen.getByTestId("api-profile-chip").textContent).toContain("→ Regular"));
+  });
+
+  it("entering one from Default doesn't ask", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await open();
+    await stageHipaa();
+    expect(confirm).not.toHaveBeenCalled();
   });
 });
 
@@ -484,5 +545,73 @@ describe("a chat on a deleted profile", () => {
     expect(await screen.findByText(/API profile no longer exists/)).toBeTruthy();
     expect(screen.queryByText("Network error occurred")).toBeNull();
     await waitFor(() => expect((screen.getByLabelText("Composer") as HTMLTextAreaElement).value).toBe("PHI-6"));
+  });
+});
+
+describe("a chat on a contained profile", () => {
+  const CONTAINED = {
+    ...LISTING,
+    profiles: {
+      ...LISTING.profiles,
+      "claude-code": [
+        { id: "default", name: "Regular", contentPolicy: "open" },
+        {
+          id: "prof_hipaa",
+          name: "HIPAA",
+          openRouterProfileId: "none",
+          contentPolicy: "contained",
+          allowedHandoffProfiles: [{ provider: "codex", id: "prof_cx" }],
+        },
+      ],
+    },
+  };
+  beforeEach(async () => {
+    const api = await import("../api");
+    vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: CONTAINED as typeof LISTING }));
+    state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+  });
+  afterEach(async () => {
+    const api = await import("../api");
+    vi.mocked(api.fetchApiProfiles).mockImplementation(async () => ({ listing: LISTING }));
+  });
+
+  it("the composer's profile switch offers only the profiles it allows (here, none other on its engine), and says why", async () => {
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+    expect(await screen.findByText(/HIPAA keeps its content contained: only the profiles it allows/)).toBeTruthy();
+    const picker = screen.getByLabelText("API profile") as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.value)).toEqual(["prof_hipaa"]);
+  });
+
+  it("a hand-off lists only the allowed profiles of that engine", async () => {
+    await open();
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText("Codex"));
+    const picker = (await screen.findByLabelText("Codex API profile")) as HTMLSelectElement;
+    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["prof_cx"]);
+    expect(picker.value).toBe("");
+    expect(screen.getByText(/keeps its content contained\. Choose one of the Codex profiles it allows/)).toBeTruthy();
+  });
+
+  it("a hand-off to an engine it allows nothing on is refused, saying where to allow one", async () => {
+    await open();
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText("pi"));
+    expect(await screen.findByText(/allows no pi profile\. To hand it off, allow one in Settings → API/)).toBeTruthy();
+    expect(screen.queryByLabelText("pi API profile")).toBeNull();
+    expect((screen.getByRole("button", { name: "Continue in pi" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("a fork the daemon refuses as contained is explained as such", async () => {
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await open();
+    replies["POST /api/chats/original/fork"] = [{ status: 409, body: { error: "contained", code: "api_profile_contained" } }];
+    fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+    fireEvent.click(screen.getByText("Codex"));
+    fireEvent.change(await screen.findByLabelText("Codex API profile"), { target: { value: "prof_cx" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Continue in Codex on Codex HIPAA" }));
+    });
+    await waitFor(() => expect(alert).toHaveBeenCalledWith(expect.stringMatching(/keeps its content contained/)));
   });
 });

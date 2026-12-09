@@ -81,13 +81,15 @@ describe("the profile listing", () => {
   it("fetchApiProfiles tells an older daemon (404, or not a listing) from a failure", async () => {
     stubFetch(good);
     await expect(fetchApiProfiles()).resolves.toEqual({ listing: good });
+    // Every route 404s (so /system-info too): not a daemon answering — a failure.
     stubFetch({ error: "Not found" }, { ok: false, status: 404 });
-    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
     stubFetch({ something: "else" });
     await expect(fetchApiProfiles()).resolves.toBe("unsupported");
-    // An older daemon's app-shell catch-all: not JSON at all.
+    // Not JSON at all, and /system-info isn't JSON either: something in front
+    // of the daemon (a tunnel's error page), not an older daemon.
     stubFetch(null, { json: async () => JSON.parse("<!doctype html>") });
-    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
     stubFetch({ error: "boom" }, { ok: false, status: 500 });
     await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
     vi.stubGlobal(
@@ -97,6 +99,45 @@ describe("the profile listing", () => {
       }),
     );
     await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
+  });
+
+  it("a 404 or non-listing counts as an older daemon only once /system-info answers as one", async () => {
+    const route = (profiles: () => unknown, systemInfo: () => unknown) =>
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => (String(url).endsWith("/agent-settings/profiles") ? profiles() : systemInfo())),
+      );
+    const json = (status: number, body: unknown) => ({ ok: status < 400, status, json: async () => body });
+    const html = (status: number) => ({ ok: status < 400, status, json: async () => JSON.parse("<html>") });
+    // A daemon from before profiles: the listing is unknown, system-info answers.
+    route(
+      () => json(404, { error: "Not found" }),
+      () => json(200, { version: "1.0.60" }),
+    );
+    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    // Its app shell (an HTML 200) for the unknown route: same.
+    route(
+      () => html(200),
+      () => json(200, { version: "1.0.60" }),
+    );
+    await expect(fetchApiProfiles()).resolves.toBe("unsupported");
+    // A proxy answering 404 for everything, or an HTML error page: a failure.
+    route(
+      () => json(404, {}),
+      () => json(404, {}),
+    );
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
+    route(
+      () => html(200),
+      () => html(200),
+    );
+    await expect(fetchApiProfiles()).rejects.toBeInstanceOf(ApiProfilesUnavailableError);
+    // A daemon that says it has profiles but whose listing 404s (a proxy rule): a failure.
+    route(
+      () => json(404, {}),
+      () => json(200, { version: "1.0.80", apiProfiles: true }),
+    );
+    await expect(fetchApiProfiles()).rejects.toThrow(/has API profiles/);
   });
 
   it("fetchApiProfiles gives up after API_PROFILES_TIMEOUT_MS (10 s) with no answer: a failure, not 'no profiles'", async () => {

@@ -34,6 +34,11 @@ export interface ApiProfilePickerProps {
    * a named profile for another engine.
    */
   requirePick?: string;
+  /**
+   * The only profiles to offer (a contained source's allowed targets, see
+   * `allowedTargetProfiles`); `null`/omitted offers every profile.
+   */
+  allowedIds?: string[] | null;
 }
 
 export default function ApiProfilePicker({
@@ -47,17 +52,22 @@ export default function ApiProfilePicker({
   label = "API profile",
   followActiveLabel,
   requirePick,
+  allowedIds,
 }: ApiProfilePickerProps) {
   const id = useId();
   const noticeId = useId();
   if (!listing) return null;
   const key = apiProfileProviderOf(provider);
-  const profiles = listing.profiles[key] ?? [];
+  const listed = listing.profiles[key] ?? [];
+  const profiles = allowedIds ? listed.filter((p) => allowedIds.includes(p.id)) : listed;
   const active = listing.active[key];
   const unpicked = requirePick !== undefined && value === "";
   const known = unpicked || (followActiveLabel !== undefined && value === "") || profiles.some((p) => p.id === value);
   // A deleted current profile always gets the select: it is how the chat is switched back to a live one.
-  const showSelect = requirePick !== undefined || hasProfileChoice(listing, provider) || !known;
+  // A contained source narrowing the list still shows it (and the hint saying
+  // why), even down to one: the user sees what is and isn't offered.
+  const restricted = !!allowedIds && profiles.length < listed.length;
+  const showSelect = requirePick !== undefined || restricted || hasProfileChoice(listing, provider) || !known;
   if (!showSelect && !notice) return null;
   return (
     <div style={{ marginBottom: 12 }} data-testid="api-profile-picker">

@@ -186,6 +186,34 @@ describe("Settings → API: editing a named profile", () => {
     await waitFor(() => expect(baseUrl.closest("fieldset")?.disabled).toBe(false));
   });
 
+  it("a contained profile's policy and allowed targets save at once from the bar", async () => {
+    (h.listing as { profiles: { "claude-code": Record<string, unknown>[] } }).profiles["claude-code"][1] = {
+      id: "prof_hipaa",
+      name: "HIPAA",
+      openRouterProfileId: "none",
+      contentPolicy: "contained",
+      allowedHandoffProfiles: [],
+    };
+    const bar = await editHipaa();
+    const policy = within(bar).getByTestId("api-profile-content-policy");
+    const contained = within(policy).getByLabelText("Keep this profile’s content contained") as HTMLInputElement;
+    expect(contained.checked).toBe(true);
+    // Every other harness profile is a possible target, the profile itself is not.
+    expect(within(policy).queryByLabelText(/Claude Code · HIPAA/)).toBeNull();
+    fireEvent.click(within(policy).getByLabelText("Codex · Default"));
+    await waitFor(() =>
+      expect(h.updateApiProfile).toHaveBeenCalledWith("claude-code", "prof_hipaa", { allowedHandoffProfiles: [{ provider: "codex", id: "default" }] }),
+    );
+    fireEvent.click(contained);
+    await waitFor(() => expect(h.updateApiProfile).toHaveBeenCalledWith("claude-code", "prof_hipaa", { contentPolicy: "open" }));
+  });
+
+  it("a daemon whose listing has no content policy shows no policy controls", async () => {
+    const bar = await editHipaa();
+    await screen.findByLabelText(/^Base URL/);
+    expect(within(bar).queryByTestId("api-profile-content-policy")).toBeNull();
+  });
+
   it("Delete says how many chats run on the profile before deleting it", async () => {
     const bar = await editHipaa();
     fireEvent.click(within(bar).getByRole("button", { name: "Delete" }));

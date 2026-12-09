@@ -67,4 +67,35 @@ describe("AskAsideControls and API profiles", () => {
     await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(1));
     expect(onAsk.mock.calls[0][0]).toMatchObject({ target: { provider: "pi", apiProfile: "default" } });
   });
+
+  it("reports the harness it is set to, and null when it unmounts — so the composer's aside shortcut can follow it", () => {
+    const onTargetChange = vi.fn();
+    const view = render(<AskAsideControls chatProvider="claude-code" busy={false} profileListing={listing} onTargetChange={onTargetChange} onAsk={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "codex" } });
+    expect(onTargetChange).toHaveBeenLastCalledWith({ provider: "codex" });
+    view.unmount();
+    expect(onTargetChange).toHaveBeenLastCalledWith(null);
+  });
+
+  it("a contained source offers only the profiles it allows there, and refuses an engine it allows none on", async () => {
+    const onAsk = vi.fn(async (_options: unknown) => "started" as const);
+    render(
+      <AskAsideControls
+        chatProvider="claude-code"
+        busy={false}
+        profileListing={listing}
+        sourceProfileName="HIPAA"
+        allowedTargetsFor={(provider) => (provider === "codex" ? ["prof_cx"] : [])}
+        onAsk={onAsk}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "codex" } });
+    const picker = (await screen.findByLabelText("Aside API profile")) as HTMLSelectElement;
+    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["prof_cx"]);
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "pi" } });
+    expect(screen.queryByLabelText("Aside API profile")).toBeNull();
+    const ask = screen.getByRole("button", { name: /Ask as aside/ }) as HTMLButtonElement;
+    expect(ask.disabled).toBe(true);
+    expect(ask.title).toMatch(/keeps its content contained and allows no pi profile/);
+  });
 });

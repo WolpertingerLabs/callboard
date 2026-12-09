@@ -54,3 +54,24 @@ export function chooseApiProfile(input: {
 export function hasProfileChoice(listing: ApiProfilesListing | null, provider: string): boolean {
   return (listing?.profiles[apiProfileProviderOf(provider)]?.length ?? 0) > 1;
 }
+
+/**
+ * Where a chat's content on `source` (its engine and profile id) may be moved
+ * from the UI — a switch on the same engine, a hand-off or an aside on
+ * `targetProvider` — when its profile keeps content contained
+ * (`contentPolicy: "contained"`): the profile itself (same engine only) and
+ * the profiles it allows (`allowedHandoffProfiles`). `null`: no restriction —
+ * an open profile, Default, a profile the listing doesn't have, or a daemon
+ * whose listing predates content policies (no `contentPolicy` field).
+ */
+export function allowedTargetProfiles(listing: ApiProfilesListing | null, source: { provider: string; id: string }, targetProvider: string): string[] | null {
+  if (!listing || source.id === "default") return null;
+  const sourceKey = apiProfileProviderOf(source.provider);
+  const profile = listing.profiles[sourceKey]?.find((p) => p.id === source.id);
+  if (!profile || profile.contentPolicy !== "contained") return null;
+  const targetKey = apiProfileProviderOf(targetProvider);
+  const allowed = new Set<string>(sourceKey === targetKey ? [source.id] : []);
+  for (const ref of profile.allowedHandoffProfiles ?? []) if (ref.provider === targetKey) allowed.add(ref.id);
+  const targets = listing.profiles[targetKey] ?? [];
+  return targets.filter((p) => allowed.has(p.id)).map((p) => p.id);
+}

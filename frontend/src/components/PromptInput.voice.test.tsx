@@ -131,6 +131,9 @@ function expectNothingSent(c: { onSend: ReturnType<typeof vi.fn>; onSendVariant:
   expect(c.onSaveDraft).not.toHaveBeenCalled();
 }
 
+/** The voice row's live region — not the composer's send-status region beside it. */
+const voiceStatus = () => screen.getAllByRole("status").find((el) => el.getAttribute("aria-label") !== "Send status")!;
+
 describe("PromptInput voice input", () => {
   it("renders no mic without the voiceInput prop", () => {
     renderComposer({ voiceInput: undefined });
@@ -199,9 +202,9 @@ describe("PromptInput voice input", () => {
     await act(async () => fireEvent.click(c.mic()));
     expect(c.mic().getAttribute("aria-label")).toBe("Stop recording and transcribe");
     expect(c.mic().hasAttribute("aria-pressed")).toBe(false);
-    expect(screen.getByRole("status").textContent).toMatch(/Recording/);
-    expect(screen.getByRole("status").textContent).toMatch(/0:00/);
-    expect(screen.getByRole("status").textContent).toMatch(/5:00/);
+    expect(voiceStatus().textContent).toMatch(/Recording/);
+    expect(voiceStatus().textContent).toMatch(/0:00/);
+    expect(voiceStatus().textContent).toMatch(/5:00/);
 
     await act(async () => fireEvent.click(c.mic()));
     await waitFor(() => expect(c.textarea().value).toBe("hello dictated text world"));
@@ -231,7 +234,7 @@ describe("PromptInput voice input", () => {
     const c = renderComposer();
     await act(async () => fireEvent.click(c.mic()));
     await act(async () => fireEvent.click(c.mic()));
-    expect(screen.getByRole("status").textContent).toMatch(/Transcribing/);
+    expect(voiceStatus().textContent).toMatch(/Transcribing/);
     expect(c.mic().getAttribute("aria-busy")).toBe("true");
     await act(async () => resolve({ text: "ok", model: "m", durationMs: 1 }));
     expect(c.textarea().value).toBe("ok");
@@ -363,7 +366,7 @@ describe("PromptInput voice input", () => {
     const c = renderComposer();
     await act(async () => fireEvent.click(c.mic()));
     await act(async () => fireEvent.click(c.mic()));
-    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/upstream said no/));
+    await waitFor(() => expect(voiceStatus().textContent).toMatch(/upstream said no/));
     expect(c.textarea().value).toBe("");
     expectNothingSent(c);
   });

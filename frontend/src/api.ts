@@ -52,6 +52,8 @@ import type {
   TriggerFilter,
   AgentSettings,
   AgentSettingsResponse,
+  ApiProfileContentPolicy,
+  ApiProfileRef,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -148,6 +150,8 @@ export type {
   ApiProfileProvider,
   ApiProfilesListing,
   AgentSettingsResponse,
+  ApiProfileContentPolicy,
+  ApiProfileRef,
   KeyAliasInfo,
   EnrolledCaller,
   CustomTheme,
@@ -244,6 +248,56 @@ async function assertOk(res: Response, fallback: string): Promise<void> {
     const body = await res.json().catch(() => ({}));
     throw new Error(errorBodyMessage(body, fallback));
   }
+}
+
+/**
+ * A refusal whose body names a `code` (and, for `api_profile_changed`, the
+ * chat's `currentApiProfile`), so a caller can react to the specific case
+ * rather than show a generic failure.
+ */
+export class ApiCodedError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly currentApiProfile?: string,
+  ) {
+    super(message);
+    this.name = "ApiCodedError";
+  }
+  static async from(res: Response, fallback: string): Promise<ApiCodedError> {
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return new ApiCodedError(
+      errorBodyMessage(body, fallback),
+      res.status,
+      typeof body?.code === "string" ? body.code : undefined,
+      typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+    );
+  }
+}
+
+/**
+ * The API profile refusals a send can meet, by `code`:
+ * - `api_profile_changed`: the chat was switched (elsewhere) away from the
+ *   profile this tab showed — sent as `expectedApiProfile` — so nothing ran;
+ * - `api_profile_contained`: the chat's profile keeps its content on it, and
+ *   the target is not one it allows;
+ * - `api_profile_missing`: the profile no longer exists.
+ */
+export const API_PROFILE_CHANGED = "api_profile_changed";
+export const API_PROFILE_CONTAINED = "api_profile_contained";
+
+/**
+ * The guard every send to an existing chat carries once the daemon has
+ * profiles: `expectedApiProfile`, the profile this tab shows as the chat's
+ * current one (`"default"` when unstamped). The daemon refuses with 409
+ * `api_profile_changed` when the chat's stored profile differs, before
+ * anything runs, so a tab that missed a switch made elsewhere can never send
+ * on — or switch the chat back to — a profile the user isn't looking at.
+ * `apiProfile` itself is sent only for a switch the user staged.
+ */
+export function apiProfileGuard(expected: string | null | undefined): { expectedApiProfile?: string } {
+  return expected ? { expectedApiProfile: expected } : {};
 }
 
 /** One path segment, encoded — ids are opaque and never meant to add a `/`. */
@@ -712,20 +766,24 @@ export type ForkProvider = UiAgentProviderKind;
 export async function forkChat(
   id: string,
   timestamp: string,
-  opts?: { provider?: ForkProvider; model?: string; effort?: string; apiProfile?: string },
+  opts?: { provider?: ForkProvider; model?: string; effort?: string; apiProfile?: string; expectedApiProfile?: string },
 ): Promise<Chat> {
-  return request(`/chats/${seg(id)}/fork`, {
+  const res = await fetch(`${BASE}/chats/${seg(id)}/fork`, {
     method: "POST",
-    json: {
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
       timestamp,
       ...(opts?.provider && { provider: opts.provider }),
       ...(opts?.model && { model: opts.model }),
       ...(opts?.effort && { effort: opts.effort }),
       // A fork onto another engine names its profile there; same-engine forks keep the chat's.
       ...(opts?.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
-    },
-    error: "Failed to fork chat",
+      ...(opts?.expectedApiProfile && { expectedApiProfile: opts.expectedApiProfile }),
+    }),
   });
+  if (!res.ok) throw await ApiCodedError.from(res, "Failed to fork chat");
+  return res.json() as Promise<Chat>;
 }
 
 export interface CreateAsideOptions {
@@ -754,6 +812,8 @@ export interface CreateAsideOptions {
   effort?: string;
   /** With `provider` (another engine): the API profile the aside runs on there. */
   apiProfile?: string;
+  /** The profile this tab shows as the chat's current one; see {@link apiProfileGuard}. */
+  expectedApiProfile?: string;
   /** The originating browser chat view (`originatingChatView()`), as sent with a message. */
   chatView?: unknown;
   /** Active per-directory plugin ids for the first turn, as sent with a message. Only with `prompt` or `imageIds`. */
@@ -832,6 +892,8 @@ export class AsideRequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    /** With `code: "api_profile_changed"`: the profile the chat is on now. */
+    readonly currentApiProfile?: string,
   ) {
     super(message);
     this.name = "AsideRequestError";
@@ -879,6 +941,7 @@ export async function createAside(id: string, opts: CreateAsideOptions): Promise
       ...(opts.model && { model: opts.model }),
       ...(opts.effort && { effort: opts.effort }),
       ...(opts.provider && opts.apiProfile && { apiProfile: opts.apiProfile }),
+      ...(opts.expectedApiProfile && { expectedApiProfile: opts.expectedApiProfile }),
       ...(opts.chatView !== undefined && { chatView: opts.chatView }),
       ...(startsTurn && opts.activePlugins?.length && { activePlugins: opts.activePlugins }),
       // So the quotes' origin lines show the asker's clock, not the daemon's.
@@ -890,7 +953,12 @@ export async function createAside(id: string, opts: CreateAsideOptions): Promise
     const message = errorBodyMessage(body, "Failed to create aside");
     // A daemon from before forkAtLatest asks for the timestamp it was not sent.
     const tooOld = !timestamp && res.status === 400 && message === "timestamp is required";
-    throw new AsideRequestError(tooOld ? ASIDE_DAEMON_TOO_OLD_UNQUOTED : message, res.status, typeof body?.code === "string" ? body.code : undefined);
+    throw new AsideRequestError(
+      tooOld ? ASIDE_DAEMON_TOO_OLD_UNQUOTED : message,
+      res.status,
+      typeof body?.code === "string" ? body.code : undefined,
+      typeof body?.currentApiProfile === "string" ? body.currentApiProfile : undefined,
+    );
   }
   const created = (await res.json()) as CreateAsideResponse;
   if (chatRoleOf(created) !== ASIDE_ROLE) throw new AsidesUnsupportedError(created);
@@ -1957,7 +2025,9 @@ export class ApiProfilesUnavailableError extends Error {
  * - `{ listing }`: the daemon has profiles;
  * - `"unsupported"`: a daemon from before profiles — the route is unknown (404)
  *   or answers something that is not a listing — so no profile UI and no
- *   `apiProfile` on requests;
+ *   `apiProfile` on requests. Only once `/system-info` confirms a daemon is
+ *   answering (JSON), and doesn't report profile support: a proxy or tunnel
+ *   answering 404 or an HTML page is a failure, not an older daemon;
  * - throws {@link ApiProfilesUnavailableError}: any other failure, or no answer
  *   within {@link API_PROFILES_TIMEOUT_MS}. Never read as "no profiles": a new
  *   chat must not start on the active profile while the UI can't say which.
@@ -1974,20 +2044,46 @@ export async function fetchApiProfiles(opts: { timeoutMs?: number; signal?: Abor
     } catch {
       throw new ApiProfilesUnavailableError(controller.signal.aborted ? "The daemon did not answer in time." : "The daemon could not be reached.");
     }
-    if (res.status === 404) return "unsupported";
-    if (!res.ok) throw new ApiProfilesUnavailableError(`The daemon answered ${res.status}.`);
-    let data: unknown;
-    try {
-      data = await res.json();
-    } catch {
-      // An older daemon's catch-all (the app shell) is not JSON at all.
-      return "unsupported";
+    if (res.status !== 404 && !res.ok) throw new ApiProfilesUnavailableError(`The daemon answered ${res.status}.`);
+    if (res.status !== 404) {
+      let data: unknown = undefined;
+      try {
+        data = await res.json();
+      } catch {
+        // An older daemon's catch-all (the app shell) is not JSON at all: checked below.
+      }
+      if (isApiProfilesListing(data)) return { listing: data };
     }
-    return isApiProfilesListing(data) ? { listing: data } : "unsupported";
+    return await confirmOlderDaemon(controller.signal);
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/**
+ * The listing route answered 404 or not a listing: an older daemon, or
+ * something in front of the daemon (a reverse proxy, a tunnel's error page)?
+ * Only a daemon answering `/system-info` with JSON — and not reporting
+ * `apiProfiles: true`, a capability a daemon with profiles may advertise —
+ * counts as older. Anything else is a failure.
+ */
+async function confirmOlderDaemon(signal: AbortSignal): Promise<"unsupported"> {
+  let info: unknown;
+  try {
+    const res = await fetch(`${BASE}/system-info`, { credentials: "include", signal });
+    if (!res.ok) throw new Error(String(res.status));
+    info = await res.json();
+  } catch {
+    throw new ApiProfilesUnavailableError(
+      signal.aborted ? "The daemon did not answer in time." : "The profile listing was not found, and the daemon could not be identified.",
+    );
+  }
+  if (!info || typeof info !== "object") throw new ApiProfilesUnavailableError("The profile listing was not found, and the daemon could not be identified.");
+  if ((info as { apiProfiles?: unknown }).apiProfiles === true) {
+    throw new ApiProfilesUnavailableError("The daemon has API profiles, but its profile listing was not found (a proxy in the way?).");
+  }
+  return "unsupported";
 }
 
 /** {@link getApiProfiles}, or `null` when the listing cannot be had — for UI that just hides itself then. */
@@ -2011,7 +2107,13 @@ export async function createApiProfile(provider: ApiProfileProvider, input: { na
 export async function updateApiProfile(
   provider: ApiProfileProvider,
   id: string,
-  patch: { name?: string; fields?: Partial<AgentSettings>; openRouterProfileId?: string },
+  patch: {
+    name?: string;
+    fields?: Partial<AgentSettings>;
+    openRouterProfileId?: string;
+    contentPolicy?: ApiProfileContentPolicy;
+    allowedHandoffProfiles?: ApiProfileRef[];
+  },
 ): Promise<ApiProfile> {
   const updated = await request<ApiProfile>(`/agent-settings/profiles/${provider}/${encodeURIComponent(id)}`, {
     method: "PUT",

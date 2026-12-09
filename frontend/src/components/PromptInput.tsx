@@ -130,6 +130,8 @@ interface Props {
   sendBlockedReason?: string;
   /** A button shown with {@link Props.sendBlockedReason} that fixes it (Retry, for a profile listing that failed). */
   sendBlockedAction?: { label: string; onClick: () => void };
+  /** Something to know before sending again (a send the daemon refused), shown where a block reason would be. Doesn't block. */
+  composerNotice?: string;
   onSaveDraft?: (prompt: string, images?: File[], onSuccess?: () => void) => void;
   slashCommands?: string[];
   commandDescriptions?: Record<string, string>;
@@ -312,6 +314,7 @@ export default function PromptInput({
   disabled,
   sendBlockedReason,
   sendBlockedAction,
+  composerNotice,
   onSaveDraft,
   slashCommands = [],
   commandDescriptions,
@@ -1777,42 +1780,41 @@ export default function PromptInput({
         </div>
       </div>
 
-      {/* Why Send is greyed out, where the user is looking. */}
-      {sendBlockedReason && (
-        <div
-          role="status"
-          data-testid="send-blocked-reason"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            flexWrap: "wrap",
-            gap: 8,
-            fontSize: 12,
-            color: "var(--warning)",
-            marginTop: 4,
-          }}
-        >
-          <span>{sendBlockedReason}</span>
-          {sendBlockedAction && (
-            <button
-              type="button"
-              onClick={sendBlockedAction.onClick}
-              style={{
-                fontSize: 12,
-                padding: "1px 8px",
-                borderRadius: 4,
-                border: "1px solid var(--border)",
-                background: "var(--surface)",
-                color: "var(--text)",
-                cursor: "pointer",
-              }}
-            >
-              {sendBlockedAction.label}
-            </button>
-          )}
-        </div>
-      )}
+      {/* Why Send is greyed out (or what the last refused send ran into),
+          where the user is looking. The live region stays mounted and only its
+          content changes: a region inserted already filled is not announced by
+          some screen readers. */}
+      <div role="status" aria-label="Send status" style={{ display: "flex", justifyContent: "center", marginTop: sendBlockedReason || composerNotice ? 4 : 0 }}>
+        {sendBlockedReason ? (
+          <span
+            data-testid="send-blocked-reason"
+            style={{ display: "flex", alignItems: "center", justifyContent: "center", flexWrap: "wrap", gap: 8, fontSize: 12, color: "var(--warning)" }}
+          >
+            <span>{sendBlockedReason}</span>
+            {sendBlockedAction && (
+              <button
+                type="button"
+                onClick={sendBlockedAction.onClick}
+                style={{
+                  fontSize: 12,
+                  padding: "1px 8px",
+                  borderRadius: 4,
+                  border: "1px solid var(--border)",
+                  background: "var(--surface)",
+                  color: "var(--text)",
+                  cursor: "pointer",
+                }}
+              >
+                {sendBlockedAction.label}
+              </button>
+            )}
+          </span>
+        ) : composerNotice ? (
+          <span data-testid="composer-notice" style={{ fontSize: 12, color: "var(--warning)", textAlign: "center" }}>
+            {composerNotice}
+          </span>
+        ) : null}
+      </div>
 
       {/* While a run is going, say what Enter does to it — and the way not to. */}
       {showBusyHint && (

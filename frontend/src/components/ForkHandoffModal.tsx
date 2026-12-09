@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import ModalOverlay from "./ModalOverlay";
 import ClaudeModelSelector from "./ClaudeModelSelector";
 import CodexModelSelector from "./CodexModelSelector";
@@ -26,6 +26,11 @@ interface Props {
    * picked — even when the target engine has only Default.
    */
   sourceProfileName?: string;
+  /**
+   * The target engine's profiles the source chat's profile allows, when it
+   * keeps its content contained (`allowedTargetProfiles`); `null`/omitted: any.
+   */
+  allowedTargetIds?: string[] | null;
   onCancel: () => void;
   onConfirm: (opts: { model?: string; apiProfile?: string }) => void;
 }
@@ -50,8 +55,10 @@ const LABELS: Record<ForkProvider, string> = {
  * on the target harness — a different target remounts it, so a slug typed for
  * one harness can't leak into a handoff to another where it means nothing.
  */
-export default function ForkHandoffModal({ target, from, profileListing = null, sourceProfileName, onCancel, onConfirm }: Props) {
+export default function ForkHandoffModal({ target, from, profileListing = null, sourceProfileName, allowedTargetIds, onCancel, onConfirm }: Props) {
   const [model, setModel] = useState("");
+  const titleId = useId();
+  const noteId = useId();
   // The target engine's profile: a hand-off is a new chat there, so it starts
   // on that engine's remembered pick, else its active profile — shown, and
   // always sent, never chosen implicitly by the server.
@@ -59,7 +66,9 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
   const choice =
     target && profileListing ? chooseApiProfile({ listing: profileListing, provider: target, remembered: getDefaultApiProfiles()[target] }) : undefined;
   // From a named profile: nothing preselected, the user picks.
-  const mustPick = sourceProfileName !== undefined && profileListing !== null;
+  const mustPick = (sourceProfileName !== undefined || !!allowedTargetIds) && profileListing !== null;
+  // Contained, and nothing on this engine allowed: no hand-off from here.
+  const noneAllowed = !!allowedTargetIds && allowedTargetIds.length === 0;
   const apiProfile = mustPick ? (pickedProfile ?? "") : (pickedProfile ?? choice?.id);
   const targetProfileName = apiProfile ? (profileListing?.profiles[target ?? "claude-code"]?.find((p) => p.id === apiProfile)?.name ?? apiProfile) : undefined;
 
@@ -79,6 +88,10 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
   return (
     <ModalOverlay onClose={onCancel}>
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={mustPick ? noteId : undefined}
         style={{
           background: "var(--bg)",
           borderRadius: 8,
@@ -88,7 +101,9 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
           border: "1px solid var(--border)",
         }}
       >
-        <h2 style={{ margin: "0 0 12px 0", fontSize: 18 }}>Continue in {label}</h2>
+        <h2 id={titleId} style={{ margin: "0 0 12px 0", fontSize: 18 }}>
+          Continue in {label}
+        </h2>
 
         <p style={{ margin: "0 0 16px 0", fontSize: 14, color: "var(--text)", lineHeight: 1.5 }}>
           Forks this conversation into a new {label} chat, carrying the history up to the message you picked. {LABELS[from]} stays untouched.
@@ -106,11 +121,15 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
           {target === "pi" && <PiModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
         </div>
         {mustPick && (
-          <p role="note" style={{ margin: "0 0 12px 0", fontSize: 13, color: "var(--warning)", lineHeight: 1.5 }}>
-            This chat runs on the {sourceProfileName} API profile. Choose which {label} profile its history goes to.
+          <p id={noteId} role="note" style={{ margin: "0 0 12px 0", fontSize: 13, color: "var(--warning)", lineHeight: 1.5 }}>
+            {noneAllowed
+              ? `This chat runs on the ${sourceProfileName ?? "current"} API profile, which keeps its content contained and allows no ${label} profile. To hand it off, allow one in Settings → API.`
+              : allowedTargetIds
+                ? `This chat runs on the ${sourceProfileName ?? "current"} API profile, which keeps its content contained. Choose one of the ${label} profiles it allows.`
+                : `This chat runs on the ${sourceProfileName} API profile. Choose which ${label} profile its history goes to.`}
           </p>
         )}
-        {(mustPick || apiProfile) && (
+        {!noneAllowed && (mustPick || apiProfile) && (
           <ApiProfilePicker
             listing={profileListing}
             provider={target}
@@ -120,6 +139,7 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
             hint={`The ${label} profile the new chat runs on.`}
             label={`${label} API profile`}
             requirePick={mustPick ? "Choose a profile…" : undefined}
+            allowedIds={allowedTargetIds}
           />
         )}
 
