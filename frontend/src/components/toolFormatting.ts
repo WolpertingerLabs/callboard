@@ -198,6 +198,12 @@ export function getToolSummary(toolName: string, content: string): string {
       case "bash":
       case "monitor":
         return input.command ? ` - ${truncate(input.command)}` : "";
+      case "exec_command": {
+        // Codex's shell tool, as reloaded from a rollout. `cmd` is a string in
+        // every rollout seen; an argv array is joined in case one is not.
+        const cmd = Array.isArray(input.cmd) ? input.cmd.filter((p: unknown) => typeof p === "string").join(" ") : input.cmd;
+        return typeof cmd === "string" && cmd ? ` - ${truncate(cmd)}` : "";
+      }
 
       // ---- Lowercase file tools: pi and camelCase-input agents --------------
       // These names collide. pi's inputs are `path`; others send `filePath`.
@@ -344,6 +350,80 @@ export function getToolSummary(toolName: string, content: string): string {
   } catch {
     return "";
   }
+}
+
+/**
+ * The "why" behind a shell call, for the two-line tool-call header: the model's
+ * own reason as the headline, the command it ran underneath.
+ */
+export interface ToolIntent {
+  /** The reason, collapsed to one line. Never empty. */
+  description: string;
+  /** The command collapsed to one line and capped at `INTENT_DETAIL_MAX`, or null when there is none. */
+  detail: string | null;
+  /** The command as sent (trimmed, capped at `INTENT_DETAIL_TITLE_MAX`), for the tooltip. Null exactly when `detail` is. */
+  detailFull: string | null;
+}
+
+/**
+ * Shell tools whose input carries a reason alongside the command: Claude `Bash`
+ * and `Monitor`, and the lowercase `bash` / `monitor` other harnesses (pi, …)
+ * send, all as `{ command, description }`. Deliberately a short allow-list.
+ *
+ * Codex is not here. Its live calls arrive as `Bash { command }` (the SDK's
+ * `command_execution` item keeps no reason), and the `justification` a reloaded
+ * `exec_command` may carry is rare, reload-only and phrased as an approval
+ * question rather than an intent.
+ *
+ * `Task` / `spawn_subagent` already lead with their description in
+ * `getToolSummary`, and an arbitrary MCP tool's `description` is usually data
+ * (a job description, an issue body), not intent — so neither is here, and an
+ * MCP-prefixed name never matches even when its bare tool is `bash`.
+ */
+const INTENT_TOOLS = new Set(["Bash", "bash", "Monitor", "monitor"]);
+
+/**
+ * Display caps for the command line. Commands with descriptions run to tens of
+ * thousands of characters (heredocs); the header shows a line's worth and the
+ * tooltip a screenful. The expanded input view still has all of it.
+ */
+export const INTENT_DETAIL_MAX = 300;
+export const INTENT_DETAIL_TITLE_MAX = 2000;
+
+/** Collapse every run of whitespace (newlines included) to one space, and trim. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function capWithEllipsis(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) + "…" : text;
+}
+
+/**
+ * The reason a shell call gives for itself, plus its command, or null when the
+ * call has no usable reason (then the header stays `getToolSummary`'s).
+ * `content` is the JSON-stringified tool input.
+ */
+export function getToolIntent(toolName: string, content: string): ToolIntent | null {
+  const parsed = parseToolName(toolName);
+  if (parsed.server !== undefined || !INTENT_TOOLS.has(parsed.tool)) return null;
+  let input: unknown;
+  try {
+    input = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const { description: reason, command } = input as Record<string, unknown>;
+  const description = typeof reason === "string" ? oneLine(reason) : "";
+  if (!description) return null;
+  const full = typeof command === "string" ? command.trim() : "";
+  if (!full) return { description, detail: null, detailFull: null };
+  return {
+    description,
+    detail: capWithEllipsis(oneLine(full), INTENT_DETAIL_MAX),
+    detailFull: capWithEllipsis(full, INTENT_DETAIL_TITLE_MAX),
+  };
 }
 
 /** One string field off an unknown object, or "" when it is not there. */
