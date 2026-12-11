@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseToolName, getToolDisplayName, getToolSummary, isCallboardTool } from "./toolFormatting";
+import { parseToolName, getToolDisplayName, getToolSummary, getToolIntent, isCallboardTool } from "./toolFormatting";
 
 const j = (input: unknown) => JSON.stringify(input);
 
@@ -247,7 +247,13 @@ describe("getToolSummary — pi built-ins", () => {
   // The one case with no honest fallback: `edit` carries a change LIST, so the
   // file alone would hide whether this was a one-line tweak or a rewrite.
   it("counts the edits for a multi-edit", () => {
-    const input = { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] };
+    const input = {
+      path: "src/app.ts",
+      edits: [
+        { oldText: "a", newText: "b" },
+        { oldText: "c", newText: "d" },
+      ],
+    };
     expect(getToolSummary("edit", JSON.stringify(input))).toBe(" - app.ts (2 edits)");
   });
 
@@ -309,5 +315,76 @@ describe("getToolSummary — long-running / delegating callboard tools", () => {
   it("returns empty rather than undefined for inputs it cannot read", () => {
     expect(getToolSummary("wait", JSON.stringify({}))).toBe("");
     expect(getToolSummary("talk_to_agent", JSON.stringify({}))).toBe("");
+  });
+});
+
+describe("getToolIntent", () => {
+  it("pairs a Claude Bash description with its command", () => {
+    expect(getToolIntent("Bash", j({ command: "npm test", description: "Run the unit tests" }))).toEqual({
+      description: "Run the unit tests",
+      detail: "npm test",
+      detailFull: "npm test",
+    });
+  });
+
+  it("covers Monitor and the lowercase shell tools", () => {
+    const input = j({ command: "until grep -q ready log; do sleep 1; done", description: "Wait for the build" });
+    for (const name of ["Monitor", "monitor", "bash"]) {
+      expect(getToolIntent(name, input)?.description).toBe("Wait for the build");
+      expect(getToolIntent(name, input)?.detail).toBe("until grep -q ready log; do sleep 1; done");
+    }
+  });
+
+  it("reads Codex exec_command's justification and cmd", () => {
+    expect(getToolIntent("exec_command", j({ cmd: "npm install", justification: "Install needs network access", yield_time_ms: 10000 }))).toEqual({
+      description: "Install needs network access",
+      detail: "npm install",
+      detailFull: "npm install",
+    });
+    // An exec_command with no escalation has no reason to give.
+    expect(getToolIntent("exec_command", j({ cmd: "ls" }))).toBeNull();
+  });
+
+  it("returns null when there is no usable description", () => {
+    expect(getToolIntent("Bash", j({ command: "ls" }))).toBeNull();
+    expect(getToolIntent("Bash", j({ command: "ls", description: "   \n\t " }))).toBeNull();
+    expect(getToolIntent("Bash", j({ command: "ls", description: 42 }))).toBeNull();
+    expect(getToolIntent("Bash", j({ command: "ls", description: ["list"] }))).toBeNull();
+    expect(getToolIntent("Bash", "not json")).toBeNull();
+    expect(getToolIntent("Bash", j(null))).toBeNull();
+    expect(getToolIntent("Bash", j(["description"]))).toBeNull();
+  });
+
+  it("collapses multi-line descriptions and commands to one line, keeping the raw command for the tooltip", () => {
+    const command = "cd frontend &&\n  npx vitest run \\\n    --reporter=dot\n";
+    expect(getToolIntent("Bash", j({ command, description: "  Run the\nfrontend   tests  " }))).toEqual({
+      description: "Run the frontend tests",
+      detail: "cd frontend && npx vitest run \\ --reporter=dot",
+      detailFull: "cd frontend &&\n  npx vitest run \\\n    --reporter=dot",
+    });
+  });
+
+  it("keeps the description when the command is missing or not a string", () => {
+    expect(getToolIntent("Bash", j({ description: "Check something" }))).toEqual({ description: "Check something", detail: null, detailFull: null });
+    expect(getToolIntent("Bash", j({ command: ["ls", "-la"], description: "List" }))).toEqual({ description: "List", detail: null, detailFull: null });
+    expect(getToolIntent("Bash", j({ command: "  ", description: "List" }))).toEqual({ description: "List", detail: null, detailFull: null });
+  });
+
+  it("leaves subagent, file and MCP tools alone", () => {
+    const input = j({ description: "A job description", command: "x" });
+    expect(getToolIntent("Task", input)).toBeNull();
+    expect(getToolIntent("Agent", input)).toBeNull();
+    expect(getToolIntent("spawn_subagent", input)).toBeNull();
+    expect(getToolIntent("Read", j({ file_path: "/a", description: "why" }))).toBeNull();
+    expect(getToolIntent("mcp__jobs__create_job", input)).toBeNull();
+    // Even an MCP tool whose bare name is a shell tool: its fields are the server's, not the harness's.
+    expect(getToolIntent("mcp__remote__bash", input)).toBeNull();
+    expect(getToolIntent("remote__Bash", input)).toBeNull();
+    // Codex's justification key only counts on exec_command.
+    expect(getToolIntent("Bash", j({ command: "ls", justification: "why" }))).toBeNull();
+  });
+
+  it("does not change getToolSummary for the same calls", () => {
+    expect(getToolSummary("Bash", j({ command: "npm test", description: "Run the unit tests" }))).toBe(" - npm test");
   });
 });

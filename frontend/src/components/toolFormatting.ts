@@ -346,6 +346,76 @@ export function getToolSummary(toolName: string, content: string): string {
   }
 }
 
+/**
+ * The "why" behind a shell call, for the two-line tool-call header: the model's
+ * own reason as the headline, the command it ran underneath.
+ */
+export interface ToolIntent {
+  /** The reason, collapsed to one line. Never empty. */
+  description: string;
+  /** The command collapsed to one line for display, or null when there is none. */
+  detail: string | null;
+  /** The command as sent (trimmed), for the tooltip. Null exactly when `detail` is. */
+  detailFull: string | null;
+}
+
+/**
+ * Shell tools whose input carries a reason alongside the command, and the keys
+ * for each. Deliberately a short allow-list:
+ *
+ * - Claude `Bash` and `Monitor`, and the lowercase `bash` / `monitor` other
+ *   harnesses (pi, …) send, all take `{ command, description }`.
+ * - Codex's `exec_command` (as reloaded from a rollout) takes
+ *   `{ cmd, justification }`; the justification is only there when the model
+ *   asked to escalate out of the sandbox. Codex's *live* stream goes through the
+ *   SDK's `command_execution` item, which keeps the command alone — those calls
+ *   arrive as `Bash { command }` and get the ordinary header.
+ *
+ * `Task` / `spawn_subagent` already lead with their description in
+ * `getToolSummary`, and an arbitrary MCP tool's `description` is usually data
+ * (a job description, an issue body), not intent — so neither is here, and an
+ * MCP-prefixed name never matches even when its bare tool is `bash`.
+ */
+const INTENT_KEYS: Record<string, { reason: string; command: string }> = {
+  Bash: { reason: "description", command: "command" },
+  bash: { reason: "description", command: "command" },
+  Monitor: { reason: "description", command: "command" },
+  monitor: { reason: "description", command: "command" },
+  exec_command: { reason: "justification", command: "cmd" },
+};
+
+/** Collapse every run of whitespace (newlines included) to one space, and trim. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * The reason a shell call gives for itself, plus its command, or null when the
+ * call has no usable reason (then the header stays `getToolSummary`'s).
+ * `content` is the JSON-stringified tool input.
+ */
+export function getToolIntent(toolName: string, content: string): ToolIntent | null {
+  const parsed = parseToolName(toolName);
+  if (parsed.server !== undefined) return null;
+  const keys = INTENT_KEYS[parsed.tool];
+  if (!keys) return null;
+  let input: unknown;
+  try {
+    input = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  const reason = record[keys.reason];
+  const description = typeof reason === "string" ? oneLine(reason) : "";
+  if (!description) return null;
+  const command = record[keys.command];
+  const detailFull = typeof command === "string" ? command.trim() : "";
+  if (!detailFull) return { description, detail: null, detailFull: null };
+  return { description, detail: oneLine(detailFull), detailFull };
+}
+
 /** One string field off an unknown object, or "" when it is not there. */
 function field(item: unknown, key: string): string {
   if (!item || typeof item !== "object") return "";
