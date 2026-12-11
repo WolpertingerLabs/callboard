@@ -159,6 +159,15 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
   const canvasData = uiData?.type === "render_canvas" ? uiData : null;
   const artifactData = uiData?.type === "render_artifact" ? uiData : null;
 
+  // A shell call that says why it runs leads with the reason; the command
+  // moves to a quiet second line. Without one the header is the summary.
+  const { intent, summary } = useMemo(() => {
+    const name = toolUse.toolName || "unknown";
+    const intent = getToolIntent(name, toolUse.content);
+    return { intent, summary: intent ? null : getToolSummary(name, toolUse.content) };
+  }, [toolUse.toolName, toolUse.content]);
+  const toggleInput = () => setInputExpanded((v) => !v);
+
   if (todoItems) {
     return <TodoList items={todoItems} />;
   }
@@ -181,11 +190,6 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
 
   const toolName = toolUse.toolName || "unknown";
   const displayName = toolUse.toolName ? getToolDisplayName(toolUse.toolName) : "unknown";
-  // A shell call that says why it runs leads with the reason; the command
-  // moves to a quiet second line. Without one the header is the summary.
-  const intent = getToolIntent(toolName, toolUse.content);
-  const summary = intent ? null : getToolSummary(toolName, toolUse.content);
-  const toggleInput = () => setInputExpanded(!inputExpanded);
 
   return (
     <div style={{ margin: "4px 0" }}>

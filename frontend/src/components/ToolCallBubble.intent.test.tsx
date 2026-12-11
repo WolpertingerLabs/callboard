@@ -77,12 +77,27 @@ describe("ToolCallBubble intent header", () => {
     expect(screen.getByText("30s")).toBeTruthy();
   });
 
-  it("uses Codex's justification on exec_command", () => {
+  it("shows a reloaded Codex exec_command as a one-line command header, justification or not", () => {
     render(
       <ToolCallBubble toolUse={call("exec_command", { cmd: "npm install", justification: "Install needs the network" })} toolResult={null} isRunning={false} />,
     );
-    expect(screen.getByTestId("tool-intent").textContent).toBe("Install needs the network");
-    expect(screen.getByTestId("tool-intent-command").textContent).toBe("$ npm install");
+    expect(screen.queryByTestId("tool-intent")).toBeNull();
+    expect(screen.queryByTestId("tool-intent-command")).toBeNull();
+    expect(screen.getByTitle("exec_command").textContent).toBe("exec_command - npm install");
+  });
+
+  it("caps a huge command on the second line and in its tooltip, but not in the expanded input", () => {
+    const body = Array.from({ length: 5000 }, (_, i) => `print(${i})`).join("\n");
+    const command = `python3 - <<'EOF'\n${body}\nEOF`;
+    render(<ToolCallBubble toolUse={call("Bash", { command, description: "Run a long script" })} toolResult={null} isRunning={false} />);
+    const line = screen.getByTestId("tool-intent-command");
+    expect(line.textContent!.length).toBeLessThanOrEqual(2 + 301);
+    expect(line.textContent!.endsWith("…")).toBe(true);
+    expect(line.getAttribute("title")!.length).toBe(2001);
+    fireEvent.click(line);
+    // The expanded input still has all of it (pretty view; the tree view abbreviates long strings on its own).
+    fireEvent.click(screen.getByTitle(/Key-value tree/));
+    expect(document.body.textContent).toContain("print(4999)");
   });
 
   it("keeps today's one-line header without a description", () => {
