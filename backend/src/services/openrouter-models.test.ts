@@ -33,6 +33,9 @@ vi.mock("./openrouter-endpoint.js", async (importOriginal) => ({
 import {
   OPENROUTER_MODELS_RETRY_MS,
   OPENROUTER_MODELS_TTL_MS,
+  forceRefreshOpenRouterModels,
+  getOpenRouterCatalogAsync,
+  getOpenRouterCatalogStatus,
   getLatestAnthropicRoleModels,
   getOpenRouterModelsAsync,
   getOpenRouterModelsSnapshot,
@@ -605,4 +608,48 @@ it("explicit snapshots warm and refresh only their own execution catalog", async
   expect(fetcher.mock.calls[0][0]).toBe("https://custom.invalid/v1/models");
   resetOpenRouterModelsCacheForTesting();
   vi.unstubAllGlobals();
+});
+
+describe("manual refresh vs configuration change", () => {
+  const failing = { ok: false, status: 503, statusText: "Service Unavailable", json: async () => ({}) } as unknown as Response;
+
+  it("a forced refresh that fails keeps the last good list and its timestamp, and reports failure", async () => {
+    await getOpenRouterModelsAsync();
+    const okAt = getOpenRouterCatalogStatus().fetchedAt;
+    expect(okAt).toBeDefined();
+    vi.advanceTimersByTime(5_000);
+    fetchMock.mockResolvedValue(failing);
+    expect(await forceRefreshOpenRouterModels()).toEqual({ fetchedAt: okAt, refreshFailed: true });
+    expect((await getOpenRouterCatalogAsync()).models.map((m) => m.id)).toEqual(["anthropic/claude-opus-4.8"]);
+  });
+
+  it("a forced refresh fetches even while fresh, and joins one in flight", async () => {
+    await getOpenRouterModelsAsync();
+    await Promise.all([forceRefreshOpenRouterModels(), forceRefreshOpenRouterModels()]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("after a configuration change, a failure carries nothing forward", async () => {
+    await getOpenRouterModelsAsync();
+    fetchMock.mockResolvedValue(failing);
+    await refreshOpenRouterModelsCache();
+    expect(await getOpenRouterCatalogAsync()).toEqual({ models: [], refreshFailed: true });
+  });
+
+  it("an execution endpoint's forced refresh keeps that endpoint's own last good list", async () => {
+    const base = "https://gateway.example/api/v1";
+    await getOpenRouterModelsAsync(base);
+    fetchMock.mockResolvedValue(failing);
+    const status = await forceRefreshOpenRouterModels(base);
+    expect(status.refreshFailed).toBe(true);
+    expect(status.fetchedAt).toBeDefined();
+    expect(await getOpenRouterModelsAsync(base)).toHaveLength(1);
+    // The utility catalog was never touched by the endpoint's refresh.
+    expect(getOpenRouterCatalogStatus()).toEqual({ refreshFailed: false });
+  });
+
+  it("refuses to fetch an execution endpoint that is not a plain http(s) URL", async () => {
+    expect(await forceRefreshOpenRouterModels("file:///etc/passwd")).toEqual({ refreshFailed: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

@@ -77,6 +77,20 @@ interface CodexModelsCache {
   models: CodexModelInfo[];
   fetchedAt: number;
   source: "live" | "fallback";
+  /**
+   * When `models` was last fetched live. Differs from `fetchedAt` on a failure
+   * that carried a live list forward; absent when nothing live is held (the
+   * static fallback). This is what the picker's "updated … ago" reads.
+   */
+  liveAt?: number;
+}
+
+/** What the model-list endpoints report about the catalog alongside it. */
+export interface CatalogStatus {
+  /** When the list was last fetched successfully. Absent ⇒ never, in this configuration. */
+  fetchedAt?: number;
+  /** The most recent attempt failed; the list is carried forward or a fallback. */
+  refreshFailed: boolean;
 }
 
 interface RawCodexModel {
@@ -238,7 +252,8 @@ async function fetchCodexModels(): Promise<CodexModelsCache> {
       throw new Error("Codex catalog contained no models");
     }
     log.info(`Codex models fetched: ${models.filter((m) => m.visibility === "list").length} visible models (${models.length} total)`);
-    return { models, fetchedAt: Date.now(), source: "live" };
+    const now = Date.now();
+    return { models, fetchedAt: now, source: "live", liveAt: now };
   } catch (err) {
     // Carry whatever we are holding forward, and note that the condition is
     // "do we have anything", NOT "was the last result live". Gating on
@@ -248,11 +263,19 @@ async function fetchCodexModels(): Promise<CodexModelsCache> {
     // user's real catalog away in favour of three hardcoded guesses. Two failed
     // runs a minute apart is an ordinary CLI upgrade.
     const message = err instanceof Error ? err.message : String(err);
-    const previous = cache?.models.length ? cache.models : null;
+    // `cache` is null after refreshCodexModelsCache() — a configuration change
+    // — so this never carries one configuration's list into another's.
+    const carried = cache?.models.length ? cache : null;
+    const previous = carried?.models ?? null;
     log.error(`Failed to fetch Codex models: ${message}${previous ? ` (keeping ${previous.length} cached)` : ""}`);
     // Copied, not aliased: `STATIC_MODELS` is module-level and this array is
     // handed to every caller of getCodexModelsAsync().
-    return { models: previous ?? [...STATIC_MODELS], fetchedAt: Date.now(), source: "fallback" };
+    return {
+      models: previous ?? [...STATIC_MODELS],
+      fetchedAt: Date.now(),
+      source: "fallback",
+      ...(carried?.liveAt !== undefined && { liveAt: carried.liveAt }),
+    };
   }
 }
 
@@ -265,8 +288,8 @@ function isFresh(entry: CodexModelsCache): boolean {
  * The cache, re-running the CLI first if it has aged out. Concurrent callers
  * share one in-flight run. Never rejects.
  */
-function ensureCodexModels(): Promise<CodexModelsCache> {
-  if (cache && isFresh(cache)) return Promise.resolve(cache);
+function ensureCodexModels(opts?: { force?: boolean }): Promise<CodexModelsCache> {
+  if (!opts?.force && cache && isFresh(cache)) return Promise.resolve(cache);
   if (!fetchPromise) {
     const gen = generation;
     fetchPromise = fetchCodexModels()
@@ -304,6 +327,31 @@ export async function getVisibleCodexModelsAsync(): Promise<CodexModelInfo[]> {
   return models.filter((m) => m.visibility !== "hide");
 }
 
+function statusOf(entry: CodexModelsCache | null): CatalogStatus {
+  return { ...(entry?.liveAt !== undefined && { fetchedAt: entry.liveAt }), refreshFailed: entry?.source === "fallback" };
+}
+
+/** The visible catalog plus its {@link CatalogStatus}, for `GET /api/codex/models`. */
+export async function getVisibleCodexCatalogAsync(): Promise<{ models: CodexModelInfo[] } & CatalogStatus> {
+  const entry = await ensureCodexModels();
+  return { models: entry.models.filter((m) => m.visibility !== "hide"), ...statusOf(entry) };
+}
+
+/** Status of whatever is cached right now, without starting a run. */
+export function getCodexCatalogStatus(): CatalogStatus {
+  return statusOf(cache);
+}
+
+/**
+ * Re-run `codex debug models` now, same configuration — the picker's "Refresh
+ * list" and the engine card's Recheck. Joins a run already in flight rather
+ * than starting a second; a failure keeps the live list already held. Contrast
+ * {@link refreshCodexModelsCache}, for configuration changes.
+ */
+export async function forceRefreshCodexModels(): Promise<CatalogStatus> {
+  return statusOf(await ensureCodexModels({ force: true }));
+}
+
 // Case-insensitive subsequence test: every char of `query` appears in `target`
 // in order (not necessarily contiguous). "g62s" matches "gpt-6.2-sol".
 function isSubsequence(query: string, target: string): boolean {
@@ -328,8 +376,11 @@ export async function searchCodexModels(query: string, limit = 50): Promise<Code
 }
 
 /**
- * Invalidate and re-fetch the models cache. Useful after Codex auth/settings
- * change, or for manual refresh endpoints.
+ * Invalidate and re-fetch the models cache, after a Codex auth/settings/binary
+ * change. Drops the cache first, so a failure afterwards falls back to the
+ * static list (reported as failed) rather than presenting the previous
+ * configuration's catalog as current. For "look again" use
+ * {@link forceRefreshCodexModels}.
  */
 export function refreshCodexModelsCache(): Promise<CodexModelsCache> {
   generation++;

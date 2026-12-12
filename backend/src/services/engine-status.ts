@@ -43,7 +43,7 @@ import { binaryVersion, resetBinaryVersionCache } from "../utils/binary-version.
 import { resetBinaryPathCache, resolveBinaryPath, type BinaryPathCheck } from "../utils/binary-path.js";
 import { installGuidanceFor } from "./engine-install-recipes.js";
 import { getLatestVersions, isNewerVersion } from "./npm-registry.js";
-import { getSdkInfoAsync, refreshSdkInfoCache } from "./sdk-info.js";
+import { forceRefreshSdkInfo, getSdkInfoAsync, refreshSdkInfoCache } from "./sdk-info.js";
 import { lastUnprotectedCodexChat, probeCodexSandboxProfile, resetCodexSandboxProbe } from "./codex-sandbox-probe.js";
 import { CONTROL_PATHS_UNPROTECTED } from "./protected-paths.js";
 
@@ -192,12 +192,30 @@ export function resetEngineStatusCache(): void {
  * starting a second one — while a caller that never reaches that line is not
  * left holding a rejection.
  */
-export function resetEngineProbeCaches(): void {
+export function resetEngineProbeCaches(opts: { recheck?: boolean } = {}): void {
   resetClaudeBinaryCache();
   resetBinaryPathCache();
   resetEngineStatusCache();
   resetCodexSandboxProbe();
-  refreshSdkInfoCache().catch((err) => log.warn(`SDK info refresh failed: ${err instanceof Error ? err.message : String(err)}`));
+  // A settings save (the default) changed the configuration, so the SDK info is
+  // dropped and a failed re-fetch shows no models rather than the previous
+  // configuration's. A Recheck looks again at the same configuration, so a
+  // failure keeps the model list it had (reported as failed in the picker);
+  // `restart` so it does not join a fetch spawned on the path just dropped.
+  const sdkRefresh = opts.recheck ? forceRefreshSdkInfo({ restart: true }) : refreshSdkInfoCache();
+  sdkRefresh.catch((err) => log.warn(`SDK info refresh failed: ${err instanceof Error ? err.message : String(err)}`));
+}
+
+/**
+ * Called after each real Recheck probe has started. `model-catalog-refresh.ts`
+ * registers here to refresh every provider's model list — a binary or login
+ * change is exactly when catalogs go stale. A listener rather than an import so
+ * this module stays free of the catalog services (and their mocks).
+ */
+const recheckListeners: Array<() => void> = [];
+
+export function onEngineRecheck(listener: () => void): void {
+  recheckListeners.push(listener);
 }
 
 /** How long after a real probe a second `POST /api/engines/refresh` is served from cache instead. */
@@ -310,7 +328,14 @@ export async function refreshEngineStatuses(opts: EngineRefreshOptions = {}): Pr
 
   lastProbeAt = now;
   const run = (async (): Promise<EngineRefreshResult> => {
-    resetEngineProbeCaches();
+    resetEngineProbeCaches({ recheck: true });
+    for (const listener of recheckListeners) {
+      try {
+        listener();
+      } catch (err) {
+        log.warn(`model catalog refresh after Recheck failed to start: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const engines = await getEngineStatuses({ refresh: true });
     lastProbeResult = engines;
     return { engines, probed: true };

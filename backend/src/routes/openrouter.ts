@@ -1,7 +1,10 @@
 /**
  * OpenRouter API — exposes the cached list of tool-calling-capable models.
  *
- * GET /api/openrouter/models — { models: OpenRouterModelInfo[], aliases: [] }
+ * GET /api/openrouter/models — { models: OpenRouterModelInfo[], aliases: [], fetchedAt?, refreshFailed? }
+ *
+ * `fetchedAt` (last successful fetch, ms) and `refreshFailed` are optional
+ * additions for the picker's "Refresh list" row; older tabs ignore them.
  *
  * `aliases` is always empty. It used to carry the deprecated
  * `openRouterModelAliases` map, pinned at the top of the model picker, but those
@@ -11,14 +14,14 @@
  * an older tab reads it. Cross-harness aliases live in Settings → Model Aliases.
  */
 import { Router } from "express";
-import { getOpenRouterModelsAsync } from "../services/openrouter-models.js";
+import { getOpenRouterCatalogAsync } from "../services/openrouter-models.js";
 
 export const openRouterRouter = Router();
 
 openRouterRouter.get("/models", async (_req, res) => {
   try {
-    const models = await getOpenRouterModelsAsync();
-    res.json({ models, aliases: [] });
+    const { models, fetchedAt, refreshFailed } = await getOpenRouterCatalogAsync();
+    res.json({ models, aliases: [], ...(fetchedAt !== undefined && { fetchedAt }), ...(refreshFailed && { refreshFailed }) });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to get OpenRouter models" });
   }

@@ -94,6 +94,7 @@ import { openRouterRouter } from "./routes/openrouter.js";
 import { voiceRouter } from "./routes/voice.js";
 import { codexRouter } from "./routes/codex.js";
 import { piRouter } from "./routes/pi.js";
+import { modelsRouter } from "./routes/models.js";
 import { enginesRouter } from "./routes/engines.js";
 import { jobsRouter } from "./routes/jobs.js";
 import { cardsRouter } from "./routes/cards.js";
@@ -285,6 +286,8 @@ app.use("/api/openrouter", openRouterRouter);
 app.use("/api/voice", voiceRouter);
 app.use("/api/codex", codexRouter);
 app.use("/api/pi", piRouter);
+// Manual model-catalog refresh for every provider's picker.
+app.use("/api/models", modelsRouter);
 // Per-engine runtime/version/credential status. Deliberately not part of
 // /api/system-info — see routes/engines.ts.
 app.use("/api/engines", enginesRouter);

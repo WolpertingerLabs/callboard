@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getSystemInfo, type SystemInfoModel } from "../api";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { SystemInfoModel } from "../api";
+import { useClaudeModelCatalog } from "../hooks/useModelCatalog";
+import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -53,9 +55,7 @@ const rowLabelStyle: React.CSSProperties = {
   whiteSpace: "nowrap",
 };
 
-// Module-level cache so the selector doesn't re-hit /system-info every time
-// a picker mounts (NewChatPanel, composer popover, cron form).
-let cachedModels: SystemInfoModel[] | null = null;
+const NO_MODELS: SystemInfoModel[] = [];
 
 /**
  * Anthropic model picker for Claude Code chats. Free-text input with
@@ -65,27 +65,16 @@ let cachedModels: SystemInfoModel[] | null = null;
  * be empty (cold cache, fetch failure) and must never block selection.
  */
 export default function ClaudeModelSelector({ id, value, onChange, placeholder }: Props) {
-  const [models, setModels] = useState<SystemInfoModel[]>(cachedModels ?? []);
+  // Shared across every Claude picker in the tab (NewChatPanel, composer
+  // popover, cron form), so mounting one doesn't re-hit /system-info. Offline /
+  // cache not warm — empty, and the field still works as free text entry.
+  const catalog = useClaudeModelCatalog();
+  const models = catalog.data ?? NO_MODELS;
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (cachedModels) return;
-    let cancelled = false;
-    getSystemInfo()
-      .then((info) => {
-        if (cancelled) return;
-        cachedModels = info.models ?? [];
-        setModels(cachedModels);
-      })
-      .catch(() => {
-        // Offline / cache not warm — the field still works as free text entry.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const footer = useModelListFooter(catalog, open);
+  const listId = useId();
 
   // Close the dropdown when clicking outside the component.
   useEffect(() => {
@@ -115,6 +104,7 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
       setOpen(true);
       return;
     }
+    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight })) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setHighlight((h) => Math.min(h + 1, matches.length - 1));
@@ -141,15 +131,22 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
+          footer.setFooterActive(false);
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
         autoComplete="off"
         spellCheck={false}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={`${listId}-list`}
+        aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle}
       />
-      {open && matches.length > 0 && (
+      {open && <ModelListAnnouncer message={footer.announcement} />}
+      {open && (
         <div
           style={{
             position: "absolute",
@@ -165,43 +162,52 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
             boxShadow: "var(--shadow-md)",
           }}
         >
-          {matches.map((model, i) => (
-            <div
-              key={model.value}
-              onMouseDown={(e) => {
-                // mousedown (not click) so it fires before the input blur.
-                e.preventDefault();
-                select(model);
-              }}
-              onMouseEnter={() => setHighlight(i)}
-              title={model.description || model.displayName}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                padding: "8px 12px",
-                cursor: "pointer",
-                background: i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
-                borderBottom: "1px solid var(--border)",
-              }}
-            >
-              <span style={rowLabelStyle}>{model.value}</span>
-              <span
+          <div role="listbox" id={`${listId}-list`} aria-label="Claude models">
+            {matches.map((model, i) => (
+              <div
+                key={model.value}
+                id={optionId(listId, i)}
+                role="option"
+                aria-selected={!footer.footerActive && i === highlight}
+                onMouseDown={(e) => {
+                  // mousedown (not click) so it fires before the input blur.
+                  e.preventDefault();
+                  select(model);
+                }}
+                onMouseEnter={() => {
+                  setHighlight(i);
+                  footer.setFooterActive(false);
+                }}
+                title={model.description || model.displayName}
                 style={{
-                  flexShrink: 0,
-                  fontSize: 11,
-                  color: "var(--text-muted)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: "50%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "8px 12px",
+                  cursor: "pointer",
+                  background: !footer.footerActive && i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
+                  borderBottom: "1px solid var(--border)",
                 }}
               >
-                {model.displayName}
-              </span>
-            </div>
-          ))}
+                <span style={rowLabelStyle}>{model.value}</span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "50%",
+                  }}
+                >
+                  {model.displayName}
+                </span>
+              </div>
+            ))}
+          </div>
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} />
         </div>
       )}
     </div>

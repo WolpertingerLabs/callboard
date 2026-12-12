@@ -96,6 +96,17 @@ const _cache = new Map<string, PiModelOption[]>();
 let _refreshedAt = 0;
 let _lastRefreshOk = true;
 
+/**
+ * When the catalog was last loaded or refreshed *successfully* — what the
+ * picker's "updated … ago" reads. A failed refresh leaves pi's previous
+ * snapshot in place (pi's own carry-forward), so this keeps its value.
+ *
+ * Nothing about this catalog depends on settings or credentials (the runtime
+ * holds none), so there is no configuration change to invalidate it across;
+ * only {@link clearPiModelCacheForTesting} resets it.
+ */
+let _lastOkAt = 0;
+
 /** In-flight background refresh, so concurrent readers don't stack them up. */
 let _refreshInFlight: Promise<void> | null = null;
 
@@ -153,6 +164,7 @@ function getCatalogRuntime(): Promise<ModelRuntime> {
         if (gen === _generation) {
           _refreshedAt = Date.now();
           _lastRefreshOk = true;
+          _lastOkAt = _refreshedAt;
         }
         return runtime;
       },
@@ -240,6 +252,7 @@ function revalidateCatalog(): Promise<void> {
       // refresh where *every* provider failed as a full hour of success. If the
       // log noise ever becomes the bigger problem, that is the knob.
       _lastRefreshOk = !result.aborted && result.errors.size === 0;
+      if (_lastRefreshOk) _lastOkAt = Date.now();
 
       // The derived views are dropped either way: `refresh` updates the
       // runtime's snapshot even on a partial pass, so keeping them risks the
@@ -262,6 +275,35 @@ function revalidateCatalog(): Promise<void> {
 
   _refreshInFlight = job;
   return job;
+}
+
+/** What the model-list endpoints report about the pi catalog alongside it. */
+export interface PiCatalogStatus {
+  fetchedAt?: number;
+  refreshFailed: boolean;
+}
+
+/** Status of the catalog right now. Starts nothing. */
+export function getPiCatalogStatus(): PiCatalogStatus {
+  return { ...(_lastOkAt > 0 && { fetchedAt: _lastOkAt }), refreshFailed: !_lastRefreshOk };
+}
+
+/**
+ * Revalidate now and wait for it — the picker's "Refresh list" and the engine
+ * card's Recheck. Joins a revalidation already in flight. Never rejects; a
+ * failure keeps pi's previous snapshot and is reported in the status. Builds
+ * the runtime first if it is cold, since the build itself is a catalog read.
+ */
+export async function forceRevalidatePiCatalog(): Promise<PiCatalogStatus> {
+  try {
+    await getCatalogRuntime();
+  } catch (err) {
+    log.warn(`could not load the pi model catalog: ${err instanceof Error ? err.message : String(err)}`);
+    _lastRefreshOk = false;
+    return getPiCatalogStatus();
+  }
+  await revalidateCatalog();
+  return getPiCatalogStatus();
 }
 
 /** Kick a revalidation if the catalog has aged out, without waiting for it. */
@@ -810,6 +852,7 @@ export function clearPiModelCacheForTesting(): void {
   _catalogRuntime = null;
   _refreshedAt = 0;
   _lastRefreshOk = true;
+  _lastOkAt = 0;
   _refreshInFlight = null;
   _revalidations = 0;
 }

@@ -8,11 +8,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 const getCodexModels = vi.fn();
-vi.mock("../api", () => ({ getCodexModels: (...args: unknown[]) => getCodexModels(...args) }));
+vi.mock("../api", () => ({ getCodexModelCatalog: async () => ({ models: await getCodexModels() }) }));
 
 const CodexModelSelector = (await import("./CodexModelSelector")).default;
+const { resetModelCatalogsForTesting } = await import("../hooks/useModelCatalog");
 
 beforeEach(() => {
+  resetModelCatalogsForTesting();
   getCodexModels.mockReset();
 });
 afterEach(() => {
@@ -25,7 +27,7 @@ describe("CodexModelSelector", () => {
     getCodexModels.mockRejectedValue(new Error("offline"));
     render(<CodexModelSelector value="" onChange={vi.fn()} />);
     await waitFor(() => expect(getCodexModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("gpt-6.2-sol")).toBeTruthy();
     expect(screen.queryByText("gpt-5.5")).toBeNull();
   });
@@ -33,7 +35,7 @@ describe("CodexModelSelector", () => {
   it("replaces the fallback with the live catalog", async () => {
     getCodexModels.mockResolvedValue([{ id: "live-model", name: "Live", visibility: "list" }]);
     render(<CodexModelSelector value="" onChange={vi.fn()} />);
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("live-model")).toBeTruthy();
     expect(screen.queryByText("gpt-6.2-sol")).toBeNull();
   });

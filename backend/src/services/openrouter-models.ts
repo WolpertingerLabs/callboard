@@ -67,6 +67,16 @@ interface OpenRouterModelsCache {
    * empty, if we never had any). Drives the shorter retry window.
    */
   ok: boolean;
+  /** When `models` was last fetched successfully; carried with them on failure. */
+  okAt?: number;
+}
+
+/** What the model-list endpoints report about a catalog alongside it. */
+export interface OpenRouterCatalogStatus {
+  /** When the list was last fetched successfully. Absent ⇒ never, for this endpoint. */
+  fetchedAt?: number;
+  /** The most recent attempt failed; the list is the last good one (or empty). */
+  refreshFailed: boolean;
 }
 
 // Raw shape of the relevant fields from OpenRouter's /models response.
@@ -96,7 +106,13 @@ let generation = 0;
 /** Handle for the periodic refresh started by {@link initOpenRouterModelsCache}. */
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
-async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRouterModelInfo[] = cache?.models ?? []): Promise<OpenRouterModelsCache> {
+/**
+ * `previous` is what a failure carries forward. It is the same endpoint's last
+ * answer, and is `null` after {@link refreshOpenRouterModelsCache} or an
+ * endpoint change — so a failure never presents another configuration's list
+ * as current.
+ */
+async function fetchOpenRouterModels(endpoint?: string, previous: OpenRouterModelsCache | null = cache): Promise<OpenRouterModelsCache> {
   try {
     // Shared with the utility completion client — see openrouter-endpoint.ts for
     // why the catalog and the completions must resolve the same host. Inside the
@@ -143,7 +159,8 @@ async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRout
       .sort((a, b) => a.id.localeCompare(b.id));
 
     log.info(`OpenRouter models fetched: ${models.length} tool-calling models (of ${raw.length} total)`);
-    return { models, fetchedAt: Date.now(), ok: true };
+    const now = Date.now();
+    return { models, fetchedAt: now, ok: true, okAt: now };
   } catch (err) {
     // Carry the last known-good list forward. A transient refresh failure must
     // not be indistinguishable from "OpenRouter offers no tool-calling models".
@@ -153,9 +170,9 @@ async function fetchOpenRouterModels(endpoint?: string, previousModels: OpenRout
     // rejection here would strand `fetchPromise` non-null forever — the exact
     // never-refreshes bug this module exists to prevent.
     const message = err instanceof Error ? err.message : String(err);
-    const previous = previousModels;
-    log.error(`Failed to fetch OpenRouter models: ${message}${previous.length > 0 ? ` (keeping ${previous.length} cached)` : ""}`);
-    return { models: previous, fetchedAt: Date.now(), ok: false };
+    const kept = previous?.models ?? [];
+    log.error(`Failed to fetch OpenRouter models: ${message}${kept.length > 0 ? ` (keeping ${kept.length} cached)` : ""}`);
+    return { models: kept, fetchedAt: Date.now(), ok: false, ...(kept.length > 0 && previous?.okAt !== undefined && { okAt: previous.okAt }) };
   }
 }
 
@@ -305,25 +322,35 @@ const endpointCatalogs = new Map<string, EndpointCatalog>();
  */
 export async function getOpenRouterModelsAsync(executionApiBaseUrl?: string): Promise<OpenRouterModelInfo[]> {
   if (executionApiBaseUrl === undefined) return (await ensureOpenRouterModels()).models;
+  return (await ensureEndpointCatalog(executionApiBaseUrl))?.models ?? [];
+}
+
+/** Normalised `<base>/models` for an execution API root, or null when it is not a URL we will fetch. */
+function endpointModelsUrl(executionApiBaseUrl: string): string | null {
   const base = executionApiBaseUrl.trim().replace(/\/+$/, "");
   // Do not accidentally fall back to the unrelated utility catalog for a bad
   // explicit execution URL. Offline/unknown capabilities are the safe answer.
   try {
     const url = new URL(base);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return [];
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
   } catch {
-    return [];
+    return null;
   }
-  const endpoint = `${base}/models`;
+  return `${base}/models`;
+}
+
+async function ensureEndpointCatalog(executionApiBaseUrl: string, opts?: { force?: boolean }): Promise<OpenRouterModelsCache | null> {
+  const endpoint = endpointModelsUrl(executionApiBaseUrl);
+  if (!endpoint) return null;
   let entry = endpointCatalogs.get(endpoint);
   if (!entry) {
     entry = {};
     endpointCatalogs.set(endpoint, entry);
   }
-  if (entry.cache && isFresh(entry.cache)) return entry.cache.models;
+  if (!opts?.force && entry.cache && isFresh(entry.cache)) return entry.cache;
   if (!entry.inFlight) {
     const ownedEntry = entry;
-    ownedEntry.inFlight = fetchOpenRouterModels(endpoint, ownedEntry.cache?.models ?? [])
+    ownedEntry.inFlight = fetchOpenRouterModels(endpoint, ownedEntry.cache ?? null)
       .then((result) => {
         ownedEntry.cache = result;
         return result;
@@ -332,7 +359,40 @@ export async function getOpenRouterModelsAsync(executionApiBaseUrl?: string): Pr
         ownedEntry.inFlight = undefined;
       });
   }
-  return (await entry.inFlight!).models;
+  return entry.inFlight!;
+}
+
+function statusOf(entry: OpenRouterModelsCache | null | undefined): OpenRouterCatalogStatus {
+  return { ...(entry?.okAt !== undefined && { fetchedAt: entry.okAt }), refreshFailed: entry ? !entry.ok : false };
+}
+
+/** The utility catalog plus its status, for `GET /api/openrouter/models`. */
+export async function getOpenRouterCatalogAsync(): Promise<{ models: OpenRouterModelInfo[] } & OpenRouterCatalogStatus> {
+  const entry = await ensureOpenRouterModels();
+  return { models: entry.models, ...statusOf(entry) };
+}
+
+/**
+ * Status of whatever is cached right now for the utility catalog or, given an
+ * execution API root, that endpoint's catalog. Starts nothing.
+ */
+export function getOpenRouterCatalogStatus(executionApiBaseUrl?: string): OpenRouterCatalogStatus {
+  if (executionApiBaseUrl === undefined) return statusOf(cache);
+  const endpoint = endpointModelsUrl(executionApiBaseUrl);
+  return statusOf(endpoint ? endpointCatalogs.get(endpoint)?.cache : null);
+}
+
+/**
+ * Re-fetch now, same configuration — the picker's "Refresh list" and the
+ * engine card's Recheck. Joins a fetch already in flight; a failure keeps the
+ * last good list. Without an argument, the utility catalog; with one, that
+ * execution endpoint's (pi's overlay). Contrast
+ * {@link refreshOpenRouterModelsCache}, for configuration changes.
+ */
+export async function forceRefreshOpenRouterModels(executionApiBaseUrl?: string): Promise<OpenRouterCatalogStatus> {
+  if (executionApiBaseUrl === undefined) return statusOf(await ensureOpenRouterModels({ force: true }));
+  const result = await ensureEndpointCatalog(executionApiBaseUrl, { force: true });
+  return result ? statusOf(result) : { refreshFailed: true };
 }
 
 /**

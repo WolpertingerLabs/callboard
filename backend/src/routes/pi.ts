@@ -4,7 +4,8 @@ import { resolveEffectiveSettings } from "../services/effective-settings.js";
  * runtime can route to.
  *
  * - `GET /api/pi/providers` → `{ providers: string[] }`
- * - `GET /api/pi/models?providerId=openrouter` → `{ providerId, models }`
+ * - `GET /api/pi/models?providerId=openrouter` → `{ providerId, models, fetchedAt?, refreshFailed? }`
+ *   (the last two optional, for the picker's "Refresh list" row)
  *
  * Both answer from the package's own bundled catalog rather than from a table in
  * callboard, so a version bump that adds a provider or a model needs no edit
@@ -27,6 +28,7 @@ import { resolveEffectiveSettings } from "../services/effective-settings.js";
  */
 import { Router } from "express";
 import { getPiModels, listPiProviderIds } from "../agents/adapters/pi/modelCatalog.js";
+import { currentCatalogStatus } from "../services/model-catalog-refresh.js";
 
 export const piRouter = Router();
 
@@ -52,5 +54,7 @@ piRouter.get("/models", async (req, res) => {
     providerId,
     resolveEffectiveSettings({ kind: "new-chat", provider: "pi" }).piBaseUrl?.trim() || "https://openrouter.ai/api/v1",
   );
-  return res.json({ providerId, models });
+  // Status after the read, which may itself have (re)built the catalog.
+  const { fetchedAt, refreshFailed } = currentCatalogStatus("pi", { piProviderId: providerId });
+  return res.json({ providerId, models, ...(fetchedAt !== undefined && { fetchedAt }), ...(refreshFailed && { refreshFailed }) });
 });

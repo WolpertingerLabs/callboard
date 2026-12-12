@@ -12,6 +12,7 @@ const getPiModels = vi.fn();
 vi.mock("../api", () => ({ getPiModels: (...args: unknown[]) => getPiModels(...args) }));
 
 const PiModelSelector = (await import("./PiModelSelector")).default;
+const { resetModelCatalogsForTesting } = await import("../hooks/useModelCatalog");
 
 /** A catalog the size of the real one, so the cap is genuinely exercised. */
 function bigCatalog(n = 303) {
@@ -23,6 +24,8 @@ function bigCatalog(n = 303) {
 }
 
 beforeEach(() => {
+  // The catalog store is tab-wide; each case starts cold.
+  resetModelCatalogsForTesting();
   getPiModels.mockReset();
   getPiModels.mockResolvedValue({ providerId: "openrouter", models: bigCatalog() });
 });
@@ -59,7 +62,7 @@ describe("PiModelSelector", () => {
   it("caps the open list well below the catalog size", async () => {
     renderSelector();
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     await waitFor(() => expect(screen.getAllByText(/^vendor\d\/model-\d+$/).length).toBeGreaterThan(0));
     expect(screen.getAllByText(/^vendor\d\/model-\d+$/).length).toBeLessThanOrEqual(50);
   });
@@ -67,7 +70,7 @@ describe("PiModelSelector", () => {
   it("says how many it is hiding, so the cap does not read as 'that is all of them'", async () => {
     renderSelector();
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText(/Showing 50 of 303 — keep typing to narrow/)).toBeTruthy();
   });
 
@@ -75,7 +78,7 @@ describe("PiModelSelector", () => {
     const onChange = vi.fn();
     const { rerender } = render(<PiModelSelector value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     rerender(<PiModelSelector value="model-11" onChange={onChange} />);
     await waitFor(() => expect(screen.queryByText(/keep typing to narrow/)).toBeNull());
   });
@@ -90,7 +93,7 @@ describe("PiModelSelector", () => {
     });
     render(<PiModelSelector value="g36f" onChange={vi.fn()} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("google/gemini-3.6-flash")).toBeTruthy();
     expect(screen.queryByText("anthropic/claude-opus-4.8")).toBeNull();
   });
@@ -103,7 +106,7 @@ describe("PiModelSelector", () => {
     const onChange = vi.fn();
     render(<PiModelSelector value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     fireEvent.mouseDown(await screen.findByText("google/gemini-3.6-flash"));
     expect(onChange).toHaveBeenCalledWith("google/gemini-3.6-flash");
   });
@@ -115,15 +118,17 @@ describe("PiModelSelector", () => {
     const onChange = vi.fn();
     render(<PiModelSelector value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "vendor/brand-new-model" } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "vendor/brand-new-model" } });
     expect(onChange).toHaveBeenCalledWith("vendor/brand-new-model");
   });
 
-  it("shows no dropdown when nothing matches, rather than an empty box", async () => {
+  it("shows no models when nothing matches — only the refresh row, not an empty box", async () => {
     render(<PiModelSelector value="zzzzzzzzzz-no-such-model" onChange={vi.fn()} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(screen.queryByText(/keep typing to narrow/)).toBeNull();
     expect(screen.queryByText(/^vendor\d\/model-\d+$/)).toBeNull();
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.getByTestId("model-list-refresh")).toBeTruthy();
   });
 });

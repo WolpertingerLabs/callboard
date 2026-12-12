@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getPiModels } from "../api";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { usePiModelCatalog } from "../hooks/useModelCatalog";
+import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -22,6 +23,8 @@ const MAX_RESULTS = 50;
 
 /** pi's default provider, matching `DEFAULT_PI_PROVIDER_ID` on the backend. */
 const DEFAULT_PROVIDER_ID = "openrouter";
+
+const NO_MODELS: PiModelOption[] = [];
 
 interface PiModelOption {
   value: string;
@@ -95,29 +98,19 @@ const rowLabelStyle: React.CSSProperties = {
  * degrades to pi's own default rather than failing the turn.
  */
 export default function PiModelSelector({ id, value, onChange, placeholder, providerId, compact = false }: Props) {
-  const [models, setModels] = useState<PiModelOption[]>([]);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const effectiveProviderId = providerId?.trim() || DEFAULT_PROVIDER_ID;
 
-  useEffect(() => {
-    let cancelled = false;
-    getPiModels(effectiveProviderId)
-      .then((catalog) => {
-        if (cancelled) return;
-        setModels(catalog.models ?? []);
-      })
-      .catch(() => {
-        // Unreachable server — the field still works as free text, which is the
-        // same contract the other model pickers keep.
-      });
-    return () => {
-      cancelled = true;
-    };
-    // Re-fetch when the user switches providers: catalogs are per-provider.
-  }, [effectiveProviderId]);
+  // Keyed by provider: switching providers reads (and loads) that provider's
+  // catalog. An unreachable server leaves it empty — the field still works as
+  // free text, the same contract the other model pickers keep.
+  const catalog = usePiModelCatalog(effectiveProviderId);
+  const models: PiModelOption[] = catalog.data ?? NO_MODELS;
+  const footer = useModelListFooter(catalog, open);
+  const listId = useId();
 
   // Close the dropdown when clicking outside the component.
   useEffect(() => {
@@ -146,6 +139,7 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
       setOpen(true);
       return;
     }
+    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight })) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setHighlight((h) => Math.min(h + 1, matches.length - 1));
@@ -172,15 +166,22 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
+          footer.setFooterActive(false);
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
         autoComplete="off"
         spellCheck={false}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={`${listId}-list`}
+        aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle(compact)}
       />
-      {open && matches.length > 0 && (
+      {open && <ModelListAnnouncer message={footer.announcement} />}
+      {open && (
         <div
           style={{
             position: "absolute",
@@ -214,43 +215,52 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
               Showing {matches.length} of {totalMatched} — keep typing to narrow
             </div>
           )}
-          {matches.map((model, i) => (
-            <div
-              key={model.value}
-              onMouseDown={(e) => {
-                // mousedown (not click) so it fires before the input blur.
-                e.preventDefault();
-                select(model);
-              }}
-              onMouseEnter={() => setHighlight(i)}
-              title={model.description || model.displayName}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                padding: "8px 12px",
-                cursor: "pointer",
-                background: i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
-                borderBottom: "1px solid var(--border)",
-              }}
-            >
-              <span style={rowLabelStyle}>{model.value}</span>
-              <span
+          <div role="listbox" id={`${listId}-list`} aria-label="pi models">
+            {matches.map((model, i) => (
+              <div
+                key={model.value}
+                id={optionId(listId, i)}
+                role="option"
+                aria-selected={!footer.footerActive && i === highlight}
+                onMouseDown={(e) => {
+                  // mousedown (not click) so it fires before the input blur.
+                  e.preventDefault();
+                  select(model);
+                }}
+                onMouseEnter={() => {
+                  setHighlight(i);
+                  footer.setFooterActive(false);
+                }}
+                title={model.description || model.displayName}
                 style={{
-                  flexShrink: 0,
-                  fontSize: 11,
-                  color: "var(--text-muted)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: "50%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "8px 12px",
+                  cursor: "pointer",
+                  background: !footer.footerActive && i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
+                  borderBottom: "1px solid var(--border)",
                 }}
               >
-                {model.displayName}
-              </span>
-            </div>
-          ))}
+                <span style={rowLabelStyle}>{model.value}</span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "50%",
+                  }}
+                >
+                  {model.displayName}
+                </span>
+              </div>
+            ))}
+          </div>
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} compact={compact} />
         </div>
       )}
     </div>
