@@ -31,6 +31,8 @@ const ROUTE_NAME_PATTERNS = [
   /\bAWS_BEARER_TOKEN_[A-Z0-9_]*/g,
   /\bCLAUDE_[A-Z0-9_]*(?:BASE_URL|_TOKEN|API_KEY|API_HOST)\b/g,
   /\b[A-Z][A-Z0-9_]*_(?:BASE_URL|API_HOST|UNIX_SOCKET)\b/g,
+  // Request-body injection: on a gateway it can pick the upstream provider and its data policy.
+  /\bCLAUDE_CODE_EXTRA_[A-Z0-9_]*BODY\b/g,
 ];
 
 function bundledCliPath(): string | undefined {
@@ -69,6 +71,13 @@ function scan(path: string): Set<string> {
 const cli = bundledCliPath();
 
 describe("Claude Code route variables", () => {
+  it("counts CLAUDE_CODE_EXTRA_BODY as a route variable: its provider object can choose where content goes", () => {
+    expect(isClaudeRouteVar("CLAUDE_CODE_EXTRA_BODY")).toBe(true);
+    // Not a blanket CLAUDE_CODE_* match: ordinary toggles stay the user's.
+    expect(isClaudeRouteVar("CLAUDE_CODE_EXTRA_METADATA")).toBe(false);
+    expect(isClaudeRouteVar("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")).toBe(false);
+  });
+
   // CI installs the platform's CLI package; a local checkout without it skips, loudly.
   it.skipIf(!cli && !process.env.CI)(
     "every credential and endpoint variable the bundled CLI reads is blanked for a named profile",
@@ -76,7 +85,8 @@ describe("Claude Code route variables", () => {
       expect(cli, "the bundled Claude Code CLI package for this platform is not installed").toBeDefined();
       const names = scan(cli!);
       // The scan works: known names are in it.
-      for (const known of ["CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK"]) expect(names).toContain(known);
+      for (const known of ["CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDE_CODE_EXTRA_BODY"])
+        expect(names).toContain(known);
       // A name in CLAUDE_ROUTE_VAR_EXCEPTIONS is a reviewed non-route toggle: it must still be one the CLI reads.
       for (const name of CLAUDE_ROUTE_VAR_EXCEPTIONS) if (name !== "ANTHROPIC_CONFIG_DIR") expect(names).toContain(name);
       const uncovered = [...names].filter((name) => !isClaudeRouteVar(name) && !CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name) && !(name in REVIEWED_NOT_ROUTES)).sort();

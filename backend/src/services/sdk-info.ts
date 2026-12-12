@@ -95,7 +95,8 @@ async function fetchSdkInfo(): Promise<SdkInfoCache> {
           // Apply user-configured API / auth / model overrides so the
           // account + supported models reported here match what the
           // actual sessions will use.
-          ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" })),
+          // No prompt is sent (account + model list only), so request parameters don't apply.
+          ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }), { sendsNoContent: true }),
           CLAUDECODE: undefined,
         },
       },

@@ -10,7 +10,7 @@
  * Default fields.
  */
 import { API_PROFILE_FIELDS, API_PROFILE_PROVIDERS, DEFAULT_API_PROFILE_ID, type AgentSettings, type ApiProfileProvider } from "shared/types/index.js";
-import { formFromSettings, settingsFromForm, type ApiSettingsForm } from "../apiSettingsForm";
+import { formFromSettings, sameFormValue, settingsFromForm, type ApiSettingsForm } from "../apiSettingsForm";
 
 /** Which profile each provider's tab is editing. */
 export type ProfileTargets = Record<ApiProfileProvider, string>;
@@ -53,7 +53,7 @@ export function loadTarget(form: ApiSettingsForm, settings: AgentSettings, provi
 /** Whether `provider`'s slice differs from what `target` has saved. */
 export function sliceDirty(form: ApiSettingsForm, settings: AgentSettings, provider: ApiProfileProvider, target: string): boolean {
   const saved = formFromSettings(settingsForTarget(settings, provider, target));
-  return profileFormKeys(provider).some((key) => form[key] !== saved[key]);
+  return profileFormKeys(provider).some((key) => !sameFormValue(key, form[key], saved[key]));
 }
 
 export interface ProfileSave {
@@ -90,7 +90,7 @@ export function baselinesOf(form: ApiSettingsForm, targets: ProfileTargets): Sli
 /** Whether `provider`'s slice differs from what was loaded into it. No baseline reads as unchanged. */
 export function sliceChanged(form: ApiSettingsForm, provider: ApiProfileProvider, baseline: SliceBaseline | undefined): boolean {
   if (!baseline) return false;
-  return profileFormKeys(provider).some((key) => form[key] !== baseline.values[key]);
+  return profileFormKeys(provider).some((key) => !sameFormValue(key, form[key], baseline.values[key]));
 }
 
 /** A named profile's slice was edited against a baseline loaded for a different profile — never written. */
@@ -130,7 +130,8 @@ export function splitSave(
     if (!baseline || baseline.target !== target) throw new StaleProfileSliceError(provider);
     const fields: Record<string, unknown> = {};
     for (const key of profileFormKeys(provider)) {
-      if (form[key] !== baseline.values[key]) fields[key] = all[key];
+      // `undefined` is an invalid request-parameters draft in a field the routing hides: never sent.
+      if (!sameFormValue(key, form[key], baseline.values[key]) && all[key] !== undefined) fields[key] = all[key];
     }
     if (Object.keys(fields).length > 0) profiles.push({ provider, id: target, fields: fields as Partial<AgentSettings> });
   }

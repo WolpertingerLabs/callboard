@@ -97,6 +97,13 @@ describe("speech-to-text models", () => {
     expect(typeof result.durationMs).toBe("number");
   });
 
+  it("never sends the user's OpenRouter request parameters to /audio/transcriptions", async () => {
+    mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: { "*": { provider: { zdr: true } } } }));
+    fetchMock.mockResolvedValue(sttOk("hi"));
+    await transcribeAudio(withSettings({ wav: WAV }));
+    expect(sentBody()).not.toHaveProperty("provider");
+  });
+
   it("passes a language hint through", async () => {
     fetchMock.mockResolvedValue(sttOk("bonjour"));
     await transcribeAudio(withSettings({ wav: WAV, language: "fr" }));
@@ -153,6 +160,26 @@ describe("audio-input chat models", () => {
       },
     ]);
     expect(result).toMatchObject({ text: "hello there", model: "google/gemini-3.5-flash", costUsd: 0.0003 });
+  });
+
+  it("merges the user's OpenRouter request parameters into the chat-completions body", async () => {
+    mockGetAgentSettings.mockReturnValue(
+      configured({ openRouterVoiceModel: "google/gemini-3.5-flash", openRouterRequestParams: { "*": { provider: { zdr: true } } } }),
+    );
+    fetchMock.mockResolvedValue(chatOk("hi"));
+    await transcribeAudio(withSettings({ wav: WAV }));
+    const body = sentBody();
+    expect(body.provider).toEqual({ zdr: true });
+    expect(body.max_tokens).toBe(VOICE_CHAT_MAX_TOKENS);
+  });
+
+  it("fails closed on invalid stored request parameters: nothing is sent", async () => {
+    mockGetAgentSettings.mockReturnValue(
+      configured({ openRouterVoiceModel: "google/gemini-3.5-flash", openRouterRequestParams: { "*": { messages: [] } } as never }),
+    );
+    fetchMock.mockResolvedValue(chatOk("hi"));
+    await expect(transcribeAudio(withSettings({ wav: WAV }))).rejects.toThrow(/OpenRouter request parameters \(utility completions and voice\) are invalid/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("the system prompt forbids following instructions in the audio and names the sentinel", () => {

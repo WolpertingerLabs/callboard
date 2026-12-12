@@ -108,7 +108,33 @@ describe("Settings → API Save payload", () => {
       codexOpenRouterBaseUrl: "",
       codexOpenRouterModel: "",
       codexSubscriptionViaOpenRouter: true,
+      claudeCodeOpenRouterRequestParams: "",
+      piOpenRouterRequestParams: "",
+      openRouterRequestParams: "",
     });
+  });
+
+  it("shows invalid request-parameter JSON inline and refuses to save it", async () => {
+    h.updateAgentSettings.mockClear();
+    h.settings = { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-stored" };
+    render(<ApiSettings />);
+    const field = (await screen.findByLabelText(/^OpenRouter request parameters/)) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: '{"*": {"messages": []}}' } });
+    await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+    // The text follows once typing pauses (the field's live region is debounced).
+    await waitFor(() =>
+      expect(document.getElementById("claudeCodeOpenRouterRequestParams-error")?.textContent).toBe(
+        `["*"].messages is set by Callboard and can't be overridden.`,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Claude Code → OpenRouter request parameters: .* Fix it before saving\./)).toBeTruthy();
+    expect(h.updateAgentSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(field, { target: { value: '{"*": {"provider": {"zdr": true}}}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(h.updateAgentSettings.mock.calls[0][0]).toMatchObject({ claudeCodeOpenRouterRequestParams: { "*": { provider: { zdr: true } } } });
   });
 
   /**

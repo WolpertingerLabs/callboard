@@ -1,4 +1,4 @@
-import type { AgentSettings } from "shared/types/index.js";
+import { formatOpenRouterRequestParams, validateOpenRouterRequestParamsText, type AgentSettings } from "shared/types/index.js";
 
 /**
  * The editable fields of the API settings page, as the inputs hold them.
@@ -70,6 +70,11 @@ export interface ApiSettingsForm {
   codexSandboxMode: "read-only" | "workspace-write" | "danger-full-access";
   /** When a folder's own Claude hooks/helpers/.mcp.json may run (Code execution Allow only). */
   claudeProjectHooks: "trusted" | "always" | "never";
+  // OpenRouter request parameters, as the JSON text the editor holds ("" for
+  // none). Parsed on Save; the page refuses to save while one is invalid.
+  claudeCodeOpenRouterRequestParams: string;
+  piOpenRouterRequestParams: string;
+  openRouterRequestParams: string;
   // Codex → OpenRouter endpoint routing
   codexUseOpenRouter: boolean;
   codexOpenRouterApiKey: string;
@@ -146,6 +151,9 @@ export function formFromSettings(s: AgentSettings): ApiSettingsForm {
     codexOpenRouterBaseUrl: s.codexOpenRouterBaseUrl ?? "",
     codexOpenRouterModel: s.codexOpenRouterModel ?? "",
     codexSubscriptionViaOpenRouter: Boolean(s.codexSubscriptionViaOpenRouter),
+    claudeCodeOpenRouterRequestParams: formatOpenRouterRequestParams(s.claudeCodeOpenRouterRequestParams),
+    piOpenRouterRequestParams: formatOpenRouterRequestParams(s.piOpenRouterRequestParams),
+    openRouterRequestParams: formatOpenRouterRequestParams(s.openRouterRequestParams),
   };
 }
 
@@ -207,5 +215,70 @@ export function settingsFromForm(form: ApiSettingsForm): Partial<AgentSettings> 
     codexOpenRouterBaseUrl: form.codexOpenRouterBaseUrl,
     codexOpenRouterModel: form.codexOpenRouterModel,
     codexSubscriptionViaOpenRouter: form.codexSubscriptionViaOpenRouter,
+    // "" clears, like every free-text field; otherwise the parsed object.
+    claudeCodeOpenRouterRequestParams: requestParamsForSave(form.claudeCodeOpenRouterRequestParams),
+    piOpenRouterRequestParams: requestParamsForSave(form.piOpenRouterRequestParams),
+    openRouterRequestParams: requestParamsForSave(form.openRouterRequestParams),
   };
+}
+
+/** The request-parameter fields of the form. */
+export const REQUEST_PARAMS_FORM_FIELDS = ["claudeCodeOpenRouterRequestParams", "piOpenRouterRequestParams", "openRouterRequestParams"] as const;
+
+/**
+ * The body value for one request-parameters text: the parsed object, `""` to
+ * clear, or `undefined` (left out of the body, so the stored value is kept)
+ * when the text is invalid. Save refuses an invalid VISIBLE field
+ * (requestParamsFormError); an invalid draft in a field the current routing
+ * hides is neither saved nor allowed to block Save, and the reload after Save
+ * replaces it with the stored value.
+ */
+function requestParamsForSave(text: string): AgentSettings["openRouterRequestParams"] {
+  const { value, errors } = validateOpenRouterRequestParamsText(text);
+  if (errors.length > 0) return undefined;
+  return (value ?? "") as AgentSettings["openRouterRequestParams"];
+}
+
+type RequestParamsFormField = (typeof REQUEST_PARAMS_FORM_FIELDS)[number];
+
+/**
+ * The request-parameter fields the page renders for this form: Claude Code's
+ * only with the OpenRouter credential, pi's only on the `openrouter` provider
+ * (blank means openrouter), the OpenRouter tab's always.
+ */
+export function visibleRequestParamsFields(form: ApiSettingsForm): RequestParamsFormField[] {
+  return REQUEST_PARAMS_FORM_FIELDS.filter((field) => {
+    if (field === "claudeCodeOpenRouterRequestParams") return form.claudeCodeUseOpenRouter;
+    if (field === "piOpenRouterRequestParams") return (form.piProviderId.trim() || "openrouter") === "openrouter";
+    return true;
+  });
+}
+
+/** Why Save must refuse: the first VISIBLE request-parameters field whose JSON is invalid, or undefined. */
+export function requestParamsFormError(form: ApiSettingsForm): string | undefined {
+  const names: Record<RequestParamsFormField, string> = {
+    claudeCodeOpenRouterRequestParams: "Claude Code → OpenRouter request parameters",
+    piOpenRouterRequestParams: "pi → OpenRouter request parameters",
+    openRouterRequestParams: "OpenRouter request parameters",
+  };
+  for (const field of visibleRequestParamsFields(form)) {
+    const { errors } = validateOpenRouterRequestParamsText(form[field]);
+    if (errors.length > 0) return `${names[field]}: ${errors[0]} Fix it before saving.`;
+  }
+  return undefined;
+}
+
+/**
+ * Whether two form values of `key` mean the same thing. Request-parameter
+ * texts compare by their parsed value when both parse, so reformatting alone
+ * (whitespace, a blank line) is not an unsaved change; everything else
+ * compares as is.
+ */
+export function sameFormValue(key: keyof ApiSettingsForm, a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!(REQUEST_PARAMS_FORM_FIELDS as readonly string[]).includes(key) || typeof a !== "string" || typeof b !== "string") return false;
+  const pa = validateOpenRouterRequestParamsText(a);
+  const pb = validateOpenRouterRequestParamsText(b);
+  if (pa.errors.length > 0 || pb.errors.length > 0) return false;
+  return JSON.stringify(pa.value ?? null) === JSON.stringify(pb.value ?? null);
 }
