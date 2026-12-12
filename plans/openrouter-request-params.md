@@ -341,3 +341,33 @@ Capture results (local capture server; throwaway `HOME`, `CLAUDE_CONFIG_DIR`,
 - Whitespace-only edits are not dirty; the placeholder is a one-line hint
   with the examples in the help; the help notes Anthropic rejects
   `temperature`/`top_k` with extended thinking.
+
+### Round 2 review fixes
+
+- **Each harness's value only refuses its own work.** `getApiEnvOverrides`
+  takes the `harness` the env is for, and builds (and validates)
+  `CLAUDE_CODE_EXTRA_BODY` only for Claude Code, which is also what an absent
+  `harness` means, so a forgotten caller still fails closed. `claude.ts` and
+  `chat-model-completion.ts` pass their provider, so Default Codex and pi
+  chats, their summaries and job steps are no longer refused over an invalid
+  Claude value. pi and utility values were already scoped to their own work;
+  tests now pin all three directions.
+- **Stored values are objects only.** `validateOpenRouterRequestParams`
+  refuses anything that is not a plain object (a hand-edited JSON string fails
+  closed instead of being parsed and applied); the editor's text goes through
+  `validateOpenRouterRequestParamsText`. Settings renders any non-empty stored
+  value, so a bad one shows its error and blocks Save until it is fixed or
+  cleared, and clearing (or `{}`) is sent as a clear on Default and on named
+  profiles. The PUT routes take an object, or `""`/`null` to clear.
+- **The refusal is typed.** `OpenRouterRequestParamsError` carries
+  `code: "openrouter_request_params_invalid"` and the setting's user-facing
+  label ("OpenRouter request parameters (Claude Code)", with where to fix it);
+  `apiProfileRefusal` recognises it, so the chat routes answer 409 with the
+  code rather than 500.
+- **Blocker regression tests.** `PiAdapter.openRouterParams.test.ts` goes
+  through the real `getAgentProvider("pi")` → `PiAdapter` → `PiAgentQuery`
+  path and makes pi auto-compact (a large reported prompt); the loop and the
+  compaction request both carry the params. Removing the wrapper from
+  `PiAgentQuery.buildRuntime`, or keying on the outer model, now fails tests.
+- The field's `aria-describedby` points at a one-sentence description; the
+  scanner reports malformed numbers and escapes at the offending character.
