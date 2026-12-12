@@ -6,7 +6,7 @@
  * bwrap can't start (Ubuntu with `kernel.apparmor_restrict_unprivileged_userns=1`,
  * some containers), profile mode fails the whole session at `thread/start`
  * ("fs sandbox helper failed"), where the legacy `--sandbox` tiers fail only
- * when a command runs (measured on codex-cli 0.172.0). So before a chat uses a
+ * when a command runs (measured on codex-cli 0.172.0 and 0.177.3). So before a chat uses a
  * profile, the binary runs one — `codex sandbox` with the same profile shape,
  * reading a file under a `none` entry, which must fail — and the answer is
  * cached per binary for the daemon's life (until {@link resetCodexSandboxProbe},

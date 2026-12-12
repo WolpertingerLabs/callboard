@@ -16,6 +16,12 @@
  * bundled CLI with a `CODEX_HOME` that doesn't exist: the CLI validates the
  * overrides first and then stops at the missing home, so reaching that error
  * proves every key passed. No auth, no model, no network.
+ *
+ * Key names only, not values: the legacy-key check runs before config load,
+ * and values are validated later, at load (after the home check), so
+ * `approval_policy="bogus"` passes here too. This is not a full config check;
+ * value shapes are covered where they are used (optionsAdapter tests, and the
+ * real-CLI turns in codex.protectedPaths.cli.test.ts and directUiPolicy.test.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";

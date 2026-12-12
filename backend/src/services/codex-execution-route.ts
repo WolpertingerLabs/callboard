@@ -58,7 +58,7 @@ export interface CodexExecutionRoute {
    * writable roots, `/tmp` and `$TMPDIR` exclusions): `null` when the config
    * was read and sets none, undefined when unreadable. A Callboard permission
    * profile replaces the legacy tier, and Codex ignores these legacy keys
-   * under a profile (measured on 0.172.0), so they are carried into the
+   * under a profile (measured on 0.172.0 and 0.177.3), so they are carried into the
    * profile instead (codex/optionsAdapter.ts).
    */
   sandboxWorkspaceWrite?: CodexSandboxWorkspaceWrite | null;

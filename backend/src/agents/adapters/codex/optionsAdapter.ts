@@ -248,7 +248,7 @@ function usableTmpdir(p: string): boolean {
  * The `-c` overrides that run a confined Codex tier as Callboard's permission
  * profile ({@link CODEX_PROFILE_NAME}) instead of `--sandbox <tier>`.
  *
- * Measured on codex-cli 0.172.0 (bwrap in a container): `extends` `:read-only`
+ * Measured on codex-cli 0.172.0 and 0.177.3 (bwrap in a container): `extends` `:read-only`
  * / `:workspace` behave as the legacy tiers (reads, writes to the cwd and the
  * temp dirs, network off); a `none` entry blocks reads and writes for shell
  * commands (also through a symlink made inside the sandbox), `view_image` and

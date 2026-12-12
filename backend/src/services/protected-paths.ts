@@ -299,7 +299,7 @@ function present(p: string): boolean {
  * directly below an existing directory. Codex can't place a `none` entry whose
  * parent doesn't exist when that location is writable (the session fails to
  * start), but denying the missing ancestor both starts and keeps the agent
- * from creating it, and so anything under it (measured on codex-cli 0.172.0).
+ * from creating it, and so anything under it (measured on codex-cli 0.172.0 and 0.177.3).
  */
 export function sandboxDenyForm(p: string): string {
   if (present(p)) return p;
