@@ -42,6 +42,16 @@ function setup(panel: [number, number], field: [number, number], content = 600) 
   return utils.getByTestId("popup");
 }
 
+/** Move the field (as scrolling the panel would) and fire a scroll on the panel. */
+function scrollPanelTo(field: [number, number], panel: [number, number]) {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.testid === "panel") return rect(...panel);
+    if (this.dataset.testid === "field") return rect(...field);
+    return rect(0, 0);
+  });
+  document.querySelector("[data-testid=panel]")!.dispatchEvent(new Event("scroll"));
+}
+
 describe("useFitDropdown", () => {
   it("leaves a dropdown with room below at its usual 280px, opening downward", () => {
     const popup = setup([0, 2000], [100, 140]);
@@ -61,6 +71,13 @@ describe("useFitDropdown", () => {
     expect(popup.style.top).toBe("auto");
     expect(popup.style.bottom).toBe("calc(100% + 4px)");
     expect(popup.style.maxHeight).toBe("280px");
+  });
+
+  it("re-fits when the panel scrolls while the list is open", () => {
+    const popup = setup([0, 560], [100, 140]);
+    expect(popup.style.maxHeight).toBe("280px");
+    scrollPanelTo([290, 330], [0, 560]);
+    expect(popup.style.maxHeight).toBe(`${560 - 330 - 8}px`);
   });
 
   it("does not open upward for a short list that fits below", () => {

@@ -136,7 +136,7 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
-          footer.setFooterActive(false);
+          footer.onType();
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}

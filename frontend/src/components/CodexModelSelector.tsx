@@ -130,7 +130,7 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
-          footer.setFooterActive(false);
+          footer.onType();
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}

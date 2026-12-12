@@ -11,10 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
+  executablePath: vi.fn(async () => "/fake/claude"),
 }));
 
 vi.mock("../agents/factory.js", () => ({ getAgentProvider: () => ({ query: mocks.query }) }));
-vi.mock("./claude-binary.js", () => ({ getClaudeCodeExecutablePath: async () => "/fake/claude" }));
+vi.mock("./claude-binary.js", () => ({ getClaudeCodeExecutablePath: () => mocks.executablePath() }));
 vi.mock("./claude-executable-options.js", () => ({ claudeExecutableOptions: () => ({}) }));
 vi.mock("./agent-settings.js", () => ({ getApiEnvOverrides: () => ({}) }));
 vi.mock("./effective-settings.js", () => ({ resolveEffectiveSettings: () => ({}) }));
@@ -52,6 +53,7 @@ function hangs() {
 beforeEach(() => {
   resetSdkInfoCacheForTesting();
   mocks.query.mockReset();
+  mocks.executablePath.mockReset().mockResolvedValue("/fake/claude");
   close.mockReset();
 });
 afterEach(() => {
@@ -205,5 +207,22 @@ describe("restart supersedes, but does not waste, an older fetch", () => {
     old.release();
     await first;
     expect(getSdkInfoSnapshot()?.models.map((m) => m.value)).toEqual(["new"]);
+  });
+});
+
+describe("a fetch superseded before its CLI started", () => {
+  it("is closed as soon as its query exists, not left running until the timeout", async () => {
+    // The first fetch is still resolving the executable path (typical right
+    // after a Recheck dropped that cache) when the restart supersedes it.
+    let releasePath!: (p: string) => void;
+    mocks.executablePath.mockReturnValueOnce(new Promise((r) => (releasePath = r)));
+    const lateClose = vi.fn();
+    const late = { accountInfo: () => new Promise(() => {}), supportedModels: () => new Promise(() => {}), close: lateClose };
+    mocks.query.mockReturnValueOnce(answers("new")).mockReturnValueOnce(late);
+    void forceRefreshSdkInfo();
+    await forceRefreshSdkInfo({ restart: true });
+    releasePath("/fake/claude");
+    await vi.waitFor(() => expect(mocks.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(lateClose).toHaveBeenCalled(), { timeout: 500 });
   });
 });

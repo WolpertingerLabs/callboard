@@ -152,7 +152,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
-          footer.setFooterActive(false);
+          footer.onType();
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}

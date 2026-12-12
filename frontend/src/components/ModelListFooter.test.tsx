@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ComponentType } from "react";
+import { useState, type ComponentType } from "react";
 
 const api = vi.hoisted(() => {
   class ModelRefreshUnsupportedError extends Error {}
@@ -454,5 +454,112 @@ describe("Claude options", () => {
     await openWith(ClaudeModelSelector as Selector);
     await screen.findByText("claude-x");
     expect(screen.getAllByRole("option").filter((o) => o.textContent?.startsWith("opus") && !o.textContent.startsWith("opusplan"))).toHaveLength(1);
+  });
+});
+
+/**
+ * The footer's place in arrow-key order, in every picker: reachable while
+ * browsing or when nothing matches, never after typing with matches (↓ Enter
+ * must still save the match, as before the footer existed).
+ */
+const KEYBOARD_TABLE: Array<[string, Selector, { query: string; lastMatch: string; firstMatch: string }]> = [
+  ["Codex", CodexModelSelector as Selector, { query: "gpt", lastMatch: "gpt-b", firstMatch: "gpt-a" }],
+  ["Claude", ClaudeModelSelector as Selector, { query: "son", lastMatch: "sonnet", firstMatch: "sonnet" }],
+  ["OpenRouter", OpenRouterModelSelector as Selector, { query: "vend", lastMatch: "vendor/m", firstMatch: "vendor/m" }],
+  ["pi (compact)", ((p) => <PiModelSelector {...p} compact />) as Selector, { query: "vend", lastMatch: "vendor/p", firstMatch: "vendor/p" }],
+];
+
+/** A host that owns the value, as every real one does. */
+function renderHosted(Component: Selector) {
+  const saved = vi.fn();
+  function Host() {
+    const [value, setValue] = useState("");
+    return (
+      <Component
+        value={value}
+        onChange={(v) => {
+          setValue(v);
+          saved(v);
+        }}
+      />
+    );
+  }
+  render(<Host />);
+  return { input: screen.getByRole("combobox") as HTMLInputElement, saved };
+}
+
+async function waitForCatalog() {
+  await waitFor(() => expect(screen.getAllByRole("option").length).toBeGreaterThan(0));
+}
+
+describe.each(KEYBOARD_TABLE)("%s picker: the footer in arrow-key order", (_name, Component, { query, lastMatch, firstMatch }) => {
+  it("typed text with matches: ↓ past the last match stays on it, and Enter saves it", async () => {
+    const { input, saved } = renderHosted(Component);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    fireEvent.change(input, { target: { value: query } });
+    const n = screen.getAllByRole("option").length;
+    for (let i = 0; i < n + 2; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved).toHaveBeenLastCalledWith(lastMatch);
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+  });
+
+  it("empty query (browsing): ↓ past the last model reaches the footer, and Enter there refreshes", async () => {
+    const { input, saved } = renderHosted(Component);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    const n = screen.getAllByRole("option").length;
+    for (let i = 0; i < n; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(api.refreshModelCatalog).toHaveBeenCalledTimes(1));
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it("zero matches: ↓ reaches the footer, and Enter there refreshes without touching the typed value", async () => {
+    const { input, saved } = renderHosted(Component);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    fireEvent.change(input, { target: { value: "zzzz-no-such-model" } });
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(api.refreshModelCatalog).toHaveBeenCalledTimes(1));
+    expect(saved).toHaveBeenLastCalledWith("zzzz-no-such-model");
+    expect(input.value).toBe("zzzz-no-such-model");
+  });
+
+  it("typing after reaching the footer moves off it: Enter then saves the first match, no refresh", async () => {
+    const { input, saved } = renderHosted(Component);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    const n = screen.getAllByRole("option").length;
+    for (let i = 0; i < n; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    fireEvent.change(input, { target: { value: query } });
+    expect(input.getAttribute("aria-activedescendant")).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved).toHaveBeenLastCalledWith(firstMatch);
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+  });
+});
+
+describe("Claude re-reads skip the tab's system-info cache", () => {
+  it("the first load may use the cache; a reopen past the interval reads fresh", async () => {
+    render(<ClaudeModelSelector value="" onChange={vi.fn()} />);
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenCalledTimes(1));
+    expect(api.getSystemInfo).toHaveBeenLastCalledWith();
+    await screen.findByText("claude-x");
+    const later = Date.now() + REVALIDATE_INTERVAL_MS + 1;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    fireEvent.mouseDown(document.body);
+    fireEvent.focus(input);
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenCalledTimes(2));
+    expect(api.getSystemInfo).toHaveBeenLastCalledWith({ refresh: true });
+    vi.restoreAllMocks();
   });
 });

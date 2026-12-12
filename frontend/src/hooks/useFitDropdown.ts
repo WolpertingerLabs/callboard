@@ -38,7 +38,8 @@ function visibleBounds(el: HTMLElement): { top: number; bottom: number } {
  * above, opens upward instead. Attach the ref to the absolutely
  * positioned dropdown, whose parent is the field's `position: relative`
  * container. Writes the dropdown's own style directly (no state, no extra
- * render), and only where there is a clipping problem to solve: with room to
+ * render), again on resize and on any scroll, and only where there is a
+ * clipping problem to solve: with room to
  * spare the result is the pickers' usual 280px, downward.
  */
 export function useFitDropdown<T extends HTMLElement>(open: boolean, contentKey: unknown) {
@@ -61,7 +62,12 @@ export function useFitDropdown<T extends HTMLElement>(open: boolean, contentKey:
     };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    // Capture: a scrolling panel's own scroll events do not bubble to window.
+    window.addEventListener("scroll", fit, true);
+    return () => {
+      window.removeEventListener("resize", fit);
+      window.removeEventListener("scroll", fit, true);
+    };
   }, [open, contentKey]);
   return ref;
 }

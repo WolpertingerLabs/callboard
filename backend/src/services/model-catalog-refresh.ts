@@ -85,8 +85,6 @@ export interface RefreshOptions {
    * the OpenRouter overlay — no other pi provider shows it. Validated by the route.
    */
   piProviderId?: string;
-  /** For `pi` on `openrouter`: the overlay was just refreshed as the utility catalog (same URL), so don't fetch it again. */
-  overlayShared?: boolean;
 }
 
 /**
@@ -126,12 +124,24 @@ function claudeStatus(): CatalogStatus {
   return sdkStatus(getSdkInfoSnapshot());
 }
 
+/**
+ * pi's overlay endpoint is the utility catalog's own URL (the default
+ * gateway): one list, so one fetch. Refreshing the overlay is then refreshing
+ * the utility catalog — through its throttle and in-flight share, so an
+ * OpenRouter press and a pi press inside one window fetch it once — and the
+ * utility fetch's success fills the overlay's cache.
+ */
+function overlayIsUtility(base: string): boolean {
+  return `${base.replace(/\/+$/, "")}/models` === openRouterUtilityModelsUrl();
+}
+
 function piStatus(piProviderId?: string): CatalogStatus {
   const pi = getPiCatalogStatus();
   if (piProviderId !== "openrouter") return pi;
   const base = piBaseUrl();
   if (base === null) return { ...pi, refreshFailed: true };
-  const overlay = getOpenRouterCatalogStatus(base);
+  // Shared URL: the last attempt at the shared list is the utility catalog's.
+  const overlay = overlayIsUtility(base) ? getOpenRouterCatalogStatus() : getOpenRouterCatalogStatus(base);
   return { ...pi, refreshFailed: pi.refreshFailed || overlay.refreshFailed };
 }
 
@@ -165,7 +175,8 @@ async function runRefresh(provider: ModelCatalogProvider, opts: RefreshOptions):
       if (opts.piProviderId !== "openrouter") return forceRevalidatePiCatalog();
       const base = piBaseUrl();
       // Unreadable settings: refresh pi's own catalog, fetch no overlay.
-      const overlay = base !== null && !opts.overlayShared ? forceRefreshOpenRouterModels(base) : Promise.resolve();
+      let overlay: Promise<unknown> = Promise.resolve();
+      if (base !== null) overlay = overlayIsUtility(base) ? refreshModelCatalog("openrouter") : forceRefreshOpenRouterModels(base);
       await Promise.all([forceRevalidatePiCatalog(), overlay]);
       return piStatus("openrouter");
     }
@@ -253,21 +264,18 @@ function piRecheckProvider(): string | null {
  *   Claude's joins the fetch `resetEngineProbeCaches` has already started.
  * - OpenRouter only when it is in use (`isOpenRouterInUse`, the same gate as
  *   its hourly refresh), pi only when pi is.
- * - pi's overlay only for the `openrouter` pi provider, and not a second time
- *   when it is the same URL as the utility catalog just refreshed: that fetch
- *   seeds it.
+ * - pi's overlay only for the `openrouter` pi provider; at the utility
+ *   catalog's URL it *is* the utility refresh (joined, or served inside its
+ *   window), so the list is fetched once and pi is never stamped refreshed
+ *   for a fetch that did not happen.
  */
 export async function refreshAllModelCatalogs(): Promise<void> {
   const openRouter = isOpenRouterInUse();
   const piProvider = piRecheckProvider();
   const runs: Array<Promise<unknown>> = [refreshModelCatalog("claude-code"), refreshModelCatalog("codex")];
   if (openRouter) runs.push(refreshModelCatalog("openrouter"));
-  if (piProvider) {
-    const base = piProvider === "openrouter" ? piBaseUrl() : null;
-    const overlayShared = openRouter && base !== null && `${base.replace(/\/+$/, "")}/models` === openRouterUtilityModelsUrl();
-    // Shared: wait for the utility fetch so the seeded overlay is what pi reports.
-    runs.push((overlayShared ? runs[2] : Promise.resolve()).then(() => refreshModelCatalog("pi", { piProviderId: piProvider, overlayShared })));
-  }
+  // After OpenRouter's, so a shared-URL overlay joins that fetch rather than starting its own.
+  if (piProvider) runs.push(refreshModelCatalog("pi", { piProviderId: piProvider }));
   await Promise.all(runs);
 }
 

@@ -145,7 +145,11 @@ function revalidate(entry: Entry, force = false): Promise<void> {
   if (!force && entry.snapshot.refreshing) return Promise.resolve();
   if (!force && !entry.fresh && entry.snapshot.data !== null && Date.now() - entry.loadedAt < REVALIDATE_INTERVAL_MS) return Promise.resolve();
   const seq = ++entry.seq;
-  const fresh = entry.fresh;
+  // A re-read of a list already shown bypasses tab-side caches too: through
+  // system-info's stale-while-revalidate cache it would show the *previous*
+  // read's list, one step behind. The first load may use the cache.
+  const owed = entry.fresh;
+  const fresh = owed || entry.snapshot.data !== null;
   entry.fresh = false;
   const run = entry.spec
     .load(fresh)
@@ -155,7 +159,7 @@ function revalidate(entry: Entry, force = false): Promise<void> {
       if (seq === entry.seq) update(entry, applyLoaded(loaded));
     })
     .catch(() => {
-      if (fresh) entry.fresh = true; // still owed a fresh read
+      if (owed) entry.fresh = true; // still owed a fresh read (after a save or Recheck)
     })
     .finally(() => {
       if (entry.loading === run) entry.loading = null;

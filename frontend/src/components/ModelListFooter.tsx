@@ -20,7 +20,8 @@ import { visuallyHidden } from "../utils/visuallyHidden";
  * ## Never in the way of free text
  *
  * The footer acts only when it was explicitly reached — arrow-keyed past the
- * last model, or clicked. It is never highlighted by default, so Enter with
+ * last model while browsing (not after typing, unless nothing matches), or
+ * clicked. It is never highlighted by default, so Enter with
  * nothing highlighted, a typed id with no matches, Tab and blur all do exactly
  * what they did before it existed. It is out of the Tab order for the same
  * reason (Tab from the field still goes to the next field).
@@ -108,6 +109,12 @@ export interface ModelListFooterState {
   footerActive: boolean;
   setFooterActive: (active: boolean) => void;
   /**
+   * The user typed into the field. Leaves the footer, and takes it out of
+   * arrow-key order while there are matches: typing `son` then ↓ Enter must
+   * save `sonnet`, exactly as before the footer existed.
+   */
+  onType: () => void;
+  /**
    * Handle a key for the footer before the picker's own handler. Returns true
    * when it consumed the key. `highlight`/`count` are the picker's own.
    */
@@ -135,6 +142,12 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const footerActive = activeAt !== null;
   const setFooterActive = (active: boolean) => setActiveAt(active ? Date.now() : null);
+  // Typed since the dropdown opened: the user is filtering, not browsing.
+  const [typed, setTyped] = useState(false);
+  const onType = () => {
+    setActiveAt(null);
+    setTyped(true);
+  };
 
   // Opening or closing the dropdown always leaves the footer and forgets this
   // picker's refresh (adjusting state during render, React's pattern for
@@ -144,6 +157,7 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     setPrevOpen(open);
     setActiveAt(null);
     setStartedAt(null);
+    setTyped(false);
   }
 
   // Opening re-reads the list in the background (shared and rate-limited in
@@ -180,8 +194,12 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
         e.preventDefault();
         return true;
       }
-      // Only past the last model — the footer is never where the keyboard starts.
-      if (count === 0 || highlight >= count - 1) {
+      // Only past the last model — the footer is never where the keyboard
+      // starts — and only while browsing (nothing typed since opening) or when
+      // nothing matches. With typed text and matches, ↓ stops at the last
+      // match as it always did, so ↓ Enter still saves it. The mouse can
+      // always reach the footer.
+      if (count === 0 || (!typed && highlight >= count - 1)) {
         e.preventDefault();
         setFooterActive(true);
         return true;
@@ -203,7 +221,7 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     return false;
   };
 
-  return { footerActive, setFooterActive, onKeyDown, refresh, announcement, now };
+  return { footerActive, setFooterActive, onType, onKeyDown, refresh, announcement, now };
 }
 
 /**

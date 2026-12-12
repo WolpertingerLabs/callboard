@@ -677,3 +677,15 @@ describe("a forced refresh reports the current generation", () => {
     expect(fetchMock.mock.calls.length).toBe(calls);
   });
 });
+
+describe("copying the main list into an execution endpoint's", () => {
+  it("copies only a success: a failed main fetch leaves the endpoint's own last good list", async () => {
+    const base = "https://openrouter.ai/api/v1";
+    // The endpoint has a good list of its own; the main list has none yet.
+    expect(await getOpenRouterModelsAsync(base)).toHaveLength(1);
+    fetchMock.mockResolvedValue({ ok: false, status: 503, statusText: "x", json: async () => ({}) } as unknown as Response);
+    expect((await forceRefreshOpenRouterModels()).refreshFailed).toBe(true);
+    expect(getOpenRouterCatalogStatus(base).refreshFailed).toBe(false);
+    expect(await getOpenRouterModelsAsync(base)).toHaveLength(1);
+  });
+});

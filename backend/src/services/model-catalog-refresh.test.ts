@@ -173,6 +173,47 @@ describe("refreshModelCatalog", () => {
   });
 });
 
+describe("pi's OpenRouter list at the main OpenRouter list's own URL (the default gateway)", () => {
+  beforeEach(() => {
+    mocks.settings = { piProviderId: "openrouter" }; // default gateway: same URL as the utility catalog
+  });
+
+  it("an OpenRouter press then a pi press inside the window fetch the list once", async () => {
+    await refreshModelCatalog("openrouter");
+    const pi = await refreshModelCatalog("pi", { piProviderId: "openrouter" });
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[]]);
+    expect(pi.refreshed).toBe(true); // pi's own catalog was revalidated
+    expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pi press then an OpenRouter press inside the window fetch it once, and the second is served as checked", async () => {
+    await refreshModelCatalog("pi", { piProviderId: "openrouter" });
+    const or = await refreshModelCatalog("openrouter");
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[]]);
+    expect(or.refreshed).toBe(false);
+  });
+
+  it("pi reports the shared list's last attempt", async () => {
+    mocks.getOpenRouterCatalogStatus.mockImplementation((base?: string) =>
+      base === undefined ? { fetchedAt: T0, refreshFailed: true } : { fetchedAt: T0, refreshFailed: false },
+    );
+    expect((await refreshModelCatalog("pi", { piProviderId: "openrouter" })).ok).toBe(false);
+  });
+
+  it("a Recheck inside an OpenRouter press's window fetches nothing more, and pi is not stamped for a fetch that did not happen", async () => {
+    await refreshModelCatalog("openrouter");
+    vi.advanceTimersByTime(3_000);
+    mocks.recheck[0]();
+    await vi.waitFor(() => expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[]]);
+    // Once the OpenRouter window has passed, the next pi press fetches the list.
+    vi.advanceTimersByTime(MIN_MODEL_REFRESH_INTERVAL_MS);
+    await refreshModelCatalog("pi", { piProviderId: "openrouter" });
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[], []]);
+  });
+});
+
 describe("Recheck", () => {
   it("registers with the engine card's Recheck and refreshes every catalog in use", async () => {
     expect(mocks.recheck).toHaveLength(1);
