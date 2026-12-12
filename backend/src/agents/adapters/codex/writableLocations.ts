@@ -4,16 +4,19 @@
  *
  * Codex re-resolves the profile's writable paths (the chat's folder, the user's
  * `writable_roots`, `$TMPDIR`, `/tmp`) for every command, and grants write at
- * whatever a path resolves to then; a `none` entry doesn't stop a writable
- * path that now resolves inside it (#646 review, measured on codex-cli 0.172.0
- * with real `exec`). So a writable location whose *parent* the session can
- * also write can be renamed away by the agent and replaced with a symlink to,
- * say, the data dir's `chats/`, and the next command's writes land there.
+ * whatever a path resolves to then. So a writable location whose *parent* the
+ * session can also write can be renamed away by the agent and replaced with a
+ * symlink to, say, the data dir's `custom-skills/`, and the next command's
+ * writes land there (#646 review, measured with real `exec` on codex-cli
+ * 0.172.0 and again on 0.177.3).
  *
- * codex-cli 0.174.0 (openai/codex#64415) began applying `none` entries at a
- * writable alias's physical path, and on 0.177.3 the swapped write is refused
- * even without this plan (codex.protectedPaths.cli.test.ts, B2). The plan is
- * kept: it doesn't rely on that, and an override binary may predate it.
+ * This plan is what stops that on the bundled CLI, not legacy insurance.
+ * codex-cli 0.174.0 (openai/codex#64415) applies `none` entries at a writable
+ * alias's physical path, so from then on Codex itself refuses a swap into a
+ * `none` path such as `chats/`. It does nothing for a `read` entry (the custom
+ * skills) or any other path the profile can read but not write: on 0.177.3
+ * the swapped write lands there unless this plan is applied
+ * (codex.protectedPaths.cli.test.ts, B2, both targets).
  *
  * The parent of a location is writable exactly when the location sits strictly
  * inside another writable location. {@link planSwapSafeWritables} removes that
