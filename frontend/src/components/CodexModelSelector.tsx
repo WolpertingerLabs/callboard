@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getCodexModels, type CodexModelInfo } from "../api";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { CodexModelInfo } from "../api";
+import { useCodexModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
+import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -59,25 +62,16 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
   // No hardcoded list: the backend already serves its own last-resort list when
   // the Codex CLI can't be read, so an empty list here only means /api itself
   // failed (or hasn't answered yet), and the field still takes free text.
-  const [models, setModels] = useState<CodexModelOption[]>([]);
+  const catalog = useCodexModelCatalog();
+  const models = useMemo<CodexModelOption[]>(
+    () => (catalog.data ?? []).map((m: CodexModelInfo) => ({ value: m.id, displayName: m.name, description: m.description ?? m.id })),
+    [catalog.data],
+  );
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    getCodexModels()
-      .then((live) => {
-        if (cancelled || live.length === 0) return;
-        setModels(live.map((m: CodexModelInfo) => ({ value: m.id, displayName: m.name, description: m.description ?? m.id })));
-      })
-      .catch(() => {
-        // Offline / unsupported Codex CLI — the field still works as free text.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const footer = useModelListFooter(catalog, open);
+  const listId = useId();
 
   // Close the dropdown when clicking outside the component.
   useEffect(() => {
@@ -96,6 +90,9 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
     return filtered.slice(0, MAX_RESULTS);
   }, [models, value]);
 
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+
   const select = (model: CodexModelOption) => {
     onChange(model.value);
     setOpen(false);
@@ -106,6 +103,7 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
       setOpen(true);
       return;
     }
+    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight, empty: value.trim() === "" })) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setHighlight((h) => Math.min(h + 1, matches.length - 1));
@@ -132,16 +130,24 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
+          footer.onType();
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
         autoComplete="off"
         spellCheck={false}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={`${listId}-list`}
+        aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle}
       />
-      {open && matches.length > 0 && (
+      {open && <ModelListAnnouncer message={footer.announcement} />}
+      {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",
@@ -156,43 +162,52 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
             boxShadow: "var(--shadow-md)",
           }}
         >
-          {matches.map((model, i) => (
-            <div
-              key={model.value}
-              onMouseDown={(e) => {
-                // mousedown (not click) so it fires before the input blur.
-                e.preventDefault();
-                select(model);
-              }}
-              onMouseEnter={() => setHighlight(i)}
-              title={model.description || model.displayName}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                padding: "8px 12px",
-                cursor: "pointer",
-                background: i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
-                borderBottom: "1px solid var(--border)",
-              }}
-            >
-              <span style={rowLabelStyle}>{model.value}</span>
-              <span
+          <div role="listbox" id={`${listId}-list`} aria-label="Codex models">
+            {matches.map((model, i) => (
+              <div
+                key={model.value}
+                id={optionId(listId, i)}
+                role="option"
+                aria-selected={!footer.footerActive && i === highlight}
+                onMouseDown={(e) => {
+                  // mousedown (not click) so it fires before the input blur.
+                  e.preventDefault();
+                  select(model);
+                }}
+                onMouseEnter={() => {
+                  setHighlight(i);
+                  footer.setFooterActive(false);
+                }}
+                title={model.description || model.displayName}
                 style={{
-                  flexShrink: 0,
-                  fontSize: 11,
-                  color: "var(--text-muted)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: "50%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "8px 12px",
+                  cursor: "pointer",
+                  background: !footer.footerActive && i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
+                  borderBottom: "1px solid var(--border)",
                 }}
               >
-                {model.displayName}
-              </span>
-            </div>
-          ))}
+                <span style={rowLabelStyle}>{model.value}</span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "50%",
+                  }}
+                >
+                  {model.displayName}
+                </span>
+              </div>
+            ))}
+          </div>
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} />
         </div>
       )}
     </div>

@@ -8,11 +8,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 const getCodexModels = vi.fn();
-vi.mock("../api", () => ({ getCodexModels: (...args: unknown[]) => getCodexModels(...args) }));
+vi.mock("../api", () => ({ getCodexModelCatalog: async () => ({ models: await getCodexModels() }) }));
 
 const CodexModelSelector = (await import("./CodexModelSelector")).default;
+const { resetModelCatalogsForTesting } = await import("../hooks/useModelCatalog");
 
 beforeEach(() => {
+  resetModelCatalogsForTesting();
   getCodexModels.mockReset();
 });
 afterEach(() => {
@@ -26,7 +28,7 @@ describe("CodexModelSelector", () => {
     const onChange = vi.fn();
     render(<CodexModelSelector value="" onChange={onChange} />);
     await waitFor(() => expect(getCodexModels).toHaveBeenCalled());
-    const box = screen.getByRole("textbox");
+    const box = screen.getByRole("combobox");
     fireEvent.focus(box);
     expect(screen.queryByText(/^gpt-/)).toBeNull();
     fireEvent.change(box, { target: { value: "gpt-anything" } });
@@ -36,7 +38,7 @@ describe("CodexModelSelector", () => {
   it("shows the catalog the backend serves", async () => {
     getCodexModels.mockResolvedValue([{ id: "live-model", name: "Live", visibility: "list" }]);
     render(<CodexModelSelector value="" onChange={vi.fn()} />);
-    fireEvent.focus(screen.getByRole("textbox"));
+    fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("live-model")).toBeTruthy();
   });
 });

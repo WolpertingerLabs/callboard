@@ -107,12 +107,19 @@ describe("swagger annotations", () => {
    * absence has to be caught here rather than at publish time.
    */
   it("both handlers carry swagger tags", async () => {
-    const source = await import("node:fs").then((fs) =>
-      fs.readFileSync(new URL("./pi.ts", import.meta.url).pathname.replace("/dist/", "/src/"), "utf8"),
-    );
+    const source = await import("node:fs").then((fs) => fs.readFileSync(new URL("./pi.ts", import.meta.url).pathname.replace("/dist/", "/src/"), "utf8"));
     expect(source).toContain("#swagger.tags = ['pi']");
     expect(source.match(/#swagger\.tags = \['pi'\]/g)?.length).toBe(2);
     expect(source).toContain("#swagger.summary");
     expect(source).toContain("#swagger.responses[400]");
+  });
+});
+
+describe("GET /api/pi/models — refresh status", () => {
+  it("reports when the catalog was loaded, as an optional field", async () => {
+    const { status, body } = await get("/models", { providerId: "anthropic" });
+    expect(status).toBe(200);
+    expect(typeof body.fetchedAt).toBe("number");
+    expect(body.refreshFailed).toBeUndefined();
   });
 });

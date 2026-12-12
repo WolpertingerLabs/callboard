@@ -2,10 +2,13 @@
  * Codex API — exposes the cached live model catalog reported by
  * `codex debug models`.
  *
- * GET /api/codex/models — { models: CodexModelInfo[] }
+ * GET /api/codex/models — { models: CodexModelInfo[], fetchedAt?, refreshFailed? }
+ *
+ * `fetchedAt` (last successful fetch, ms) and `refreshFailed` are optional
+ * additions for the picker's "Refresh list" row; older tabs ignore them.
  */
 import { Router } from "express";
-import { getVisibleCodexModelsAsync } from "../services/codex-models.js";
+import { getVisibleCodexCatalogAsync } from "../services/codex-models.js";
 
 import { resolveReasoningCapability } from "../services/reasoning-capabilities.js";
 import { resolveEffectiveSettings } from "../services/effective-settings.js";
@@ -14,8 +17,8 @@ export const codexRouter = Router();
 
 codexRouter.get("/models", async (_req, res) => {
   try {
-    const models = await getVisibleCodexModelsAsync();
-    res.json({ models });
+    const { models, fetchedAt, refreshFailed } = await getVisibleCodexCatalogAsync();
+    res.json({ models, ...(fetchedAt !== undefined && { fetchedAt }), ...(refreshFailed && { refreshFailed }) });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to get Codex models" });
   }

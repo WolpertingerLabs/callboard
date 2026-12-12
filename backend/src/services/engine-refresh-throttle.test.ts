@@ -19,7 +19,8 @@ const mocks = vi.hoisted(() => ({
   execSync: vi.fn(),
   execFileSync: vi.fn(),
   execFileAsync: vi.fn(),
-  refreshSdkInfoCache: vi.fn(),
+  // What a Recheck calls: same configuration, keep the list on failure.
+  forceRefreshSdkInfo: vi.fn(),
   getSdkInfoAsync: vi.fn(),
   getLatestVersions: vi.fn(),
 }));
@@ -43,7 +44,8 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 vi.mock("./sdk-info.js", () => ({
   getSdkInfoAsync: mocks.getSdkInfoAsync,
-  refreshSdkInfoCache: mocks.refreshSdkInfoCache,
+  forceRefreshSdkInfo: mocks.forceRefreshSdkInfo,
+  refreshSdkInfoCache: vi.fn().mockResolvedValue({ account: null, models: [], fetchedAt: 0 }),
 }));
 
 vi.mock("./npm-registry.js", async (importOriginal) => ({
@@ -58,7 +60,7 @@ const { getEngineStatuses, refreshEngineStatuses, resetEngineProbeCaches, resetE
 const spawnCount = () => mocks.execSync.mock.calls.length + mocks.execFileSync.mock.calls.length + mocks.execFileAsync.mock.calls.length;
 
 /** Everything a refresh pays for, including the ones that are not processes. */
-const workCount = () => spawnCount() + mocks.refreshSdkInfoCache.mock.calls.length + mocks.getLatestVersions.mock.calls.length;
+const workCount = () => spawnCount() + mocks.forceRefreshSdkInfo.mock.calls.length + mocks.getLatestVersions.mock.calls.length;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -67,7 +69,7 @@ beforeEach(() => {
   mocks.execSync.mockReturnValue("/usr/bin/claude\n");
   mocks.execFileSync.mockReturnValue("/usr/bin/codex\n");
   mocks.getSdkInfoAsync.mockResolvedValue({ account: null, models: [], fetchedAt: 0 });
-  mocks.refreshSdkInfoCache.mockResolvedValue({ account: null, models: [], fetchedAt: 0 });
+  mocks.forceRefreshSdkInfo.mockResolvedValue({ account: null, models: [], fetchedAt: 0 });
   mocks.getLatestVersions.mockResolvedValue({});
   resetEngineProbeCaches();
   resetEngineRefreshThrottle();
@@ -148,7 +150,7 @@ describe("refreshEngineStatuses — single flight", () => {
     // the read path had.
     const [a, b, c] = await Promise.all([refreshEngineStatuses(), refreshEngineStatuses(), refreshEngineStatuses()]);
 
-    expect(mocks.refreshSdkInfoCache).toHaveBeenCalledTimes(1);
+    expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(1);
     expect(a.engines).toBe(b.engines);
     expect(b.engines).toBe(c.engines);
     expect([a, b, c].every((r) => r.probed)).toBe(true);
@@ -156,10 +158,10 @@ describe("refreshEngineStatuses — single flight", () => {
 
   it("lets a later call probe again once the first has settled and the window passed", async () => {
     await Promise.all([refreshEngineStatuses(), refreshEngineStatuses()]);
-    expect(mocks.refreshSdkInfoCache).toHaveBeenCalledTimes(1);
+    expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(1);
 
     vi.advanceTimersByTime(MIN_REFRESH_INTERVAL_MS + 1);
     await refreshEngineStatuses();
-    expect(mocks.refreshSdkInfoCache).toHaveBeenCalledTimes(2);
+    expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(2);
   });
 });

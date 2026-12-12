@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import Triggers from "./Triggers";
 import CronJobs from "./CronJobs";
 import { resetSystemInfoCache } from "../../../api";
+import { resetModelCatalogsForTesting } from "../../../hooks/useModelCatalog";
 import type { AgentConfig, Trigger, CronJob } from "../../../api";
 
 const agent = { alias: "test-agent", workspacePath: "/project" } as AgentConfig;
@@ -53,6 +54,8 @@ function serve({ triggers = [] as Trigger[], jobs = [] as CronJob[], reject = fa
 }
 beforeEach(() => {
   resetSystemInfoCache();
+  // The model pickers' catalogs are tab-wide too; each case loads its own.
+  resetModelCatalogsForTesting();
   Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(() => {

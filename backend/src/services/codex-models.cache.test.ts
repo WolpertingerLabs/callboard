@@ -36,7 +36,16 @@ vi.mock("./agent-settings.js", () => ({
   getCodexExecutablePath: vi.fn(() => "/usr/bin/codex"),
 }));
 
-import { CODEX_MODELS_RETRY_MS, CODEX_MODELS_TTL_MS, getCodexModelsAsync, refreshCodexModelsCache, resetCodexModelsCacheForTesting } from "./codex-models.js";
+import {
+  CODEX_MODELS_RETRY_MS,
+  CODEX_MODELS_TTL_MS,
+  forceRefreshCodexModels,
+  getCodexCatalogStatus,
+  getCodexModelsAsync,
+  getVisibleCodexCatalogAsync,
+  refreshCodexModelsCache,
+  resetCodexModelsCacheForTesting,
+} from "./codex-models.js";
 import { getCodexExecutablePath } from "./agent-settings.js";
 
 const mockCodexPath = vi.mocked(getCodexExecutablePath);
@@ -210,4 +219,61 @@ it("applies the execution environment policy to catalog discovery too", async ()
   expect(env).not.toHaveProperty("AUTH_PASSWORD_SALT");
   expect(env).not.toHaveProperty("PORT");
   expect(env.OPENAI_BASE_URL).toBe("https://intended.example/v1");
+});
+
+describe("manual refresh vs configuration change", () => {
+  it("a forced refresh that fails keeps the live list and reports it failed, with the last live time", async () => {
+    await getCodexModelsAsync();
+    const liveAt = getCodexCatalogStatus().fetchedAt;
+    expect(liveAt).toBeDefined();
+    expect(getCodexCatalogStatus().refreshFailed).toBe(false);
+
+    vi.advanceTimersByTime(5_000);
+    runCodex.mockRejectedValue(new Error("boom"));
+    const status = await forceRefreshCodexModels();
+    expect(status).toEqual({ fetchedAt: liveAt, refreshFailed: true });
+    expect((await getVisibleCodexCatalogAsync()).models.map((m) => m.id)).toEqual(["gpt-5.5"]);
+  });
+
+  it("a forced refresh joins a run already in flight", async () => {
+    const a = forceRefreshCodexModels();
+    const b = forceRefreshCodexModels();
+    await Promise.all([a, b]);
+    expect(runCodex).toHaveBeenCalledTimes(1);
+  });
+
+  it("a forced refresh re-runs the CLI even while the catalog is fresh", async () => {
+    await getCodexModelsAsync();
+    runCodex.mockResolvedValue(catalog("gpt-5.5", "gpt-6"));
+    await forceRefreshCodexModels();
+    expect(runCodex).toHaveBeenCalledTimes(2);
+    expect((await getCodexModelsAsync()).map((m) => m.id)).toEqual(["gpt-5.5", "gpt-6"]);
+  });
+
+  it("after a configuration change, a failure does not carry the previous configuration's list forward", async () => {
+    await getCodexModelsAsync();
+    runCodex.mockRejectedValue(new Error("boom"));
+    await refreshCodexModelsCache();
+    const { models, fetchedAt, refreshFailed } = await getVisibleCodexCatalogAsync();
+    expect(models.map((m) => m.id)).not.toContain("gpt-5.5");
+    expect(fetchedAt).toBeUndefined();
+    expect(refreshFailed).toBe(true);
+  });
+});
+
+describe("a forced refresh reports the current generation", () => {
+  it("does not report a superseded run's success after a configuration change", async () => {
+    await getCodexModelsAsync();
+    let releaseOld!: () => void;
+    runCodex.mockImplementationOnce(() => new Promise((r) => (releaseOld = () => r(catalog("old-config")))));
+    const press = forceRefreshCodexModels();
+    await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2));
+    // Settings save: new generation, whose run fails.
+    runCodex.mockRejectedValueOnce(new Error("boom"));
+    await refreshCodexModelsCache();
+    releaseOld();
+    const status = await press;
+    expect(status.refreshFailed).toBe(true);
+    expect(status.fetchedAt).toBeUndefined();
+  });
 });

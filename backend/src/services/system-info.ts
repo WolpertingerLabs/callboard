@@ -32,7 +32,7 @@ import path from "path";
 import { DATA_DIR } from "../utils/paths.js";
 import { binaryVersionLine } from "../utils/binary-version.js";
 import { resolveClaudeBinary } from "./claude-binary.js";
-import { getSdkInfoAsync } from "./sdk-info.js";
+import { getSdkInfoAsync, type SdkInfoCache } from "./sdk-info.js";
 import {
   getCodexAuthSource,
   detectCodexOpenRouterEnv,
@@ -180,7 +180,7 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
   // catches its own failures and resolves with an empty cache, so the `.catch`
   // here is for the one thing it cannot cover — a throw on the way *in*, before
   // that try block is entered — rather than a claim that the fetch is fragile.
-  const sdkInfoProbe = getSdkInfoAsync().catch(() => ({ account: null, models: [], fetchedAt: 0 }));
+  const sdkInfoProbe = getSdkInfoAsync().catch((): SdkInfoCache => ({ account: null, models: [], fetchedAt: 0 }));
 
   const [claudeCli, latestVersion, sdkInfo] = await Promise.all([claudeCliProbe, latestVersionProbe, sdkInfoProbe]);
   const { binary: claudeCliBinary, version: claudeCliVersion } = claudeCli;
@@ -288,6 +288,9 @@ export async function buildSystemInfo({ pkgRoot }: BuildSystemInfoOptions) {
     environment: process.env.NODE_ENV || "development",
     account: sdkInfo.account || undefined,
     models: sdkInfo.models.length > 0 ? sdkInfo.models : undefined,
+    // For the Claude picker's "Refresh list" row. Optional: older tabs ignore them.
+    ...(sdkInfo.modelsFetchedAt !== undefined && { modelsFetchedAt: sdkInfo.modelsFetchedAt }),
+    ...(sdkInfo.ok === false && { modelsRefreshFailed: true }),
     claudeCodeUseOpenRouter,
     codexUseOpenRouter,
     claudeCodeOpenRouterDetected,

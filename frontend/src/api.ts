@@ -2484,6 +2484,10 @@ export interface SystemInfo {
   environment: string;
   account?: SystemInfoAccount;
   models?: SystemInfoModel[];
+  /** When `models` was last fetched successfully (ms). Absent on older daemons, or before a success. */
+  modelsFetchedAt?: number;
+  /** The last attempt to fetch `models` failed; the list shown is the previous one, or empty. */
+  modelsRefreshFailed?: boolean;
   /** True when the native Claude Code harness is routed through OpenRouter (toggle on + key set). */
   claudeCodeUseOpenRouter?: boolean;
   /** True when the native Codex harness is routed through OpenRouter (toggle on + key set). */
@@ -2730,7 +2734,7 @@ export async function getPiProviders(): Promise<{ providers: string[] }> {
  * field accepts free text, so the picker degrades to an input rather than
  * blocking.
  */
-export async function getPiModels(providerId: string): Promise<{ providerId: string; models: PiModelInfo[] }> {
+export async function getPiModels(providerId: string): Promise<{ providerId: string; models: PiModelInfo[] } & ModelCatalogStatus> {
   return request(`/pi/models?providerId=${encodeURIComponent(providerId)}`, { error: "Failed to get pi models" });
 }
 
@@ -2774,6 +2778,20 @@ let systemInfoStaleThrough = 0;
  */
 function markSystemInfoStale(): void {
   systemInfoStaleThrough = systemInfoRequestSeq;
+  for (const listener of systemInfoStaleListeners) listener();
+}
+
+const systemInfoStaleListeners = new Set<() => void>();
+
+/**
+ * Run `listener` after every settings or API-profile save (whenever
+ * system-info is marked stale). The model pickers' catalog store uses it: the
+ * daemon drops the previous configuration's model lists on such a save, and
+ * the tab must not keep showing them as current. Returns an unsubscribe.
+ */
+export function onSystemInfoStale(listener: () => void): () => void {
+  systemInfoStaleListeners.add(listener);
+  return () => systemInfoStaleListeners.delete(listener);
 }
 
 /**
@@ -2915,8 +2933,79 @@ export function resetSystemInfoCache(): void {
 }
 
 export async function getCodexModels(): Promise<CodexModelInfo[]> {
-  const data = await request<{ models?: CodexModelInfo[] }>("/codex/models", { error: "Failed to get Codex models" });
-  return Array.isArray(data.models) ? data.models : [];
+  return (await getCodexModelCatalog()).models;
+}
+
+/**
+ * Status fields the model-list endpoints may add beside the list. Both are
+ * optional: an older daemon sends neither, and the picker's footer then just
+ * offers "Refresh list" without an age.
+ */
+export interface ModelCatalogStatus {
+  /** When the list was last fetched successfully (ms since epoch). */
+  fetchedAt?: number;
+  /** The most recent fetch failed; the list is the previous one, or a fallback. */
+  refreshFailed?: boolean;
+}
+
+/** The Codex catalog with its {@link ModelCatalogStatus}. */
+export async function getCodexModelCatalog(): Promise<{ models: CodexModelInfo[] } & ModelCatalogStatus> {
+  const data = await request<{ models?: CodexModelInfo[] } & ModelCatalogStatus>("/codex/models", { error: "Failed to get Codex models" });
+  return { models: Array.isArray(data.models) ? data.models : [], ...catalogStatusOf(data) };
+}
+
+function catalogStatusOf(data: ModelCatalogStatus): ModelCatalogStatus {
+  return {
+    ...(typeof data.fetchedAt === "number" && { fetchedAt: data.fetchedAt }),
+    ...(data.refreshFailed === true && { refreshFailed: true }),
+  };
+}
+
+export type ModelCatalogProvider = "claude-code" | "codex" | "openrouter" | "pi";
+
+/** The daemon has no `POST /api/models/refresh` (it predates it). */
+export class ModelRefreshUnsupportedError extends Error {
+  constructor() {
+    super("This server cannot refresh model lists");
+    this.name = "ModelRefreshUnsupportedError";
+  }
+}
+
+/** What `POST /api/models/refresh` answers. */
+export interface ModelCatalogRefreshResult {
+  provider: ModelCatalogProvider;
+  /** False when the call joined a running refresh or fell inside the server's minimum interval. */
+  refreshed: boolean;
+  /** False when the fetch failed; the previous list was kept. */
+  ok: boolean;
+  fetchedAt?: number;
+  retryAfterMs?: number;
+}
+
+/**
+ * Ask the daemon to re-fetch one provider's model catalog now. Re-read the
+ * provider's list afterwards. Throttled server-side: `refreshed: false` means
+ * the answer is a moment old, not that nothing happened.
+ */
+export async function refreshModelCatalog(provider: ModelCatalogProvider, piProviderId?: string): Promise<ModelCatalogRefreshResult> {
+  const res = await fetch(`${BASE}/models/refresh`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider, ...(piProviderId ? { piProviderId } : {}) }),
+  });
+  // A daemon older than the endpoint: the SPA fallback or the router answers
+  // 404/405. Distinct, so the caller can fall back to a plain re-read.
+  if (res.status === 404 || res.status === 405) throw new ModelRefreshUnsupportedError();
+  await assertOk(res, "Failed to refresh the model list");
+  const data = (await res.json()) as Partial<ModelCatalogRefreshResult>;
+  return {
+    provider,
+    refreshed: data.refreshed === true,
+    ok: data.ok !== false,
+    ...(typeof data.fetchedAt === "number" && { fetchedAt: data.fetchedAt }),
+    ...(typeof data.retryAfterMs === "number" && { retryAfterMs: data.retryAfterMs }),
+  };
 }
 
 /**
@@ -2924,13 +3013,14 @@ export async function getCodexModels(): Promise<CodexModelInfo[]> {
  * serving the deprecated OpenRouter-only aliases (#465), whose `openrouter`
  * target resolves nowhere. It is read here only so the type stays honest.
  */
-export async function getOpenRouterCatalog(): Promise<{ models: OpenRouterModelInfo[]; aliases: OpenRouterModelAliasInfo[] }> {
-  const data = await request<{ models?: OpenRouterModelInfo[]; aliases?: OpenRouterModelAliasInfo[] }>("/openrouter/models", {
+export async function getOpenRouterCatalog(): Promise<{ models: OpenRouterModelInfo[]; aliases: OpenRouterModelAliasInfo[] } & ModelCatalogStatus> {
+  const data = await request<{ models?: OpenRouterModelInfo[]; aliases?: OpenRouterModelAliasInfo[] } & ModelCatalogStatus>("/openrouter/models", {
     error: "Failed to get OpenRouter models",
   });
   return {
     models: Array.isArray(data.models) ? data.models : [],
     aliases: Array.isArray(data.aliases) ? data.aliases : [],
+    ...catalogStatusOf(data),
   };
 }
 

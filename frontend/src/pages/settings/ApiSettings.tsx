@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { refreshOpenModelCatalogs } from "../../hooks/useModelCatalog";
 import {
   Key,
   Globe,
@@ -1393,6 +1394,10 @@ export default function ApiSettings() {
   const handleRecheckEngines = async (): Promise<EngineRecheckOutcome> => {
     const requestId = ++enginesRequestId.current;
     const { engines: fresh, probed, retryAfterMs } = await refreshEngines();
+    // A real probe also refreshed every model catalog on the daemon (a binary
+    // or login change is when they go stale). Bring the open pickers along:
+    // their refresh joins the daemon's, so it costs no extra fetch.
+    if (probed) refreshOpenModelCatalogs();
     if (enginesRequestId.current !== requestId) return { probed, retryAfterMs };
     setEngines(fresh);
     setEnginesLoading(false);

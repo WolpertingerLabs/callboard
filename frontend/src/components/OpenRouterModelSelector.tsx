@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getOpenRouterCatalog, type OpenRouterModelInfo, type OpenRouterModelAliasInfo } from "../api";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { OpenRouterModelInfo, OpenRouterModelAliasInfo } from "../api";
+import { useOpenRouterModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
+import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -15,6 +18,9 @@ interface Props {
 }
 
 const MAX_RESULTS = 50;
+
+const NO_MODELS: OpenRouterModelInfo[] = [];
+const NO_ALIASES: OpenRouterModelAliasInfo[] = [];
 
 // One dropdown row — either a user-defined alias (pinned first) or a model.
 type Entry = { kind: "alias"; alias: OpenRouterModelAliasInfo } | { kind: "model"; model: OpenRouterModelInfo };
@@ -65,27 +71,15 @@ const rowLabelStyle: React.CSSProperties = {
 };
 
 export default function OpenRouterModelSelector({ id, value, onChange, placeholder, priorityPrefix }: Props) {
-  const [models, setModels] = useState<OpenRouterModelInfo[]>([]);
-  const [aliases, setAliases] = useState<OpenRouterModelAliasInfo[]>([]);
+  // Offline / not configured — empty, and the field still works as free text entry.
+  const catalog = useOpenRouterModelCatalog();
+  const models = catalog.data?.models ?? NO_MODELS;
+  const aliases = catalog.data?.aliases ?? NO_ALIASES;
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    getOpenRouterCatalog()
-      .then(({ models: m, aliases: a }) => {
-        if (cancelled) return;
-        setModels(m);
-        setAliases(a);
-      })
-      .catch(() => {
-        // Offline / not configured — the field still works as free text entry.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const footer = useModelListFooter(catalog, open);
+  const listId = useId();
 
   // Close the dropdown when clicking outside the component.
   useEffect(() => {
@@ -118,6 +112,9 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
     return entries.slice(0, MAX_RESULTS);
   }, [models, aliases, value, priorityPrefix]);
 
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+
   const select = (entry: Entry) => {
     onChange(entry.kind === "alias" ? entry.alias.alias : entry.model.id);
     setOpen(false);
@@ -128,6 +125,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
       setOpen(true);
       return;
     }
+    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight, empty: value.trim() === "" })) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setHighlight((h) => Math.min(h + 1, matches.length - 1));
@@ -154,16 +152,24 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
           onChange(e.target.value);
           setOpen(true);
           setHighlight(0);
+          footer.onType();
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
         autoComplete="off"
         spellCheck={false}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={`${listId}-list`}
+        aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle}
       />
-      {open && matches.length > 0 && (
+      {open && <ModelListAnnouncer message={footer.announcement} />}
+      {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",
@@ -178,56 +184,69 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
             boxShadow: "var(--shadow-md)",
           }}
         >
-          {matches.map((entry, i) => {
-            const key = entry.kind === "alias" ? `alias:${entry.alias.alias}` : entry.model.id;
-            const title = entry.kind === "alias" ? (entry.alias.name ?? entry.alias.modelId) : entry.model.name;
-            const promptPrice = entry.kind === "alias" ? entry.alias.promptPrice : entry.model.promptPrice;
-            const completionPrice = entry.kind === "alias" ? entry.alias.completionPrice : entry.model.completionPrice;
-            const hasPricing = promptPrice !== undefined && completionPrice !== undefined;
-            return (
-              <div
-                key={key}
-                onMouseDown={(e) => {
-                  // mousedown (not click) so it fires before the input blur.
-                  e.preventDefault();
-                  select(entry);
-                }}
-                onMouseEnter={() => setHighlight(i)}
-                title={title}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  padding: "8px 12px",
-                  cursor: "pointer",
-                  background: i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
-                  borderBottom: "1px solid var(--border)",
-                }}
-              >
-                {entry.kind === "alias" ? (
-                  <span style={rowLabelStyle}>
-                    <span style={{ color: "var(--accent-text)" }}>{entry.alias.alias}</span>
-                    <span style={{ color: "var(--text-muted)" }}> → {entry.alias.modelId}</span>
-                  </span>
-                ) : (
-                  <span style={rowLabelStyle}>{entry.model.id}</span>
-                )}
-                <span
-                  title={hasPricing ? `Pricing per 1M tokens — in: ${formatPrice(promptPrice)}, out: ${formatPrice(completionPrice)}` : "Pricing unknown"}
+          <div role="listbox" id={`${listId}-list`} aria-label="OpenRouter models">
+            {matches.map((entry, i) => {
+              const key = entry.kind === "alias" ? `alias:${entry.alias.alias}` : entry.model.id;
+              const title = entry.kind === "alias" ? (entry.alias.name ?? entry.alias.modelId) : entry.model.name;
+              const promptPrice = entry.kind === "alias" ? entry.alias.promptPrice : entry.model.promptPrice;
+              const completionPrice = entry.kind === "alias" ? entry.alias.completionPrice : entry.model.completionPrice;
+              const hasPricing = promptPrice !== undefined && completionPrice !== undefined;
+              return (
+                <div
+                  key={key}
+                  id={optionId(listId, i)}
+                  role="option"
+                  aria-selected={!footer.footerActive && i === highlight}
+                  onMouseDown={(e) => {
+                    // mousedown (not click) so it fires before the input blur.
+                    e.preventDefault();
+                    select(entry);
+                  }}
+                  onMouseEnter={() => {
+                    setHighlight(i);
+                    footer.setFooterActive(false);
+                  }}
+                  title={title}
                   style={{
-                    flexShrink: 0,
-                    fontSize: 11,
-                    color: "var(--text-muted)",
-                    fontVariantNumeric: "tabular-nums",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "8px 12px",
+                    cursor: "pointer",
+                    background: !footer.footerActive && i === highlight ? "var(--chatlist-item-active-bg)" : "transparent",
+                    borderBottom: "1px solid var(--border)",
                   }}
                 >
-                  {hasPricing ? `${formatPrice(promptPrice)} / ${formatPrice(completionPrice)}` : "—"}
-                </span>
-              </div>
-            );
-          })}
-          <div style={{ padding: "4px 12px", fontSize: 10, color: "var(--text-muted)", textAlign: "right" }}>in / out per 1M tokens</div>
+                  {entry.kind === "alias" ? (
+                    <span style={rowLabelStyle}>
+                      <span style={{ color: "var(--accent-text)" }}>{entry.alias.alias}</span>
+                      <span style={{ color: "var(--text-muted)" }}> → {entry.alias.modelId}</span>
+                    </span>
+                  ) : (
+                    <span style={rowLabelStyle}>{entry.model.id}</span>
+                  )}
+                  <span
+                    title={hasPricing ? `Pricing per 1M tokens — in: ${formatPrice(promptPrice)}, out: ${formatPrice(completionPrice)}` : "Pricing unknown"}
+                    style={{
+                      flexShrink: 0,
+                      fontSize: 11,
+                      color: "var(--text-muted)",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {hasPricing ? `${formatPrice(promptPrice)} / ${formatPrice(completionPrice)}` : "—"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          {matches.length > 0 && (
+            <div aria-hidden="true" style={{ padding: "4px 12px", fontSize: 10, color: "var(--text-muted)", textAlign: "right" }}>
+              in / out per 1M tokens
+            </div>
+          )}
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} />
         </div>
       )}
     </div>
