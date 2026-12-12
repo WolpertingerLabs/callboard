@@ -218,7 +218,15 @@ function ensureOpenRouterModels(opts?: { force?: boolean }): Promise<OpenRouterM
       .then((result) => {
         // A generation bump means a refresh replaced us mid-flight; that newer
         // fetch owns `cache` and `fetchPromise` now, so leave both alone.
-        if (gen === generation) cache = result;
+        if (gen === generation) {
+          cache = result;
+          // The same URL as an execution endpoint (pi's overlay, on the default
+          // gateway) is the same answer: share a success rather than fetch
+          // ~690KB twice. A failure is not shared — that entry keeps its own
+          // last good list.
+          const shared = cacheEndpoint !== undefined ? endpointCatalogs.get(cacheEndpoint) : undefined;
+          if (shared && result.ok && !shared.inFlight) shared.cache = result;
+        }
         return result;
       })
       .finally(() => {
@@ -253,7 +261,7 @@ function ensureOpenRouterModels(opts?: { force?: boolean }): Promise<OpenRouterM
  * `openRouterModelAliases` map is not a signal: nothing it holds is served or
  * resolved any more.
  */
-function isOpenRouterInUse(): boolean {
+export function isOpenRouterInUse(): boolean {
   try {
     const s = resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" });
     const configured = [s.claudeCodeOpenRouterApiKey, s.openRouterApiKey, s.codexOpenRouterApiKey];
@@ -390,9 +398,24 @@ export function getOpenRouterCatalogStatus(executionApiBaseUrl?: string): OpenRo
  * {@link refreshOpenRouterModelsCache}, for configuration changes.
  */
 export async function forceRefreshOpenRouterModels(executionApiBaseUrl?: string): Promise<OpenRouterCatalogStatus> {
-  if (executionApiBaseUrl === undefined) return statusOf(await ensureOpenRouterModels({ force: true }));
-  const result = await ensureEndpointCatalog(executionApiBaseUrl, { force: true });
-  return result ? statusOf(result) : { refreshFailed: true };
+  if (executionApiBaseUrl === undefined) {
+    await ensureOpenRouterModels({ force: true });
+    // The current generation's state, not the fetch awaited: an endpoint
+    // change may have superseded it, and its answer describes the old host.
+    return statusOf(await ensureOpenRouterModels());
+  }
+  const endpoint = endpointModelsUrl(executionApiBaseUrl);
+  if (!endpoint || !(await ensureEndpointCatalog(executionApiBaseUrl, { force: true }))) return { refreshFailed: true };
+  return statusOf(endpointCatalogs.get(endpoint)?.cache);
+}
+
+/** The utility catalog's `/models` URL as currently configured, or null if it cannot be resolved. */
+export function openRouterUtilityModelsUrl(): string | null {
+  try {
+    return resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
+  } catch {
+    return null;
+  }
 }
 
 /**

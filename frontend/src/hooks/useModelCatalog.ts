@@ -4,6 +4,8 @@ import {
   getOpenRouterCatalog,
   getPiModels,
   getSystemInfo,
+  ModelRefreshUnsupportedError,
+  onSystemInfoStale,
   refreshModelCatalog,
   type CodexModelInfo,
   type ModelCatalogProvider,
@@ -67,18 +69,55 @@ interface CatalogSpec<T> {
 interface Entry {
   snapshot: ModelCatalogSnapshot<unknown>;
   listeners: Set<() => void>;
+  /** The in-flight read, shared by every caller (one GET however many pickers mount). */
   loading: Promise<void> | null;
+  /** Bumped by every read and refresh; only the newest may write. */
+  seq: number;
+  /** When the last read finished (tab clock); revalidation waits {@link REVALIDATE_INTERVAL_MS} after it. */
+  loadedAt: number;
+  /** The next read must bypass tab-side caches (after a Recheck or a settings save). */
+  fresh: boolean;
   spec: CatalogSpec<unknown>;
 }
+
+/**
+ * The shortest gap between two background revalidations of one catalog. Mount
+ * and open both revalidate — a tab that sits open for hours must not show the
+ * list it loaded first, which is what the per-mount fetch the pickers used to
+ * do guaranteed — and this keeps a page of pickers (or a user opening and
+ * closing one) from turning that into a request per event.
+ */
+export const REVALIDATE_INTERVAL_MS = 10_000;
 
 const EMPTY: ModelCatalogSnapshot<never> = Object.freeze({ data: null, refreshFailed: false, refreshing: false });
 
 const entries = new Map<ModelCatalogKey, Entry>();
 
+/**
+ * Set once a daemon answers 404/405 to `POST /api/models/refresh` — one older
+ * than the endpoint. "Refresh list" then re-reads the list instead (which that
+ * daemon still serves), rather than failing on every press.
+ */
+let refreshUnsupported = false;
+
+let subscribedToSettings = false;
+
+/** Subscribe to settings/profile saves the first time a catalog is used (lazily, so modules that mock the api stay importable). */
+function subscribeToSettingsSaves(): void {
+  if (subscribedToSettings) return;
+  subscribedToSettings = true;
+  try {
+    onSystemInfoStale(() => invalidateModelCatalogs("settings"));
+  } catch {
+    // An api module without the hook (a test double): no invalidation to wire.
+  }
+}
+
 function entryFor<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): Entry {
+  subscribeToSettingsSaves();
   let entry = entries.get(key);
   if (!entry) {
-    entry = { snapshot: EMPTY, listeners: new Set(), loading: null, spec: spec as CatalogSpec<unknown> };
+    entry = { snapshot: EMPTY, listeners: new Set(), loading: null, seq: 0, loadedAt: 0, fresh: false, spec: spec as CatalogSpec<unknown> };
     entries.set(key, entry);
   }
   return entry;
@@ -89,69 +128,125 @@ function update(entry: Entry, patch: Partial<ModelCatalogSnapshot<unknown>>): vo
   for (const listener of entry.listeners) listener();
 }
 
-function applyLoaded(entry: Entry, loaded: Loaded<unknown>): Partial<ModelCatalogSnapshot<unknown>> {
+/** The GET is authoritative for the age: a refresh's own `fetchedAt` may describe a run a settings save superseded. */
+function applyLoaded(loaded: Loaded<unknown>): Partial<ModelCatalogSnapshot<unknown>> {
   return { data: loaded.data, fetchedAt: loaded.fetchedAt, refreshFailed: loaded.refreshFailed === true };
 }
 
-/** Load once; later callers share the first. A failed load leaves `data` null (the field stays free text). */
-function ensureLoaded(entry: Entry): void {
-  if (entry.snapshot.data !== null || entry.loading) return;
-  entry.loading = entry.spec
-    .load(false)
+/**
+ * Re-read the catalog in the background. Shared with a read already running,
+ * skipped inside {@link REVALIDATE_INTERVAL_MS} of the last one unless `force`
+ * (or the entry is marked fresh). A failed read keeps what is shown — offline,
+ * or an older daemon, the picker still works as free text.
+ */
+function revalidate(entry: Entry, force = false): Promise<void> {
+  if (entry.loading) return entry.loading;
+  // A refresh in progress ends in a fresh read of its own.
+  if (!force && entry.snapshot.refreshing) return Promise.resolve();
+  if (!force && !entry.fresh && entry.snapshot.data !== null && Date.now() - entry.loadedAt < REVALIDATE_INTERVAL_MS) return Promise.resolve();
+  const seq = ++entry.seq;
+  const fresh = entry.fresh;
+  entry.fresh = false;
+  const run = entry.spec
+    .load(fresh)
     .then((loaded) => {
-      // A refresh that finished meanwhile is newer than this load.
-      if (entry.snapshot.data === null) update(entry, applyLoaded(entry, loaded));
+      entry.loadedAt = Date.now();
+      // A refresh (or a newer read) started meanwhile owns the entry now.
+      if (seq === entry.seq) update(entry, applyLoaded(loaded));
     })
     .catch(() => {
-      // Offline / older daemon: the picker still works as free text.
+      if (fresh) entry.fresh = true; // still owed a fresh read
     })
     .finally(() => {
-      entry.loading = null;
+      if (entry.loading === run) entry.loading = null;
     });
+  entry.loading = run;
+  return run;
 }
 
 async function refreshEntry(entry: Entry): Promise<void> {
   if (entry.snapshot.refreshing) return;
+  const seq = ++entry.seq;
   update(entry, { refreshing: true });
+  let result: Awaited<ReturnType<typeof refreshModelCatalog>> | null = null;
   try {
-    const result = await refreshModelCatalog(entry.spec.provider, entry.spec.piProviderId);
+    if (!refreshUnsupported) {
+      try {
+        result = await refreshModelCatalog(entry.spec.provider, entry.spec.piProviderId);
+      } catch (err) {
+        if (!(err instanceof ModelRefreshUnsupportedError)) throw err;
+        refreshUnsupported = true;
+      }
+    }
     const loaded = await entry.spec.load(true);
-    const failed = !result.ok || loaded.refreshFailed === true;
+    entry.loadedAt = Date.now();
+    if (seq !== entry.seq) return;
+    const failed = (result !== null && !result.ok) || loaded.refreshFailed === true;
     update(entry, {
-      ...applyLoaded(entry, loaded),
-      fetchedAt: loaded.fetchedAt ?? result.fetchedAt,
+      ...applyLoaded(loaded),
       refreshFailed: failed,
       refreshing: false,
-      outcome: failed ? "failed" : result.refreshed ? "refreshed" : "checked",
+      // An older daemon: a plain re-read, reported as neither a fetch nor a failure.
+      outcome: result === null ? (failed ? "failed" : "checked") : failed ? "failed" : result.refreshed ? "refreshed" : "checked",
       outcomeAt: Date.now(),
     });
   } catch {
-    // Network error, or a daemon too old to know the endpoint: keep the list,
-    // say it failed. No error text is shown — it says nothing actionable here.
-    update(entry, { refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
+    // Network error: keep the list, say it failed. No error text is shown — it
+    // says nothing actionable here.
+    if (seq === entry.seq) update(entry, { refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
+  } finally {
+    if (seq !== entry.seq && entry.snapshot.refreshing) update(entry, { refreshing: false });
   }
 }
 
 /**
- * After the engine card's Recheck, which refreshes every catalog on the
- * daemon: re-run the refresh for each catalog a picker is showing (the POST
- * joins or is served the daemon's own refresh, so this costs no extra fetch),
- * and forget the rest so their next picker loads afresh.
+ * Something outside the pickers made the catalogs stale.
+ *
+ * - `settings` — an agent-settings or API-profile save: the daemon has dropped
+ *   the previous configuration's lists, so must the tab. Mounted pickers re-read
+ *   now (bypassing tab caches); every other entry forgets its list, so the next
+ *   picker loads afresh instead of showing the old configuration's as current.
+ * - `recheck` — the engine card's Recheck refreshed every catalog on the
+ *   daemon. Mounted pickers run their refresh (which joins the daemon's, so it
+ *   costs no extra fetch); the rest re-read fresh when next shown — the Claude
+ *   list bypassing the tab's system-info cache, which predates the Recheck.
  */
-export function refreshOpenModelCatalogs(): void {
-  for (const [key, entry] of entries) {
-    if (entry.listeners.size > 0) void refreshEntry(entry);
-    else entries.delete(key);
+export function invalidateModelCatalogs(reason: "settings" | "recheck"): void {
+  for (const entry of entries.values()) {
+    const mounted = entry.listeners.size > 0;
+    entry.fresh = true;
+    if (reason === "settings") {
+      if (mounted) {
+        entry.seq++; // a read already in flight describes the old settings
+        entry.loading = null;
+        void revalidate(entry, true);
+      } else {
+        entry.seq++;
+        entry.loading = null;
+        entry.snapshot = EMPTY;
+      }
+    } else if (mounted) {
+      void refreshEntry(entry);
+    }
   }
+}
+
+/** After the engine card's Recheck. See {@link invalidateModelCatalogs}. */
+export function refreshOpenModelCatalogs(): void {
+  invalidateModelCatalogs("recheck");
 }
 
 /** Test-only: forget every catalog. */
 export function resetModelCatalogsForTesting(): void {
   entries.clear();
+  refreshUnsupported = false;
+  subscribedToSettings = false;
 }
 
 export interface ModelCatalog<T> extends ModelCatalogSnapshot<T> {
   refresh: () => Promise<void>;
+  /** Re-read in the background (the dropdown opened); rate-limited and shared. */
+  revalidate: () => void;
 }
 
 function useCatalog<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): ModelCatalog<T> {
@@ -167,11 +262,13 @@ function useCatalog<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): ModelCatalog
   );
   const snapshot = useSyncExternalStore(subscribe, () => entries.get(key)?.snapshot ?? EMPTY) as ModelCatalogSnapshot<T>;
   useEffect(() => {
-    ensureLoaded(entryFor(key, spec));
+    // Mount: load if cold, else revalidate in the background (shared, rate-limited).
+    void revalidate(entryFor(key, spec));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   const refresh = useCallback(() => refreshEntry(entryFor(key, spec)), [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { ...snapshot, refresh };
+  const revalidateNow = useCallback(() => void revalidate(entryFor(key, spec)), [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { ...snapshot, refresh, revalidate: revalidateNow };
 }
 
 /** Claude's catalog, from `/api/system-info` (the SDK's supported models). */

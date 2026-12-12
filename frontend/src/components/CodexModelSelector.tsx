@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CodexModelInfo } from "../api";
 import { useCodexModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
 import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
@@ -100,6 +101,9 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
     return filtered.slice(0, MAX_RESULTS);
   }, [models, value]);
 
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+
   const select = (model: CodexModelOption) => {
     onChange(model.value);
     setOpen(false);
@@ -154,6 +158,7 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
       {open && <ModelListAnnouncer message={footer.announcement} />}
       {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",

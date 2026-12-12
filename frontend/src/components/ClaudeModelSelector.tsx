@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { SystemInfoModel } from "../api";
 import { useClaudeModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
 import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
@@ -89,10 +90,14 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
 
   const matches = useMemo(() => {
     const q = value.trim();
-    const all = [...STATIC_ALIASES, ...models];
+    // The SDK also lists some aliases; keep the pinned one, drop the repeat.
+    const all = [...STATIC_ALIASES, ...models.filter((m) => !STATIC_ALIASES.some((a) => a.value === m.value))];
     const filtered = q === "" ? all : all.filter((m) => isSubsequence(q, m.value) || isSubsequence(q, m.displayName));
     return filtered.slice(0, MAX_RESULTS);
   }, [models, value]);
+
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
 
   const select = (model: SystemInfoModel) => {
     onChange(model.value);
@@ -148,6 +153,7 @@ export default function ClaudeModelSelector({ id, value, onChange, placeholder }
       {open && <ModelListAnnouncer message={footer.announcement} />}
       {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",

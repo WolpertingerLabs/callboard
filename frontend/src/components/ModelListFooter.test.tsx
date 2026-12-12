@@ -9,17 +9,28 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentType } from "react";
 
-const api = vi.hoisted(() => ({
-  getCodexModelCatalog: vi.fn(),
-  getSystemInfo: vi.fn(),
-  getOpenRouterCatalog: vi.fn(),
-  getPiModels: vi.fn(),
-  refreshModelCatalog: vi.fn(),
-}));
+const api = vi.hoisted(() => {
+  class ModelRefreshUnsupportedError extends Error {}
+  const staleListeners = new Set<() => void>();
+  return {
+    getCodexModelCatalog: vi.fn(),
+    getSystemInfo: vi.fn(),
+    getOpenRouterCatalog: vi.fn(),
+    getPiModels: vi.fn(),
+    refreshModelCatalog: vi.fn(),
+    ModelRefreshUnsupportedError,
+    staleListeners,
+    /** What api.ts runs after a settings or profile save. */
+    onSystemInfoStale: (listener: () => void) => {
+      staleListeners.add(listener);
+      return () => staleListeners.delete(listener);
+    },
+  };
+});
 vi.mock("../api", () => api);
 
 const { footerText, formatCatalogAge } = await import("./ModelListFooter");
-const { resetModelCatalogsForTesting, refreshOpenModelCatalogs } = await import("../hooks/useModelCatalog");
+const { resetModelCatalogsForTesting, refreshOpenModelCatalogs, REVALIDATE_INTERVAL_MS } = await import("../hooks/useModelCatalog");
 const CodexModelSelector = (await import("./CodexModelSelector")).default;
 const ClaudeModelSelector = (await import("./ClaudeModelSelector")).default;
 const OpenRouterModelSelector = (await import("./OpenRouterModelSelector")).default;
@@ -30,6 +41,7 @@ const MIN = 60_000;
 
 beforeEach(() => {
   resetModelCatalogsForTesting();
+  api.staleListeners.clear();
   const now = Date.now();
   api.getCodexModelCatalog.mockReset().mockResolvedValue({
     models: [
@@ -257,5 +269,190 @@ describe("refresh states", () => {
     fireEvent.focus(screen.getByRole("combobox"));
     fireEvent.mouseDown(await screen.findByTestId("model-list-refresh"));
     await waitFor(() => expect(api.refreshModelCatalog).toHaveBeenCalledWith("pi", "anthropic"));
+  });
+});
+
+describe("keyboard: the footer only where it was explicitly reached", () => {
+  it("↓ reaches the last model first, and only the next ↓ reaches the footer", async () => {
+    const { input } = await openWith(CodexModelSelector as Selector);
+    await screen.findByText("gpt-a");
+    const options = screen.getAllByRole("option");
+    for (let i = 0; i < options.length - 1; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    // On the last model, not yet the footer.
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[options.length - 1].id);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+  });
+
+  it("typing after reaching the footer moves off it: Enter then behaves as before", async () => {
+    const onChange = vi.fn();
+    const { input, rerender } = await openWith(CodexModelSelector as Selector, "", onChange);
+    await screen.findByText("gpt-a");
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    fireEvent.change(input, { target: { value: "gpt-b" } });
+    expect(onChange).toHaveBeenLastCalledWith("gpt-b");
+    rerender(<CodexModelSelector value="gpt-b" onChange={onChange} />);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenLastCalledWith("gpt-b");
+  });
+
+  it("Escape on the footer closes the list and refreshes nothing", async () => {
+    const { input } = await openWith(CodexModelSelector as Selector);
+    await screen.findByText("gpt-a");
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("model-list-refresh")).toBeNull();
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+  });
+});
+
+describe("announcements belong to the picker that refreshed", () => {
+  it("another picker, or the same one reopened, does not repeat an old outcome", async () => {
+    render(
+      <>
+        <CodexModelSelector value="" onChange={vi.fn()} />
+        <CodexModelSelector value="" onChange={vi.fn()} />
+      </>,
+    );
+    const [first, second] = screen.getAllByRole("combobox");
+    fireEvent.focus(first);
+    fireEvent.mouseDown(await screen.findByTestId("model-list-refresh"));
+    await waitFor(() => expect(screen.getByTestId("model-list-announcer").textContent).toMatch(/refreshed/));
+    fireEvent.mouseDown(document.body);
+    fireEvent.focus(second);
+    await screen.findByTestId("model-list-refresh");
+    expect(screen.getByTestId("model-list-announcer").textContent).toBe("");
+    fireEvent.mouseDown(document.body);
+    fireEvent.focus(first);
+    await screen.findByTestId("model-list-refresh");
+    expect(screen.getByTestId("model-list-announcer").textContent).toBe("");
+  });
+});
+
+describe("the store re-reads, so a tab does not keep its first list", () => {
+  it("a picker mounted again later shows what the daemon has now", async () => {
+    const { unmount } = render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    fireEvent.focus(screen.getByRole("combobox"));
+    await screen.findByText("gpt-a");
+    unmount();
+    api.getCodexModelCatalog.mockResolvedValue({ models: [{ id: "gpt-NEW", name: "N" }], fetchedAt: Date.now() });
+    const later = Date.now() + REVALIDATE_INTERVAL_MS + 1;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    fireEvent.focus(screen.getByRole("combobox"));
+    expect(await screen.findByText("gpt-NEW")).toBeTruthy();
+    vi.restoreAllMocks();
+  });
+
+  it("opening the dropdown re-reads in the background, at most once per interval", async () => {
+    render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    await screen.findByText("gpt-a");
+    expect(api.getCodexModelCatalog).toHaveBeenCalledTimes(1);
+    // Close and reopen at once: inside the interval, no second request.
+    fireEvent.mouseDown(document.body);
+    fireEvent.focus(input);
+    expect(api.getCodexModelCatalog).toHaveBeenCalledTimes(1);
+    const later = Date.now() + REVALIDATE_INTERVAL_MS + 1;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    api.getCodexModelCatalog.mockResolvedValue({ models: [{ id: "gpt-later", name: "L" }], fetchedAt: later });
+    fireEvent.mouseDown(document.body);
+    fireEvent.focus(input);
+    expect(await screen.findByText("gpt-later")).toBeTruthy();
+    expect(api.getCodexModelCatalog).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it("several pickers mounting together share one request", async () => {
+    render(
+      <>
+        <CodexModelSelector value="" onChange={vi.fn()} />
+        <CodexModelSelector value="" onChange={vi.fn()} />
+        <CodexModelSelector value="" onChange={vi.fn()} />
+      </>,
+    );
+    await waitFor(() => expect(api.getCodexModelCatalog).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(api.getCodexModelCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it("a settings save re-reads mounted pickers and drops the rest, so no old configuration's list is shown as current", async () => {
+    const { unmount } = render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    render(<ClaudeModelSelector value="" onChange={vi.fn()} />);
+    const [codexInput, claudeInput] = screen.getAllByRole("combobox");
+    fireEvent.focus(codexInput);
+    await screen.findByText("gpt-a");
+    unmount();
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenCalledTimes(1));
+
+    api.getSystemInfo.mockResolvedValue({ models: [{ value: "claude-new-config", displayName: "N", description: "" }] });
+    let releaseCodex!: () => void;
+    api.getCodexModelCatalog.mockReturnValue(new Promise((r) => (releaseCodex = () => r({ models: [{ id: "gpt-new-config", name: "N" }] }))));
+    act(() => api.staleListeners.forEach((l) => l()));
+
+    // Mounted Claude picker: re-read, bypassing the tab's system-info cache.
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenLastCalledWith({ refresh: true }));
+    fireEvent.focus(claudeInput);
+    expect(await screen.findByText("claude-new-config")).toBeTruthy();
+
+    // Unmounted Codex: its old list is gone; the next picker does not show it while loading.
+    fireEvent.mouseDown(document.body);
+    render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    fireEvent.focus(screen.getAllByRole("combobox")[1]);
+    await screen.findAllByTestId("model-list-refresh");
+    expect(screen.queryByText("gpt-a")).toBeNull();
+    await act(async () => releaseCodex());
+    expect(await screen.findByText("gpt-new-config")).toBeTruthy();
+  });
+
+  it("after Recheck, a Claude picker mounted later reads past the tab's system-info cache", async () => {
+    const { unmount } = render(<ClaudeModelSelector value="" onChange={vi.fn()} />);
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenCalledTimes(1));
+    expect(api.getSystemInfo).toHaveBeenLastCalledWith();
+    unmount();
+    act(() => refreshOpenModelCatalogs());
+    render(<ClaudeModelSelector value="" onChange={vi.fn()} />);
+    await waitFor(() => expect(api.getSystemInfo).toHaveBeenLastCalledWith({ refresh: true }));
+  });
+});
+
+describe("older daemons and superseded refreshes", () => {
+  it("without the refresh endpoint, Refresh re-reads the list once per press, never reports failure, and stops POSTing", async () => {
+    api.refreshModelCatalog.mockRejectedValue(new api.ModelRefreshUnsupportedError());
+    api.getCodexModelCatalog.mockResolvedValue({ models: [{ id: "gpt-a", name: "A" }] }); // no fetchedAt: old daemon
+    await openWith(CodexModelSelector as Selector);
+    fireEvent.mouseDown(screen.getByTestId("model-list-refresh"));
+    await waitFor(() => expect(screen.getByTestId("model-list-refresh").textContent).toMatch(/checked moments ago/));
+    expect(screen.queryByText("Couldn't refresh", { exact: true })).toBeNull();
+    const reads = api.getCodexModelCatalog.mock.calls.length;
+    fireEvent.mouseDown(screen.getByTestId("model-list-refresh"));
+    await waitFor(() => expect(api.getCodexModelCatalog.mock.calls.length).toBe(reads + 1));
+    expect(api.refreshModelCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it("never labels a fallback list with the refresh's own time: the list's age comes from the list", async () => {
+    api.refreshModelCatalog.mockResolvedValue({ provider: "codex", refreshed: true, ok: true, fetchedAt: Date.now() });
+    await openWith(CodexModelSelector as Selector);
+    api.getCodexModelCatalog.mockResolvedValue({ models: [{ id: "gpt-6.2-sol", name: "S" }], refreshFailed: true });
+    fireEvent.mouseDown(screen.getByTestId("model-list-refresh"));
+    await waitFor(() => expect(screen.getByTestId("model-list-refresh").textContent).toMatch(/Couldn't refresh/));
+    expect(screen.getByTestId("model-list-refresh").textContent).not.toMatch(/showing list from/);
+  });
+});
+
+describe("Claude options", () => {
+  it("lists each alias once when the SDK also reports it", async () => {
+    api.getSystemInfo.mockResolvedValue({
+      models: [
+        { value: "opus", displayName: "Opus", description: "" },
+        { value: "claude-x", displayName: "X", description: "" },
+      ],
+    });
+    await openWith(ClaudeModelSelector as Selector);
+    await screen.findByText("claude-x");
+    expect(screen.getAllByRole("option").filter((o) => o.textContent?.startsWith("opus") && !o.textContent.startsWith("opusplan"))).toHaveLength(1);
   });
 });

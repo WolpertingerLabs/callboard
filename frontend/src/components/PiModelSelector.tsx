@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { usePiModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
 import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
@@ -129,6 +130,9 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
     return { matches: filtered.slice(0, MAX_RESULTS), totalMatched: filtered.length };
   }, [models, value]);
 
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+
   const select = (model: PiModelOption) => {
     onChange(model.value);
     setOpen(false);
@@ -183,6 +187,7 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
       {open && <ModelListAnnouncer message={footer.announcement} />}
       {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",

@@ -349,7 +349,12 @@ export function getCodexCatalogStatus(): CatalogStatus {
  * {@link refreshCodexModelsCache}, for configuration changes.
  */
 export async function forceRefreshCodexModels(): Promise<CatalogStatus> {
-  return statusOf(await ensureCodexModels({ force: true }));
+  await ensureCodexModels({ force: true });
+  // Report the current generation, not the run awaited: a settings save may
+  // have superseded it while it ran, and its answer describes a configuration
+  // that is no longer in effect. A plain read returns the current cache, or
+  // waits for the run that replaced it.
+  return statusOf(await ensureCodexModels());
 }
 
 // Case-insensitive subsequence test: every char of `query` appears in `target`

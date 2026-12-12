@@ -151,3 +151,59 @@ describe("refreshSdkInfoCache — configuration changed", () => {
     expect(getSdkInfoSnapshot()?.models.map((m) => m.value)).toEqual(["new-config"]);
   });
 });
+
+describe("restart supersedes, but does not waste, an older fetch", () => {
+  /** A query that answers only when released, with its own close() spy. */
+  function deferred(id: string) {
+    let release!: () => void;
+    const closeSpy = vi.fn();
+    const q = {
+      accountInfo: () => new Promise((r) => (release = () => r({}))),
+      supportedModels: async () => [{ value: id, displayName: id, description: "" }],
+      close: closeSpy,
+    };
+    return { q, closeSpy, release: () => release() };
+  }
+
+  it("closes the superseded query instead of leaving two CLIs running", async () => {
+    const old = deferred("old");
+    mocks.query.mockReturnValueOnce(old.q).mockReturnValueOnce(answers("new"));
+    void forceRefreshSdkInfo();
+    await vi.waitFor(() => expect(mocks.query).toHaveBeenCalledTimes(1));
+    await forceRefreshSdkInfo({ restart: true });
+    expect(old.closeSpy).toHaveBeenCalled();
+  });
+
+  it("an older success that lands while the restart runs is kept, and a failed restart carries it forward flagged", async () => {
+    const old = deferred("older-but-good");
+    let failNew!: () => void;
+    const newer = {
+      accountInfo: () => new Promise((_, reject) => (failNew = () => reject(new Error("boom")))),
+      supportedModels: async () => [],
+      close,
+    };
+    mocks.query.mockReturnValueOnce(old.q).mockReturnValueOnce(newer);
+    const first = forceRefreshSdkInfo();
+    await vi.waitFor(() => expect(mocks.query).toHaveBeenCalledTimes(1));
+    const second = forceRefreshSdkInfo({ restart: true });
+    await vi.waitFor(() => expect(mocks.query).toHaveBeenCalledTimes(2));
+    old.release();
+    await first;
+    expect(getSdkInfoSnapshot()?.models.map((m) => m.value)).toEqual(["older-but-good"]);
+    failNew();
+    const after = await second;
+    expect(after.ok).toBe(false);
+    expect(after.models.map((m) => m.value)).toEqual(["older-but-good"]);
+  });
+
+  it("an older success never overwrites a newer success", async () => {
+    const old = deferred("old");
+    mocks.query.mockReturnValueOnce(old.q).mockReturnValueOnce(answers("new"));
+    const first = forceRefreshSdkInfo();
+    await vi.waitFor(() => expect(mocks.query).toHaveBeenCalledTimes(1));
+    await forceRefreshSdkInfo({ restart: true });
+    old.release();
+    await first;
+    expect(getSdkInfoSnapshot()?.models.map((m) => m.value)).toEqual(["new"]);
+  });
+});

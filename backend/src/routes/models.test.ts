@@ -86,6 +86,12 @@ describe("POST /api/models/refresh — validation", () => {
     expect(mocks.refreshModelCatalog).not.toHaveBeenCalled();
   });
 
+  it("refuses an over-long id before consulting the catalog", async () => {
+    const { body } = await refresh({ provider: "pi", piProviderId: "x".repeat(MAX_PI_PROVIDER_ID_LENGTH + 1) });
+    expect(body.error).toBe("piProviderId is empty or too long");
+    expect(mocks.listPiProviderIds).not.toHaveBeenCalled();
+  });
+
   it("accepts a known pi provider id, trimmed", async () => {
     const { status, body } = await refresh({ provider: "pi", piProviderId: "  openrouter " });
     expect(status).toBe(200);

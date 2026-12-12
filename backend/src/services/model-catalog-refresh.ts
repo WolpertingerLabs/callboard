@@ -38,9 +38,9 @@
  *   on a failed forced refresh and reports `refreshFailed`. The reason stays in
  *   the server log; nothing about it is returned.
  */
-import { forceRefreshSdkInfo, getSdkInfoSnapshot } from "./sdk-info.js";
+import { forceRefreshSdkInfo, getSdkInfoAsync, getSdkInfoSnapshot, type SdkInfoCache } from "./sdk-info.js";
 import { forceRefreshCodexModels, getCodexCatalogStatus } from "./codex-models.js";
-import { forceRefreshOpenRouterModels, getOpenRouterCatalogStatus } from "./openrouter-models.js";
+import { forceRefreshOpenRouterModels, getOpenRouterCatalogStatus, isOpenRouterInUse, openRouterUtilityModelsUrl } from "./openrouter-models.js";
 import { forceRevalidatePiCatalog, getPiCatalogStatus } from "../agents/adapters/pi/modelCatalog.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
 import { onEngineRecheck } from "./engine-status.js";
@@ -80,31 +80,58 @@ export interface ModelCatalogRefreshResult {
 }
 
 export interface RefreshOptions {
-  /** For `pi`: whose models the picker shows. Only `"openrouter"` adds the overlay refresh. Validated by the route. */
+  /**
+   * For `pi`: whose models the picker shows. Only `"openrouter"` refreshes
+   * the OpenRouter overlay — no other pi provider shows it. Validated by the route.
+   */
   piProviderId?: string;
+  /** For `pi` on `openrouter`: the overlay was just refreshed as the utility catalog (same URL), so don't fetch it again. */
+  overlayShared?: boolean;
 }
 
-const lastRefreshAt = new Map<ModelCatalogProvider, number>();
-const inFlight = new Map<ModelCatalogProvider, Promise<CatalogStatus>>();
+/**
+ * Throttle / single-flight key. pi with the overlay is its own key: a press on
+ * an `anthropic` pi picker refreshes no overlay, and must not throttle a press
+ * on an `openrouter` one that would.
+ */
+type RefreshKey = ModelCatalogProvider | "pi+overlay";
 
-/** pi's OpenRouter overlay endpoint, resolved as the pi models route does. */
-function piBaseUrl(): string {
+const lastRefreshAt = new Map<RefreshKey, number>();
+const inFlight = new Map<RefreshKey, Promise<CatalogStatus>>();
+
+function keyFor(provider: ModelCatalogProvider, opts: RefreshOptions): RefreshKey {
+  return provider === "pi" && opts.piProviderId === "openrouter" ? "pi+overlay" : provider;
+}
+
+/**
+ * pi's OpenRouter overlay endpoint, resolved as the pi models route does — and
+ * like it, refusing when the settings cannot be read (null). Falling back to
+ * the default gateway there would fetch from a host the user may have routed
+ * away from.
+ */
+function piBaseUrl(): string | null {
   try {
     return resolveEffectiveSettings({ kind: "new-chat", provider: "pi" }).piBaseUrl?.trim() || DEFAULT_PI_BASE_URL;
   } catch {
-    return DEFAULT_PI_BASE_URL;
+    return null;
   }
 }
 
-function claudeStatus(): CatalogStatus {
-  const info = getSdkInfoSnapshot();
+function sdkStatus(info: SdkInfoCache | null): CatalogStatus {
   return { ...(info?.modelsFetchedAt !== undefined && { fetchedAt: info.modelsFetchedAt }), refreshFailed: info ? info.ok === false : false };
+}
+
+/** Claude's status right now. A cold cache (a fetch still running) is neither fresh nor failed. */
+function claudeStatus(): CatalogStatus {
+  return sdkStatus(getSdkInfoSnapshot());
 }
 
 function piStatus(piProviderId?: string): CatalogStatus {
   const pi = getPiCatalogStatus();
   if (piProviderId !== "openrouter") return pi;
-  const overlay = getOpenRouterCatalogStatus(piBaseUrl());
+  const base = piBaseUrl();
+  if (base === null) return { ...pi, refreshFailed: true };
+  const overlay = getOpenRouterCatalogStatus(base);
   return { ...pi, refreshFailed: pi.refreshFailed || overlay.refreshFailed };
 }
 
@@ -126,16 +153,21 @@ async function runRefresh(provider: ModelCatalogProvider, opts: RefreshOptions):
   switch (provider) {
     case "claude-code":
       await forceRefreshSdkInfo();
-      return claudeStatus();
+      // The current answer, not the fetch awaited: a settings save may have
+      // replaced it. Waits for the replacement rather than reporting success
+      // over an empty cache.
+      return sdkStatus(await getSdkInfoAsync());
     case "codex":
       return forceRefreshCodexModels();
     case "openrouter":
       return forceRefreshOpenRouterModels();
     case "pi": {
-      // The overlay is refreshed whenever pi is: the throttle is per provider,
-      // not per pi provider id, and the overlay is one small cache.
-      const [pi] = await Promise.all([forceRevalidatePiCatalog(), forceRefreshOpenRouterModels(piBaseUrl())]);
-      return opts.piProviderId === "openrouter" ? piStatus("openrouter") : pi;
+      if (opts.piProviderId !== "openrouter") return forceRevalidatePiCatalog();
+      const base = piBaseUrl();
+      // Unreadable settings: refresh pi's own catalog, fetch no overlay.
+      const overlay = base !== null && !opts.overlayShared ? forceRefreshOpenRouterModels(base) : Promise.resolve();
+      await Promise.all([forceRevalidatePiCatalog(), overlay]);
+      return piStatus("openrouter");
     }
   }
 }
@@ -157,16 +189,15 @@ function withTimeout(provider: ModelCatalogProvider, run: Promise<CatalogStatus>
  * minimum interval. Never rejects.
  */
 export async function refreshModelCatalog(provider: ModelCatalogProvider, opts: RefreshOptions = {}): Promise<ModelCatalogRefreshResult> {
-  const shared = inFlight.get(provider);
+  const key = keyFor(provider, opts);
+  const shared = inFlight.get(key);
   if (shared) {
     const status = await shared;
-    // The shared run may not have reported the overlay this caller asked about.
-    const view = provider === "pi" ? piStatus(opts.piProviderId) : status;
-    return { provider, refreshed: false, ok: !view.refreshFailed, ...(view.fetchedAt !== undefined && { fetchedAt: view.fetchedAt }) };
+    return { provider, refreshed: false, ok: !status.refreshFailed, ...(status.fetchedAt !== undefined && { fetchedAt: status.fetchedAt }) };
   }
 
   const now = Date.now();
-  const last = lastRefreshAt.get(provider) ?? 0;
+  const last = lastRefreshAt.get(key) ?? 0;
   if (last > 0 && now - last < MIN_MODEL_REFRESH_INTERVAL_MS) {
     const status = currentCatalogStatus(provider, opts);
     return {
@@ -178,7 +209,7 @@ export async function refreshModelCatalog(provider: ModelCatalogProvider, opts: 
     };
   }
 
-  lastRefreshAt.set(provider, now);
+  lastRefreshAt.set(key, now);
   const run = withTimeout(
     provider,
     runRefresh(provider, opts).catch((err: unknown) => {
@@ -188,25 +219,56 @@ export async function refreshModelCatalog(provider: ModelCatalogProvider, opts: 
     }),
     opts,
   ).finally(() => {
-    if (inFlight.get(provider) === run) inFlight.delete(provider);
+    if (inFlight.get(key) === run) inFlight.delete(key);
   });
-  inFlight.set(provider, run);
+  inFlight.set(key, run);
   const status = await run;
   return { provider, refreshed: true, ok: !status.refreshFailed, ...(status.fetchedAt !== undefined && { fetchedAt: status.fetchedAt }) };
 }
 
 /**
- * Refresh every catalog — the engine card's Recheck, where a binary or login
- * change is exactly when catalogs go stale. Through {@link refreshModelCatalog},
- * so it is throttled and single-flighted with the pickers' button: a press
- * right after a Recheck joins or is served its result. Fire-and-forget at the
- * call site; never rejects.
+ * The pi provider a Recheck should refresh, or null when pi is not in use —
+ * nothing in Settings names a pi provider, model, key or endpoint. pi's own
+ * revalidation is a network fetch, and the OpenRouter overlay ~690KB, so a
+ * user who never touches pi pays for neither. Unreadable settings: not in use.
+ */
+function piRecheckProvider(): string | null {
+  try {
+    const s = resolveEffectiveSettings({ kind: "background" });
+    const used = [s.piProviderId, s.piModel, s.piApiKey, s.piBaseUrl].some((v) => typeof v === "string" && v.trim().length > 0);
+    return used ? s.piProviderId?.trim() || "openrouter" : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refresh the catalogs a Recheck can have made stale — a binary or login
+ * change is exactly when they go stale. Through {@link refreshModelCatalog}, so
+ * it is throttled and single-flighted with the pickers' button: a press right
+ * after a Recheck joins or is served its result. Fire-and-forget at the call
+ * site; never rejects.
  *
- * Claude is included for the picker's bookkeeping, but its fetch joins the one
- * `resetEngineProbeCaches` has already started rather than spawning a second.
+ * - Claude and Codex always: they are the binaries a Recheck looks for.
+ *   Claude's joins the fetch `resetEngineProbeCaches` has already started.
+ * - OpenRouter only when it is in use (`isOpenRouterInUse`, the same gate as
+ *   its hourly refresh), pi only when pi is.
+ * - pi's overlay only for the `openrouter` pi provider, and not a second time
+ *   when it is the same URL as the utility catalog just refreshed: that fetch
+ *   seeds it.
  */
 export async function refreshAllModelCatalogs(): Promise<void> {
-  await Promise.all(MODEL_CATALOG_PROVIDERS.map((p) => refreshModelCatalog(p)));
+  const openRouter = isOpenRouterInUse();
+  const piProvider = piRecheckProvider();
+  const runs: Array<Promise<unknown>> = [refreshModelCatalog("claude-code"), refreshModelCatalog("codex")];
+  if (openRouter) runs.push(refreshModelCatalog("openrouter"));
+  if (piProvider) {
+    const base = piProvider === "openrouter" ? piBaseUrl() : null;
+    const overlayShared = openRouter && base !== null && `${base.replace(/\/+$/, "")}/models` === openRouterUtilityModelsUrl();
+    // Shared: wait for the utility fetch so the seeded overlay is what pi reports.
+    runs.push((overlayShared ? runs[2] : Promise.resolve()).then(() => refreshModelCatalog("pi", { piProviderId: piProvider, overlayShared })));
+  }
+  await Promise.all(runs);
 }
 
 onEngineRecheck(() => {

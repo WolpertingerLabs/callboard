@@ -2778,6 +2778,20 @@ let systemInfoStaleThrough = 0;
  */
 function markSystemInfoStale(): void {
   systemInfoStaleThrough = systemInfoRequestSeq;
+  for (const listener of systemInfoStaleListeners) listener();
+}
+
+const systemInfoStaleListeners = new Set<() => void>();
+
+/**
+ * Run `listener` after every settings or API-profile save (whenever
+ * system-info is marked stale). The model pickers' catalog store uses it: the
+ * daemon drops the previous configuration's model lists on such a save, and
+ * the tab must not keep showing them as current. Returns an unsubscribe.
+ */
+export function onSystemInfoStale(listener: () => void): () => void {
+  systemInfoStaleListeners.add(listener);
+  return () => systemInfoStaleListeners.delete(listener);
 }
 
 /**
@@ -2949,6 +2963,14 @@ function catalogStatusOf(data: ModelCatalogStatus): ModelCatalogStatus {
 
 export type ModelCatalogProvider = "claude-code" | "codex" | "openrouter" | "pi";
 
+/** The daemon has no `POST /api/models/refresh` (it predates it). */
+export class ModelRefreshUnsupportedError extends Error {
+  constructor() {
+    super("This server cannot refresh model lists");
+    this.name = "ModelRefreshUnsupportedError";
+  }
+}
+
 /** What `POST /api/models/refresh` answers. */
 export interface ModelCatalogRefreshResult {
   provider: ModelCatalogProvider;
@@ -2966,11 +2988,17 @@ export interface ModelCatalogRefreshResult {
  * the answer is a moment old, not that nothing happened.
  */
 export async function refreshModelCatalog(provider: ModelCatalogProvider, piProviderId?: string): Promise<ModelCatalogRefreshResult> {
-  const data = await request<Partial<ModelCatalogRefreshResult>>("/models/refresh", {
+  const res = await fetch(`${BASE}/models/refresh`, {
     method: "POST",
-    json: { provider, ...(piProviderId ? { piProviderId } : {}) },
-    error: "Failed to refresh the model list",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider, ...(piProviderId ? { piProviderId } : {}) }),
   });
+  // A daemon older than the endpoint: the SPA fallback or the router answers
+  // 404/405. Distinct, so the caller can fall back to a plain re-read.
+  if (res.status === 404 || res.status === 405) throw new ModelRefreshUnsupportedError();
+  await assertOk(res, "Failed to refresh the model list");
+  const data = (await res.json()) as Partial<ModelCatalogRefreshResult>;
   return {
     provider,
     refreshed: data.refreshed === true,

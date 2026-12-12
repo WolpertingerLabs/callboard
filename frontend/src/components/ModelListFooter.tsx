@@ -128,37 +128,48 @@ const OUTCOME_ANNOUNCEMENT = {
 
 export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean): ModelListFooterState {
   const now = useNow(open, catalog.updatedAt);
-  // When the keyboard reached the footer (null: it is not there), and when the
-  // dropdown last opened. Both are set from events, never by default.
+  // When the keyboard reached the footer (null: it is not there), and when
+  // *this* picker started a refresh (null: it has not, since it opened). Both
+  // are set from events, never by default.
   const [activeAt, setActiveAt] = useState<number | null>(null);
-  const [openedAt, setOpenedAt] = useState<number | null>(open ? now : null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
   const footerActive = activeAt !== null;
   const setFooterActive = (active: boolean) => setActiveAt(active ? Date.now() : null);
 
-  // Opening or closing the dropdown always leaves the footer (adjusting state
-  // during render, React's pattern for "reset when a prop changes").
+  // Opening or closing the dropdown always leaves the footer and forgets this
+  // picker's refresh (adjusting state during render, React's pattern for
+  // "reset when a prop changes").
   const [prevOpen, setPrevOpen] = useState(open);
   if (prevOpen !== open) {
     setPrevOpen(open);
     setActiveAt(null);
-    setOpenedAt(open ? now : null);
+    setStartedAt(null);
   }
 
-  // What the live region says, derived rather than synced: refresh progress
-  // and outcomes from while this dropdown is open (other pickers repopulating
-  // silently is the point of the shared store, not news), and what Enter will
-  // do when the keyboard reaches the footer. The footer sentence is worded at
-  // the moment it was reached, so the clock ticking does not re-announce it.
+  // Opening re-reads the list in the background (shared and rate-limited in
+  // the store), so a long-lived tab does not keep the list it loaded first.
+  const { revalidate } = catalog;
+  useEffect(() => {
+    if (open) revalidate();
+  }, [open, revalidate]);
+
+  // What the live region says, derived rather than synced: progress and
+  // outcome of a refresh *this picker started while open* — another picker's
+  // refresh, or an outcome from before this dropdown opened, is not news here —
+  // and what Enter will do when the keyboard reaches the footer. The footer
+  // sentence is worded at the moment it was reached, so the clock ticking does
+  // not re-announce it.
   let announcement = "";
   if (open) {
-    const outcomeIsNews =
-      catalog.outcomeAt !== undefined && openedAt !== null && catalog.outcomeAt >= openedAt && (activeAt === null || catalog.outcomeAt >= activeAt);
-    if (catalog.refreshing) announcement = OUTCOME_ANNOUNCEMENT.refreshing;
-    else if (catalog.outcome && outcomeIsNews) announcement = OUTCOME_ANNOUNCEMENT[catalog.outcome];
+    const ours = startedAt !== null && catalog.outcomeAt !== undefined && catalog.outcomeAt >= startedAt;
+    const outcomeIsLatest = ours && (activeAt === null || catalog.outcomeAt! >= activeAt);
+    if (catalog.refreshing && startedAt !== null) announcement = OUTCOME_ANNOUNCEMENT.refreshing;
+    else if (catalog.outcome && outcomeIsLatest) announcement = OUTCOME_ANNOUNCEMENT[catalog.outcome];
     else if (activeAt !== null) announcement = footerText(catalog, activeAt).spoken;
   }
 
   const refresh = () => {
+    setStartedAt(Date.now());
     void catalog.refresh();
   };
 

@@ -15,22 +15,34 @@ const mocks = vi.hoisted(() => ({
   forceRevalidatePiCatalog: vi.fn(),
   getPiCatalogStatus: vi.fn(),
   recheck: [] as Array<() => void>,
+  settings: { piBaseUrl: "https://pi-gateway.example/api/v1" } as Record<string, string> | "unreadable",
+  openRouterInUse: true,
+  utilityUrl: "https://openrouter.ai/api/v1/models",
 }));
 
+const sdkSnapshot = () => ({ account: null, models: [], fetchedAt: 0, ok: mocks.sdk.ok, modelsFetchedAt: mocks.sdk.fetchedAt });
 vi.mock("./sdk-info.js", () => ({
   forceRefreshSdkInfo: mocks.forceRefreshSdkInfo,
-  getSdkInfoSnapshot: () => ({ account: null, models: [], fetchedAt: 0, ok: mocks.sdk.ok, modelsFetchedAt: mocks.sdk.fetchedAt }),
+  getSdkInfoSnapshot: () => sdkSnapshot(),
+  getSdkInfoAsync: async () => sdkSnapshot(),
 }));
 vi.mock("./codex-models.js", () => ({ forceRefreshCodexModels: mocks.forceRefreshCodexModels, getCodexCatalogStatus: mocks.getCodexCatalogStatus }));
 vi.mock("./openrouter-models.js", () => ({
   forceRefreshOpenRouterModels: mocks.forceRefreshOpenRouterModels,
   getOpenRouterCatalogStatus: mocks.getOpenRouterCatalogStatus,
+  isOpenRouterInUse: () => mocks.openRouterInUse,
+  openRouterUtilityModelsUrl: () => mocks.utilityUrl,
 }));
 vi.mock("../agents/adapters/pi/modelCatalog.js", () => ({
   forceRevalidatePiCatalog: mocks.forceRevalidatePiCatalog,
   getPiCatalogStatus: mocks.getPiCatalogStatus,
 }));
-vi.mock("./effective-settings.js", () => ({ resolveEffectiveSettings: () => ({ piBaseUrl: "https://pi-gateway.example/api/v1" }) }));
+vi.mock("./effective-settings.js", () => ({
+  resolveEffectiveSettings: () => {
+    if (mocks.settings === "unreadable") throw new Error("settings unreadable");
+    return mocks.settings;
+  },
+}));
 vi.mock("./engine-status.js", () => ({ onEngineRecheck: (fn: () => void) => mocks.recheck.push(fn) }));
 
 const { MIN_MODEL_REFRESH_INTERVAL_MS, OVERALL_TIMEOUT_MS, refreshModelCatalog, resetModelCatalogRefreshForTesting } =
@@ -44,6 +56,8 @@ beforeEach(() => {
   resetModelCatalogRefreshForTesting();
   mocks.sdk.fetchedAt = T0 - 60_000;
   mocks.sdk.ok = true;
+  mocks.settings = { piBaseUrl: "https://pi-gateway.example/api/v1", piProviderId: "openrouter" };
+  mocks.openRouterInUse = true;
   mocks.forceRefreshSdkInfo.mockReset().mockImplementation(async () => {
     mocks.sdk.fetchedAt = Date.now();
   });
@@ -122,6 +136,33 @@ describe("refreshModelCatalog", () => {
     expect(mocks.forceRefreshOpenRouterModels).toHaveBeenCalledWith("https://pi-gateway.example/api/v1");
   });
 
+  it("pi on another provider refreshes pi's catalog only — no OpenRouter fetch", async () => {
+    await refreshModelCatalog("pi", { piProviderId: "anthropic" });
+    expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1);
+    expect(mocks.forceRefreshOpenRouterModels).not.toHaveBeenCalled();
+  });
+
+  it("pi with and without the overlay throttle separately", async () => {
+    await refreshModelCatalog("pi", { piProviderId: "anthropic" });
+    expect((await refreshModelCatalog("pi", { piProviderId: "openrouter" })).refreshed).toBe(true);
+    expect(mocks.forceRefreshOpenRouterModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("unreadable settings: pi on openrouter fetches no overlay (no fallback to the default gateway) and reports failure", async () => {
+    mocks.settings = "unreadable";
+    const result = await refreshModelCatalog("pi", { piProviderId: "openrouter" });
+    expect(mocks.forceRefreshOpenRouterModels).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+  });
+
+  it("claude-code reports the current answer, not success over an empty cache", async () => {
+    mocks.forceRefreshSdkInfo.mockImplementation(async () => {
+      mocks.sdk.ok = false;
+      mocks.sdk.fetchedAt = undefined;
+    });
+    expect(await refreshModelCatalog("claude-code")).toEqual({ provider: "claude-code", refreshed: true, ok: false });
+  });
+
   it("pi on openrouter reports a failed overlay as a failed refresh", async () => {
     mocks.getPiCatalogStatus.mockReturnValue({ fetchedAt: T0, refreshFailed: false });
     mocks.getOpenRouterCatalogStatus.mockReturnValue({ fetchedAt: T0 - 60_000, refreshFailed: true });
@@ -133,14 +174,40 @@ describe("refreshModelCatalog", () => {
 });
 
 describe("Recheck", () => {
-  it("registers with the engine card's Recheck and refreshes every catalog", async () => {
+  it("registers with the engine card's Recheck and refreshes every catalog in use", async () => {
     expect(mocks.recheck).toHaveLength(1);
     mocks.recheck[0]();
     await vi.waitFor(() => expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1));
     expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(1);
     expect(mocks.forceRefreshCodexModels).toHaveBeenCalledTimes(1);
-    // Once for the utility catalog, once for pi's overlay endpoint.
-    expect(mocks.forceRefreshOpenRouterModels).toHaveBeenCalledTimes(2);
+    // pi's gateway differs from the utility catalog's: once for each.
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[], ["https://pi-gateway.example/api/v1"]]);
+  });
+
+  it("fetches OpenRouter's list once when pi's overlay is the same URL as the utility catalog", async () => {
+    mocks.settings = { piProviderId: "openrouter" }; // default gateway
+    mocks.recheck[0]();
+    await vi.waitFor(() => expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1));
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[]]);
+  });
+
+  it("fetches neither OpenRouter nor pi for a user who uses neither", async () => {
+    mocks.settings = {};
+    mocks.openRouterInUse = false;
+    mocks.recheck[0]();
+    await vi.waitFor(() => expect(mocks.forceRefreshCodexModels).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(1);
+    expect(mocks.forceRefreshOpenRouterModels).not.toHaveBeenCalled();
+    expect(mocks.forceRevalidatePiCatalog).not.toHaveBeenCalled();
+  });
+
+  it("refreshes pi without the overlay when pi uses another provider", async () => {
+    mocks.settings = { piProviderId: "anthropic", piApiKey: "sk-x" };
+    mocks.openRouterInUse = false;
+    mocks.recheck[0]();
+    await vi.waitFor(() => expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1));
+    expect(mocks.forceRefreshOpenRouterModels).not.toHaveBeenCalled();
   });
 
   it("a picker press right after Recheck is served Recheck's fresh result as 'checked moments ago'", async () => {

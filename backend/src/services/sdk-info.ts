@@ -81,20 +81,33 @@ let fetchPromise: Promise<SdkInfoCache> | null = null;
 let generation = 0;
 
 /**
- * Bumped by every fetch start. Only the newest fetch writes the cache, so a
- * restarted fetch ({@link forceRefreshSdkInfo} with `restart`) is not
- * overwritten by the older one it superseded finishing later.
+ * Bumped by every fetch start. A result writes the cache only if nothing newer
+ * has written it ({@link lastWrittenSeq}), and then only if it is the newest
+ * fetch *or* a success: an older fetch that succeeds while its replacement is
+ * still running is the best answer there is, and the replacement — if it then
+ * fails — carries it forward flagged, rather than discarding it.
  */
 let fetchSeq = 0;
+let lastWrittenSeq = 0;
+
+/** Closes the query of the newest in-flight fetch; a restart or reset calls it on the fetch it supersedes. */
+let closeInFlight: (() => void) | null = null;
 
 /**
  * Fetch account info and supported models from the Agent SDK.
  * Uses a minimal query that is closed immediately after extracting init data.
  */
-async function fetchSdkInfo(previous: SdkInfoCache | null): Promise<SdkInfoCache> {
+async function fetchSdkInfo(gen: number, onQuery: (close: () => void) => void): Promise<SdkInfoCache> {
   log.info("Fetching SDK info (account + models)...");
   let timer: ReturnType<typeof setTimeout> | undefined;
   let conversation: { close(): void } | undefined;
+  const closeQuietly = () => {
+    try {
+      conversation?.close();
+    } catch {
+      // already closed
+    }
+  };
 
   try {
     // Use streaming input mode so the query waits for input instead of auto-completing
@@ -142,6 +155,7 @@ async function fetchSdkInfo(previous: SdkInfoCache | null): Promise<SdkInfoCache
     });
 
     conversation = query;
+    onQuery(closeQuietly);
 
     // Read init data from the query object, bounded: see SDK_INFO_TIMEOUT_MS.
     const timeout = new Promise<never>((_, reject) => {
@@ -166,8 +180,11 @@ async function fetchSdkInfo(previous: SdkInfoCache | null): Promise<SdkInfoCache
     log.info(`SDK info fetched: ${result.models.length} models, account=${result.account?.email || "unknown"}`);
     return result;
   } catch (err: unknown) {
-    // `previous` is null after a configuration change (see the module
-    // comment), so this only ever carries forward the same configuration's list.
+    // Read the cache *now*, not when this fetch started: an older fetch may
+    // have succeeded meanwhile. Nothing after a configuration change (the
+    // generation moved on, and the cache was dropped with it), so this only
+    // ever carries forward the same configuration's list.
+    const previous = gen === generation ? cache : null;
     const carried = previous?.models.length ? previous : null;
     log.error(
       `Failed to fetch SDK info: ${err instanceof Error ? err.message : String(err)}${carried ? ` (keeping ${carried.models.length} cached models)` : ""}`,
@@ -183,24 +200,32 @@ async function fetchSdkInfo(previous: SdkInfoCache | null): Promise<SdkInfoCache
     if (timer) clearTimeout(timer);
     // Close the query — we never run a conversation — on every path,
     // including a timeout, so a hung CLI does not outlive the fetch.
-    try {
-      conversation?.close();
-    } catch {
-      // already closed
-    }
+    closeQuietly();
   }
 }
 
 /** Start a fetch in the current generation and publish it as the in-flight one. */
 function startFetch(): Promise<SdkInfoCache> {
+  // A fetch this one supersedes is closed, not left running alongside it (a
+  // Recheck restart, or a configuration change): two CLIs at once for one
+  // answer, and engine installs can stack Rechecks.
+  closeInFlight?.();
+  closeInFlight = null;
   const gen = generation;
   const seq = ++fetchSeq;
-  const run = fetchSdkInfo(cache)
+  const run = fetchSdkInfo(gen, (close) => {
+    if (seq === fetchSeq) closeInFlight = close;
+    else close(); // superseded before its query even existed
+  })
     .then((result) => {
-      if (gen === generation && seq === fetchSeq) cache = result;
+      if (gen === generation && seq > lastWrittenSeq && (seq === fetchSeq || result.ok)) {
+        cache = result;
+        lastWrittenSeq = seq;
+      }
       return result;
     })
     .finally(() => {
+      if (seq === fetchSeq) closeInFlight = null;
       if (gen === generation && fetchPromise === run) fetchPromise = null;
     });
   fetchPromise = run;
@@ -261,4 +286,5 @@ export function resetSdkInfoCacheForTesting(): void {
   generation++;
   cache = null;
   fetchPromise = null;
+  closeInFlight = null;
 }

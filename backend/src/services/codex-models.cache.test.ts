@@ -258,3 +258,20 @@ describe("manual refresh vs configuration change", () => {
     expect(refreshFailed).toBe(true);
   });
 });
+
+describe("a forced refresh reports the current generation", () => {
+  it("does not report a superseded run's success after a configuration change", async () => {
+    await getCodexModelsAsync();
+    let releaseOld!: () => void;
+    runCodex.mockImplementationOnce(() => new Promise((r) => (releaseOld = () => r(catalog("old-config")))));
+    const press = forceRefreshCodexModels();
+    await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2));
+    // Settings save: new generation, whose run fails.
+    runCodex.mockRejectedValueOnce(new Error("boom"));
+    await refreshCodexModelsCache();
+    releaseOld();
+    const status = await press;
+    expect(status.refreshFailed).toBe(true);
+    expect(status.fetchedAt).toBeUndefined();
+  });
+});

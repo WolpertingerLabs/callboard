@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { OpenRouterModelInfo, OpenRouterModelAliasInfo } from "../api";
 import { useOpenRouterModelCatalog } from "../hooks/useModelCatalog";
+import { useFitDropdown } from "../hooks/useFitDropdown";
 import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
@@ -111,6 +112,9 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
     return entries.slice(0, MAX_RESULTS);
   }, [models, aliases, value, priorityPrefix]);
 
+  // Keep the dropdown (and its footer) inside whatever box clips it.
+  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+
   const select = (entry: Entry) => {
     onChange(entry.kind === "alias" ? entry.alias.alias : entry.model.id);
     setOpen(false);
@@ -165,6 +169,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
       {open && <ModelListAnnouncer message={footer.announcement} />}
       {open && (
         <div
+          ref={popupRef}
           style={{
             position: "absolute",
             top: "calc(100% + 4px)",

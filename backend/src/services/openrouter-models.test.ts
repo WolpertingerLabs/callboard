@@ -653,3 +653,27 @@ describe("manual refresh vs configuration change", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("a forced refresh reports the current generation", () => {
+  it("does not report a superseded fetch's success after the endpoint changed", async () => {
+    await getOpenRouterModelsAsync();
+    let releaseOld!: () => void;
+    fetchMock.mockImplementationOnce(() => new Promise((r) => (releaseOld = () => r(modelsBody("old-host/model")))));
+    const press = forceRefreshOpenRouterModels();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503, statusText: "x", json: async () => ({}) } as unknown as Response);
+    await refreshOpenRouterModelsCache();
+    releaseOld();
+    expect(await press).toEqual({ refreshFailed: true });
+  });
+
+  it("a utility fetch seeds an execution endpoint at the same URL instead of fetching it twice", async () => {
+    const base = "https://openrouter.ai/api/v1";
+    await getOpenRouterModelsAsync(base);
+    fetchMock.mockResolvedValue(modelsBody("anthropic/claude-opus-4.8", "new/model"));
+    await forceRefreshOpenRouterModels();
+    const calls = fetchMock.mock.calls.length;
+    expect((await getOpenRouterModelsAsync(base)).map((m) => m.id)).toContain("new/model");
+    expect(fetchMock.mock.calls.length).toBe(calls);
+  });
+});
