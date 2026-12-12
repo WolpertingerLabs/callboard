@@ -28,6 +28,7 @@ import {
   apiProfileSecretFields,
   isMaskedSecret,
   maskSecret,
+  validateOpenRouterRequestParams,
   type AgentSettings,
   type ApiProfile,
   type ApiProfileProvider,
@@ -57,7 +58,10 @@ const log = createLogger("api-profiles");
 
 export const apiProfilesRouter = Router();
 
-type FieldKind = "string" | "boolean" | "codexAuthMode";
+type FieldKind = "string" | "boolean" | "codexAuthMode" | "requestParams";
+
+/** OpenRouter request parameters: JSON objects, validated by `validateOpenRouterRequestParams`. */
+const REQUEST_PARAMS_FIELDS = new Set<string>(["claudeCodeOpenRouterRequestParams", "piOpenRouterRequestParams", "openRouterRequestParams"]);
 
 const BOOLEAN_FIELDS = new Set<string>([
   "disablePromptCaching",
@@ -72,6 +76,7 @@ const BOOLEAN_FIELDS = new Set<string>([
 function fieldKind(field: string): FieldKind {
   if (BOOLEAN_FIELDS.has(field)) return "boolean";
   if (field === "codexAuthMode") return "codexAuthMode";
+  if (REQUEST_PARAMS_FIELDS.has(field)) return "requestParams";
   return "string";
 }
 
@@ -121,6 +126,10 @@ export function normalizeProfileFields(
     if (kind === "boolean") {
       if (typeof value !== "boolean") return { error: `${field} must be true or false.` };
       fields[field] = value;
+    } else if (kind === "requestParams") {
+      const { value: params, errors } = validateOpenRouterRequestParams(value);
+      if (errors.length > 0) return { error: `${field}: ${errors.join(" ")}` };
+      fields[field] = params;
     } else if (kind === "codexAuthMode") {
       if (value !== "subscription" && value !== "api-key") return { error: 'codexAuthMode must be "subscription" or "api-key".' };
       fields[field] = value;

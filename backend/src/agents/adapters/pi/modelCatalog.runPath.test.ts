@@ -108,6 +108,22 @@ describe("resolvePiModelForRun", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it("runs a slug with an OpenRouter preset suffix under that id, priced and sized as its base model", async () => {
+    const slug = `${NEW_MODEL}@preset/my-routing`;
+    const model = await resolvePiModelForRun(runtime, "openrouter", slug, DEFAULT_ROOT, { catalogWaitMs: 2_000 });
+    // The id pi sends is the user's, preset and all; everything else is the base model's.
+    expect(model).toMatchObject({ id: slug, contextWindow: 1_048_576, reasoning: true, api: "openai-completions" });
+    expect(model?.cost.input).toBeCloseTo(2, 10);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("runs a bare @preset slug at once, without waiting on a catalog entry that cannot exist", async () => {
+    const started = Date.now();
+    const model = await resolvePiModelForRun(runtime, "openrouter", "@preset/my-routing", DEFAULT_ROOT, { catalogWaitMs: 5_000 });
+    expect(model).toMatchObject({ id: "@preset/my-routing" });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it("prices it through a custom endpoint too, which the utility catalog never fetches", async () => {
     const root = "https://or-proxy.example/api/v1";
     const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, root);

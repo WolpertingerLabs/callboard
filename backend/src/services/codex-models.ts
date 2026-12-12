@@ -226,7 +226,7 @@ async function fetchCodexModels(): Promise<CodexModelsCache> {
     // settings a chat naming no profile would run with.
     const env = {
       ...sanitizeInheritedAgentEnv(process.env),
-      ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" })),
+      ...getApiEnvOverrides(resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }), { sendsNoContent: true }),
     };
     const { stdout } = await execFileAsync(command, args, {
       env,

@@ -19,9 +19,13 @@ vi.mock("../agents/factory.js", () => ({
   }),
   getSessionProvider: () => ({ deleteSessionFiles: (id: string) => deleted.push(id) }),
 }));
+const envCalls = vi.hoisted(() => [] as Record<string, unknown>[]);
 vi.mock("./agent-settings.js", () => ({
   getAgentSettings: () => ({}),
-  getApiEnvOverrides: () => ({}),
+  getApiEnvOverrides: (_settings: unknown, opts: Record<string, unknown> = {}) => {
+    envCalls.push(opts);
+    return {};
+  },
   resolveModelAlias: (v: string) => (v === "planner" ? "claude-opus-5" : v),
 }));
 const route = vi.hoisted(() => ({ value: { route: "codex", injectedOpenRouter: false, mcpServerNames: ["github"] } as any }));
@@ -40,12 +44,22 @@ vi.mock("./provider-session-options.js", () => ({
 const { runChatModelCompletion } = await import("./chat-model-completion.js");
 
 afterEach(() => {
+  envCalls.length = 0;
   queries.length = 0;
   deleted.length = 0;
   script.events = [];
 });
 
 describe("runChatModelCompletion", () => {
+  it.each(["claude-code", "codex", "pi"])("builds the env for the %s harness, so only Claude Code validates Claude's request parameters", async (provider) => {
+    script.events = [
+      { type: "text", content: "ok" },
+      { type: "result", status: "success" },
+    ];
+    await runChatModelCompletion(withSettings({ provider: provider as never, prompt: "summarise" }));
+    expect(envCalls[0]).toMatchObject({ harness: provider });
+  });
+
   it("runs Claude Code with no tools, no persistence and the chat's resolved model", async () => {
     script.events = [
       { type: "text", content: "part one" },

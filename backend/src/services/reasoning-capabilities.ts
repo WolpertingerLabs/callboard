@@ -11,6 +11,7 @@ import {
   restrictReasoningCapability,
   type ReasoningCapability,
 } from "shared/types/reasoning.js";
+import { openRouterBaseSlug } from "shared/types/openRouterRequestParams.js";
 
 const log = createLogger("reasoning-capabilities");
 
@@ -69,14 +70,18 @@ export async function resolveReasoningCapability(input: ReasoningRequest): Promi
   if (!model) return { ...unknown, ...(provider === "codex" && route !== "openrouter" ? { legacySummaryNone: true } : {}) };
   if (route === "openrouter") {
     if (!target.endpoint) return unknown;
-    const entry = (await getOpenRouterModelsAsync(target.endpoint)).find((m) => m.id === model);
+    // A preset suffix (`vendor/model@preset/name`) is OpenRouter configuration,
+    // not a different model: its efforts are the base model's. A bare
+    // `@preset/name` names no model, so it stays unknown.
+    const catalogId = openRouterBaseSlug(model);
+    const entry = catalogId ? (await getOpenRouterModelsAsync(target.endpoint)).find((m) => m.id === catalogId) : undefined;
     let capability: ReasoningCapability = { ...openRouterReasoningCapability(entry), provider, route, model };
     // Codex sends gateway none through config passthrough (verified on loopback);
     // the typed SDK ThreadOption omits it. Other adapters have native off knobs.
     capability = restrictReasoningCapability(capability, provider === "codex" ? ["none", "minimal", "low", "medium", "high", "xhigh", "max"] : ADAPTER_EFFORTS);
     if (provider === "pi") {
       const { getPiModelReasoningEfforts } = await import("../agents/adapters/pi/modelCatalog.js");
-      const levels = await getPiModelReasoningEfforts(target.providerId, model, entry ?? null);
+      const levels = await getPiModelReasoningEfforts(target.providerId, catalogId ?? model, entry ?? null);
       if (!levels) return unknown;
       capability = restrictReasoningCapability(capability, levels);
     }

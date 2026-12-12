@@ -40,13 +40,15 @@ const ROUTE_NAME_PATTERNS = [
   /^ANTHROPIC_[A-Z0-9_]*(?:BASE_URL|API_KEY|AUTH_TOKEN|WORKSPACE_ID|API_HOST|UNIX_SOCKET)$/,
   /^AWS_BEARER_TOKEN_[A-Z0-9_]+$/,
   /^_?CLAUDE_[A-Z0-9_]*(?:BASE_URL|_TOKEN|API_KEY|API_HOST)(?:_FILE|_FILE_DESCRIPTOR)?$/,
+  // Request-body injection: on a gateway it can pick the upstream provider and its data policy.
+  /^CLAUDE_CODE_EXTRA_[A-Z0-9_]*BODY$/,
 ];
 /** Any other name ending like an endpoint: never read across a prefix, so a glued neighbour can't make one up. */
 const ENDPOINT_NAME_PATTERN = /^[A-Z][A-Z0-9_]*_(?:BASE_URL|API_HOST|UNIX_SOCKET)$/;
 /** Where a name the patterns care about can start inside a packed run. */
 const NAME_STARTS = /_?CLAUDE_|ANTHROPIC_|AWS_/g;
 /** Where one can end: a route suffix (besides the next start and the run's end). */
-const NAME_ENDS = /BASE_URL|API_KEY|_TOKEN(?:_FILE(?:_DESCRIPTOR)?)?|WORKSPACE_ID|API_HOST|UNIX_SOCKET/g;
+const NAME_ENDS = /BASE_URL|API_KEY|_TOKEN(?:_FILE(?:_DESCRIPTOR)?)?|WORKSPACE_ID|API_HOST|UNIX_SOCKET|BODY/g;
 
 /**
  * Every route-variable candidate in one run of `[A-Z0-9_]`: from each start (the
@@ -120,6 +122,13 @@ function scan(path: string): Set<string> {
 const cli = bundledCliPath();
 
 describe("Claude Code route variables", () => {
+  it("counts CLAUDE_CODE_EXTRA_BODY as a route variable: its provider object can choose where content goes", () => {
+    expect(isClaudeRouteVar("CLAUDE_CODE_EXTRA_BODY")).toBe(true);
+    // Not a blanket CLAUDE_CODE_* match: ordinary toggles stay the user's.
+    expect(isClaudeRouteVar("CLAUDE_CODE_EXTRA_METADATA")).toBe(false);
+    expect(isClaudeRouteVar("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")).toBe(false);
+  });
+
   // CI installs the platform's CLI package; a local checkout without it skips, loudly.
   it.skipIf(!cli && !process.env.CI)(
     "every credential and endpoint variable the bundled CLI reads is blanked for a named profile",
@@ -137,6 +146,7 @@ describe("Claude Code route variables", () => {
         "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
         "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+        "CLAUDE_CODE_EXTRA_BODY",
       ])
         expect(names).toContain(known);
       // A name in CLAUDE_ROUTE_VAR_EXCEPTIONS is a reviewed non-route toggle: it must still be one the CLI reads.

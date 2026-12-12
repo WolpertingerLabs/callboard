@@ -48,7 +48,8 @@ import {
   type SliceBaselines,
 } from "./apiProfiles/profileForm";
 import PiModelSelector from "../../components/PiModelSelector";
-import { EMPTY_API_SETTINGS_FORM, formFromSettings, type ApiSettingsForm } from "./apiSettingsForm";
+import { EMPTY_API_SETTINGS_FORM, formFromSettings, requestParamsFormError, type ApiSettingsForm } from "./apiSettingsForm";
+import OpenRouterRequestParamsField, { OPENROUTER_PRESETS_DOCS } from "./OpenRouterRequestParamsField";
 import { selectMaskedSecret } from "./maskedSecret";
 import {
   readClaudeCredentialMode,
@@ -961,6 +962,9 @@ export default function ApiSettings() {
     piApiKey,
     piBaseUrl,
     piDisablePromptCaching,
+    claudeCodeOpenRouterRequestParams,
+    piOpenRouterRequestParams,
+    openRouterRequestParams,
   } = form;
   // Catalog models, for the role-model placeholders on the routed-harness tabs.
   const [orModels, setOrModels] = useState<OpenRouterModelInfo[]>([]);
@@ -1068,6 +1072,12 @@ export default function ApiSettings() {
     // two PUTs carrying the same routing fields, one of them with the pre-click
     // value still in local state. The button is disabled for this too.
     if (saving || credentialSavingControl) return;
+    // Invalid request-parameter JSON is shown inline; never send it.
+    const paramsError = requestParamsFormError(form);
+    if (paramsError) {
+      setError(paramsError);
+      return;
+    }
     setSaving(true);
     setError("");
 
@@ -2074,6 +2084,32 @@ export default function ApiSettings() {
                 />
               )}
             </div>
+
+            {claudeCredentialMode === "openrouter" ? (
+              <OpenRouterRequestParamsField
+                id="claudeCodeOpenRouterRequestParams"
+                label="OpenRouter request parameters"
+                envLabel="CLAUDE_CODE_EXTRA_BODY"
+                value={claudeCodeOpenRouterRequestParams}
+                onChange={bind("claudeCodeOpenRouterRequestParams")}
+              >
+                Claude Code takes one set per chat and sends it on <em>every</em> request the chat makes: the main model, background Haiku calls and subagents.
+                It is <code>*</code> merged with the entry for the chat&apos;s main model, so a provider order meant for one model also reaches the others. For
+                per-role routing, append an OpenRouter{" "}
+                <a href={OPENROUTER_PRESETS_DOCS} target="_blank" rel="noopener noreferrer" style={{ color: "var(--accent-text)" }}>
+                  preset
+                </a>{" "}
+                to a model field above instead (<code>anthropic/claude-haiku-4.5@preset/my-routing</code>). Used only with the OpenRouter credential, never with
+                &ldquo;Route subscription through OpenRouter&rdquo; or another endpoint. Ignored if your organization&apos;s Claude Code policy disables
+                experimental betas.
+              </OpenRouterRequestParamsField>
+            ) : (
+              claudeCodeSubscriptionViaOpenRouter && (
+                <div style={helpStyle}>
+                  OpenRouter request parameters are only sent with the OpenRouter credential, not when routing the subscription through OpenRouter.
+                </div>
+              )
+            )}
           </div>
         </>
       )}
@@ -2275,6 +2311,24 @@ export default function ApiSettings() {
                 </div>
               )}
             </div>
+          </div>
+
+          {/* OpenRouter — request parameters for the calls above */}
+          <div style={sectionStyle}>
+            <div style={headerStyle}>
+              <Network size={16} style={{ color: "var(--accent-text)" }} />
+              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>Request parameters</span>
+            </div>
+            <div style={subtitleStyle}>
+              Extra JSON for the requests Callboard makes with this key: utility completions and voice input on an audio-input chat model. Not speech-to-text
+              models or read aloud, whose endpoints take different parameters.
+            </div>
+            <OpenRouterRequestParamsField
+              id="openRouterRequestParams"
+              label="Utility completions and voice input"
+              value={openRouterRequestParams}
+              onChange={bind("openRouterRequestParams")}
+            />
           </div>
         </>
       )}
@@ -2479,6 +2533,16 @@ export default function ApiSettings() {
                   ? "OpenRouter model slug (openai/* recommended). Free text accepted — OpenRouter validates the model. Saved separately from your native Codex model, so setting Credentials back to a native Codex login restores it."
                   : "Start typing to filter the live Codex model catalog. Free text accepted — the CLI validates the model. Saved separately from your OpenRouter model, so setting Credentials to OpenRouter restores it."}
               </div>
+              {codexCredentialMode === "openrouter" && (
+                <div style={helpStyle}>
+                  Codex can&apos;t send extra request parameters. For provider routing, price caps or other request options, create an OpenRouter{" "}
+                  <a href={OPENROUTER_PRESETS_DOCS} target="_blank" rel="noopener noreferrer" style={{ color: "var(--accent-text)" }}>
+                    preset
+                  </a>{" "}
+                  and add it to the model: <code>openai/gpt-5.5@preset/my-routing</code>, or <code>@preset/my-routing</code> alone if the preset names the
+                  model.
+                </div>
+              )}
             </div>
 
             <div style={fieldWrap}>
@@ -2675,6 +2739,18 @@ export default function ApiSettings() {
                 accepted for a slug newer than the bundled catalog; pi falls back to its own default if it does not recognise one.
               </div>
             </div>
+
+            {(piProviderId.trim() || "openrouter") === "openrouter" && (
+              <OpenRouterRequestParamsField
+                id="piOpenRouterRequestParams"
+                label="OpenRouter request parameters"
+                value={piOpenRouterRequestParams}
+                onChange={bind("piOpenRouterRequestParams")}
+              >
+                Matched against each request&apos;s own model, so switching a chat&apos;s model picks that model&apos;s entry. Applied whenever the provider is
+                OpenRouter, including with a Base URL override.
+              </OpenRouterRequestParamsField>
+            )}
           </div>
 
           <div style={sectionStyle}>

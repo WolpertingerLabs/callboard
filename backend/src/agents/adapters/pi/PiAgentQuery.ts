@@ -93,6 +93,7 @@ import {
   type PiRunOptions,
 } from "./optionsAdapter.js";
 import { assertPiTrustDenied, buildPermissionExtension, buildToolFilters, type PiPermissionContext } from "./permissionAdapter.js";
+import { applyPiOpenRouterParamsToRuntime } from "./openRouterParams.js";
 import { getPiModels, resolvePiModelForRun, type PiModelOption } from "./modelCatalog.js";
 import { buildPiTools } from "./toolAdapter.js";
 import { resolvePiPrompt } from "./promptAdapter.js";
@@ -332,6 +333,9 @@ export class PiAgentQuery implements AgentQuery {
     });
 
     if (this.opts.pi.disablePromptCaching) disablePiPromptCaching(runtime);
+    // The user's OpenRouter request parameters, on every request this runtime
+    // makes: the agent loop, retries, compaction and branch summaries alike.
+    applyPiOpenRouterParamsToRuntime(runtime, this.opts.pi.openRouterRequestParams);
 
     const apiKey = this.opts.pi.apiKey?.trim();
     const providerId = this.opts.pi.providerId?.trim() || DEFAULT_PI_PROVIDER_ID;
