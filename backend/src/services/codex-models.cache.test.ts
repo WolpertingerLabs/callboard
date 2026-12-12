@@ -144,13 +144,15 @@ describe("the fallback is not sticky", () => {
     expect((await getCodexModelsAsync()).length).toBeGreaterThan(0);
   });
 
-  it("falls back to models the bundled 0.172 client's catalog actually offers", async () => {
+  it("falls back to models the bundled 0.177 client's catalog actually offers", async () => {
     // A guess, but not a stale one: 0.153.4-era slugs (gpt-5.5 …) are not in
-    // the catalog OpenAI serves a 0.172 client, so picking one fails with
-    // model_not_found instead of running.
+    // the catalog OpenAI serves a 0.177 client, so picking one fails with
+    // model_not_found instead of running. gpt-6.3-astra is the 0.177 catalog's
+    // default and is not served to 0.172.0.
     runCodex.mockRejectedValue(new Error("ENOENT"));
     const ids = (await getCodexModelsAsync()).map((m) => m.id);
-    expect(ids[0]).toBe("gpt-6.2-sol");
+    expect(ids[0]).toBe("gpt-6.3-astra");
+    expect(ids).toContain("gpt-6.2-sol");
     expect(ids).not.toContain("gpt-5.5");
   });
 

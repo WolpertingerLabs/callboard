@@ -5,7 +5,9 @@
  * Claude and OpenRouter gate tools *per call* (a `canUseTool` callback fires for
  * each invocation). Codex, run through `codex exec` as the SDK does, has no
  * such hook and no approval channel: codex-cli 0.172.0 refuses command, patch
- * and permission approvals in exec mode, and the SDK's event stream has no
+ * and permission approvals in exec mode (0.174.0's openai/codex#63515 made
+ * that explicit: exec declines any request that needs interactive approval),
+ * and the SDK's event stream has no
  * approval event. `approval_policy = "on-request"` therefore never puts a
  * question to the user; an escalation out of the sandbox is simply rejected
  * (and `"untrusted"` is no longer accepted by the CLI at all). Callboard's own
@@ -200,6 +202,21 @@ export const EXEC_FEATURES = ["shell_tool", "unified_exec"] as const;
  *    `enable_request_compression`, `system_proxy_fallback`,
  *    `unbounded_connection_retries`, the image budgets and `daemon_auto_start`
  *    (see `LOCKDOWN_FEATURES`) are model, transport or setup settings.
+ *
+ * Re-audited on codex-cli 0.177.3 the same way (every default-on feature
+ * toggled off, `codex debug prompt-input` compared). Newly default-on:
+ * `model_catalog_lookup` adds `list_agent_models`, which only lists the models
+ * `spawn_agent` may use (no files, no commands, no network of its own), so it
+ * isn't gated. `command_sessions_world_state`, `concurrent_reasoning_summaries`,
+ * `defer_async_user_messaging`, `defer_goal_tools`, `hide_model_catalog_in_context`,
+ * `model_catalog_in_context`, `omit_skill_descriptions`, `mcp_connection_sharing`
+ * and `mcp_shared_repl_cwd` add no tool; `daemon_updates`, `pets`,
+ * `pets_creation`, `gateway_setup_wizard` and `gcp_setup_wizard` are TUI,
+ * daemon or setup surfaces `codex exec` doesn't offer. The synchronous
+ * `request_user_input` tool is gone (`request_user_input_async` was already
+ * there alongside it). `skill_search` is now marked removed; `-c
+ * features.skill_search=false` is still accepted and stays in the gates for
+ * an older override binary.
  *
  * Every gated name is also in `LOCKDOWN_FEATURES` (a test checks).
  */

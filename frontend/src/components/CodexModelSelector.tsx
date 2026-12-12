@@ -16,18 +16,8 @@ interface CodexModelOption {
   description: string;
 }
 
-// Fallback suggestions used only when the backend cannot read the live Codex
-// catalog. Free text is always accepted, so this list never blocks newer slugs.
-// Mirrors the backend's last-resort `STATIC_MODELS` (services/codex-models.ts):
-// slugs the bundled codex-cli 0.172.0 catalog serves. Keep the two in step.
-const STATIC_MODELS: CodexModelOption[] = [
-  { value: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", description: "Fast, go-to model for coding and everyday work." },
-  { value: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", description: "Our most capable model for complex coding and professional work." },
-  { value: "gpt-6-luna", displayName: "GPT-6-Luna", description: "Fast and affordable model for easier tasks." },
-];
-
 // Case-insensitive subsequence test: every char of `query` appears in `target`
-// in order (not necessarily contiguous). "g62s" matches "gpt-6.2-sol".
+// in order (not necessarily contiguous). "g63a" matches "gpt-6.3-astra".
 function isSubsequence(query: string, target: string): boolean {
   const q = query.toLowerCase();
   const t = target.toLowerCase();
@@ -66,7 +56,10 @@ const rowLabelStyle: React.CSSProperties = {
  * Mirrors {@link ClaudeModelSelector}'s interaction model.
  */
 export default function CodexModelSelector({ id, value, onChange, placeholder }: Props) {
-  const [models, setModels] = useState<CodexModelOption[]>(STATIC_MODELS);
+  // No hardcoded list: the backend already serves its own last-resort list when
+  // the Codex CLI can't be read, so an empty list here only means /api itself
+  // failed (or hasn't answered yet), and the field still takes free text.
+  const [models, setModels] = useState<CodexModelOption[]>([]);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);

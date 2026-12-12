@@ -58,7 +58,7 @@ export interface CodexExecutionRoute {
    * writable roots, `/tmp` and `$TMPDIR` exclusions): `null` when the config
    * was read and sets none, undefined when unreadable. A Callboard permission
    * profile replaces the legacy tier, and Codex ignores these legacy keys
-   * under a profile (measured on 0.172.0), so they are carried into the
+   * under a profile (measured on 0.172.0 and 0.177.3), so they are carried into the
    * profile instead (codex/optionsAdapter.ts).
    */
   sandboxWorkspaceWrite?: CodexSandboxWorkspaceWrite | null;
@@ -237,7 +237,7 @@ export async function resolveCodexExecutionRoute(settings: EffectiveSettings, cw
   }
   const baseUrlOverride = settings.codexAuthMode === "api-key" ? settings.codexBaseUrl?.trim() : undefined;
   // Match the SDK's baseUrl translation exactly (a CLI config override, not
-  // merely an environment variable; unchanged from SDK 0.153.4 to 0.172.0). No API key is needed for config/read.
+  // merely an environment variable; unchanged from SDK 0.153.4 to 0.177.3). No API key is needed for config/read.
   const args = [...prefix, "app-server", ...(baseUrlOverride ? ["--config", `openai_base_url=${JSON.stringify(baseUrlOverride)}`] : [])];
   // Two chats on different API profiles never share a probe, even while one is
   // in flight: the key carries the Codex profile and a digest of the
