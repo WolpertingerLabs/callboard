@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentSettings, ApiProfile } from "shared";
 
 const runChatModelCompletion = vi.hoisted(() => vi.fn(async (_opts: Record<string, unknown>) => "a title"));
-vi.mock("./chat-model-completion.js", () => ({ runChatModelCompletion }));
+vi.mock("./chat-model-completion.js", () => ({ runChatModelCompletion, ChatModelCompletionError: class ChatModelCompletionError extends Error {} }));
 const getAgentProvider = vi.hoisted(() =>
   vi.fn(() => {
     throw new Error("the Claude Code SDK must not be reached");

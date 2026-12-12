@@ -331,7 +331,7 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
 
     return { text, usage, durationMs };
   } catch (err: any) {
-    log.error(`quickCompletion failed: ${err.message}`);
+    log.error(`quickCompletion failed: ${describeHarnessFailure(err)}`);
     throw err;
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -346,14 +346,18 @@ function profileModelId(harness: string, settings: EffectiveSettings): string | 
 }
 
 /**
- * A log-safe description of a failed chat-harness utility run.
+ * A log-safe description of a failed completion: a utility run (title,
+ * branch name, permission review) on any backend, or a chat-harness run such
+ * as a compression summary. Every catch that logs one of those uses this.
  *
  * Never the error text in general: a `model_error` carries the provider's
  * response, and providers echo the request back (pydantic `detail[].input`,
  * "could not parse request body {…}", `Invalid value: '…'`), so the prompt,
  * built from the chat's messages or a tool call's input, would land in the
  * log. Only Callboard's own refusals ({@link PiModelRefusalError}), whose
- * messages are built from settings alone, are logged in full.
+ * messages are built from settings alone, and the fixed messages of the
+ * failure kinds Callboard raises itself are logged in full. A cause's message
+ * never is.
  */
 export function describeHarnessFailure(err: unknown): string {
   for (let e: unknown = err, depth = 0; e && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
@@ -361,7 +365,8 @@ export function describeHarnessFailure(err: unknown): string {
   }
   if (err instanceof ChatModelCompletionError) {
     const cause = err.cause instanceof Error ? ` (cause ${err.cause.name})` : "";
-    return `${err.name}/${err.kind}${cause}`;
+    const own = err.kind === "cancelled" || err.kind === "timeout" || err.kind === "no_text" || err.kind === "config";
+    return `${err.name}/${err.kind}${cause}${own ? `: ${err.message}` : ""}`;
   }
   return err instanceof Error ? err.name : typeof err;
 }
@@ -398,7 +403,7 @@ export async function generateChatTitle(firstMessage: string, settings: Effectiv
     if (!title || title.length > 100) return null;
     return title;
   } catch (err: any) {
-    log.warn(`generateChatTitle failed: ${err.message}`);
+    log.warn(`generateChatTitle failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }
@@ -436,7 +441,7 @@ export async function generateChatTitleFromTranscript(transcript: string, settin
     if (!title || title.length > 100) return null;
     return title;
   } catch (err: any) {
-    log.warn(`generateChatTitleFromTranscript failed: ${err.message}`);
+    log.warn(`generateChatTitleFromTranscript failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }
@@ -479,7 +484,7 @@ export async function generateBranchName(request: string, settings: EffectiveSet
 
     return branch;
   } catch (err: any) {
-    log.warn(`generateBranchName failed: ${err.message}`);
+    log.warn(`generateBranchName failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }

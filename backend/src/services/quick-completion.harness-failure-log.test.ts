@@ -31,7 +31,9 @@ vi.mock("../utils/logger.js", () => {
   return { createLogger: () => ({ debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") }) };
 });
 
-const { quickCompletion } = await import("./quick-completion.js");
+const { quickCompletion, generateChatTitle, describeHarnessFailure } = await import("./quick-completion.js");
+const { reviewToolCall } = await import("./permission-review.js");
+const { ChatModelCompletionError } = await import("./chat-model-completion.js");
 const { resolveEffectiveSettings } = await import("./effective-settings.js");
 
 const MARKER = "MARKER-7c1f-user-said-something-private";
@@ -55,6 +57,8 @@ const ECHOES: Record<string, (body: string) => { status: number; type: string; t
 
 let shape = "pydantic";
 let requests = 0;
+/** Whether a reply the fake provider sent carried the marker back: proof the echo happened. */
+let echoed = false;
 let server: Server;
 let baseUrl = "";
 
@@ -65,6 +69,7 @@ beforeAll(async () => {
     req.on("end", () => {
       requests++;
       const reply = ECHOES[shape](body);
+      if (reply.text.includes(MARKER)) echoed = true;
       res.writeHead(reply.status, { "content-type": reply.type });
       res.end(reply.text);
     });
@@ -81,6 +86,7 @@ afterAll(() => {
 beforeEach(() => {
   lines.length = 0;
   requests = 0;
+  echoed = false;
 });
 
 const profile = (fields: object): ApiProfile => ({ id: "pi_named", name: "pi_named", fields, createdAt: "", updatedAt: "" }) as ApiProfile;
@@ -125,5 +131,51 @@ describe("a failed utility run on a named pi profile", () => {
     expect(warn[0]).toContain("PiModelRefusalError/model_not_in_catalog");
     expect(warn[0]).toContain('pi model "claude-sonnet-4-5" is not in pi\'s model catalog for provider "anthropic"');
     for (const line of lines) expect(line).not.toContain(MARKER);
+  });
+});
+
+/**
+ * The callers swallow the failure (a null title, an escalated review) and log
+ * it themselves, so they are driven end to end too: the fix in quickCompletion
+ * is worth nothing if the caller then logs the rethrown message.
+ */
+describe("callers of a failed utility run on a named pi profile", () => {
+  const echoing = () => settingsFor({ piProviderId: "openrouter", piModel: "openai/gpt-4o-mini", piApiKey: "fake-key", piBaseUrl: baseUrl });
+
+  it.each(Object.keys(ECHOES))("generateChatTitle logs no %s echo of the first message", async (name) => {
+    shape = name;
+    expect(await generateChatTitle(`Please help with ${MARKER}`, echoing())).toBeNull();
+    expect(echoed).toBe(true);
+    expect(lines.some((l) => l.startsWith("warn generateChatTitle failed: ChatModelCompletionError/model_error"))).toBe(true);
+    for (const line of lines) expect(line).not.toContain(MARKER);
+  });
+
+  it.each(Object.keys(ECHOES))("a permission review logs no %s echo of the tool input", async (name) => {
+    shape = name;
+    const verdict = await reviewToolCall(
+      { toolName: "Bash", input: { command: `echo ${MARKER}` }, cwd: tmpRoot, category: "codeExecution", taskExcerpt: "a task" },
+      { settings: echoing() },
+    );
+    expect(verdict).toMatchObject({ verdict: "escalate", failure: "error" });
+    expect(echoed).toBe(true);
+    expect(lines.some((l) => l.startsWith("warn Reviewer call failed for Bash: ChatModelCompletionError/model_error"))).toBe(true);
+    for (const line of lines) expect(line).not.toContain(MARKER);
+  });
+});
+
+describe("describeHarnessFailure", () => {
+  it("never includes a message from the error or anything in its cause chain", () => {
+    const leaky = [
+      new Error(`provider said ${MARKER}`),
+      new ChatModelCompletionError(`The model did not answer: ${MARKER}`, "model_error"),
+      new ChatModelCompletionError(`wrapped ${MARKER}`, "harness_error", { cause: new Error(`inner ${MARKER}`) }),
+      new ChatModelCompletionError("The model took too long to answer", "timeout", { cause: new Error(`inner ${MARKER}`) }),
+      new ChatModelCompletionError("outer", "harness_error", {
+        cause: new ChatModelCompletionError(`middle ${MARKER}`, "model_error", { cause: new Error(MARKER) }),
+      }),
+      MARKER,
+    ];
+    for (const err of leaky) expect(describeHarnessFailure(err)).not.toContain(MARKER);
+    expect(describeHarnessFailure(leaky[3])).toBe("ChatModelCompletionError/timeout (cause Error): The model took too long to answer");
   });
 });

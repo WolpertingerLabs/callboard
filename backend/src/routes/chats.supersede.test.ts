@@ -20,6 +20,8 @@ vi.mock("../services/list-caches.js", () => ({ clearListCaches: () => {} }));
 vi.mock("../services/claude.js", () => ({ getActiveSession: () => null, hasPendingRequest: () => false, getPendingRequest: () => null }));
 vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { has: (id: string) => running.has(id), notifyMetadata: () => {} } }));
 vi.mock("../services/chat-model-completion.js", () => ({
+  // describeHarnessFailure (the route's failure log) checks instanceof against it.
+  ChatModelCompletionError: class ChatModelCompletionError extends Error {},
   runChatModelCompletion: async (opts: any) => {
     calls.completion.push(opts);
     if (completionReply.value instanceof Error) throw completionReply.value;
