@@ -326,6 +326,16 @@ export function codexProfileOverrides(
  * permissionAdapter.ts, which records each default-on feature and why it is or
  * isn't gated): `remote_plugin`, `plugin_sharing`, `workspace_dependencies` and
  * `skill_search` were added there, and so here.
+ *
+ * Re-checked on codex-cli 0.177.3 (`codex debug prompt-input` with every flag
+ * here off and `web_search="disabled"`): no `exec_command`, `write_stdin` or
+ * `view_image`; what remains is what 0.172.0 left (`apply_patch` in code mode,
+ * `collaboration.*`, `clock.sleep`) plus `list_agent_models`, which only lists
+ * models. Every flag is still accepted by `-c`, which 0.175.0 restricted to
+ * legacy keys (codex.configKeys.cli.test.ts checks every key Callboard sends);
+ * `skill_search` is now marked removed but still accepted. `daemon_updates`
+ * (new, default-on) left nothing behind either: a `codex exec` run with a
+ * fresh `CODEX_HOME` wrote no `packages/app-server-daemon`.
  */
 export const LOCKDOWN_FEATURES = [
   "shell_tool",
@@ -550,7 +560,7 @@ export function userConfigMcpOverrides(
  * callboard's own in-process servers uses this turn (`ownNames`).
  *
  * Codex merges every config layer and every `-c` override key by key, inline
- * tables included (checked on codex-cli 0.172.0 with `codex mcp list --json`):
+ * tables included (checked on codex-cli 0.172.0 and 0.177.3 with `codex mcp list --json`):
  * callboard's `command`/`args` replace the user's, but every key callboard
  * doesn't set (`env`, `env_vars`, `cwd`, `startup_timeout_sec`,
  * `enabled_tools`, …) is kept, and a `url` makes the whole config fail to load.

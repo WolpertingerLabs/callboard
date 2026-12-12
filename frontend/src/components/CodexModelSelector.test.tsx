@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * The offline fallback mirrors the backend's `STATIC_MODELS` in
- * `codex-models.ts`: slugs the bundled codex-cli 0.172 catalog actually serves.
+ * `codex-models.ts`: slugs the bundled codex-cli 0.177 catalog actually serves.
  * A stale slug here is worse than none — picking it fails with model_not_found.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -26,7 +26,8 @@ describe("CodexModelSelector", () => {
     render(<CodexModelSelector value="" onChange={vi.fn()} />);
     await waitFor(() => expect(getCodexModels).toHaveBeenCalled());
     fireEvent.focus(screen.getByRole("textbox"));
-    expect(await screen.findByText("gpt-6.2-sol")).toBeTruthy();
+    expect(await screen.findByText("gpt-6.3-astra")).toBeTruthy();
+    expect(screen.getByText("gpt-6.2-sol")).toBeTruthy();
     expect(screen.queryByText("gpt-5.5")).toBeNull();
   });
 
@@ -36,5 +37,6 @@ describe("CodexModelSelector", () => {
     fireEvent.focus(screen.getByRole("textbox"));
     expect(await screen.findByText("live-model")).toBeTruthy();
     expect(screen.queryByText("gpt-6.2-sol")).toBeNull();
+    expect(screen.queryByText("gpt-6.3-astra")).toBeNull();
   });
 });

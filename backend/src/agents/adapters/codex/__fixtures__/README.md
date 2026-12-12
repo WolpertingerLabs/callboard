@@ -105,6 +105,33 @@ handles. The public `--experimental-json` stream is unchanged: a
 item keys as `stream-cli-0.153.4-file-change.jsonl`, so no new stream capture
 was committed.
 
+## `rollout-cli-0.177.3.jsonl` / `rollout-cli-0.177.3-resumed.jsonl`
+
+Captured on 2026-12-12 for the 0.172.0 → 0.177.3 bump, the same way as the
+0.172.0 pair (same flags, same two prompts, scratch `$CODEX_HOME` seeded only
+with `auth.json`) with this repo's bundled `codex-cli 0.177.3`. The default
+model there is `gpt-6.3-astra`. The single-turn file is again the resumed one
+cut after the first `task_complete`.
+
+Edits: the same as the 0.172.0 pair (`base_instructions.text`, `creator_*`,
+`rate_limits.credits.balance` and `plan_type`, the untagged first `developer`
+message cut to its opening line), plus the scratch directory, which sat under
+a home directory, rewritten to `/tmp/codex177-Kq7W` everywhere it appears.
+
+What changed against 0.172.0: the first turn is the same sequence of line
+types and lead messages, and no key path the parser reads moved. A resumed
+turn now re-injects nothing (0.172.0 re-injected `<skills_instructions>` and
+wrote a `thread_settings_applied` first). `turn_context` lost
+`collaboration_mode`; `token_usage_record` gained `model`.
+
+The public stream gained an optional `phase` (`commentary` / `partial_answer`
+/ `final_answer`) on `agent_message` (openai/codex#65606), and the web-search
+item's own `id` field became `call_id`, which leaves the item's `id` as the
+item id in both `item.started` and `item.completed` (it was the search call id,
+by JSON last-key-wins, before). Subagent spawns are reported as
+`collab_tool_call` items (#66223), a type the SDK's `ThreadItem` doesn't list
+and `messageAdapter.ts` drops, as before. No new stream capture was committed.
+
 ## Live-stream captures (`stream-cli-0.153.4-*.jsonl`)
 
 The `rollout-*` files above are the **durable** format. These two are the

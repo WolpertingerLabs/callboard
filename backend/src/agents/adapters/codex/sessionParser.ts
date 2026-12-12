@@ -101,8 +101,20 @@ const log = createLogger("codex-session-parser");
  * `current_date`/`timezone`/`workspace_roots`/`personality` and `session_meta`
  * gained `account_scoped`/`creator_*`/`runtime_workspace_roots`, none of which
  * this parser reads.
+ *
+ * ## The 0.177.3 bump (from 0.172.0)
+ *
+ * Re-checked with fresh captures (`rollout-cli-0.177.3*.jsonl`): the same line
+ * and item types, and the same key paths except for fields this parser doesn't
+ * read (`turn_context` lost `collaboration_mode`; `token_usage_record` gained
+ * `model`; `world_state` and `thread_settings_applied` gained keys). The first
+ * turn's lead run is unchanged (the untagged `You are Codex…` developer
+ * message, then `<skills_instructions>`, `<multi_agent_role>`,
+ * `<multi_agent_mode>` on the developer channel, then `<environment_context>`).
+ * A resumed turn no longer re-injects anything: no lead message and no
+ * `thread_settings_applied` before its `task_started`.
  */
-export const EXPECTED_CODEX_CLI_VERSION = "0.172.0";
+export const EXPECTED_CODEX_CLI_VERSION = "0.177.3";
 
 /**
  * Tag prefixes of the synthetic messages the Codex CLI injects into the **user**

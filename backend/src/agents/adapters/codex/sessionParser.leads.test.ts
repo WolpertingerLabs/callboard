@@ -28,6 +28,7 @@ const CAPTURES = [
   { cliVersion: "0.146.0", file: fixture("rollout-cli-0.146.0.jsonl") },
   { cliVersion: "0.153.4", file: fixture("rollout-cli-0.153.4.jsonl") },
   { cliVersion: "0.172.0", file: fixture("rollout-cli-0.172.0.jsonl") },
+  { cliVersion: "0.177.3", file: fixture("rollout-cli-0.177.3.jsonl") },
 ] as const;
 
 describe.each(CAPTURES)("captured rollout — codex-cli $cliVersion", ({ cliVersion, file }) => {
@@ -128,6 +129,53 @@ describe("captured rollout — resumed thread (codex-cli 0.172.0)", () => {
   });
 
   it("keeps both turns and drops both lead runs", () => {
+    expect(parseCodexRollout(file).map((m) => `${m.role}: ${m.content}`)).toEqual([
+      `user: ${REAL_PROMPT}`,
+      "assistant: OK",
+      "user: Now reply with exactly the word TWO.",
+      "assistant: TWO",
+    ]);
+  });
+
+  it("previews the real prompt", () => {
+    expect(readFirstUserPrompt(file)).toBe(REAL_PROMPT);
+  });
+});
+
+/**
+ * 0.177.3 keeps 0.172.0's first-turn lead run (untagged developer system
+ * prompt, `additional_tools`, then the tagged developer blobs and
+ * `<environment_context>`), but a resumed turn re-injects nothing at all: the
+ * second turn's user message follows its `turn_context` directly.
+ */
+describe("captured rollout — resumed thread (codex-cli 0.177.3)", () => {
+  const file = fixture("rollout-cli-0.177.3-resumed.jsonl");
+  const records = (): Array<{ type?: string; payload?: { type?: string; role?: string; content?: Array<{ text?: string }> } }> =>
+    readFileSync(file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+  it("is the capture it claims to be", () => {
+    expect(readCodexSessionMeta(file)?.cliVersion).toBe("0.177.3");
+  });
+
+  it("opens with an untagged developer lead and carries an additional_tools item", () => {
+    const items = records().filter((r) => r.type === "response_item");
+    expect(items[0]?.payload?.type).toBe("additional_tools");
+    const firstMessage = items.find((r) => r.payload?.type === "message");
+    expect(firstMessage?.payload?.role).toBe("developer");
+    expect(firstMessage?.payload?.content?.[0]?.text).toMatch(/^You are Codex, an agent based on/);
+  });
+
+  it("re-injects nothing on resume", () => {
+    const roles = records()
+      .filter((r) => r.type === "response_item" && r.payload?.type === "message")
+      .map((r) => r.payload?.role ?? "?");
+    expect(roles).toEqual(["developer", "developer", "developer", "developer", "user", "user", "assistant", "user", "assistant"]);
+  });
+
+  it("keeps both turns and drops the lead run", () => {
     expect(parseCodexRollout(file).map((m) => `${m.role}: ${m.content}`)).toEqual([
       `user: ${REAL_PROMPT}`,
       "assistant: OK",

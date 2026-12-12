@@ -19,10 +19,11 @@ interface CodexModelOption {
 // Fallback suggestions used only when the backend cannot read the live Codex
 // catalog. Free text is always accepted, so this list never blocks newer slugs.
 // Mirrors the backend's last-resort `STATIC_MODELS` (services/codex-models.ts):
-// slugs the bundled codex-cli 0.172.0 catalog serves. Keep the two in step.
+// slugs the bundled codex-cli 0.177.3 catalog serves. Keep the two in step.
 const STATIC_MODELS: CodexModelOption[] = [
+  { value: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", description: "Our most capable and intuitive model." },
   { value: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", description: "Fast, go-to model for coding and everyday work." },
-  { value: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", description: "Our most capable model for complex coding and professional work." },
+  { value: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", description: "Previous generation model for complex coding and professional work." },
   { value: "gpt-6-luna", displayName: "GPT-6-Luna", description: "Fast and affordable model for easier tasks." },
 ];
 
