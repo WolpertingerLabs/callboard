@@ -526,7 +526,7 @@ describe("an OpenRouter model newer than pi's bundled catalog", () => {
 });
 
 /**
- * Against pi's real bundled catalog: a model pi 1.6 retired fails the turn
+ * Against pi's real bundled catalog: a model pi retired fails the turn
  * before a session exists, instead of running on pi's default. The thrown error
  * is what `services/claude.ts` turns into the run's `error` event, which is
  * what #614's executor and job-runner hooks record for unattended chats.
@@ -549,6 +549,20 @@ describe("a named model pi's catalog does not know", () => {
     expect(String((error as Error | undefined)?.message)).toMatch(/pi model "o4-mini" is not in pi's model catalog for provider "openai"/);
     expect(capturedSessionOptions).toBeNull();
     expect(session.prompts).toHaveLength(0);
+  });
+
+  it("refuses a model pi 1.10 retired", async () => {
+    nextSession = new FakePiSession({ text: "should never run" });
+    const { error } = await failure({ providerId: "anthropic", model: "claude-sonnet-4-5" });
+    expect(String((error as Error | undefined)?.message)).toMatch(/pi model "claude-sonnet-4-5" is not in pi's model catalog for provider "anthropic"/);
+    expect(capturedSessionOptions).toBeNull();
+  });
+
+  it("runs a model the 1.10 catalog added", async () => {
+    nextSession = new FakePiSession({ text: "ok" });
+    const { error } = await failure({ providerId: "openai", model: "gpt-6.3-astra" });
+    expect(error).toBeUndefined();
+    expect((capturedSessionOptions?.model as { id?: string } | undefined)?.id).toBe("gpt-6.3-astra");
   });
 
   it("runs a model the 1.6 catalog added", async () => {

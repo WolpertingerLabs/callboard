@@ -16,10 +16,20 @@ const running = vi.hoisted(() => new Set<string>());
 const calls = vi.hoisted(() => ({ fork: [] as unknown[][], compress: [] as unknown[][], seed: [] as unknown[][], completion: [] as any[] }));
 const completionReply = vi.hoisted(() => ({ value: "THE SUMMARY" as string | Error }));
 
+const logLines = vi.hoisted(() => [] as string[]);
+vi.mock("../utils/logger.js", () => {
+  const record =
+    (level: string) =>
+    (...args: unknown[]) =>
+      logLines.push(`${level} ${args.map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : String(a))).join(" ")}`);
+  return { createLogger: () => ({ debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") }) };
+});
 vi.mock("../services/list-caches.js", () => ({ clearListCaches: () => {} }));
 vi.mock("../services/claude.js", () => ({ getActiveSession: () => null, hasPendingRequest: () => false, getPendingRequest: () => null }));
 vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { has: (id: string) => running.has(id), notifyMetadata: () => {} } }));
 vi.mock("../services/chat-model-completion.js", () => ({
+  // describeHarnessFailure (the route's failure log) checks instanceof against it.
+  ChatModelCompletionError: class ChatModelCompletionError extends Error {},
   runChatModelCompletion: async (opts: any) => {
     calls.completion.push(opts);
     if (completionReply.value instanceof Error) throw completionReply.value;
@@ -161,6 +171,19 @@ describe("POST /:id/compress/preview", () => {
     const failed = await call("/:id/compress/preview", chat.id, { timestamp: t(1), direction: "after" });
     expect(failed.status).toBe(502);
     expect(failed.body.error).toContain("rate limited");
+  });
+
+  it("logs a failed summary without the provider's text, which can echo the transcript", async () => {
+    // The response still says why (it goes back to the user who asked); the
+    // server log gets the error's class only.
+    const marker = "MARKER-compress-transcript-echo";
+    const chat = makeChat({});
+    logLines.length = 0;
+    completionReply.value = new Error(`The model did not answer: 422 {"detail":[{"input":"${marker}"}]}`);
+    const failed = await call("/:id/compress/preview", chat.id, { timestamp: t(1), direction: "after" });
+    expect(failed.status).toBe(502);
+    expect(logLines.some((l) => l.startsWith(`error Compression summary for ${chat.id} failed: Error`))).toBe(true);
+    for (const line of logLines) expect(line).not.toContain(marker);
   });
 });
 
