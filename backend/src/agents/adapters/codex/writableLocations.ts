@@ -10,6 +10,11 @@
  * also write can be renamed away by the agent and replaced with a symlink to,
  * say, the data dir's `chats/`, and the next command's writes land there.
  *
+ * codex-cli 0.174.0 (openai/codex#64415) began applying `none` entries at a
+ * writable alias's physical path, and on 0.177.3 the swapped write is refused
+ * even without this plan (codex.protectedPaths.cli.test.ts, B2). The plan is
+ * kept: it doesn't rely on that, and an override binary may predate it.
+ *
  * The parent of a location is writable exactly when the location sits strictly
  * inside another writable location. {@link planSwapSafeWritables} removes that
  * outer writability, as far as it can without breaking the chat:

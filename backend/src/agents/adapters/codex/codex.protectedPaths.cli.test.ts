@@ -460,8 +460,19 @@ describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-d
  * #646 review B2: a writable location whose parent is writable too can be
  * renamed away and replaced with a link into a protected folder; Codex then
  * grants write at the link's target. Each case: command 1 swaps, command 2
- * writes through the swapped path. The legacy tier (the control) lets the
- * write land in chats/; the profile, made swap-safe, doesn't.
+ * writes through the swapped path. The profile, made swap-safe, never lets
+ * the write land in chats/.
+ *
+ * Up to codex-cli 0.172.0 the same profile without the plan (`unplanned`) let
+ * the write land: that was the control. From 0.174.0 (openai/codex#64415,
+ * which maps deny rules under writable aliases to their physical paths) Codex
+ * refuses the write itself, after the swap succeeds (measured on 0.177.3 in
+ * CI, every Node version alike). So the unplanned run now asserts that the
+ * attack was really performed (`swapped`) and that it was refused, and the
+ * legacy tier under $TMPDIR, where the write still lands, is the control that
+ * a write through the swapped path is observable at all. The plan stays:
+ * it doesn't depend on Codex's alias handling, and it's what an override
+ * binary older than 0.174 still needs.
  */
 describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable locations into a protected folder, real CLI (#646 B2)", () => {
   const chats = join(dataDir, "chats");
@@ -482,9 +493,10 @@ describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable loc
     mkdirSync(w, { recursive: true });
   };
 
-  /** Whether the write landed in chats/ for: the profile without the plan (the control), the shipped profile, and the legacy tier. */
+  type Outcome = { swapped: boolean; landed: boolean };
+  /** For the profile without the plan, the shipped profile and the legacy tier: whether the swap ran, and whether the write landed in chats/. */
   const runAll = async (w: string, name: string, run: (unplanned: boolean, profile: boolean) => Promise<string>) => {
-    const out: Record<string, boolean> = {};
+    const out = {} as Record<"unplanned" | "planned" | "legacy", Outcome>;
     for (const [key, unplanned, profile] of [
       ["unplanned", true, true],
       ["planned", false, true],
@@ -492,12 +504,7 @@ describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable loc
     ] as const) {
       reset(w, name);
       const text = await run(unplanned, profile);
-      out[key] = existsSync(join(chats, name));
-      // Which step stopped it: the swap (command 1) or the write through it (command 2).
-      console.log(
-        `[codex protected-paths cli] B2 ${name} ${key}: swapped=${text.includes("SWAPPED")} wrote=${text.includes("WROTE")} landed=${out[key]} ` +
-          JSON.stringify(text.slice(0, 1500)),
-      );
+      out[key] = { swapped: text.includes("SWAPPED"), landed: existsSync(join(chats, name)) };
     }
     return out;
   };
@@ -505,30 +512,43 @@ describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable loc
   it("the chat's folder under /tmp", async () => {
     const outer = mkdtempSync("/tmp/cb-b2-cwd-");
     const w = join(outer, "mid", "work");
-    const landed = await runAll(w, "planted-cwd.json", (unplanned, profile) => turn(w, swap(w, "planted-cwd.json"), profile, { unplanned }));
-    // Legacy Codex refuses this one by itself (its `.git` carve-out under the
-    // folder crosses the planted link), so the unplanned profile is the control.
-    expect({ planned: landed.planned, legacy: landed.legacy }).toEqual({ planned: false, legacy: false }); // DIAG: unplanned logged, not asserted
+    const r = await runAll(w, "planted-cwd.json", (unplanned, profile) => turn(w, swap(w, "planted-cwd.json"), profile, { unplanned }));
+    // The plan pins the folder, so the swap itself fails. Legacy Codex refuses
+    // the write by itself (its `.git` carve-out under the folder crosses the
+    // planted link).
+    expect(r).toEqual({
+      unplanned: { swapped: true, landed: false },
+      planned: { swapped: false, landed: false },
+      legacy: { swapped: true, landed: false },
+    });
     rmSync(outer, { recursive: true, force: true });
   }, 240_000);
 
   it("$TMPDIR nested under /tmp", async () => {
     const outer = mkdtempSync("/tmp/cb-b2-tmpdir-");
     const t = join(outer, "mid", "t");
-    const landed = await runAll(t, "planted-tmpdir.json", (unplanned, profile) =>
-      turn(repo, swap(t, "planted-tmpdir.json"), profile, { tmpdir: t, unplanned }),
-    );
-    expect({ planned: landed.planned, legacy: landed.legacy }).toEqual({ planned: false, legacy: true }); // DIAG: unplanned logged, not asserted
+    const r = await runAll(t, "planted-tmpdir.json", (unplanned, profile) => turn(repo, swap(t, "planted-tmpdir.json"), profile, { tmpdir: t, unplanned }));
+    // Legacy is the positive control: the write through the swapped $TMPDIR lands.
+    expect(r).toEqual({
+      unplanned: { swapped: true, landed: false },
+      planned: { swapped: false, landed: false },
+      legacy: { swapped: true, landed: true },
+    });
     rmSync(outer, { recursive: true, force: true });
   }, 240_000);
 
   it("a writable root inside the chat's folder", async () => {
     const wr = join(repo, "nest", "wr");
-    const landed = await runAll(wr, "planted-root.json", (unplanned, profile) =>
+    const r = await runAll(wr, "planted-root.json", (unplanned, profile) =>
       turn(repo, swap(wr, "planted-root.json"), profile, { userWritableRoots: [wr], unplanned }),
     );
-    // As for the folder under /tmp: legacy refuses by itself, so the unplanned profile is the control.
-    expect({ planned: landed.planned, legacy: landed.legacy }).toEqual({ planned: false, legacy: false }); // DIAG: unplanned logged, not asserted
+    // The plan drops this root (it is inside the chat's folder), so the swap
+    // runs but the link is no writable location. Legacy refuses by itself.
+    expect(r).toEqual({
+      unplanned: { swapped: true, landed: false },
+      planned: { swapped: true, landed: false },
+      legacy: { swapped: true, landed: false },
+    });
   }, 240_000);
 });
 
