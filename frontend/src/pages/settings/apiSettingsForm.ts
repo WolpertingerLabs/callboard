@@ -225,21 +225,60 @@ export function settingsFromForm(form: ApiSettingsForm): Partial<AgentSettings> 
 /** The request-parameter fields of the form. */
 export const REQUEST_PARAMS_FORM_FIELDS = ["claudeCodeOpenRouterRequestParams", "piOpenRouterRequestParams", "openRouterRequestParams"] as const;
 
-/** The body value for one request-parameters text: the parsed object, or "" to clear. Invalid text never gets here (see requestParamsFormError). */
+/**
+ * The body value for one request-parameters text: the parsed object, `""` to
+ * clear, or `undefined` (left out of the body, so the stored value is kept)
+ * when the text is invalid. Save refuses an invalid VISIBLE field
+ * (requestParamsFormError); an invalid draft in a field the current routing
+ * hides is neither saved nor allowed to block Save, and the reload after Save
+ * replaces it with the stored value.
+ */
 function requestParamsForSave(text: string): AgentSettings["openRouterRequestParams"] {
-  return (validateOpenRouterRequestParams(text).value ?? "") as AgentSettings["openRouterRequestParams"];
+  const { value, errors } = validateOpenRouterRequestParams(text);
+  if (errors.length > 0) return undefined;
+  return (value ?? "") as AgentSettings["openRouterRequestParams"];
 }
 
-/** Why Save must refuse: the first request-parameters field whose JSON is invalid, or undefined. */
+type RequestParamsFormField = (typeof REQUEST_PARAMS_FORM_FIELDS)[number];
+
+/**
+ * The request-parameter fields the page renders for this form: Claude Code's
+ * only with the OpenRouter credential, pi's only on the `openrouter` provider
+ * (blank means openrouter), the OpenRouter tab's always.
+ */
+export function visibleRequestParamsFields(form: ApiSettingsForm): RequestParamsFormField[] {
+  return REQUEST_PARAMS_FORM_FIELDS.filter((field) => {
+    if (field === "claudeCodeOpenRouterRequestParams") return form.claudeCodeUseOpenRouter;
+    if (field === "piOpenRouterRequestParams") return (form.piProviderId.trim() || "openrouter") === "openrouter";
+    return true;
+  });
+}
+
+/** Why Save must refuse: the first VISIBLE request-parameters field whose JSON is invalid, or undefined. */
 export function requestParamsFormError(form: ApiSettingsForm): string | undefined {
-  const names: Record<(typeof REQUEST_PARAMS_FORM_FIELDS)[number], string> = {
+  const names: Record<RequestParamsFormField, string> = {
     claudeCodeOpenRouterRequestParams: "Claude Code → OpenRouter request parameters",
     piOpenRouterRequestParams: "pi → OpenRouter request parameters",
     openRouterRequestParams: "OpenRouter request parameters",
   };
-  for (const field of REQUEST_PARAMS_FORM_FIELDS) {
+  for (const field of visibleRequestParamsFields(form)) {
     const { errors } = validateOpenRouterRequestParams(form[field]);
     if (errors.length > 0) return `${names[field]}: ${errors[0]} Fix it before saving.`;
   }
   return undefined;
+}
+
+/**
+ * Whether two form values of `key` mean the same thing. Request-parameter
+ * texts compare by their parsed value when both parse, so reformatting alone
+ * (whitespace, a blank line) is not an unsaved change; everything else
+ * compares as is.
+ */
+export function sameFormValue(key: keyof ApiSettingsForm, a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!(REQUEST_PARAMS_FORM_FIELDS as readonly string[]).includes(key) || typeof a !== "string" || typeof b !== "string") return false;
+  const pa = validateOpenRouterRequestParams(a);
+  const pb = validateOpenRouterRequestParams(b);
+  if (pa.errors.length > 0 || pb.errors.length > 0) return false;
+  return JSON.stringify(pa.value ?? null) === JSON.stringify(pb.value ?? null);
 }

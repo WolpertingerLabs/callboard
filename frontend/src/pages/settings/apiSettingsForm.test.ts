@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest";
 import type { AgentSettings } from "shared/types/index.js";
-import { EMPTY_API_SETTINGS_FORM, formFromSettings, requestParamsFormError, settingsFromForm } from "./apiSettingsForm";
+import {
+  EMPTY_API_SETTINGS_FORM,
+  formFromSettings,
+  requestParamsFormError,
+  sameFormValue,
+  settingsFromForm,
+  visibleRequestParamsFields,
+} from "./apiSettingsForm";
 
 /** Every field the form owns, set to a value distinct from its default. */
 const FULL: AgentSettings = {
@@ -120,6 +127,35 @@ describe("formFromSettings / settingsFromForm", () => {
       formFromSettings({ acpUseOpenRouter: true, acpOpenRouterApiKey: "sk-or-acp", acpProviderModels: { opencode: "m" } } as unknown as AgentSettings),
     );
     expect(Object.keys(body).filter((k) => k.startsWith("acp"))).toEqual([]);
+  });
+
+  it("only a visible request-parameters field can block Save; a hidden invalid draft is left out of the body, never cleared", () => {
+    const form = { ...EMPTY_API_SETTINGS_FORM, claudeCodeOpenRouterRequestParams: "{bad", piOpenRouterRequestParams: "{bad" };
+    // Anthropic credential (Claude field hidden), pi on another provider (pi field hidden).
+    const hidden = { ...form, claudeCodeUseOpenRouter: false, piProviderId: "anthropic" };
+    expect(visibleRequestParamsFields(hidden)).toEqual(["openRouterRequestParams"]);
+    expect(requestParamsFormError(hidden)).toBeUndefined();
+    const body = settingsFromForm(hidden);
+    expect(body.claudeCodeOpenRouterRequestParams).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(body))).not.toHaveProperty("piOpenRouterRequestParams");
+    // Shown again, they block.
+    expect(visibleRequestParamsFields({ ...form, claudeCodeUseOpenRouter: true })).toEqual([
+      "claudeCodeOpenRouterRequestParams",
+      "piOpenRouterRequestParams",
+      "openRouterRequestParams",
+    ]);
+    expect(requestParamsFormError({ ...form, claudeCodeUseOpenRouter: true })).toMatch(
+      /^Claude Code → OpenRouter request parameters: Not valid JSON \(line 1, column 2\)/,
+    );
+  });
+
+  it("request-parameter texts that differ only in formatting are the same value", () => {
+    expect(sameFormValue("openRouterRequestParams", '{"*": {"zdr": true}}', '{\n  "*": { "zdr": true }\n}\n')).toBe(true);
+    expect(sameFormValue("openRouterRequestParams", '{"*": {"zdr": true}}', '{"*": {"zdr": false}}')).toBe(false);
+    expect(sameFormValue("openRouterRequestParams", "{}", "")).toBe(true);
+    expect(sameFormValue("openRouterRequestParams", "{bad", "{bad ")).toBe(false);
+    // Other fields compare exactly.
+    expect(sameFormValue("apiBaseUrl", "x", "x ")).toBe(false);
   });
 
   it("does not trim free-text fields", () => {

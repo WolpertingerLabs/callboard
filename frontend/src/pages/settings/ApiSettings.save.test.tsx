@@ -121,7 +121,12 @@ describe("Settings → API Save payload", () => {
     const field = (await screen.findByLabelText(/^OpenRouter request parameters/)) as HTMLTextAreaElement;
     fireEvent.change(field, { target: { value: '{"*": {"messages": []}}' } });
     await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
-    expect(document.getElementById("claudeCodeOpenRouterRequestParams-error")?.textContent).toBe(`["*"].messages is set by Callboard and can't be overridden.`);
+    // The text follows once typing pauses (the field's live region is debounced).
+    await waitFor(() =>
+      expect(document.getElementById("claudeCodeOpenRouterRequestParams-error")?.textContent).toBe(
+        `["*"].messages is set by Callboard and can't be overridden.`,
+      ),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/Claude Code → OpenRouter request parameters: .* Fix it before saving\./)).toBeTruthy();
     expect(h.updateAgentSettings).not.toHaveBeenCalled();

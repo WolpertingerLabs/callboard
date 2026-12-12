@@ -94,6 +94,28 @@ describe("editing a named profile on Settings → API", () => {
     expect(flat).not.toHaveProperty("claudeCodeOpenRouterRequestParams");
   });
 
+  it("reformatting a profile's request parameters (whitespace only) is not an unsaved change and writes nothing", () => {
+    const settings = {
+      ...masked,
+      apiProfiles: {
+        ...masked.apiProfiles,
+        "claude-code": [
+          {
+            ...masked.apiProfiles!["claude-code"]![0],
+            fields: { ...masked.apiProfiles!["claude-code"]![0].fields, claudeCodeOpenRouterRequestParams: { "*": { zdr: true } } },
+          },
+        ],
+      },
+    } as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    const baselines = baselinesOf(loaded, targets);
+    const reformatted = { ...loaded, claudeCodeOpenRouterRequestParams: loaded.claudeCodeOpenRouterRequestParams + "\n\n" };
+    expect(sliceDirty(reformatted, settings, "claude-code", "prof_hipaa")).toBe(false);
+    expect(sliceChanged(reformatted, "claude-code", baselines["claude-code"])).toBe(false);
+    expect(splitSave(reformatted, targets, baselines).profiles).toEqual([]);
+  });
+
   it("a slice loaded for another profile is never written to this one", () => {
     const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
     // Loaded as if for a profile the settings did not know yet: every field blank.
