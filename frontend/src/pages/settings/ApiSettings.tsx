@@ -2531,7 +2531,7 @@ export default function ApiSettings() {
                   placeholder="openai/gpt-5.5-codex"
                 />
               ) : (
-                <CodexModelSelector id="codexModel" value={codexModel} onChange={bind("codexModel")} placeholder="gpt-6.2-sol" />
+                <CodexModelSelector id="codexModel" value={codexModel} onChange={bind("codexModel")} placeholder="gpt-6.3-astra" />
               )}
               <div style={helpStyle}>
                 {codexCredentialMode === "openrouter"

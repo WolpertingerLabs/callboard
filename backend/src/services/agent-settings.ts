@@ -1111,10 +1111,20 @@ export function isClaudeRouteVar(name: string): boolean {
  * Codex's equivalent: every `OPENAI_*` and `AZURE_OPENAI_*` variable, the
  * OpenRouter key convention, and `CODEX_*` keys, tokens and endpoints (not
  * `CODEX_HOME`, which is set).
+ *
+ * Endpoints include every `CODEX_*_URL` and `CODEX_*_URL_OVERRIDE` (the
+ * token refresh/revoke overrides) and all of `CODEX_EXEC_SERVER_*`: with
+ * `CODEX_EXEC_SERVER_URL` (or the `_NOISE_*` registry set) in its env,
+ * `codex exec` runs the chat's tool calls on the server it names (0.172.0 and
+ * 0.177.3 alike). Codex treats the blanked "" as unset.
  */
 export function isCodexRouteVar(name: string): boolean {
   return (
-    name.startsWith("OPENAI_") || name.startsWith("AZURE_OPENAI_") || name.startsWith("OPENROUTER_") || /^CODEX_[A-Z0-9_]*(API_KEY|_TOKEN|BASE_URL)$/.test(name)
+    name.startsWith("OPENAI_") ||
+    name.startsWith("AZURE_OPENAI_") ||
+    name.startsWith("OPENROUTER_") ||
+    name.startsWith("CODEX_EXEC_SERVER_") ||
+    /^CODEX_[A-Z0-9_]*(API_KEY|_TOKEN|_URL|_URL_OVERRIDE)$/.test(name)
   );
 }
 

@@ -11,7 +11,7 @@
     "@earendil-works/pi-ai": "1.6.1",
     "@earendil-works/pi-coding-agent": "1.6.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@openai/codex-sdk": "^0.172.0",
+    "@openai/codex-sdk": "^0.177.3",
     "@wolpertingerlabs/computer-use": "*",
     "@wolpertingerlabs/drawlatch": "1.0.75",
     "adm-zip": "^0.5.16",

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
- * The offline fallback mirrors the backend's `STATIC_MODELS` in
- * `codex-models.ts`: slugs the bundled codex-cli 0.172 catalog actually serves.
- * A stale slug here is worse than none — picking it fails with model_not_found.
+ * The selector holds no model list of its own: suggestions come from the
+ * backend, which falls back to its own `STATIC_MODELS` (codex-models.ts) when
+ * the Codex CLI can't be read. If /api itself fails, the field is free text.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
@@ -23,20 +23,22 @@ afterEach(() => {
 });
 
 describe("CodexModelSelector", () => {
-  it("offers current slugs when the live catalog is unavailable", async () => {
+  it("offers no hardcoded slugs when the backend is unreachable, and still takes free text", async () => {
     getCodexModels.mockRejectedValue(new Error("offline"));
-    render(<CodexModelSelector value="" onChange={vi.fn()} />);
+    const onChange = vi.fn();
+    render(<CodexModelSelector value="" onChange={onChange} />);
     await waitFor(() => expect(getCodexModels).toHaveBeenCalled());
-    fireEvent.focus(screen.getByRole("combobox"));
-    expect(await screen.findByText("gpt-6.2-sol")).toBeTruthy();
-    expect(screen.queryByText("gpt-5.5")).toBeNull();
+    const box = screen.getByRole("combobox");
+    fireEvent.focus(box);
+    expect(screen.queryByText(/^gpt-/)).toBeNull();
+    fireEvent.change(box, { target: { value: "gpt-anything" } });
+    expect(onChange).toHaveBeenCalledWith("gpt-anything");
   });
 
-  it("replaces the fallback with the live catalog", async () => {
+  it("shows the catalog the backend serves", async () => {
     getCodexModels.mockResolvedValue([{ id: "live-model", name: "Live", visibility: "list" }]);
     render(<CodexModelSelector value="" onChange={vi.fn()} />);
     fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("live-model")).toBeTruthy();
-    expect(screen.queryByText("gpt-6.2-sol")).toBeNull();
   });
 });

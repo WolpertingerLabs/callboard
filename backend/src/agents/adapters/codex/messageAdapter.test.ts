@@ -16,7 +16,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { ThreadEvent } from "@openai/codex-sdk";
+import type { ThreadEvent, ThreadItem } from "@openai/codex-sdk";
 import { translateCodexEvent, translateCodexEvents } from "./messageAdapter.js";
 import { HELLO_TXT_STREAM_JSONL } from "./__fixtures__/helloTxtStream.js";
 import type { AgentEvent } from "../../ports/events.js";
@@ -301,6 +301,31 @@ describe("translateCodexEvent — tool items (started → tool_use, completed �
       }),
     ).toEqual({ type: "tool_result", callId: "w1", content: "node lts", isError: false });
   });
+
+  // codex-cli 0.177.3: the search call id moved to `call_id`, so `id` is the
+  // item id on both events, and the pair still matches on it.
+  it("web_search with 0.177's call_id: paired by the item id, call_id ignored", () => {
+    const item = { id: "item_3", call_id: "ws_abc", type: "web_search" as const, query: "node lts" };
+    expect(translateCodexEvent({ type: "item.started", item })).toMatchObject({ type: "tool_use", callId: "item_3" });
+    expect(translateCodexEvent({ type: "item.completed", item })).toMatchObject({ type: "tool_result", callId: "item_3" });
+  });
+});
+
+describe("codex-cli 0.177 stream additions", () => {
+  it("agent_message keeps emitting its text whatever its phase", () => {
+    for (const phase of ["commentary", "partial_answer", "final_answer", undefined] as const) {
+      expect(translateCodexEvent({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "OK", ...(phase && { phase }) } })).toEqual({
+        type: "text",
+        content: "OK",
+      });
+    }
+  });
+
+  it("a subagent spawn (collab_tool_call, not in the SDK's ThreadItem) emits nothing live", () => {
+    const item = { id: "item_1", type: "collab_tool_call", tool: "spawn_agent", status: "completed" } as unknown as ThreadItem;
+    expect(translateCodexEvent({ type: "item.started", item })).toBeFalsy();
+    expect(translateCodexEvent({ type: "item.completed", item })).toBeFalsy();
+  });
 });
 
 describe("translateCodexEvent — adapter_specific escape hatches", () => {
@@ -411,8 +436,7 @@ describe("rollout-only item types (defensive, inert against 0.153.4)", () => {
  * SDK generator parses — so if a future CLI switches encodings, these fail.
  */
 describe("captured 0.153.4 live streams", () => {
-  const fixture = (name: string): ThreadEvent[] =>
-    parseFixture(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "__fixtures__", name), "utf-8"));
+  const fixture = (name: string): ThreadEvent[] => parseFixture(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "__fixtures__", name), "utf-8"));
 
   it("translates a reasoning + command_execution run with no dropped events", async () => {
     const events = fixture("stream-cli-0.153.4-reasoning.jsonl");
