@@ -58,6 +58,9 @@ import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { getOpenRouterModelsAsync, getOpenRouterModelsSnapshot } from "../../../services/openrouter-models.js";
 import { resolvePiAgentDir } from "./optionsAdapter.js";
 import { createLogger } from "../../../utils/logger.js";
+import { PiModelRefusalError } from "./errors.js";
+
+export { PiModelRefusalError };
 
 const log = createLogger("pi-model-catalog");
 
@@ -889,7 +892,8 @@ export async function getPiModelReasoningEfforts(
 export function assertPiModelResolved(provider: string, modelId: string | undefined, model: unknown): void {
   const id = modelId?.trim();
   if (!id || model) return;
-  throw new Error(
+  throw new PiModelRefusalError(
+    "model_not_in_catalog",
     `pi model "${id}" is not in pi's model catalog for provider "${provider}"; it may be misspelled, belong to a different provider, or have been retired by pi. ` +
       `Pick a model from the pi model list (the model picker, or GET /api/pi/models) or a model alias with a pi target (list_model_aliases), then try again.`,
   );
@@ -900,13 +904,15 @@ export function assertPiModelReasoningEffort(model: Parameters<typeof piModelRea
   if (!effort) return;
   if (model && _unlistedSynthesized.has(model) && !piModelReasoningEfforts(model).includes(effort)) {
     const id = (model as { id?: unknown }).id;
-    throw new Error(
+    throw new PiModelRefusalError(
+      "model_not_listed",
       `pi model "${String(id)}" is in neither pi's model catalog nor OpenRouter's model listing (it may have been retired, or the listing was unavailable), so reasoning effort "${effort}" cannot be checked. ` +
         `Pick a current model, or try again if OpenRouter's listing was down.`,
     );
   }
   if (!model || !piModelReasoningEfforts(model).includes(effort)) {
-    throw new Error(
+    throw new PiModelRefusalError(
+      "effort_not_expressible",
       `Pi cannot express reasoning effort "${effort}" for the resolved model. Clear the effort or choose one of: ${model ? piModelReasoningEfforts(model).join(", ") : "no model resolved"}.`,
     );
   }

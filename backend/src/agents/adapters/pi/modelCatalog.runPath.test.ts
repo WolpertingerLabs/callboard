@@ -28,6 +28,8 @@ vi.mock("../../../utils/logger.js", () => ({
 
 const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
 const { resolvePiModelForRun } = await import("./modelCatalog.js");
+const { buildPiSessionOptions } = await import("./optionsAdapter.js");
+const { PiModelRefusalError } = await import("./errors.js");
 const { getOpenRouterModelsAsync, resetOpenRouterModelsCacheForTesting } = await import("../../../services/openrouter-models.js");
 
 const DEFAULT_ROOT = "https://openrouter.ai/api/v1";
@@ -157,6 +159,33 @@ describe("resolvePiModelForRun", () => {
     const model = await resolvePiModelForRun(runtime, "openrouter", UNLISTED_MODEL, DEFAULT_ROOT);
     expect(model?.cost).toMatchObject({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
     expect(String(warn.mock.calls[0]?.[0])).toContain(UNLISTED_MODEL);
+  });
+
+  it("refuses an effort on an unlisted slug by name through the run path, and runs it without one", async () => {
+    // The refusal keys on the synthesized object itself (a WeakSet), so this
+    // pins that the object resolvePiModelForRun returns is the one
+    // buildPiSessionOptions checks: no copy in between, as PiAgentQuery passes it.
+    const model = await resolvePiModelForRun(runtime, "openrouter", UNLISTED_MODEL, DEFAULT_ROOT);
+    const session = (effort?: string) =>
+      buildPiSessionOptions({
+        pi: { providerId: "openrouter", model: UNLISTED_MODEL, ...(effort && { effort }) } as never,
+        model,
+        customTools: [],
+        filters: {},
+      });
+
+    const refusal = (() => {
+      try {
+        session("high");
+      } catch (err) {
+        return err;
+      }
+    })();
+    expect(refusal).toBeInstanceOf(PiModelRefusalError);
+    expect(refusal).toMatchObject({ code: "model_not_listed" });
+    expect((refusal as Error).message).toContain(UNLISTED_MODEL);
+    expect(session("none").model).toBe(model);
+    expect(session().model).toBe(model);
   });
 
   it("bills a variable-priced router's -1 prices as unknown, never as a negative cost", async () => {

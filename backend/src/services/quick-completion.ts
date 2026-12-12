@@ -33,7 +33,8 @@ import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
 import { effectiveProvenance, type EffectiveSettings } from "./effective-settings.js";
-import { runChatModelCompletion } from "./chat-model-completion.js";
+import { ChatModelCompletionError, runChatModelCompletion } from "./chat-model-completion.js";
+import { PiModelRefusalError } from "../agents/adapters/pi/errors.js";
 import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
@@ -184,10 +185,14 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
     } catch (err) {
       // Callers degrade quietly (a default title, a review escalated to the
       // human), so this is the one place a broken profile shows up, e.g. a pi
-      // profile still naming a model pi has since retired. The message names
-      // the model and provider, never the prompt.
+      // profile still naming a model pi has since retired. Structure only: a
+      // provider's error body can echo the request, and the request is chat
+      // content. See describeHarnessFailure.
       if (!signal?.aborted) {
-        log.warn(`quickCompletion on ${origin.harness} API profile "${origin.profileId}" failed: ${err instanceof Error ? err.message : String(err)}`);
+        const model = profileModelId(origin.harness, settings);
+        log.warn(
+          `quickCompletion on ${origin.harness} API profile "${origin.profileId}"${model ? ` (model "${model}")` : ""} failed: ${describeHarnessFailure(err)}`,
+        );
       }
       throw err;
     }
@@ -331,6 +336,34 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
   } finally {
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** The model a chat-harness utility run uses: the profile's own, since quickCompletion names none. */
+function profileModelId(harness: string, settings: EffectiveSettings): string | undefined {
+  if (harness === "pi") return settings.piModel?.trim() || undefined;
+  if (harness === "codex") return (settings.codexUseOpenRouter ? settings.codexOpenRouterModel : settings.codexModel)?.trim() || undefined;
+  return undefined;
+}
+
+/**
+ * A log-safe description of a failed chat-harness utility run.
+ *
+ * Never the error text in general: a `model_error` carries the provider's
+ * response, and providers echo the request back (pydantic `detail[].input`,
+ * "could not parse request body {…}", `Invalid value: '…'`), so the prompt,
+ * built from the chat's messages or a tool call's input, would land in the
+ * log. Only Callboard's own refusals ({@link PiModelRefusalError}), whose
+ * messages are built from settings alone, are logged in full.
+ */
+export function describeHarnessFailure(err: unknown): string {
+  for (let e: unknown = err, depth = 0; e && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
+    if (e instanceof PiModelRefusalError) return `${e.name}/${e.code}: ${e.message}`;
+  }
+  if (err instanceof ChatModelCompletionError) {
+    const cause = err.cause instanceof Error ? ` (cause ${err.cause.name})` : "";
+    return `${err.name}/${err.kind}${cause}`;
+  }
+  return err instanceof Error ? err.name : typeof err;
 }
 
 /** Promise that resolves to undefined after ms. Used as a race timeout. */
