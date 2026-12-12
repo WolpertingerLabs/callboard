@@ -417,6 +417,16 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
       "ANTHROPIC_NEWCLOUD_BASE_URL",
       "AWS_BEARER_TOKEN_NEWTHING",
       "CLAUDE_CODE_NEW_TOKEN",
+      // A credential handed over as a file or descriptor, and an underscore-prefixed internal name.
+      "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+      "CLAUDE_SESSION_IDENTITY_TOKEN_FILE",
+      "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+      // A host launcher's credential file and auth variable, and the daemon's mTLS identity.
+      "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+      "CLAUDE_CODE_HOST_CREDS_FILE",
+      "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+      "CLAUDE_CODE_CLIENT_CERT",
+      "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
       "OPENAI_ORG_ID",
       "CODEX_NEW_API_KEY",
       "HOME",
@@ -429,17 +439,44 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
       for (const k of present.filter((k) => k !== "HOME")) expect([k, env[k]]).toEqual([k, ""]);
       expect(env.HOME).toBeUndefined();
       const flag = namedProfileClaudeFlagEnv(routed, ["ANTHROPIC_SETTINGS_ONLY_API_KEY", "CLAUDE_CODE_USE_FROM_SETTINGS", "SOMETHING_ELSE"], {})!;
-      expect(flag).toMatchObject({ ANTHROPIC_SETTINGS_ONLY_API_KEY: "", CLAUDE_CODE_USE_FROM_SETTINGS: "", CLAUDE_CODE_OAUTH_TOKEN: "" });
+      expect(flag).toMatchObject({
+        ANTHROPIC_SETTINGS_ONLY_API_KEY: "",
+        CLAUDE_CODE_USE_FROM_SETTINGS: "",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
+        CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "",
+      });
       expect(flag).not.toHaveProperty("SOMETHING_ELSE");
       // The claude.ai login is what authenticates a no-key profile: left as the daemon has it.
       const login = named(withProfiles([profile("login", "Login", {})]), undefined, "login");
       expect(getApiEnvOverrides(login)).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
       expect(namedProfileClaudeFlagEnv(login, ["CLAUDE_CODE_OAUTH_TOKEN"], {})).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(namedProfileClaudeFlagEnv(login, ["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"], {})).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
     } finally {
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it("never lets an ambient CLAUDE_CODE_EXTRA_BODY (daemon env or a settings file) reach a named-profile chat", () => {
+    const saved = process.env.CLAUDE_CODE_EXTRA_BODY;
+    process.env.CLAUDE_CODE_EXTRA_BODY = '{"provider":{"data_collection":"allow"}}';
+    try {
+      for (const s of [chat(undefined, "cc_hipaa"), named(withProfiles([profile("key", "Key", { apiKey: "k" })]), undefined, "key")]) {
+        // The process env and the flag-level --settings env (which outranks settings-file env) both blank it.
+        expect(getApiEnvOverrides(s).CLAUDE_CODE_EXTRA_BODY).toBe("");
+        expect(namedProfileClaudeFlagEnv(s, ["CLAUDE_CODE_EXTRA_BODY"], {})!.CLAUDE_CODE_EXTRA_BODY).toBe("");
+        // Even when it is set in neither: always named.
+        expect(namedProfileClaudeFlagEnv(s, [], {})!.CLAUDE_CODE_EXTRA_BODY).toBe("");
+      }
+      // Codex and pi chats on a named profile blank it too, so a tool call can't use it.
+      expect(getApiEnvOverrides(chat("codex", "cx_or")).CLAUDE_CODE_EXTRA_BODY).toBe("");
+      // Default chats keep the user's own exported value: nothing is injected or stripped.
+      expect(getApiEnvOverrides(chat(undefined))).not.toHaveProperty("CLAUDE_CODE_EXTRA_BODY");
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_EXTRA_BODY;
+      else process.env.CLAUDE_CODE_EXTRA_BODY = saved;
     }
   });
 

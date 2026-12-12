@@ -1,6 +1,6 @@
 {
   "name": "@wolpertingerlabs/callboard",
-  "version": "1.0.74",
+  "version": "1.0.75",
   "description": "A web-based control panel for managing Claude Code sessions, autonomous agents, and multi-agent workflows",
   "license": "MIT",
   "type": "module",
@@ -106,13 +106,13 @@
     "test:drawlatch:e2e": "npm -w @wolpertingerlabs/drawlatch run test:e2e"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.346",
     "@earendil-works/pi-ai": "1.6.1",
     "@earendil-works/pi-coding-agent": "1.6.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@openai/codex-sdk": "^0.177.3",
     "@sap-cloud-sdk/connectivity": "4.8.0",
-    "@wolpertingerlabs/drawlatch": "1.0.74",
+    "@wolpertingerlabs/drawlatch": "1.0.75",
     "adm-zip": "^0.5.16",
     "archiver": "^7.0.1",
     "cookie-parser": "^1.4.7",

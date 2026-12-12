@@ -55,7 +55,7 @@ describe("apiProfileContributor", () => {
       HTTP_PROXY: "",
     });
     expect(flag).not.toHaveProperty("UNRELATED");
-    expect(out).toMatchObject({ authoritative: true, settings: { apiKeyHelper: "", otelHeadersHelper: "", proxyAuthHelper: "" } });
+    expect(out).toMatchObject({ authoritative: true, settings: { apiKeyHelper: "", otelHeadersHelper: "", proxyAuthHelper: "", customHeadersHelper: "" } });
   });
 
   it("contributes nothing for a Default chat or another engine", async () => {

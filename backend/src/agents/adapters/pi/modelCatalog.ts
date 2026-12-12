@@ -1,4 +1,4 @@
-import type { OpenRouterModelInfo } from "shared";
+import { openRouterBaseSlug, type OpenRouterModelInfo } from "shared";
 /**
  * pi model catalog — what models the configured provider will route to.
  *
@@ -611,7 +611,10 @@ function synthesizeOpenRouterModel(runtime: ModelRuntime, modelId: string, metad
   const template = pickOpenRouterTemplate(runtime.getModels("openrouter"), modelId);
   if (!template) return undefined;
 
-  const info = metadata === undefined ? getOpenRouterModelsSnapshot("https://openrouter.ai/api/v1").find((m) => m.id === modelId) : metadata;
+  // A `@preset/…` suffix is configuration, not a model: its metadata is the base slug's.
+  const catalogId = openRouterBaseSlug(modelId);
+  const info =
+    metadata === undefined ? (catalogId ? getOpenRouterModelsSnapshot("https://openrouter.ai/api/v1").find((m) => m.id === catalogId) : undefined) : metadata;
   const perMillion = (price: string | undefined): number => (price !== undefined && isUsablePrice(price) ? Number(price) * 1_000_000 : 0);
 
   return {
@@ -749,8 +752,12 @@ export async function resolvePiModelForRun(
     return findPiModel(runtime, provider, model);
   }
 
-  let info = getOpenRouterModelsSnapshot(baseUrl).find((m) => m.id === model) ?? null;
-  if (!info) info = await waitForOpenRouterModel(baseUrl, model, opts.catalogWaitMs ?? PI_RUN_CATALOG_WAIT_MS, opts.signal);
+  // Metadata (prices, context, reasoning) is looked up by the model a slug
+  // names: `vendor/model@preset/x` is `vendor/model`'s. A bare `@preset/x`
+  // names none, so there is nothing to wait for.
+  const catalogId = openRouterBaseSlug(model);
+  let info = catalogId ? (getOpenRouterModelsSnapshot(baseUrl).find((m) => m.id === catalogId) ?? null) : null;
+  if (!info && catalogId) info = await waitForOpenRouterModel(baseUrl, catalogId, opts.catalogWaitMs ?? PI_RUN_CATALOG_WAIT_MS, opts.signal);
   if (opts.signal?.aborted) return undefined;
   if (!info || hasUnusablePrice(info)) {
     const why = info ? "OpenRouter lists a variable or invalid price" : "catalog unavailable, slow, or missing the slug";

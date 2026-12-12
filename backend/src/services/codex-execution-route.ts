@@ -223,7 +223,7 @@ export async function resolveCodexExecutionRoute(settings: EffectiveSettings, cw
   // The probe below reads the user's NATIVE config (our provider block is not
   // injected into it), so config/read and model/list never reach OpenRouter.
   const subscriptionViaOpenRouter = !injectedOpenRouter && isCodexSubscriptionRoutedThroughOpenRouter(settings);
-  const env = { ...sanitizeInheritedAgentEnv(process.env), ...getApiEnvOverrides(settings) };
+  const env = { ...sanitizeInheritedAgentEnv(process.env), ...getApiEnvOverrides(settings, { sendsNoContent: true }) };
   const override = getCodexExecutablePath(settings);
   let command = override;
   let prefix: string[] = [];

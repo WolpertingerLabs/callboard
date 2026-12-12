@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RotateCw, ChevronRight, ChevronDown } from "lucide-react";
 import type { ParsedMessage } from "../api";
 import { parseTodoItems, TodoList, MessageMetadata, ToolSourceBadge, ImageThumbnails } from "./MessageBubble";
-import { getToolSummary, getToolDisplayName } from "./toolFormatting";
+import { getToolSummary, getToolDisplayName, getToolIntent } from "./toolFormatting";
 import MediaRenderer from "./MediaRenderer";
 import CanvasRenderer from "./CanvasRenderer";
 import ArtifactRenderer from "./ArtifactRenderer";
@@ -159,6 +159,15 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
   const canvasData = uiData?.type === "render_canvas" ? uiData : null;
   const artifactData = uiData?.type === "render_artifact" ? uiData : null;
 
+  // A shell call that says why it runs leads with the reason; the command
+  // moves to a quiet second line. Without one the header is the summary.
+  const { intent, summary } = useMemo(() => {
+    const name = toolUse.toolName || "unknown";
+    const intent = getToolIntent(name, toolUse.content);
+    return { intent, summary: intent ? null : getToolSummary(name, toolUse.content) };
+  }, [toolUse.toolName, toolUse.content]);
+  const toggleInput = () => setInputExpanded((v) => !v);
+
   if (todoItems) {
     return <TodoList items={todoItems} />;
   }
@@ -181,7 +190,6 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
 
   const toolName = toolUse.toolName || "unknown";
   const displayName = toolUse.toolName ? getToolDisplayName(toolUse.toolName) : "unknown";
-  const summary = getToolSummary(toolName, toolUse.content);
 
   return (
     <div style={{ margin: "4px 0" }}>
@@ -192,9 +200,9 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
       >
         {/* Header row: tool name + summary + status */}
         <div
-          onClick={() => setInputExpanded(!inputExpanded)}
+          onClick={toggleInput}
           style={{
-            padding: "6px 12px",
+            padding: intent?.detail ? "6px 12px 2px" : "6px 12px",
             fontSize: 13,
             color: "var(--text-muted)",
             cursor: "pointer",
@@ -208,7 +216,16 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
           </span>
           <span style={{ fontWeight: 500, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={toolName}>
             {displayName}
-            {summary}
+            {intent ? (
+              <>
+                {" - "}
+                <span style={{ color: "var(--text)" }} title={intent.description} data-testid="tool-intent">
+                  {intent.description}
+                </span>
+              </>
+            ) : (
+              summary
+            )}
             <ToolSourceBadge toolSource={toolUse.toolSource} />
           </span>
           {backgroundPending && (
@@ -248,6 +265,29 @@ function ToolCallBubble({ toolUse, toolResult, isRunning, backgroundPending = fa
             />
           )}
         </div>
+
+        {/* Second header line: the command behind the description. Part of the
+            header, so it toggles the input too. Indented past the chevron
+            (12px padding + 12px icon + 6px gap) to sit under the tool name. */}
+        {intent?.detail && (
+          <div
+            onClick={toggleInput}
+            title={intent.detailFull ?? undefined}
+            data-testid="tool-intent-command"
+            style={{
+              padding: "0 12px 6px 30px",
+              fontFamily: "var(--font-mono)",
+              fontSize: 11.5,
+              color: "var(--text-muted)",
+              cursor: "pointer",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            $ {intent.detail}
+          </div>
+        )}
 
         {/* Expandable: tool input JSON */}
         {inputExpanded && (

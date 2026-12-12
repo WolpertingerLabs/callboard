@@ -155,6 +155,47 @@ describe("runOpenRouterCompletion — the request", () => {
     });
   });
 
+  it("merges the user's OpenRouter request parameters ('*' then the model's own entry) without touching what Callboard sets", async () => {
+    mockGetAgentSettings.mockReturnValue(
+      configured({
+        openRouterRequestParams: {
+          "*": { provider: { zdr: true, order: ["x"] } },
+          "~anthropic/claude-haiku-latest": { provider: { order: ["anthropic"], allow_fallbacks: false } },
+          "other/model": { provider: { sort: "price" } },
+        },
+      }),
+    );
+    fetchMock.mockResolvedValue(okBody("x"));
+    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "~anthropic/claude-haiku-latest" }));
+    expect(sentBody()).toMatchObject({
+      model: "~anthropic/claude-haiku-latest",
+      messages: [{ role: "user", content: "p" }],
+      reasoning: { effort: "low" },
+      usage: { include: true },
+      provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false },
+    });
+    expect(sentBody()).not.toHaveProperty("provider.sort");
+  });
+
+  it("fails closed: an invalid stored value (a hand-edited protected key, a bad shape) sends nothing and names the field, never the value", async () => {
+    fetchMock.mockResolvedValue(okBody("x"));
+    for (const bad of [{ "*": { model: "SECRET-VALUE", zdr: true } }, "not an object", { "*": { zdr: true }, "bad\tslug": { a: 1 } }]) {
+      mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: bad as never }));
+      const err = await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" })).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/^The saved OpenRouter request parameters \(utility completions and voice\) are invalid, so nothing was sent/);
+      expect((err as Error).message).not.toContain("SECRET-VALUE");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("is not refused by invalid Claude Code or pi values: each only blocks its own work", async () => {
+    const invalid = { "*": { messages: [] } } as never;
+    mockGetAgentSettings.mockReturnValue(configured({ claudeCodeOpenRouterRequestParams: invalid, piOpenRouterRequestParams: invalid }));
+    fetchMock.mockResolvedValue(okBody("x"));
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }))).resolves.toMatchObject({ text: "x" });
+  });
+
   it("sends no tools — a one-shot answer needs no capture apparatus", async () => {
     fetchMock.mockResolvedValue(okBody("x"));
     await runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }));

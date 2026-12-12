@@ -222,6 +222,7 @@ describe("repoLockdownSettings", () => {
       gcpAuthRefresh: "",
       otelHeadersHelper: "",
       proxyAuthHelper: "",
+      customHeadersHelper: "",
     });
     for (const v of Object.values(s)) expect(v === null || v === undefined).toBe(false);
   });

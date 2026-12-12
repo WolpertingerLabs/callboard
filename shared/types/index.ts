@@ -433,3 +433,4 @@ export * from "./sandboxDesktop.js";
 export * from "./sandboxProfileDiff.js";
 export * from "./storage.js";
 export * from "./artifact.js";
+export * from "./openRouterRequestParams.js";
