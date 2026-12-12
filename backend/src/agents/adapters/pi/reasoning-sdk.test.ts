@@ -6,6 +6,7 @@ import * as sdk from "@earendil-works/pi-ai/models";
 import { assertPiModelReasoningEffort, findPiModel, piModelReasoningEfforts } from "./modelCatalog.js";
 import { resolvePiAgentDir } from "./optionsAdapter.js";
 import { piAiVersions } from "./__fixtures__/piAiVersion.js";
+import { pickRestrictedReasoningModel } from "./__fixtures__/restrictedReasoningModel.js";
 
 describe("pi SDK thinking effort conformance", () => {
   it("is checking the pi-ai the pinned coding agent actually runs", () => {
@@ -13,10 +14,12 @@ describe("pi SDK thinking effort conformance", () => {
     expect(resolved).toBe(expected);
   });
 
-  it("prevents the installed SDK silently clamping o3 xhigh to high", async () => {
+  // Named o3 until pi 1.10 dropped it from the bundled OpenRouter catalog; any
+  // bundled model with the same restricted shape proves the same clamp.
+  it("prevents the installed SDK silently clamping a restricted model's xhigh to high", async () => {
     const agentDir = resolvePiAgentDir();
     const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false });
-    const model = findPiModel(runtime, "openrouter", "openai/o3", null)!;
+    const model = findPiModel(runtime, "openrouter", pickRestrictedReasoningModel(runtime).id, null)!;
     expect(sdk.clampThinkingLevel(model, "xhigh")).toBe("high");
     expect(piModelReasoningEfforts(model)).toEqual(sdk.getSupportedThinkingLevels(model as never).map((level: string) => (level === "off" ? "none" : level)));
     expect(() => assertPiModelReasoningEffort(model, "xhigh")).toThrow("cannot express");
