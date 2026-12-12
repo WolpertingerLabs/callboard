@@ -82,6 +82,16 @@ describe("effective reasoning resolution", () => {
     await expect(assertReasoningEffort(withSettings({ provider: "codex", effort: "max" }))).rejects.toThrow("Clear the effort");
     await expect(assertReasoningEffort(withSettings({ provider: "codex", effort: "none" }))).resolves.toBeUndefined();
   });
+  it("an OpenRouter preset suffix keeps the base model's efforts, and is kept in the capability's model", async () => {
+    mocks.injected = true;
+    mocks.settings.codexOpenRouterModel = "vendor/routed@preset/my-routing";
+    const capability = await resolveReasoningCapability(withSettings({ provider: "codex" }));
+    expect(capability).toMatchObject({ route: "openrouter", status: "known", model: "vendor/routed@preset/my-routing" });
+    await expect(assertReasoningEffort(withSettings({ provider: "codex", effort: "high" }))).resolves.toBeUndefined();
+    await expect(assertReasoningEffort(withSettings({ provider: "pi", model: "vendor/routed@preset/x", effort: "high" }))).resolves.toBeUndefined();
+    // A bare preset names no model: unknown, so only the runtime default.
+    expect(await resolveReasoningCapability(withSettings({ provider: "pi", model: "@preset/x" }))).toMatchObject({ status: "unknown" });
+  });
   it("pi OR settings intersect gateway tiers with adapter vocabulary", async () => {
     const cap = await resolveReasoningCapability(withSettings({ provider: "pi", model: "vendor/routed" }));
     expect(cap.route).toBe("openrouter");

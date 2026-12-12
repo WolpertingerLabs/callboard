@@ -13,7 +13,8 @@
  * - `hooks` (SessionStart, UserPromptSubmit, PreToolUse, …) and `statusLine`;
  * - the credential helpers `apiKeyHelper`, `awsCredentialExport`,
  *   `awsAuthRefresh` and `gcpAuthRefresh` (the last three once the repo's
- *   `env` selects Bedrock or Vertex), which `disableAllHooks` does NOT cover;
+ *   `env` selects Bedrock or Vertex), and since Claude Code 2.1.341
+ *   `customHeadersHelper`, which `disableAllHooks` does NOT cover;
  * - stdio servers in `.mcp.json`, in cwd **or any parent directory**, also not
  *   covered by `disableAllHooks`;
  * - the `env` block, which reaches the CLI and every process it spawns
@@ -113,7 +114,18 @@ export const TRUSTED_FOLDERS_FILE = join(DATA_DIR, "trusted-folders.json");
  * a shell command the CLI runs on its own. Every one was confirmed against the
  * real CLI to accept `""` in the flag tier.
  */
-export const REPO_HELPER_KEYS = ["apiKeyHelper", "awsCredentialExport", "awsAuthRefresh", "gcpAuthRefresh", "otelHeadersHelper", "proxyAuthHelper"] as const;
+export const REPO_HELPER_KEYS = [
+  "apiKeyHelper",
+  "awsCredentialExport",
+  "awsAuthRefresh",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+  "proxyAuthHelper",
+  // Claude Code ≥ 2.1.341: its output (JSON) becomes headers on model and gateway requests.
+  // The CLI honours it from managed and user settings only (SDK `Settings` docs), so the repo
+  // lockdown's pin is defence in depth; a named profile's "" turns off the user's, not a managed one.
+  "customHeadersHelper",
+] as const;
 
 // ── Store ────────────────────────────────────────────────────────────────────
 
@@ -571,6 +583,7 @@ export interface RepoLockdownSettings {
   gcpAuthRefresh: string;
   otelHeadersHelper: string;
   proxyAuthHelper: string;
+  customHeadersHelper: string;
   disabledMcpjsonServers?: string[];
   /** Every key the repo's `env` sets, pinned to what the CLI would otherwise see. */
   env?: Record<string, string>;
@@ -661,6 +674,7 @@ export function repoLockdownOptions(cwd: string, env: Record<string, string | un
       gcpAuthRefresh: pinned("gcpAuthRefresh"),
       otelHeadersHelper: pinned("otelHeadersHelper"),
       proxyAuthHelper: pinned("proxyAuthHelper"),
+      customHeadersHelper: pinned("customHeadersHelper"),
       ...(servers.length > 0 && { disabledMcpjsonServers: servers }),
       ...(envKeys.size > 0 && { env: envPins }),
     },
