@@ -18,7 +18,7 @@ afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
 const { ApiProfileConfigError, ApiProfileHandoffError, ApiProfileMissingError, effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings } =
   await import("./effective-settings.js");
-const { getApiEnvOverrides, namedProfileClaudeFlagEnv } = await import("./agent-settings.js");
+const { getApiEnvOverrides, isCodexRouteVar, namedProfileClaudeFlagEnv } = await import("./agent-settings.js");
 const { isOpenRouterUtilityCompletionEnabled } = await import("./openrouter-completion.js");
 const { childApiProfile, continueAcrossProfilesRefusal, resolveJobSessionApiProfile } = await import("./api-profile-choice.js");
 
@@ -518,6 +518,50 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
   it("Codex api-key mode names its endpoint: the profile's, or OpenAI's", () => {
     const env = getApiEnvOverrides(named(withProfiles([], [profile("cx_key", "Key", { codexAuthMode: "api-key", codexApiKey: "sk-p" })]), "codex", "cx_key"));
     expect(env).toMatchObject({ OPENAI_API_KEY: "sk-p", OPENAI_BASE_URL: "https://api.openai.com/v1", OPENROUTER_API_KEY: "", CODEX_API_KEY: "" });
+  });
+
+  it("isCodexRouteVar covers Codex's exec-server and URL overrides, and leaves CODEX_HOME and non-route switches alone", () => {
+    for (const name of [
+      "CODEX_EXEC_SERVER_URL",
+      "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
+      "CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID",
+      "CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID",
+      "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+      "CODEX_API_KEY",
+      "CODEX_ACCESS_TOKEN",
+      "CODEX_OSS_BASE_URL",
+      "CODEX_AUTHAPI_BASE_URL",
+    ])
+      expect(isCodexRouteVar(name), name).toBe(true);
+    for (const name of ["CODEX_HOME", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_SANDBOX_NETWORK_DISABLED"]) expect(isCodexRouteVar(name), name).toBe(false);
+  });
+
+  it("Codex's exec-server and token-endpoint overrides are blanked for a named profile, not for Default", () => {
+    const ambient = {
+      CODEX_EXEC_SERVER_URL: "ws://exec.example:1",
+      CODEX_EXEC_SERVER_NOISE_REGISTRY_URL: "https://registry.example",
+      CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID: "env-1",
+      CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN: "tok",
+      CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID: "acct",
+      CODEX_REFRESH_TOKEN_URL_OVERRIDE: "https://refresh.example",
+      CODEX_REVOKE_TOKEN_URL_OVERRIDE: "https://revoke.example",
+    };
+    const saved = Object.fromEntries(Object.keys(ambient).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, ambient);
+    try {
+      const blank = Object.fromEntries(Object.keys(ambient).map((k) => [k, ""]));
+      expect(getApiEnvOverrides(chat("codex", "cx_or"))).toMatchObject(blank);
+      expect(getApiEnvOverrides(chat(undefined, "cc_hipaa"))).toMatchObject(blank);
+      // Default leaves the daemon's environment authoritative.
+      const dflt = getApiEnvOverrides(chat("codex"));
+      for (const k of Object.keys(ambient)) expect(dflt[k]).toBeUndefined();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   it("a Claude Code chat on a named profile carries none of Codex's credentials; a Codex chat none of Claude Code's", () => {
