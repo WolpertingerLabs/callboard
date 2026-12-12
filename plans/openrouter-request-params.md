@@ -311,3 +311,33 @@ Capture results (local capture server; throwaway `HOME`, `CLAUDE_CONFIG_DIR`,
 | pi, no params (control) | no `provider` |
 | Claude Code routed through OpenRouter | `provider` merged (`*` + main model) |
 | Claude Code native, params set | no `provider` |
+
+### Round 1 review fixes
+
+- **pi compaction and branch summaries.** pi passes `before_provider_request`
+  (as `onPayload`) only in the agent loop's config; compaction and branch
+  summaries call the session's stream function without it. The params are now
+  applied by wrapping the turn runtime's `streamSimple` (where
+  `disablePiPromptCaching` hooks in), chaining an `onPayload` keyed on the
+  model pi-ai passes for each request. `openRouterParams.compaction.test.ts`
+  drives a real session against an HTTP server: loop, compaction and branch
+  summary requests all carry the params, while a marker extension shows the
+  summary requests bypass the hook.
+- **Fail closed.** An invalid stored value (bad shape, a hand-edited
+  protected key, a stricter future validator) throws
+  `OpenRouterRequestParamsError` naming the field and key paths: the Claude
+  env build (and so the spawn), the pi turn (`buildPiExtras`, and the
+  request wrapper as a backstop), utility completions and voice. Callers that
+  send no content (status cards, model listings, route probes, the hooks
+  scan) pass `sendsNoContent` and get no `CLAUDE_CODE_EXTRA_BODY` at all.
+- **No input in JSON errors.** Parse errors report `line N, column M` from a
+  small scanner of our own; the engine's message quotes the input.
+- **Hidden fields.** Only fields the current routing renders can block Save;
+  an invalid draft in a hidden one is left out of the body (stored value
+  kept) and replaced by the stored value on the post-save reload.
+- **Accessibility.** The error is a polite live region updated once typing
+  pauses (400 ms); `aria-invalid` is immediate; `aria-describedby` names the
+  error and the help.
+- Whitespace-only edits are not dirty; the placeholder is a one-line hint
+  with the examples in the help; the help notes Anthropic rejects
+  `temperature`/`top_k` with extended thinking.
