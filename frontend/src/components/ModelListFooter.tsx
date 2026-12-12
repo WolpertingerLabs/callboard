@@ -280,7 +280,7 @@ export function ModelListFooter({ id, catalog, state, compact = false }: FooterP
         </span>
       )}
       {text.retry && (
-        <span aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent)", whiteSpace: "nowrap" }}>
+        <span aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-text)", whiteSpace: "nowrap" }}>
           · Retry
         </span>
       )}
