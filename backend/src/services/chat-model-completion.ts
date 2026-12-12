@@ -119,6 +119,7 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
       ...sanitizeInheritedAgentEnv(process.env),
       // The chat's model picks the entry of its OpenRouter request parameters (Claude Code).
       ...getApiEnvOverrides(agentSettings, {
+        harness: provider,
         claudeModel: provider === "claude-code" && opts.model?.trim() ? resolveModelAlias(opts.model.trim(), "claude-code", agentSettings) : undefined,
       }),
       CLAUDECODE: undefined,

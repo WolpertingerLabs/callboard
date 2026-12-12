@@ -178,7 +178,7 @@ describe("audio-input chat models", () => {
       configured({ openRouterVoiceModel: "google/gemini-3.5-flash", openRouterRequestParams: { "*": { messages: [] } } as never }),
     );
     fetchMock.mockResolvedValue(chatOk("hi"));
-    await expect(transcribeAudio(withSettings({ wav: WAV }))).rejects.toThrow(/openRouterRequestParams are invalid/);
+    await expect(transcribeAudio(withSettings({ wav: WAV }))).rejects.toThrow(/OpenRouter request parameters \(utility completions and voice\) are invalid/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

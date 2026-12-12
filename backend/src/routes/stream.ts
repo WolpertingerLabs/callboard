@@ -449,6 +449,14 @@ streamRouter.post("/new/message", async (req, res) => {
       emitter.removeListener("event", onEvent);
     });
   } catch (err: any) {
+    // A refusal (a profile that can't run, invalid saved request parameters)
+    // is the user's configuration to fix, not a fault: a 409 with its code.
+    const refusal = res.headersSent ? undefined : apiProfileRefusal(err);
+    if (refusal) {
+      log.warn(`POST /new/message refused: ${refusal.message}`);
+      res.status(409).json({ error: refusal.message, code: refusal.code });
+      return;
+    }
     log.error(`POST /new/message failed: ${err.message}`);
     // After beginSSE the stream is open: end it rather than try to send a
     // status, which would throw ERR_HTTP_HEADERS_SENT.

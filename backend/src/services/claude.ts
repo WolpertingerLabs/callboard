@@ -2358,7 +2358,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         ...(mcpOpts?.resolvedEnvVars ?? {}),
         // User-configured API / auth / model overrides from Settings → API.
         // Applied after process.env so they take precedence.
-        ...getApiEnvOverrides(agentSettings, { claudeModel: claudeCodeModel }),
+        // `harness`: a Codex or pi chat gets no Claude request body, so an invalid Claude value can't refuse it.
+        ...getApiEnvOverrides(agentSettings, { claudeModel: claudeCodeModel, harness: providerKind }),
         // Propagate agent's MCP key alias so CLI-level re-resolution of ${MCP_KEY_ALIAS}
         // in .mcp.json templates also picks up the correct identity. A restricted
         // session (agent or pinned) gets exactly its own caller, or none.

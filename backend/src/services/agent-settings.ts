@@ -793,6 +793,19 @@ export interface ApiEnvOptions {
    * parameters can't break it. Never for anything that sends a prompt.
    */
   sendsNoContent?: boolean;
+  /**
+   * Which harness the env is for. `CLAUDE_CODE_EXTRA_BODY` (and with it the
+   * validation of `claudeCodeOpenRouterRequestParams`) is built only for a
+   * Claude Code process: absent means Claude Code, so a caller that forgets
+   * still fails closed. A Codex or pi process never sends that variable, so an
+   * invalid Claude value must not refuse its work.
+   */
+  harness?: string;
+}
+
+/** Whether this env build is for a Claude Code process that sends content. */
+function buildsClaudeExtraBody(opts: ApiEnvOptions): boolean {
+  return !opts.sendsNoContent && (opts.harness ?? "claude-code") === "claude-code";
 }
 
 /** Claude Code's role aliases, and the routed env variable each resolves through. */
@@ -943,7 +956,7 @@ export function getApiEnvOverrides(settings: EffectiveSettings, opts: ApiEnvOpti
     // with none, an exported value of the user's own is left alone, like every
     // other variable here. When set, `apiProfileContributor` also sets it at
     // flag level, so a settings file's `env` can't replace it.
-    const extraBody = opts.sendsNoContent ? undefined : claudeCodeExtraBody(s, opts.claudeModel, { ...process.env, ...env });
+    const extraBody = buildsClaudeExtraBody(opts) ? claudeCodeExtraBody(s, opts.claudeModel, { ...process.env, ...env }) : undefined;
     if (extraBody) env.CLAUDE_CODE_EXTRA_BODY = extraBody;
   } else {
     if (isClaudeCodeSubscriptionRoutedThroughOpenRouter(s)) {
@@ -1178,7 +1191,7 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
       set("ANTHROPIC_DEFAULT_HAIKU_MODEL", s.claudeCodeOpenRouterHaikuModel || roles.haiku);
       set("CLAUDE_CODE_SUBAGENT_MODEL", s.claudeCodeOpenRouterSubagentModel || roles.sonnet);
       // The profile's own request parameters, or "" (set above) — never an ambient value.
-      if (!opts.sendsNoContent) set("CLAUDE_CODE_EXTRA_BODY", claudeCodeExtraBody(s, opts.claudeModel, env));
+      if (buildsClaudeExtraBody(opts)) set("CLAUDE_CODE_EXTRA_BODY", claudeCodeExtraBody(s, opts.claudeModel, env));
     } else {
       const manual = Boolean(s.apiKey?.trim() || s.authToken?.trim());
       if (s.claudeCodeSubscriptionViaOpenRouter && !manual) {

@@ -95,6 +95,21 @@ describe("applyPiOpenRouterParamsToRuntime", () => {
     ]);
   });
 
+  it("keys on the model of the request itself (onPayload's), not the one the stream was opened with", async () => {
+    // A routed or switched request: streamSimple is called with one model, the payload is built for another.
+    const sent: unknown[] = [];
+    const runtime = {
+      streamSimple: (async (_model: unknown, _context: unknown, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
+        const next = await options?.onPayload?.({ model: "x" }, or("anthropic/claude-sonnet-4.6"));
+        sent.push(next);
+        return {};
+      }) as never,
+    };
+    applyPiOpenRouterParamsToRuntime(runtime as never, PARAMS);
+    await (runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("google/gemini-3.6-flash"), {}, {});
+    expect(sent).toEqual([{ model: "x", provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false } }]);
+  });
+
   it("runs the caller's onPayload first and merges over its result", async () => {
     const { runtime, sent } = fakeRuntime({ model: "x" });
     applyPiOpenRouterParamsToRuntime(runtime as never, PARAMS);
@@ -121,7 +136,7 @@ describe("applyPiOpenRouterParamsToRuntime", () => {
     const { runtime, sent } = fakeRuntime({ model: "x" });
     applyPiOpenRouterParamsToRuntime(runtime as never, { "*": { model: "SECRET-VALUE" } });
     await expect((runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("m"), {}, {})).rejects.toThrow(
-      /piOpenRouterRequestParams are invalid, so this request was not sent/,
+      /OpenRouter request parameters \(pi\) are invalid, so nothing was sent/,
     );
     expect(sent).toEqual([]);
   });
@@ -147,9 +162,29 @@ describe("buildPiExtras", () => {
     expect(await buildPiExtras(ctx({ proxyMode: "local", piOpenRouterRequestParams: {} }))).not.toHaveProperty("openRouterRequestParams");
   });
 
+  it("is not refused by an invalid Claude Code or utility value: each only blocks its own work", async () => {
+    const invalid = { "*": { messages: [] } } as never;
+    const extras = await buildPiExtras(
+      ctx({
+        proxyMode: "local",
+        piProviderId: "openrouter",
+        piOpenRouterRequestParams: PARAMS,
+        claudeCodeOpenRouterRequestParams: invalid,
+        openRouterRequestParams: invalid,
+      }),
+    );
+    expect(extras.openRouterRequestParams).toEqual(PARAMS);
+  });
+
+  it("refuses a stored JSON string rather than parse and apply it", async () => {
+    await expect(buildPiExtras(ctx({ proxyMode: "local", piOpenRouterRequestParams: JSON.stringify(PARAMS) as never }))).rejects.toThrow(
+      /Must be a JSON object/,
+    );
+  });
+
   it("refuses the turn when the stored value is invalid, naming the field and path, never the value", async () => {
     await expect(buildPiExtras(ctx({ proxyMode: "local", piOpenRouterRequestParams: { "*": { messages: "SECRET-VALUE" } } as never }))).rejects.toThrow(
-      /^The saved piOpenRouterRequestParams are invalid, so this request was not sent: \["\*"\]\.messages is set by Callboard/,
+      /^The saved OpenRouter request parameters \(pi\) are invalid, so nothing was sent: \["\*"\]\.messages is set by Callboard/,
     );
   });
 });

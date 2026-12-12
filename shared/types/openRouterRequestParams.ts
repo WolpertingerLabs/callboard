@@ -82,6 +82,8 @@ export const OPENROUTER_PROTECTED_PARAM_KEYS: ReadonlySet<string> = new Set([
 /** Keys that would reach an object's prototype if a careless merge assigned them. Refused at every depth. */
 const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
+const NOT_AN_OBJECT = 'Must be a JSON object keyed by model slug or "*", e.g. {"*": {"provider": {"zdr": true}}}.';
+
 /** Serialized size cap for one field. It becomes an env var for Claude Code; well under Linux's per-string limit. */
 export const OPENROUTER_PARAMS_MAX_BYTES = 16 * 1024;
 export const OPENROUTER_PARAMS_MAX_DEPTH = 10;
@@ -133,28 +135,21 @@ function checkValue(value: unknown, slug: string, keys: string[], depth: number,
 }
 
 /**
- * Validate and normalize a stored or submitted value. `value` is the
- * normalized params (slug keys trimmed, empty entries dropped), or `undefined`
- * when there is nothing to apply. Any error means the whole value is refused.
+ * Validate and normalize a stored or submitted VALUE: a plain object, or
+ * `null`/`undefined` for "none". `value` is the normalized params (slug keys
+ * trimmed, empty entries dropped), or `undefined` when there is nothing to
+ * apply. Any error means the whole value is refused.
  *
- * Accepts an object, or a JSON string of one (the Settings textarea's text).
- * `null`, `undefined` and blank text mean "none".
+ * Anything else, a string included, is invalid: a stored value is never parsed
+ * from text, so a hand-edited JSON string fails closed rather than being
+ * applied while Settings shows nothing. Text from the editor goes through
+ * {@link validateOpenRouterRequestParamsText}.
  */
 export function validateOpenRouterRequestParams(input: unknown): { value: OpenRouterRequestParams | undefined; errors: string[] } {
   if (input === undefined || input === null) return { value: undefined, errors: [] };
-  let parsed: unknown = input;
-  if (typeof input === "string") {
-    if (!input.trim()) return { value: undefined, errors: [] };
-    try {
-      parsed = JSON.parse(input);
-    } catch {
-      // Never the engine's message: V8 quotes the text around the bad token.
-      const { line, column } = jsonErrorLocation(input);
-      return { value: undefined, errors: [`Not valid JSON (line ${line}, column ${column}).`] };
-    }
-  }
+  const parsed = input;
   if (!isPlainObject(parsed)) {
-    return { value: undefined, errors: ['Must be a JSON object keyed by model slug or "*", e.g. {"*": {"provider": {"zdr": true}}}.'] };
+    return { value: undefined, errors: [NOT_AN_OBJECT] };
   }
   const errors: string[] = [];
   const out: OpenRouterRequestParams = {};
@@ -216,8 +211,6 @@ export function jsonErrorLocation(text: string): { line: number; column: number 
   return { line, column: offset - lineStart + 1 };
 }
 
-const NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-
 /** The offset of the first syntax error, or `text.length` if it ends early. */
 function jsonErrorOffset(text: string): number {
   let i = 0;
@@ -246,11 +239,32 @@ function jsonErrorOffset(text: string): number {
       if (ch === "\\") {
         const next = text[i + 1];
         if (next === "u") {
-          if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) fail(i);
+          // At the first character that is not a hex digit, as the engine reports it.
+          for (let k = i + 2; k < i + 6; k++) if (!/[0-9a-fA-F]/.test(text[k] ?? "")) fail(k);
           i += 6;
         } else if (next !== undefined && '"\\/bfnrt'.includes(next)) i += 2;
-        else fail(i);
+        else fail(i + 1);
       } else i++;
+    }
+  };
+  const isDigit = (c: string | undefined) => c !== undefined && c >= "0" && c <= "9";
+  const digits = () => {
+    if (!isDigit(text[i])) fail(i);
+    while (isDigit(text[i])) i++;
+  };
+  // Fails at the offending character itself (`-.5` at the ".", `0.x` at the "x").
+  const number = () => {
+    if (text[i] === "-") i++;
+    if (text[i] === "0") i++;
+    else digits();
+    if (text[i] === ".") {
+      i++;
+      digits();
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      i++;
+      if (text[i] === "+" || text[i] === "-") i++;
+      digits();
     }
   };
   const value = (depth: number): void => {
@@ -309,10 +323,8 @@ function jsonErrorOffset(text: string): number {
     if (ch === "t") return literal("true");
     if (ch === "f") return literal("false");
     if (ch === "n") return literal("null");
-    NUMBER_RE.lastIndex = i;
-    const m = NUMBER_RE.exec(text);
-    if (!m) fail(i);
-    i += m![0].length;
+    if (ch === "-" || isDigit(ch)) return number();
+    fail(i);
   };
   try {
     value(0);
@@ -321,6 +333,26 @@ function jsonErrorOffset(text: string): number {
   } catch (at) {
     return typeof at === "number" ? at : 0;
   }
+}
+
+/**
+ * {@link validateOpenRouterRequestParams} for the Settings editor's TEXT:
+ * blank means "none", otherwise it must parse as JSON (errors give a line and
+ * column, never any of the text) and then validate as a value.
+ */
+export function validateOpenRouterRequestParamsText(text: string): { value: OpenRouterRequestParams | undefined; errors: string[] } {
+  if (!text.trim()) return { value: undefined, errors: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Never the engine's message: V8 quotes the text around the bad token.
+    const { line, column } = jsonErrorLocation(text);
+    return { value: undefined, errors: [`Not valid JSON (line ${line}, column ${column}).`] };
+  }
+  // `null` typed into the editor is not "none": only blank text is.
+  if (parsed === null) return { value: undefined, errors: [NOT_AN_OBJECT] };
+  return validateOpenRouterRequestParams(parsed);
 }
 
 /** A structural copy built from own enumerable keys only: no prototype is ever written through. */
@@ -369,14 +401,24 @@ export type OpenRouterRequestParamsField = "claudeCodeOpenRouterRequestParams" |
  * the field and key paths, never a value.
  */
 export class OpenRouterRequestParamsError extends Error {
+  /** Stable, for clients to tell this configuration refusal from a fault. */
+  readonly code = "openrouter_request_params_invalid";
   constructor(
     readonly field: OpenRouterRequestParamsField,
     readonly problems: string[],
   ) {
-    super(`The saved ${field} are invalid, so this request was not sent: ${problems.join(" ")} Fix them in Settings → API.`);
+    const { label, where } = OPENROUTER_REQUEST_PARAMS_LABELS[field];
+    super(`The saved ${label} are invalid, so nothing was sent: ${problems.join(" ")} Fix or clear them in ${where}.`);
     this.name = "OpenRouterRequestParamsError";
   }
 }
+
+/** How each field is named to the user, and where it is edited. */
+export const OPENROUTER_REQUEST_PARAMS_LABELS: Record<OpenRouterRequestParamsField, { label: string; where: string }> = {
+  claudeCodeOpenRouterRequestParams: { label: "OpenRouter request parameters (Claude Code)", where: "Settings → API → Claude" },
+  piOpenRouterRequestParams: { label: "OpenRouter request parameters (pi)", where: "Settings → API → pi" },
+  openRouterRequestParams: { label: "OpenRouter request parameters (utility completions and voice)", where: "Settings → API → OpenRouter" },
+};
 
 /**
  * The params that apply to a request for `slug`: `"*"` deep-merged with the
@@ -422,7 +464,16 @@ export function applyOpenRouterRequestParams<T extends Record<string, unknown>>(
 
 /** The Settings textarea's text for a stored value: pretty JSON, or "" for none. */
 export function formatOpenRouterRequestParams(value: unknown): string {
-  return isPlainObject(value) && Object.keys(value).length > 0 ? JSON.stringify(value, null, 2) : "";
+  if (value === undefined || value === null) return "";
+  if (isPlainObject(value) && Object.keys(value).length === 0) return "";
+  // Anything else is shown as stored, an invalid non-object included (an array,
+  // a hand-edited string), so the editor's validator flags it and Save stays
+  // blocked until it is fixed or cleared, rather than the field looking empty.
+  try {
+    return JSON.stringify(value, null, 2) ?? "";
+  } catch {
+    return String(value);
+  }
 }
 
 /**

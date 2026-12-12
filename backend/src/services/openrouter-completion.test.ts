@@ -183,10 +183,17 @@ describe("runOpenRouterCompletion — the request", () => {
       mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: bad as never }));
       const err = await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" })).catch((e: Error) => e);
       expect(err).toBeInstanceOf(Error);
-      expect((err as Error).message).toMatch(/^The saved openRouterRequestParams are invalid, so this request was not sent/);
+      expect((err as Error).message).toMatch(/^The saved OpenRouter request parameters \(utility completions and voice\) are invalid, so nothing was sent/);
       expect((err as Error).message).not.toContain("SECRET-VALUE");
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("is not refused by invalid Claude Code or pi values: each only blocks its own work", async () => {
+    const invalid = { "*": { messages: [] } } as never;
+    mockGetAgentSettings.mockReturnValue(configured({ claudeCodeOpenRouterRequestParams: invalid, piOpenRouterRequestParams: invalid }));
+    fetchMock.mockResolvedValue(okBody("x"));
+    await expect(runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }))).resolves.toMatchObject({ text: "x" });
   });
 
   it("sends no tools — a one-shot answer needs no capture apparatus", async () => {

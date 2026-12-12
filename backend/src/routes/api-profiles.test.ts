@@ -375,7 +375,7 @@ describe("OpenRouter request parameters", () => {
   it("PUT /api/agent-settings validates, stores and returns each field, and clears with null", async () => {
     const saved = await call("PUT", "/", {
       claudeCodeOpenRouterRequestParams: PARAMS,
-      piOpenRouterRequestParams: JSON.stringify(PARAMS),
+      piOpenRouterRequestParams: PARAMS,
       openRouterRequestParams: { " *": { zdr: true } },
     });
     expect(saved.status).toBe(200);
@@ -395,11 +395,13 @@ describe("OpenRouter request parameters", () => {
 
   it("PUT /api/agent-settings refuses an invalid value with nothing written, naming the path and never the value", async () => {
     const before = onDisk();
+    // JSON text is refused too: a value is an object, never parsed from a string.
     for (const bad of [
       { "*": { messages: "SECRET-VALUE-1" } },
       { "*": ["SECRET-VALUE-1"] },
-      '{"*": {"provider": {"__proto__": {"x": "SECRET-VALUE-1"}}}}',
+      '{"*": {"provider": {"zdr": "SECRET-VALUE-1"}}}',
       "[]",
+      ["SECRET-VALUE-1"],
     ]) {
       const res = await call("PUT", "/", { openRouterRequestParams: bad, model: "changed" });
       expect(res.status).toBe(400);

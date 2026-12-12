@@ -531,8 +531,8 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     normalizedAliases = result.aliases;
   }
 
-  // OpenRouter request parameters: an object (or its JSON text) keyed by model
-  // slug or "*". Validated up front, like the alias maps; `null`/"" clears.
+  // OpenRouter request parameters: an object keyed by model slug or "*".
+  // Validated up front, like the alias maps; `null`/"" clears.
   // The error names the field and key path, never a value.
   const requestParams: Partial<
     Record<"claudeCodeOpenRouterRequestParams" | "piOpenRouterRequestParams" | "openRouterRequestParams", OpenRouterRequestParams | undefined>
@@ -543,7 +543,8 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     ["openRouterRequestParams", openRouterRequestParams],
   ] as const) {
     if (raw === undefined) continue;
-    const { value, errors } = validateOpenRouterRequestParams(raw);
+    // "" clears, like every other field here; otherwise an object (or null). Never parsed from text.
+    const { value, errors } = raw === "" ? { value: undefined, errors: [] } : validateOpenRouterRequestParams(raw);
     if (errors.length > 0) {
       res.status(400).json({ error: `${field}: ${errors.join(" ")}` });
       return;

@@ -65,6 +65,7 @@ import {
   DEFAULT_API_PROFILE_ID,
   OPENROUTER_LINK_ACTIVE,
   OPENROUTER_LINK_NONE,
+  OpenRouterRequestParamsError,
   apiProfileProviderForHarness,
   type AgentSettings,
   type ApiProfileProvider,
@@ -84,7 +85,9 @@ import { ApiProfileConfigError, ApiProfileContainedError, ApiProfileHandoffError
  * A refusal to run work on an API profile: the profile is missing
  * ({@link ApiProfileMissingError}), misconfigured ({@link ApiProfileConfigError}),
  * or nobody chose one for content leaving a named-profile chat
- * ({@link ApiProfileHandoffError}). Each is a client-correctable condition with
+ * ({@link ApiProfileHandoffError}), or its saved OpenRouter request parameters
+ * don't validate (`OpenRouterRequestParamsError`, which refuses rather than
+ * send without them). Each is a client-correctable condition with
  * a message safe to show (it never carries a credential) and a stable `code`.
  */
 export function apiProfileRefusal(error: unknown): { message: string; code: string } | undefined {
@@ -92,7 +95,9 @@ export function apiProfileRefusal(error: unknown): { message: string; code: stri
     error instanceof ApiProfileMissingError ||
     error instanceof ApiProfileConfigError ||
     error instanceof ApiProfileHandoffError ||
-    error instanceof ApiProfileContainedError
+    error instanceof ApiProfileContainedError ||
+    // Invalid saved OpenRouter request parameters: also the user's to fix, and safe to show (paths, never values).
+    error instanceof OpenRouterRequestParamsError
   ) {
     return { message: error.message, code: error.code };
   }

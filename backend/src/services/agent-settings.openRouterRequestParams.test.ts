@@ -18,6 +18,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const { getApiEnvOverrides, namedProfileClaudeFlagEnv, routedClaudeMainModel } = await import("./agent-settings.js");
 const { resolveEffectiveSettings, effectiveSettingsForTest } = await import("./effective-settings.js");
 const { OpenRouterRequestParamsError } = await import("shared");
+const { apiProfileRefusal } = await import("./effective-settings.js");
 const { apiProfileContributor } = await import("./api-profile-spawn.js");
 
 const PARAMS = {
@@ -85,7 +86,7 @@ describe("CLAUDE_CODE_EXTRA_BODY on the Default profile", () => {
   it("fails closed on an invalid stored value: the env build throws, naming the field and path, never the value", () => {
     const bad = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: { "*": { max_tokens: "SECRET-VALUE", zdr: true } } as never }));
     expect(() => getApiEnvOverrides(bad)).toThrow(OpenRouterRequestParamsError);
-    expect(() => getApiEnvOverrides(bad)).toThrow(/claudeCodeOpenRouterRequestParams are invalid.*\["\*"\]\.max_tokens/);
+    expect(() => getApiEnvOverrides(bad)).toThrow(/OpenRouter request parameters \(Claude Code\) are invalid.*\["\*"\]\.max_tokens/);
     expect(() => getApiEnvOverrides(bad)).not.toThrow(/SECRET-VALUE/);
     // Work that sends no content (status cards, model listings, route probes) is unaffected and gets no body.
     expect(getApiEnvOverrides(bad, { sendsNoContent: true })).not.toHaveProperty("CLAUDE_CODE_EXTRA_BODY");
@@ -140,7 +141,7 @@ describe("the flag-level env (beats settings-file env)", () => {
   it("a routed Default chat with an invalid value refuses the spawn", async () => {
     const s = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: { "*": { model: "x" } } as never }));
     await expect(Promise.resolve().then(() => apiProfileContributor(() => s).contribute(ctx()))).rejects.toThrow(
-      /claudeCodeOpenRouterRequestParams are invalid/,
+      /OpenRouter request parameters \(Claude Code\) are invalid/,
     );
   });
 
@@ -209,9 +210,9 @@ describe("the flag-level env (beats settings-file env)", () => {
 
     it("fails closed on the profile's own invalid value, in the env build and at spawn", async () => {
       const s = named(withProfile({ ...routedFields, claudeCodeOpenRouterRequestParams: { "*": { messages: [] } } as never }));
-      expect(() => getApiEnvOverrides(s)).toThrow(/claudeCodeOpenRouterRequestParams are invalid/);
+      expect(() => getApiEnvOverrides(s)).toThrow(/OpenRouter request parameters \(Claude Code\) are invalid/);
       await expect(Promise.resolve().then(() => apiProfileContributor(() => s).contribute(ctx()))).rejects.toThrow(
-        /claudeCodeOpenRouterRequestParams are invalid/,
+        /OpenRouter request parameters \(Claude Code\) are invalid/,
       );
     });
 
@@ -220,5 +221,66 @@ describe("the flag-level env (beats settings-file env)", () => {
       expect(getApiEnvOverrides(s).CLAUDE_CODE_EXTRA_BODY).toBe("");
       expect(namedProfileClaudeFlagEnv(s, [], {})!.CLAUDE_CODE_EXTRA_BODY).toBe("");
     });
+  });
+});
+
+describe("cross-harness independence: an invalid value only refuses its own harness's work", () => {
+  const INVALID = { "*": { messages: [] } } as never;
+
+  it("an invalid Claude value refuses Claude Code only; Codex and pi env builds (chats, summaries, job steps) are unaffected", () => {
+    const s = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: INVALID }));
+    expect(() => getApiEnvOverrides(s)).toThrow(/OpenRouter request parameters \(Claude Code\)/);
+    expect(() => getApiEnvOverrides(s, { harness: "claude-code" })).toThrow(OpenRouterRequestParamsError);
+    for (const harness of ["codex", "pi"]) {
+      const env = getApiEnvOverrides(s, { harness });
+      expect(env).not.toHaveProperty("CLAUDE_CODE_EXTRA_BODY");
+      expect(env.CODEX_HOME).toBeTruthy();
+    }
+  });
+
+  it("the same on a named Claude Code profile: only that profile's Claude chats are refused", () => {
+    const s = resolveEffectiveSettings(
+      { kind: "chat", provider: undefined, meta: { apiProfileId: "prof_bad" } },
+      {
+        proxyMode: "local",
+        apiProfiles: {
+          "claude-code": [
+            {
+              id: "prof_bad",
+              name: "Bad",
+              fields: { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "k", claudeCodeOpenRouterRequestParams: INVALID },
+              createdAt: "",
+              updatedAt: "",
+            } as ApiProfile,
+          ],
+        },
+      },
+    );
+    expect(() => getApiEnvOverrides(s)).toThrow(OpenRouterRequestParamsError);
+  });
+
+  it("invalid pi or utility values never refuse a Claude Code chat", () => {
+    const s = effectiveSettingsForTest(routed({ piOpenRouterRequestParams: INVALID, openRouterRequestParams: INVALID }));
+    expect(body(getApiEnvOverrides(s))).toEqual({ provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false } });
+  });
+
+  it("the refusal is a typed, client-correctable error with the setting's user-facing name (routes answer 409, not 500)", () => {
+    const s = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: INVALID }));
+    let caught: unknown;
+    try {
+      getApiEnvOverrides(s);
+    } catch (err) {
+      caught = err;
+    }
+    expect(apiProfileRefusal(caught)).toEqual({
+      code: "openrouter_request_params_invalid",
+      message:
+        'The saved OpenRouter request parameters (Claude Code) are invalid, so nothing was sent: ["*"].messages is set by Callboard and can\'t be overridden. Fix or clear them in Settings → API → Claude.',
+    });
+  });
+
+  it("a stored JSON string is never parsed and applied: it fails closed", () => {
+    const s = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: '{"*": {"provider": {"order": ["sneaky"]}}}' as never }));
+    expect(() => getApiEnvOverrides(s)).toThrow(/Must be a JSON object/);
   });
 });
