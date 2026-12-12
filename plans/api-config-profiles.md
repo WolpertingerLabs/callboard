@@ -869,6 +869,44 @@ being switched *from*.
   voice routes' upper-case style (`INVALID_EXPECTED_API_PROFILE`,
   `API_PROFILE_SCOPE_REQUIRED`). Clients match on both as given.
 
+### SDK 0.3.346 / Claude Code 2.1.346 (PR #706, and its review)
+
+- **`customHeadersHelper`** (Claude Code 2.1.341): a settings command whose
+  JSON output becomes headers on model and gateway requests. A user-level one
+  reached a named profile's endpoint. It's in `REPO_HELPER_KEYS`, so the flag
+  tier sets it to `""` for every named-profile chat, and the repo lockdown pins
+  it too (the CLI honours it from managed and user settings only, so that pin
+  is defence in depth). Pinned with the real CLI, with a Default control.
+- **Host-managed provider variables** (predate the PR). A daemon started by a
+  host launcher can inherit `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` and
+  `CLAUDE_CODE_HOST_CREDS_FILE`; the CLI then loads the file's
+  `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` into its own env at startup, so
+  a gateway profile's chat sent the host's token in place of its own.
+  `isClaudeRouteVar` now blanks the family by pattern:
+  `CLAUDE_CODE_PROVIDER_*`, `CLAUDE_CODE_HOST_{AUTH,CREDS,GATEWAY}_*`,
+  `CLAUDE_CODE_SDK_HAS_*AUTH_REFRESH`, `CLAUDE_CODE_LAUNCHER_RUNS_*`. The other
+  `CLAUDE_CODE_HOST_*` names are UI, sandbox-bridge and tmux toggles. Pinned
+  with the real CLI and a Default control that does use the file.
+- **mTLS identity** (predates the PR): `CLAUDE_CODE_CLIENT_CERT`, `_KEY` and
+  `_KEY_PASSPHRASE` are blanked, so a profile's endpoint isn't shown the
+  daemon's client certificate (pinned with a TLS stand-in that asks for one).
+  Trust is kept: `NODE_EXTRA_CA_CERTS`, `CLAUDE_CODE_CERT_STORE`,
+  `NODE_TLS_REJECT_UNAUTHORIZED` and `SSL_CERT_*` choose which servers the
+  process believes, send nothing, and are machine policy like the proxies.
+- **Credentials by file or descriptor and internal names**:
+  `*_TOKEN_FILE`, `*_API_KEY_FILE_DESCRIPTOR`, `*_AUTH_FILE_DESCRIPTOR`,
+  `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`. `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
+  is a login variable, kept in the login's own modes.
+- **The route-variable scan** (`claude-route-vars.test.ts`). Since 2.1.339 the
+  CLI is compiled ahead of time and its names sit in packed string tables, so
+  the scan reads every prefix start to every route ending, with any number of
+  prefixes inside a name. An endpoint ending (`*_BASE_URL`, `*_API_HOST`,
+  `*_UNIX_SOCKET`) must be explained by a blanked prefixed name starting at
+  most 64 characters back or by a reviewed name, and every reviewed name must
+  still be found. Each detection shape lists one sample per rule branch, and the
+  test fails if the rule stops blanking any of them. Every branch and scan
+  behaviour was checked by removing it.
+
 ### Residuals
 
 - **What a contained policy can't stop.**
@@ -904,7 +942,12 @@ being switched *from*.
   future switch named outside them (say `CLAUDE_CODE_ENABLE_X_PROVIDER`)
   wouldn't be caught; the prefix rule covers most such additions.
 - **Managed (enterprise policy) Claude Code settings** outrank flag-level
-  settings, so a managed `env` would still apply.
+  settings, so a managed `env` would still apply, and so would a managed
+  `customHeadersHelper`: its headers reach a named profile's endpoint (the flag
+  tier's `""` turns off only the user's). That is the machine admin's policy.
+- **The route-variable scan in packed tables**: a new endpoint variable outside
+  the rule's prefixes, glued within 64 characters after a blanked prefixed name,
+  reads as part of that name and isn't reported.
 - **pi's own tools** run in the daemon's process and inherit its environment,
   which callboard's env isolation does not reach (pi takes no subprocess env).
 - **One login per install.** A Claude Code or Codex chat's tools can still run
