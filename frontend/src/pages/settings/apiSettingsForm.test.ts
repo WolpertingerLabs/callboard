@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { AgentSettings } from "shared/types/index.js";
-import { EMPTY_API_SETTINGS_FORM, formFromSettings, settingsFromForm } from "./apiSettingsForm";
+import { EMPTY_API_SETTINGS_FORM, formFromSettings, requestParamsFormError, settingsFromForm } from "./apiSettingsForm";
 
 /** Every field the form owns, set to a value distinct from its default. */
 const FULL: AgentSettings = {
@@ -50,6 +50,9 @@ const FULL: AgentSettings = {
   codexOpenRouterBaseUrl: "https://or.example/codex",
   codexOpenRouterModel: "openai/gpt-x",
   codexSubscriptionViaOpenRouter: true,
+  claudeCodeOpenRouterRequestParams: { "*": { provider: { zdr: true } } },
+  piOpenRouterRequestParams: { "x/y": { provider: { order: ["a"] } } },
+  openRouterRequestParams: { "*": { user: "u" } },
 };
 
 describe("formFromSettings / settingsFromForm", () => {
@@ -74,7 +77,7 @@ describe("formFromSettings / settingsFromForm", () => {
 
   it("sends every field on Save — a snapshot, with blanks as empty strings", () => {
     const body = settingsFromForm(EMPTY_API_SETTINGS_FORM);
-    expect(Object.keys(body)).toHaveLength(46);
+    expect(Object.keys(body)).toHaveLength(49);
     expect(body.apiKey).toBe("");
     expect(body.codexAuthMode).toBe("subscription");
     expect(body.openRouterUtilityCompletions).toBe(false);
@@ -87,6 +90,24 @@ describe("formFromSettings / settingsFromForm", () => {
     // Blank ⇒ the server's default read-aloud model, and that model's default voice.
     expect(body.openRouterTtsModel).toBe("");
     expect(body.openRouterTtsVoice).toBe("");
+    // Blank request parameters clear the stored ones.
+    expect(body.claudeCodeOpenRouterRequestParams).toBe("");
+    expect(body.openRouterRequestParams).toBe("");
+  });
+
+  it("holds request parameters as pretty JSON text and sends them back parsed", () => {
+    const form = formFromSettings({ openRouterRequestParams: { "*": { provider: { zdr: true } } } });
+    expect(form.openRouterRequestParams).toBe('{\n  "*": {\n    "provider": {\n      "zdr": true\n    }\n  }\n}');
+    expect(settingsFromForm({ ...form, openRouterRequestParams: '{" * ": {"user": "u"}}' }).openRouterRequestParams).toEqual({ "*": { user: "u" } });
+    expect(settingsFromForm({ ...form, openRouterRequestParams: "{}" }).openRouterRequestParams).toBe("");
+  });
+
+  it("names the first invalid request-parameters field, so Save can refuse it", () => {
+    expect(requestParamsFormError(EMPTY_API_SETTINGS_FORM)).toBeUndefined();
+    expect(requestParamsFormError({ ...EMPTY_API_SETTINGS_FORM, piOpenRouterRequestParams: "{nope" })).toMatch(
+      /^pi → OpenRouter request parameters: Not valid JSON/,
+    );
+    expect(requestParamsFormError({ ...EMPTY_API_SETTINGS_FORM, openRouterRequestParams: '{"*": {"model": "x"}}' })).toMatch(/can't be overridden/);
   });
 
   it("sends no field for the retired Cline harness", () => {

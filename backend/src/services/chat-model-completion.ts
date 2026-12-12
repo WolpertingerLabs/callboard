@@ -117,7 +117,10 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
     maxTurns: 1,
     env: {
       ...sanitizeInheritedAgentEnv(process.env),
-      ...getApiEnvOverrides(agentSettings),
+      // The chat's model picks the entry of its OpenRouter request parameters (Claude Code).
+      ...getApiEnvOverrides(agentSettings, {
+        claudeModel: provider === "claude-code" && opts.model?.trim() ? resolveModelAlias(opts.model.trim(), "claude-code", agentSettings) : undefined,
+      }),
       CLAUDECODE: undefined,
     },
     canUseTool: async () => ({ behavior: "deny", message: "No tools are available for this request — answer in text." }),

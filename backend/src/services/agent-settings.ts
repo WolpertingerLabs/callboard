@@ -37,7 +37,7 @@ import type { AgentConfig, AgentSettings, KeyAliasInfo, EnrolledCaller, ModelAli
 import type { EffectiveSettings } from "./effective-settings.js";
 import { effectiveProvenance } from "./settings-provenance.js";
 import { ApiProfileConfigError } from "./api-profile-errors.js";
-import { DEFAULT_API_PROFILE_ID, type HarnessApiProfileProvider } from "shared/types/index.js";
+import { DEFAULT_API_PROFILE_ID, resolveOpenRouterRequestParams, type HarnessApiProfileProvider } from "shared/types/index.js";
 
 const log = createLogger("agent-settings");
 const SETTINGS_FILE = join(DATA_DIR, "agent-settings.json");
@@ -783,15 +783,86 @@ export function resolveSessionModel(
   return resolveModelAlias(pc, provider, settings) ?? resolveModelAlias(def, provider, settings);
 }
 
+const warnedOnce = new Set<string>();
+/** A warning about stored settings, logged once per daemon rather than on every read. */
+function warnOnce(message: string): void {
+  if (warnedOnce.has(message)) return;
+  warnedOnce.add(message);
+  log.warn(message);
+}
+
+/** Claude Code's role aliases, and the routed env variable each resolves through. */
+const CLAUDE_ROLE_MODEL_VARS: Record<string, string> = {
+  opus: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  opusplan: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  sonnet: "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  haiku: "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+};
+
+/**
+ * The OpenRouter slug a routed Claude Code process's main loop runs on: the
+ * chat's own model (a role alias such as `sonnet` resolved through its routed
+ * `ANTHROPIC_DEFAULT_*_MODEL`), else `ANTHROPIC_MODEL`. A `[1m]` context
+ * suffix is not part of the slug. `undefined` when it can't be told.
+ */
+export function routedClaudeMainModel(claudeModel: string | undefined, env: Record<string, string | undefined>): string | undefined {
+  const strip = (m: string | undefined) =>
+    m
+      ?.trim()
+      .replace(/\[1m\]$/i, "")
+      .trim() || undefined;
+  const chosen = strip(claudeModel);
+  if (chosen && chosen.toLowerCase() !== "default") {
+    const roleVar = CLAUDE_ROLE_MODEL_VARS[chosen.toLowerCase()];
+    return roleVar ? strip(env[roleVar]) : chosen;
+  }
+  return strip(env.ANTHROPIC_MODEL);
+}
+
+/**
+ * `CLAUDE_CODE_EXTRA_BODY` for a Claude Code process routed through OpenRouter
+ * with a key: `"*"` merged with the main model's entry of
+ * `claudeCodeOpenRouterRequestParams`, as JSON, or `undefined` for none.
+ *
+ * One blob per process: Claude Code sends it on every request (main loop,
+ * background Haiku calls, subagents), merging it over its own body shallowly.
+ * Protected keys never get here. Logs key names only, never values.
+ */
+export function claudeCodeExtraBody(s: EffectiveSettings, claudeModel: string | undefined, env: Record<string, string | undefined>): string | undefined {
+  const { params, dropped, invalid } = resolveOpenRouterRequestParams(s.claudeCodeOpenRouterRequestParams, routedClaudeMainModel(claudeModel, env));
+  // Once per message: this runs on every env build (status cards included), and a hand-edited file stays wrong until fixed.
+  if (invalid) warnOnce("Claude Code OpenRouter request parameters in settings are invalid and were not applied. Fix them in Settings → API → Claude Code.");
+  if (dropped.length > 0) warnOnce(`Claude Code OpenRouter request parameters: ignored keys Callboard sets itself (${dropped.join(", ")})`);
+  return params ? JSON.stringify(params) : undefined;
+}
+
+/**
+ * The flag-level (`--settings`) env for a **Default** Claude Code chat routed
+ * through OpenRouter with request parameters: just `CLAUDE_CODE_EXTRA_BODY`,
+ * so the user's or a repo's settings-file `env` can't replace it (those
+ * outrank the process env). `undefined` for every other chat: no parameters,
+ * not routed (a user's own exported value stays theirs), or a named profile
+ * (whose flag env, {@link namedProfileClaudeFlagEnv}, already carries it).
+ */
+export function defaultClaudeExtraBodyFlagEnv(settings: EffectiveSettings, claudeModel: string | undefined): Record<string, string> | undefined {
+  if (isolatedHarness(settings)) return undefined;
+  const value = getApiEnvOverrides(settings, { claudeModel }).CLAUDE_CODE_EXTRA_BODY;
+  return value ? { CLAUDE_CODE_EXTRA_BODY: value } : undefined;
+}
+
 /**
  * Build the subset of environment variables that should be injected into the
  * Claude Agent SDK subprocess to reflect user-configured API / auth / model
  * overrides. Empty/unset fields are omitted so that process.env (i.e. the
  * regular subscription-based login flow) stays in effect.
+ *
+ * `claudeModel` is the Claude Code chat's main model (`options.model`), when
+ * known: it picks which entry of `claudeCodeOpenRouterRequestParams` goes into
+ * `CLAUDE_CODE_EXTRA_BODY` (see {@link claudeCodeExtraBody}).
  */
-export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, string> {
+export function getApiEnvOverrides(settings: EffectiveSettings, opts: { claudeModel?: string } = {}): Record<string, string> {
   const isolated = isolatedHarness(settings);
-  if (isolated) return isolatedProfileEnv(settings, isolated);
+  if (isolated) return isolatedProfileEnv(settings, isolated, opts.claudeModel);
   // The legacy model relocation applies to the top-level fields only, which
   // every read has already migrated; this pass is for callers holding a
   // legacy-shaped object. A profile's fields are never legacy — its native
@@ -859,6 +930,12 @@ export function getApiEnvOverrides(settings: EffectiveSettings): Record<string, 
     if (!s.claudeCodeOpenRouterSonnetModel && roleDefaults.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = roleDefaults.sonnet;
     if (!s.claudeCodeOpenRouterHaikuModel && roleDefaults.haiku) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = roleDefaults.haiku;
     if (!s.claudeCodeOpenRouterSubagentModel && roleDefaults.sonnet) env.CLAUDE_CODE_SUBAGENT_MODEL = roleDefaults.sonnet;
+    // The user's OpenRouter request parameters. Set only when there are some:
+    // with none, an exported value of the user's own is left alone, like every
+    // other variable here. When set, `apiProfileContributor` also sets it at
+    // flag level, so a settings file's `env` can't replace it.
+    const extraBody = claudeCodeExtraBody(s, opts.claudeModel, { ...process.env, ...env });
+    if (extraBody) env.CLAUDE_CODE_EXTRA_BODY = extraBody;
   } else {
     if (isClaudeCodeSubscriptionRoutedThroughOpenRouter(s)) {
       // Subscription via OpenRouter: the claude.ai OAuth login still
@@ -1025,9 +1102,10 @@ export function namedProfileClaudeFlagEnv(
   settings: EffectiveSettings,
   presentNames: Iterable<string> = [],
   daemonEnv: Record<string, string | undefined> = process.env,
+  claudeModel?: string,
 ): Record<string, string> | undefined {
   if (isolatedHarness(settings) !== "claude-code") return undefined;
-  const env = getApiEnvOverrides(settings);
+  const env = getApiEnvOverrides(settings, { claudeModel });
   const out: Record<string, string> = {};
   const names = new Set<string>([...CLAUDE_CODE_CREDENTIAL_VARS, ...CLAUDE_CODE_MODEL_VARS, ...CLAUDE_LOGIN_VARS, ...presentNames, ...Object.keys(env)]);
   for (const name of names) {
@@ -1062,7 +1140,7 @@ const CODEX_CREDENTIAL_VARS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_K
  * - refuses ({@link ApiProfileConfigError}) a profile its mode can't run on.
  * Chats on Default never get here, so their env is unchanged.
  */
-function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider): Record<string, string> {
+function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider, claudeModel: string | undefined): Record<string, string> {
   const provenance = effectiveProvenance(s);
   assertNamedHarnessProfileUsable(s, harness, provenance?.profileName ?? "(unnamed)");
   const env: Record<string, string> = {};
@@ -1090,6 +1168,8 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
       set("ANTHROPIC_DEFAULT_SONNET_MODEL", s.claudeCodeOpenRouterSonnetModel || roles.sonnet);
       set("ANTHROPIC_DEFAULT_HAIKU_MODEL", s.claudeCodeOpenRouterHaikuModel || roles.haiku);
       set("CLAUDE_CODE_SUBAGENT_MODEL", s.claudeCodeOpenRouterSubagentModel || roles.sonnet);
+      // The profile's own request parameters, or "" (set above) — never an ambient value.
+      set("CLAUDE_CODE_EXTRA_BODY", claudeCodeExtraBody(s, claudeModel, env));
     } else {
       const manual = Boolean(s.apiKey?.trim() || s.authToken?.trim());
       if (s.claudeCodeSubscriptionViaOpenRouter && !manual) {

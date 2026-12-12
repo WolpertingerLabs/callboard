@@ -1,6 +1,6 @@
 # User-defined OpenRouter request parameters
 
-Status: **plan**, awaiting go-ahead. Branch `feat/openrouter-custom-json-params`.
+Status: **implemented** (see §9 for what changed from the plan). Branch `feat/openrouter-custom-json-params`.
 
 Let the user set a JSON object that is merged into the request bodies Callboard (or a harness it runs) sends to OpenRouter. Examples: provider preferences (`{"provider": {"order": ["anthropic"], "allow_fallbacks": false}}`), `zdr`, `sort`, `max_price`, the `plugins` array (`pareto-router` with `min_coding_score`). The object is keyed by model slug, with `"*"` as a fallback.
 
@@ -261,3 +261,53 @@ Run `npm run build:shared` after the shared types change. `shared/types/stream.t
 6. **pi with provider `openrouter` but a custom `piBaseUrl`.** **Apply (recommended).** The provider id says "OpenRouter-shaped", and the user configured both.
 7. **Denylist vs allowlist.** **A denylist (recommended)** keeps new OpenRouter features usable without a release. An allowlist of known OpenRouter keys (`provider`, `models`, `plugins`, `route`, `transforms`, `user`, `session_id`, `service_tier`, sampling params) would be safer but lag behind OpenRouter.
 8. **Pareto/`max_price`.** OpenRouter documents only `plugins: [{id: "pareto-router", min_coding_score}]` for `openrouter/pareto-code`, and says you can't cap cost per request; `provider.max_price` on a router is undocumented. We pass it through either way. Do you want the UI example to show the pareto `plugins` form instead?
+
+## 9. As implemented
+
+Answers to §8: three per-harness fields; not in subscription-via-OpenRouter
+mode (said in the UI); no audio endpoints; exact case-insensitive slug match
+with no `:variant`/`@preset` fallback (the help says the key must match the
+model field verbatim); `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` left alone;
+pi applies on provider `openrouter` whatever `piBaseUrl` is; a denylist; the
+pareto example uses `plugins`.
+
+Changes from the plan, from the capture runs:
+
+- **Denylist grew `metadata` and `context_management`.** The Claude CLI sends
+  both and merges `CLAUDE_CODE_EXTRA_BODY` over its body **shallowly, blob
+  wins**: an extra `metadata` replaced the CLI's own (its `user_id` vanished)
+  and an extra `max_tokens` overrode the CLI's. Every key the CLI and pi-ai
+  send by themselves is now protected.
+- **`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` as an env var does not stop the
+  blob** (captured: still sent). The CLI's warning names an organization
+  policy, so the help text says "if your organization's Claude Code policy
+  disables experimental betas" rather than naming the env var.
+- **An empty `CLAUDE_CODE_EXTRA_BODY` is a no-op** (captured), so named
+  profiles can always set it to `""`.
+- **Default chats get the value at flag level too.** When routed through
+  OpenRouter with parameters set, `apiProfileContributor` adds
+  `env.CLAUDE_CODE_EXTRA_BODY` to the `--settings` layer (authoritative), so a
+  settings-file `env` can't replace it; with no parameters, or not routed, a
+  Default chat gets nothing and the user's own value stays theirs. The
+  contributor reads the chat's model at spawn time, so a model switch picks
+  the new model's entry. `quick-completion` and `chat-model-completion` load
+  no settings sources, so the process env is authoritative there.
+- **`@preset` slugs needed two fixes**: reasoning capability looked the full
+  slug up in the catalog (unknown ⇒ every explicit effort refused), and pi's
+  run path waited 5s every turn for a catalog entry that cannot exist and then
+  priced the model at $0 with no reasoning. Both now use `openRouterBaseSlug`
+  (the slug without `@preset/…`) for catalog lookups only.
+
+Capture results (local capture server; throwaway `HOME`, `CLAUDE_CONFIG_DIR`,
+`CALLBOARD_DATA_DIR`, `CODEX_HOME`; real code paths via
+`runChatModelCompletion` / `runOpenRouterCompletion`):
+
+| Path | Request carried |
+|---|---|
+| Utility completion | `provider` merged (`*` + slug); `model`, `messages`, `reasoning`, `usage` untouched |
+| pi, `anthropic-messages` dialect | `provider` merged (`*` + slug) |
+| pi, `openai-completions` dialect | `provider` merged (`*` + slug) |
+| pi, `…@preset/x` model | `*` only (exact-match keys); resolved without the catalog wait |
+| pi, no params (control) | no `provider` |
+| Claude Code routed through OpenRouter | `provider` merged (`*` + main model) |
+| Claude Code native, params set | no `provider` |

@@ -1,4 +1,5 @@
 import type { ModelAlias } from "./modelAlias.js";
+import type { OpenRouterRequestParams } from "./openRouterRequestParams.js";
 
 export interface AgentSettings {
   /** @deprecated Use localMcpConfigDir / remoteMcpConfigDir instead. Kept as fallback. */
@@ -224,6 +225,18 @@ export interface AgentSettings {
    */
   claudeCodeSubscriptionViaOpenRouter?: boolean;
 
+  /**
+   * Extra JSON merged into Claude Code's requests while {@link claudeCodeUseOpenRouter}
+   * is on (→ `CLAUDE_CODE_EXTRA_BODY`): provider routing, `zdr`, … Keyed by
+   * model slug or `"*"`; see `shared/types/openRouterRequestParams.ts`.
+   *
+   * Claude Code takes one blob per process, applied to every request it makes
+   * (main loop, background Haiku calls, subagents), so it is `"*"` merged with
+   * the chat's main model's entry. Never sent in any other credential mode,
+   * including "subscription via OpenRouter".
+   */
+  claudeCodeOpenRouterRequestParams?: OpenRouterRequestParams;
+
   // ── OpenRouter (a service, not a harness) ─────────────────────────
   // OpenRouter stopped being a selectable agent harness; the credential below
   // stayed, because the utility completions (chat titles, branch names, themes)
@@ -308,6 +321,15 @@ export interface AgentSettings {
    * listed voice, else no `voice` at all (provider default).
    */
   openRouterTtsVoice?: string;
+
+  /**
+   * Extra JSON merged into the OpenRouter chat-completions requests Callboard
+   * makes itself with this credential: utility completions (titles, branch
+   * names, themes) and voice input on an audio-input chat model. Not the
+   * `/audio/*` endpoints. Keyed by model slug or `"*"`; see
+   * `shared/types/openRouterRequestParams.ts`.
+   */
+  openRouterRequestParams?: OpenRouterRequestParams;
 
   /**
    * @deprecated Superseded by the cross-harness {@link modelAliases} registry.
@@ -518,6 +540,15 @@ export interface AgentSettings {
    * own value.
    */
   piDisablePromptCaching?: boolean;
+
+  /**
+   * Extra JSON merged into pi's request bodies when the session's model is on
+   * the `openrouter` provider (whatever {@link piBaseUrl} is), through pi's
+   * `before_provider_request` hook. Keyed by model slug or `"*"`, matched
+   * against each request's own model; see
+   * `shared/types/openRouterRequestParams.ts`.
+   */
+  piOpenRouterRequestParams?: OpenRouterRequestParams;
 
   // No `piThinkingLevel` here, despite the plan listing one. Reasoning effort is
   // per-chat for every harness — it rides on `ProviderRunConfig.effort` and is
@@ -796,6 +827,7 @@ export const API_PROFILE_FIELDS = {
     "claudeCodeOpenRouterHaikuModel",
     "claudeCodeOpenRouterSubagentModel",
     "claudeCodeSubscriptionViaOpenRouter",
+    "claudeCodeOpenRouterRequestParams",
   ],
   codex: [
     "codexAuthMode",
@@ -808,7 +840,7 @@ export const API_PROFILE_FIELDS = {
     "codexOpenRouterModel",
     "codexSubscriptionViaOpenRouter",
   ],
-  pi: ["piProviderId", "piModel", "piApiKey", "piBaseUrl", "piDisablePromptCaching"],
+  pi: ["piProviderId", "piModel", "piApiKey", "piBaseUrl", "piDisablePromptCaching", "piOpenRouterRequestParams"],
   openrouter: [
     "openRouterApiKey",
     "openRouterBaseUrl",
@@ -819,6 +851,7 @@ export const API_PROFILE_FIELDS = {
     "openRouterVoiceModel",
     "openRouterTtsModel",
     "openRouterTtsVoice",
+    "openRouterRequestParams",
   ],
 } as const satisfies Record<ApiProfileProvider, readonly (keyof AgentSettings)[]>;
 

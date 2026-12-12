@@ -368,3 +368,70 @@ describe("active, rename, delete and usage", () => {
     expect((await call("GET", "/profiles/openrouter/prof_or/usage")).body).toEqual({ chats: 0, linkedProfiles: 1 });
   });
 });
+
+describe("OpenRouter request parameters", () => {
+  const PARAMS = { "*": { provider: { zdr: true } }, "anthropic/claude-sonnet-4.6": { provider: { order: ["anthropic"] } } };
+
+  it("PUT /api/agent-settings validates, stores and returns each field, and clears with null", async () => {
+    const saved = await call("PUT", "/", {
+      claudeCodeOpenRouterRequestParams: PARAMS,
+      piOpenRouterRequestParams: JSON.stringify(PARAMS),
+      openRouterRequestParams: { " *": { zdr: true } },
+    });
+    expect(saved.status).toBe(200);
+    expect(onDisk()).toMatchObject({
+      claudeCodeOpenRouterRequestParams: PARAMS,
+      piOpenRouterRequestParams: PARAMS,
+      openRouterRequestParams: { "*": { zdr: true } },
+    });
+    expect((await call("GET", "/")).body.claudeCodeOpenRouterRequestParams).toEqual(PARAMS);
+    // Untouched by a save that omits it.
+    await call("PUT", "/", { model: "opus" });
+    expect(onDisk().piOpenRouterRequestParams).toEqual(PARAMS);
+    await call("PUT", "/", { piOpenRouterRequestParams: null, openRouterRequestParams: "" });
+    expect(onDisk()).not.toHaveProperty("piOpenRouterRequestParams");
+    expect(onDisk()).not.toHaveProperty("openRouterRequestParams");
+  });
+
+  it("PUT /api/agent-settings refuses an invalid value with nothing written, naming the path and never the value", async () => {
+    const before = onDisk();
+    for (const bad of [
+      { "*": { messages: "SECRET-VALUE-1" } },
+      { "*": ["SECRET-VALUE-1"] },
+      '{"*": {"provider": {"__proto__": {"x": "SECRET-VALUE-1"}}}}',
+      "[]",
+    ]) {
+      const res = await call("PUT", "/", { openRouterRequestParams: bad, model: "changed" });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/^openRouterRequestParams: /);
+      expect(res.text).not.toContain("SECRET-VALUE-1");
+    }
+    expect(onDisk()).toEqual(before);
+  });
+
+  it("a profile's fields take their own value through the profile PUT, validated the same way, and clear with null", async () => {
+    const ok = await call("PUT", "/profiles/claude-code/prof_a", { fields: { claudeCodeOpenRouterRequestParams: PARAMS } });
+    expect(ok.status).toBe(200);
+    expect(profile("claude-code", "prof_a").fields.claudeCodeOpenRouterRequestParams).toEqual(PARAMS);
+    // Default's own value is untouched by the profile write.
+    expect(onDisk()).not.toHaveProperty("claudeCodeOpenRouterRequestParams");
+
+    const bad = await call("PUT", "/profiles/claude-code/prof_a", { fields: { claudeCodeOpenRouterRequestParams: { "*": { max_tokens: 1 } } } });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toMatch(/claudeCodeOpenRouterRequestParams: \["\*"\]\.max_tokens is set by Callboard/);
+    expect(profile("claude-code", "prof_a").fields.claudeCodeOpenRouterRequestParams).toEqual(PARAMS);
+
+    // A field of another provider is not a field of this profile.
+    expect((await call("PUT", "/profiles/claude-code/prof_a", { fields: { piOpenRouterRequestParams: PARAMS } })).status).toBe(400);
+
+    await call("PUT", "/profiles/claude-code/prof_a", { fields: { claudeCodeOpenRouterRequestParams: null } });
+    expect(profile("claude-code", "prof_a").fields).not.toHaveProperty("claudeCodeOpenRouterRequestParams");
+  });
+
+  it("a duplicate of Default gets its own copy of the parameters", async () => {
+    await call("PUT", "/", { openRouterRequestParams: PARAMS });
+    const created = await call("POST", "/profiles/openrouter", { name: "Copy", copyFrom: "default" });
+    expect(created.status).toBe(201);
+    expect(profile("openrouter", created.body.id).fields.openRouterRequestParams).toEqual(PARAMS);
+  });
+});

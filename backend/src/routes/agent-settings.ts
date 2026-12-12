@@ -20,7 +20,15 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import type { AgentSettings, AgentSettingsResponse, ModelAlias } from "shared/types/index.js";
-import { validateModelAliases, SECRET_SETTING_FIELDS, isMaskedSecret, maskSecret, applyStarredSidebarFolderDelta } from "shared/types/index.js";
+import {
+  validateModelAliases,
+  validateOpenRouterRequestParams,
+  SECRET_SETTING_FIELDS,
+  isMaskedSecret,
+  maskSecret,
+  applyStarredSidebarFolderDelta,
+  type OpenRouterRequestParams,
+} from "shared/types/index.js";
 import {
   getAgentSettings,
   readAgentSettings,
@@ -313,6 +321,9 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     piModel,
     piApiKey,
     piBaseUrl,
+    claudeCodeOpenRouterRequestParams,
+    piOpenRouterRequestParams,
+    openRouterRequestParams,
     unpinChatsOnArchive,
     favoriteSkills,
     favoriteJobs,
@@ -520,6 +531,26 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
     normalizedAliases = result.aliases;
   }
 
+  // OpenRouter request parameters: an object (or its JSON text) keyed by model
+  // slug or "*". Validated up front, like the alias maps; `null`/"" clears.
+  // The error names the field and key path, never a value.
+  const requestParams: Partial<
+    Record<"claudeCodeOpenRouterRequestParams" | "piOpenRouterRequestParams" | "openRouterRequestParams", OpenRouterRequestParams | undefined>
+  > = {};
+  for (const [field, raw] of [
+    ["claudeCodeOpenRouterRequestParams", claudeCodeOpenRouterRequestParams],
+    ["piOpenRouterRequestParams", piOpenRouterRequestParams],
+    ["openRouterRequestParams", openRouterRequestParams],
+  ] as const) {
+    if (raw === undefined) continue;
+    const { value, errors } = validateOpenRouterRequestParams(raw);
+    if (errors.length > 0) {
+      res.status(400).json({ error: `${field}: ${errors.join(" ")}` });
+      return;
+    }
+    requestParams[field] = value;
+  }
+
   let normalizedModelAliases: ModelAlias[] | undefined;
   if (modelAliases !== undefined) {
     const { value, errors } = validateModelAliases(modelAliases);
@@ -615,6 +646,7 @@ agentSettingsRouter.put("/", requireSessionAuth, refuseWhileUnreadable({ allowDa
         ...(openRouterTtsModel !== undefined && { openRouterTtsModel: normalizeId(openRouterTtsModel) }),
         ...(openRouterTtsVoice !== undefined && { openRouterTtsVoice: normalizeId(openRouterTtsVoice) }),
         ...(openRouterModelAliases !== undefined && { openRouterModelAliases: normalizedAliases }),
+        ...requestParams,
         // Writing the unified registry retires the deprecated OR-only map (its
         // entries are already folded into the openrouter targets on load). Skip
         // the retire if the same request also explicitly set the legacy map.

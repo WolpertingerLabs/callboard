@@ -1,0 +1,297 @@
+/**
+ * User-defined OpenRouter request parameters: JSON merged into the request
+ * bodies Callboard (or a harness it runs) sends to OpenRouter. See
+ * plans/openrouter-request-params.md.
+ *
+ * The shape is keyed by model slug, with `"*"` for every model:
+ *
+ * ```json
+ * { "*": { "provider": { "zdr": true } }, "anthropic/claude-sonnet-4.6": { "provider": { "order": ["anthropic"] } } }
+ * ```
+ *
+ * A request for a slug gets `"*"` deep-merged with that slug's entry (the
+ * slug's wins). The slug key matches the model exactly, case-insensitively:
+ * `x:nitro` and `x@preset/y` are their own keys, never filled in from `x`.
+ *
+ * The same validator runs on save (backend), inline in Settings (frontend) and
+ * on the stored value at run time, so a hand-edited file can't smuggle in what
+ * a save would have refused. Messages name the slug and key path, never a
+ * value: the JSON may hold anything, and none of it belongs in a log line or
+ * an error response.
+ */
+
+/** Model slug (or `"*"`) → object merged into that model's OpenRouter request bodies. */
+export type OpenRouterRequestParams = Record<string, Record<string, unknown>>;
+
+/** The entry that applies to every model. */
+export const OPENROUTER_PARAMS_WILDCARD = "*";
+
+/**
+ * Top-level request keys the user can't set: Callboard or the harness owns
+ * them, and overriding one would break the request (content, tools,
+ * streaming), contradict a setting Callboard manages per chat (reasoning
+ * effort, token budget), or drop what a caller relies on (`usage` for cost).
+ *
+ * Checked against real bodies: the Claude Code CLI sends `context_management`,
+ * `max_tokens`, `messages`, `metadata`, `model`, `output_config`, `stream`,
+ * `system`, `thinking` and `tools`, and merges `CLAUDE_CODE_EXTRA_BODY` over
+ * them shallowly, so an extra `metadata` would replace its own outright.
+ *
+ * Deliberately allowed: `provider`, `models`, `plugins`, `route`,
+ * `transforms`, `session_id`, `user`, `service_tier`, `preset` and sampling
+ * parameters. New OpenRouter features stay usable without a release.
+ */
+export const OPENROUTER_PROTECTED_PARAM_KEYS: ReadonlySet<string> = new Set([
+  // Content and identity
+  "model",
+  "messages",
+  "input",
+  "system",
+  "instructions",
+  "prompt",
+  "metadata",
+  // Tools
+  "tools",
+  "tool_choice",
+  "functions",
+  "function_call",
+  "parallel_tool_calls",
+  // Transport and conversation state
+  "stream",
+  "stream_options",
+  "store",
+  "previous_response_id",
+  // Token budget
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  // Reasoning, managed per chat
+  "reasoning",
+  "reasoning_effort",
+  "thinking",
+  "output_config",
+  // Harness-managed request features
+  "context_management",
+  "anthropic_beta",
+  "betas",
+  "cache_control",
+  // Callboard reads usage/cost from it
+  "usage",
+]);
+
+/** Keys that would reach an object's prototype if a careless merge assigned them. Refused at every depth. */
+const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Serialized size cap for one field. It becomes an env var for Claude Code; well under Linux's per-string limit. */
+export const OPENROUTER_PARAMS_MAX_BYTES = 16 * 1024;
+export const OPENROUTER_PARAMS_MAX_DEPTH = 10;
+export const OPENROUTER_PARAMS_MAX_ENTRIES = 100;
+export const OPENROUTER_PARAMS_MAX_SLUG_LENGTH = 200;
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** `a.b.c` / `a["x y"]` — readable key paths for error messages. Never a value. */
+function pathOf(slug: string, keys: string[]): string {
+  return `[${JSON.stringify(slug)}]` + keys.map((k) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`)).join("");
+}
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** Walk a value: depth, prototype keys, JSON-only types. Pushes errors; returns nothing. */
+function checkValue(value: unknown, slug: string, keys: string[], depth: number, errors: string[]): void {
+  if (errors.length >= 20) return;
+  if (depth > OPENROUTER_PARAMS_MAX_DEPTH) {
+    errors.push(`${pathOf(slug, keys)} is nested deeper than ${OPENROUTER_PARAMS_MAX_DEPTH} levels.`);
+    return;
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) errors.push(`${pathOf(slug, keys)} is not a finite number.`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => checkValue(item, slug, [...keys, String(i)], depth + 1, errors));
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      if (PROTOTYPE_KEYS.has(key)) {
+        errors.push(`${pathOf(slug, [...keys, key])} is not allowed.`);
+        continue;
+      }
+      checkValue(value[key], slug, [...keys, key], depth + 1, errors);
+    }
+    return;
+  }
+  errors.push(`${pathOf(slug, keys)} is not a JSON value.`);
+}
+
+/**
+ * Validate and normalize a stored or submitted value. `value` is the
+ * normalized params (slug keys trimmed, empty entries dropped), or `undefined`
+ * when there is nothing to apply. Any error means the whole value is refused.
+ *
+ * Accepts an object, or a JSON string of one (the Settings textarea's text).
+ * `null`, `undefined` and blank text mean "none".
+ */
+export function validateOpenRouterRequestParams(input: unknown): { value: OpenRouterRequestParams | undefined; errors: string[] } {
+  if (input === undefined || input === null) return { value: undefined, errors: [] };
+  let parsed: unknown = input;
+  if (typeof input === "string") {
+    if (!input.trim()) return { value: undefined, errors: [] };
+    try {
+      parsed = JSON.parse(input);
+    } catch (err) {
+      return { value: undefined, errors: [`Not valid JSON: ${(err as Error).message}`] };
+    }
+  }
+  if (!isPlainObject(parsed)) {
+    return { value: undefined, errors: ['Must be a JSON object keyed by model slug or "*", e.g. {"*": {"provider": {"zdr": true}}}.'] };
+  }
+  const errors: string[] = [];
+  const out: OpenRouterRequestParams = {};
+  const seen = new Map<string, string>();
+  const entries = Object.entries(parsed);
+  if (entries.length > OPENROUTER_PARAMS_MAX_ENTRIES) errors.push(`At most ${OPENROUTER_PARAMS_MAX_ENTRIES} model entries.`);
+  for (const [rawSlug, entry] of entries) {
+    const slug = rawSlug.trim();
+    if (PROTOTYPE_KEYS.has(slug)) {
+      errors.push(`${JSON.stringify(slug)} is not allowed as a model slug.`);
+      continue;
+    }
+    if (!slug) {
+      errors.push('A model slug is empty. Use "*" for every model.');
+      continue;
+    }
+    if (slug.length > OPENROUTER_PARAMS_MAX_SLUG_LENGTH || /[\s\p{Cc}]/u.test(slug)) {
+      errors.push(`Model slug ${JSON.stringify(slug.slice(0, 60))} is not a valid slug (no spaces, at most ${OPENROUTER_PARAMS_MAX_SLUG_LENGTH} characters).`);
+      continue;
+    }
+    const folded = slug.toLowerCase();
+    if (seen.has(folded)) {
+      errors.push(`Model slug ${JSON.stringify(slug)} appears twice (slugs match case-insensitively).`);
+      continue;
+    }
+    seen.set(folded, slug);
+    if (!isPlainObject(entry)) {
+      errors.push(`${pathOf(slug, [])} must be an object of request parameters.`);
+      continue;
+    }
+    for (const key of Object.keys(entry)) {
+      if (OPENROUTER_PROTECTED_PARAM_KEYS.has(key)) errors.push(`${pathOf(slug, [key])} is set by Callboard and can't be overridden.`);
+    }
+    checkValue(entry, slug, [], 1, errors);
+    if (Object.keys(entry).length > 0) out[slug] = entry;
+  }
+  if (errors.length === 0 && utf8Length(JSON.stringify(out)) > OPENROUTER_PARAMS_MAX_BYTES) {
+    errors.push(`Too large: at most ${OPENROUTER_PARAMS_MAX_BYTES / 1024} KiB of JSON.`);
+  }
+  if (errors.length > 0) return { value: undefined, errors };
+  return { value: Object.keys(out).length > 0 ? out : undefined, errors: [] };
+}
+
+/** A structural copy built from own enumerable keys only: no prototype is ever written through. */
+function cloneJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(cloneJson);
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) if (!PROTOTYPE_KEYS.has(key)) out[key] = cloneJson(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Deep merge: plain objects merge recursively, everything else (arrays,
+ * primitives, `null`) in `over` replaces. Neither input is mutated.
+ */
+export function deepMergeJson(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
+  const out = cloneJson(base) as Record<string, unknown>;
+  for (const key of Object.keys(over)) {
+    if (PROTOTYPE_KEYS.has(key)) continue;
+    const next = over[key];
+    const current = out[key];
+    out[key] = isPlainObject(current) && isPlainObject(next) ? deepMergeJson(current, next) : cloneJson(next);
+  }
+  return out;
+}
+
+/** The entry for `slug`, matched case-insensitively, or undefined. */
+function entryFor(params: OpenRouterRequestParams, slug: string): Record<string, unknown> | undefined {
+  const folded = slug.trim().toLowerCase();
+  if (!folded) return undefined;
+  for (const key of Object.keys(params)) {
+    if (key !== OPENROUTER_PARAMS_WILDCARD && key.trim().toLowerCase() === folded) return params[key];
+  }
+  return undefined;
+}
+
+/**
+ * The params that apply to a request for `slug`: `"*"` deep-merged with the
+ * slug's own entry. With no slug, `"*"` alone. Run-time safe on stored data: an
+ * invalid stored value applies nothing, and protected keys are dropped (save
+ * refuses them; this only matters for a hand-edited file). Returns `undefined`
+ * when nothing applies, plus the keys that were dropped so the caller can warn
+ * by name.
+ */
+export function resolveOpenRouterRequestParams(
+  stored: unknown,
+  slug: string | undefined,
+): { params: Record<string, unknown> | undefined; dropped: string[]; invalid: boolean } {
+  if (stored === undefined || stored === null) return { params: undefined, dropped: [], invalid: false };
+  // Validate structure (shape, prototype keys, caps); protected keys are stripped below rather than refusing everything.
+  const relaxed = isPlainObject(stored)
+    ? Object.fromEntries(
+        Object.entries(stored).map(([k, v]) => [
+          k,
+          isPlainObject(v) ? Object.fromEntries(Object.entries(v).filter(([key]) => !OPENROUTER_PROTECTED_PARAM_KEYS.has(key))) : v,
+        ]),
+      )
+    : stored;
+  const { value, errors } = validateOpenRouterRequestParams(relaxed);
+  if (errors.length > 0) return { params: undefined, dropped: [], invalid: true };
+  const dropped = isPlainObject(stored)
+    ? [...new Set(Object.values(stored).flatMap((v) => (isPlainObject(v) ? Object.keys(v).filter((k) => OPENROUTER_PROTECTED_PARAM_KEYS.has(k)) : [])))]
+    : [];
+  if (!value) return { params: undefined, dropped, invalid: false };
+  const wildcard = value[OPENROUTER_PARAMS_WILDCARD] ?? {};
+  const own = slug ? (entryFor(value, slug) ?? {}) : {};
+  const merged = deepMergeJson(wildcard, own);
+  return { params: Object.keys(merged).length > 0 ? merged : undefined, dropped, invalid: false };
+}
+
+/**
+ * Merge resolved params over a request body. The user wins on every key they
+ * set (protected keys never reach here). Returns a new object; `body` is not
+ * mutated.
+ */
+export function applyOpenRouterRequestParams<T extends Record<string, unknown>>(body: T, params: Record<string, unknown> | undefined): T {
+  if (!params) return body;
+  const safe: Record<string, unknown> = {};
+  for (const key of Object.keys(params)) if (!OPENROUTER_PROTECTED_PARAM_KEYS.has(key)) safe[key] = params[key];
+  return deepMergeJson(body, safe) as T;
+}
+
+/** The Settings textarea's text for a stored value: pretty JSON, or "" for none. */
+export function formatOpenRouterRequestParams(value: unknown): string {
+  return isPlainObject(value) && Object.keys(value).length > 0 ? JSON.stringify(value, null, 2) : "";
+}
+
+/**
+ * The model an OpenRouter slug names, without an `@preset/<name>` suffix
+ * (`vendor/model@preset/x` → `vendor/model`), for catalog lookups (prices,
+ * context window, reasoning efforts): a preset is OpenRouter configuration,
+ * not a different model. `undefined` for a bare `@preset/<name>`, which names
+ * no model. Never used to match request-parameter keys, which are verbatim.
+ */
+export function openRouterBaseSlug(slug: string): string | undefined {
+  const at = slug.indexOf("@preset/");
+  if (at < 0) return slug.trim() || undefined;
+  return slug.slice(0, at).trim() || undefined;
+}

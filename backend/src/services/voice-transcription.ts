@@ -19,7 +19,7 @@
  */
 import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
-import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
+import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable, withUserRequestParams } from "./openrouter-completion.js";
 import { resolveVoiceModel, resolveVoiceModelKind } from "./openrouter-voice-models.js";
 import { createLogger } from "../utils/logger.js";
 import { VOICE_NOT_CONFIGURED_MESSAGE, type TranscribeResponse, type VoiceModelKind } from "shared";
@@ -141,7 +141,8 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   let canFallBack = known === null;
   const request = () => ({
     url: resolveOpenRouterApiUrl(kind === "transcription" ? "/audio/transcriptions" : "/chat/completions", settings),
-    body: JSON.stringify(buildBody(kind, model, req)),
+    // The user's OpenRouter request parameters apply to the chat-completions route only: `/audio/transcriptions` is a different schema.
+    body: JSON.stringify(kind === "chat" ? withUserRequestParams(buildBody(kind, model, req), settings, "voice transcription") : buildBody(kind, model, req)),
   });
   let { url, body } = request();
 
@@ -169,7 +170,7 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   }
 }
 
-function buildBody(kind: VoiceModelKind, model: string, req: TranscribeAudioRequest): Record<string, unknown> {
+function buildBody(kind: VoiceModelKind, model: string, req: TranscribeAudioRequest): Record<string, unknown> & { model: string } {
   // Raw base64, not a data URL — both endpoints take the bytes and a format.
   const input_audio = { data: req.wav.toString("base64"), format: "wav" };
   if (kind === "transcription") {

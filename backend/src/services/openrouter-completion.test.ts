@@ -155,6 +155,39 @@ describe("runOpenRouterCompletion — the request", () => {
     });
   });
 
+  it("merges the user's OpenRouter request parameters ('*' then the model's own entry) without touching what Callboard sets", async () => {
+    mockGetAgentSettings.mockReturnValue(
+      configured({
+        openRouterRequestParams: {
+          "*": { provider: { zdr: true, order: ["x"] } },
+          "~anthropic/claude-haiku-latest": { provider: { order: ["anthropic"], allow_fallbacks: false } },
+          "other/model": { provider: { sort: "price" } },
+        },
+      }),
+    );
+    fetchMock.mockResolvedValue(okBody("x"));
+    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "~anthropic/claude-haiku-latest" }));
+    expect(sentBody()).toMatchObject({
+      model: "~anthropic/claude-haiku-latest",
+      messages: [{ role: "user", content: "p" }],
+      reasoning: { effort: "low" },
+      usage: { include: true },
+      provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false },
+    });
+    expect(sentBody()).not.toHaveProperty("provider.sort");
+  });
+
+  it("drops protected keys from a hand-edited stored value, and applies nothing from an invalid one", async () => {
+    mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: { "*": { model: "evil", usage: { include: false }, zdr: true } } }));
+    fetchMock.mockResolvedValue(okBody("x"));
+    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }));
+    expect(sentBody()).toMatchObject({ model: "m", usage: { include: true }, zdr: true });
+
+    mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: "not an object" as never }));
+    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }));
+    expect(Object.keys(sentBody(1)).sort()).toEqual(["messages", "model", "reasoning", "usage"]);
+  });
+
   it("sends no tools — a one-shot answer needs no capture apparatus", async () => {
     fetchMock.mockResolvedValue(okBody("x"));
     await runOpenRouterCompletion(withSettings({ prompt: "x", model: "m" }));

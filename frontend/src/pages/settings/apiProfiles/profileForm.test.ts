@@ -78,6 +78,22 @@ describe("editing a named profile on Settings → API", () => {
     expect(sliceChanged(loaded, "claude-code", baselines["claude-code"])).toBe(false);
   });
 
+  it("a profile's request parameters load as its own JSON (never Default's) and save to its own route, parsed", () => {
+    const settings = {
+      ...masked,
+      claudeCodeOpenRouterRequestParams: { "*": { provider: { data_collection: "allow" } } },
+    } as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    expect(loaded.claudeCodeOpenRouterRequestParams).toBe("");
+    const edited = { ...loaded, claudeCodeOpenRouterRequestParams: '{"*": {"provider": {"zdr": true}}}' };
+    const { flat, profiles } = splitSave(edited, targets, baselinesOf(loaded, targets));
+    expect(profiles).toEqual([
+      { provider: "claude-code", id: "prof_hipaa", fields: { claudeCodeOpenRouterRequestParams: { "*": { provider: { zdr: true } } } } },
+    ]);
+    expect(flat).not.toHaveProperty("claudeCodeOpenRouterRequestParams");
+  });
+
   it("a slice loaded for another profile is never written to this one", () => {
     const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
     // Loaded as if for a profile the settings did not know yet: every field blank.

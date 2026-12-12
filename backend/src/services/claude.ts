@@ -2358,7 +2358,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
         ...(mcpOpts?.resolvedEnvVars ?? {}),
         // User-configured API / auth / model overrides from Settings → API.
         // Applied after process.env so they take precedence.
-        ...getApiEnvOverrides(agentSettings),
+        ...getApiEnvOverrides(agentSettings, { claudeModel: claudeCodeModel }),
         // Propagate agent's MCP key alias so CLI-level re-resolution of ${MCP_KEY_ALIAS}
         // in .mcp.json templates also picks up the correct identity. A restricted
         // session (agent or pinned) gets exactly its own caller, or none.
@@ -2424,7 +2424,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
       repoConfigContributor,
       // A named API profile's credentials, endpoint and models at flag level,
       // and no credential helpers: after the lockdown, so it wins over it.
-      apiProfileContributor(() => agentSettings),
+      apiProfileContributor(
+        () => agentSettings,
+        () => queryOpts.options.model,
+      ),
       // Deny rules for Callboard's control files, and the refusal of a folder inside one.
       protectedPathsContributor,
       policyAskContributor({

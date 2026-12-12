@@ -166,7 +166,8 @@ export function defaultProfileFields<P extends ApiProfileProvider>(settings: Age
   const fields: Record<string, unknown> = {};
   for (const field of API_PROFILE_FIELDS[provider]) {
     const value = settings[field];
-    if (value !== undefined) fields[field] = value;
+    // A copy: object-valued fields (request parameters) must never be shared between profiles.
+    if (value !== undefined) fields[field] = structuredClone(value);
   }
   // pi's Default follows the old shared switch until it has its own value.
   if (provider === "pi" && settings.piDisablePromptCaching === undefined && settings.disablePromptCaching !== undefined) {
@@ -300,7 +301,7 @@ export function createApiProfile<P extends ApiProfileProvider>(provider: P, inpu
       } else {
         const source = findApiProfile(settings, provider, input.copyFrom);
         if (!source) throw new ApiProfileWriteError(`There is no ${PROVIDER_LABELS[provider]} profile to copy with that id.`, 404);
-        fields = { ...source.fields };
+        fields = structuredClone(source.fields);
         if (provider !== "openrouter") {
           link = source.openRouterProfileId ?? OPENROUTER_LINK_NONE;
           policy = { contentPolicy: source.contentPolicy ?? "contained", allowedHandoffProfiles: [...(source.allowedHandoffProfiles ?? [])] };

@@ -451,6 +451,9 @@ export async function buildPiExtras(
     ...(agentSettings.piBaseUrl?.trim() && { baseUrl: agentSettings.piBaseUrl.trim() }),
     ...(chatEffort && { effort: chatEffort }),
     ...(agentSettings.piDisablePromptCaching && { disablePromptCaching: true }),
+    // Applied by pi's request hook only when a request's model is on the openrouter provider.
+    ...(agentSettings.piOpenRouterRequestParams &&
+      Object.keys(agentSettings.piOpenRouterRequestParams).length > 0 && { openRouterRequestParams: agentSettings.piOpenRouterRequestParams }),
     ...(piResumePath && { resumeSessionPath: piResumePath }),
     // The accessor, not its value. sendMessage's `toolPermissionPolicy` holds this
     // same function and calls it per tool call; handing the adapter a

@@ -20,7 +20,7 @@
 import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { createLogger } from "../utils/logger.js";
-import type { AgentSettings } from "shared";
+import { applyOpenRouterRequestParams, resolveOpenRouterRequestParams, type AgentSettings } from "shared";
 
 const log = createLogger("openrouter-completion");
 
@@ -100,6 +100,20 @@ export function resolveUtilityModel(tier: "haiku" | "sonnet" | "opus", s: Effect
   const configured = s[TIER_SETTING[tier]];
   const slug = typeof configured === "string" ? configured.trim() : "";
   return slug || `~anthropic/claude-${tier}-latest`;
+}
+
+/**
+ * `body` with the user's {@link AgentSettings.openRouterRequestParams} for its
+ * model merged over it. Logs key names only, never values. An invalid stored
+ * value applies nothing (with a warning) rather than failing the call.
+ */
+export function withUserRequestParams<T extends Record<string, unknown> & { model: string }>(body: T, settings: EffectiveSettings, what: string): T {
+  const { params, dropped, invalid } = resolveOpenRouterRequestParams(settings.openRouterRequestParams, body.model);
+  if (invalid) log.warn(`OpenRouter request parameters in settings are invalid and were not applied to this ${what}. Fix them in Settings → API → OpenRouter.`);
+  if (dropped.length > 0) log.warn(`OpenRouter request parameters: ignored keys Callboard sets itself (${dropped.join(", ")})`);
+  if (!params) return body;
+  log.debug(`OpenRouter request parameters applied to ${what} (keys: ${Object.keys(params).join(", ")})`);
+  return applyOpenRouterRequestParams(body, params);
 }
 
 /** Raw shape of the fields we read from OpenRouter's chat-completions response. */
@@ -186,14 +200,20 @@ export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest):
 
   const url = resolveOpenRouterApiUrl("/chat/completions", settings);
   const effort = req.effort ?? "low";
-  const body = JSON.stringify({
-    model: req.model,
-    messages: [...(req.systemPrompt?.trim() ? [{ role: "system", content: req.systemPrompt }] : []), { role: "user", content: req.prompt }],
-    reasoning: { effort },
-    // Ask OpenRouter to attach real token counts and the actual charged cost,
-    // rather than leaving the caller to estimate from a price table.
-    usage: { include: true },
-  });
+  const body = JSON.stringify(
+    withUserRequestParams(
+      {
+        model: req.model,
+        messages: [...(req.systemPrompt?.trim() ? [{ role: "system", content: req.systemPrompt }] : []), { role: "user", content: req.prompt }],
+        reasoning: { effort },
+        // Ask OpenRouter to attach real token counts and the actual charged cost,
+        // rather than leaving the caller to estimate from a price table.
+        usage: { include: true },
+      },
+      settings,
+      "utility completion",
+    ),
+  );
 
   const started = Date.now();
   let lastErr: unknown;
