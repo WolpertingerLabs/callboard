@@ -31,12 +31,42 @@ vi.mock("../utils/logger.js", () => {
   return { createLogger: () => ({ debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") }) };
 });
 
-const { quickCompletion, generateChatTitle, describeHarnessFailure } = await import("./quick-completion.js");
+/**
+ * A fake Claude Code provider for the one entry point that runs on it: its
+ * query fails with the marker in the message, as an SDK error carrying a
+ * provider's response would. Every other provider (pi) is the real one.
+ */
+const claudeQueries = vi.hoisted(() => ({ count: 0, marker: "" }));
+vi.mock("../agents/factory.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../agents/factory.js")>();
+  return {
+    ...actual,
+    getAgentProvider: (kind: string) =>
+      kind === "claude-code"
+        ? {
+            buildToolServer: () => ({}),
+            query: () => {
+              claudeQueries.count++;
+              return {
+                [Symbol.asyncIterator]: () => ({
+                  next: () => Promise.reject(new Error(`API Error: 400 {"error":"could not parse ${claudeQueries.marker}"}`)),
+                }),
+              };
+            },
+          }
+        : actual.getAgentProvider(kind as never),
+  };
+});
+vi.mock("./claude-binary.js", () => ({ getClaudeCodeExecutablePath: async () => "/nonexistent/claude" }));
+
+const { quickCompletion, generateChatTitle, generateChatTitleFromTranscript, generateBranchName, describeHarnessFailure } =
+  await import("./quick-completion.js");
 const { reviewToolCall } = await import("./permission-review.js");
 const { ChatModelCompletionError } = await import("./chat-model-completion.js");
 const { resolveEffectiveSettings } = await import("./effective-settings.js");
 
 const MARKER = "MARKER-7c1f-user-said-something-private";
+claudeQueries.marker = MARKER;
 
 /** Error bodies that echo the request, keyed by the shape's name. */
 const ECHOES: Record<string, (body: string) => { status: number; type: string; text: string }> = {
@@ -177,5 +207,100 @@ describe("describeHarnessFailure", () => {
     ];
     for (const err of leaky) expect(describeHarnessFailure(err)).not.toContain(MARKER);
     expect(describeHarnessFailure(leaky[3])).toBe("ChatModelCompletionError/timeout (cause Error): The model took too long to answer");
+  });
+});
+
+/**
+ * One case per remaining entry point that logs a failed completion itself, so
+ * reverting any one of them to `err.message` fails here. (The compression
+ * route's log is pinned in routes/chats.supersede.test.ts.)
+ */
+describe("every utility entry point logs a failure without the provider's text", () => {
+  const echoing = () => settingsFor({ piProviderId: "openrouter", piModel: "openai/gpt-4o-mini", piApiKey: "fake-key", piBaseUrl: baseUrl });
+  const claudeCode = () =>
+    resolveEffectiveSettings({ kind: "chat", provider: "claude-code", meta: { provider: "claude-code" } }, { proxyMode: "local" } as AgentSettings);
+
+  it.each([
+    [
+      "generateChatTitleFromTranscript",
+      () => generateChatTitleFromTranscript(`user: ${MARKER}`, echoing()),
+      "warn generateChatTitleFromTranscript failed: ChatModelCompletionError/model_error",
+    ],
+    ["generateBranchName", () => generateBranchName(`add ${MARKER}`, echoing()), "warn generateBranchName failed: ChatModelCompletionError/model_error"],
+  ])("%s on a named pi profile", async (_name, run, expected) => {
+    shape = "openai";
+    expect(await run()).toBeNull();
+    expect(echoed).toBe(true);
+    expect(lines.some((l) => l.startsWith(expected))).toBe(true);
+    for (const line of lines) expect(line).not.toContain(MARKER);
+  });
+
+  it("quickCompletion's Claude Code path, and generateChatTitle above it", async () => {
+    claudeQueries.count = 0;
+    expect(await generateChatTitle(`Please help with ${MARKER}`, claudeCode())).toBeNull();
+    expect(claudeQueries.count).toBe(1);
+    expect(lines.some((l) => l.startsWith("error quickCompletion failed: Error"))).toBe(true);
+    expect(lines.some((l) => l.startsWith("warn generateChatTitle failed: Error"))).toBe(true);
+    for (const line of lines) expect(line).not.toContain(MARKER);
+  });
+});
+
+/**
+ * OpenRouter as the utility backend. Every attempt fails with the prompt
+ * echoed back, in each form a failure takes there: an HTTP error body (a 500,
+ * retried), a 200 carrying the provider's error in band (retried), and a
+ * final 502. The retry warnings must name the error and status, nothing more.
+ */
+describe("the OpenRouter utility path", () => {
+  let orServer: Server;
+  let orBase = "";
+  let orRequests = 0;
+  let orEchoed = false;
+
+  beforeAll(async () => {
+    orServer = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        orRequests++;
+        const prompt = JSON.stringify(JSON.parse(body).messages.slice(-1));
+        if (orRequests === 2) {
+          const text = JSON.stringify({ error: { message: `Provider returned error: could not parse ${prompt}`, code: 400 } });
+          orEchoed ||= text.includes(MARKER);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(text);
+          return;
+        }
+        const text = `upstream failed for request ${prompt}`;
+        orEchoed ||= text.includes(MARKER);
+        res.writeHead(orRequests === 1 ? 500 : 502, { "content-type": "text/plain" });
+        res.end(text);
+      });
+    });
+    await new Promise<void>((r) => orServer.listen(0, "127.0.0.1", () => r()));
+    orBase = `http://127.0.0.1:${(orServer.address() as { port: number }).port}/api/v1`;
+  });
+
+  afterAll(() => orServer.close());
+
+  it("generateChatTitle logs attempt, error name and status only", async () => {
+    const settings = resolveEffectiveSettings({ kind: "chat", provider: "claude-code", meta: { provider: "claude-code" } }, {
+      proxyMode: "local",
+      openRouterApiKey: "sk-or-fake",
+      openRouterBaseUrl: orBase,
+      openRouterUtilityCompletions: true,
+    } as AgentSettings);
+
+    expect(await generateChatTitle(`Please help with ${MARKER}`, settings)).toBeNull();
+
+    expect(orRequests).toBe(3);
+    expect(orEchoed).toBe(true);
+    const retries = lines.filter((l) => l.startsWith("warn OpenRouter completion attempt"));
+    expect(retries).toEqual([
+      expect.stringContaining("attempt 1 of 3 failed (OpenRouterHttpError HTTP 500)"),
+      expect.stringContaining("attempt 2 of 3 failed (OpenRouterInBandError)"),
+    ]);
+    expect(lines.some((l) => l.startsWith("warn generateChatTitle failed: OpenRouterHttpError"))).toBe(true);
+    for (const line of lines) expect(line).not.toContain(MARKER);
   });
 });

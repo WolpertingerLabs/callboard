@@ -163,6 +163,11 @@ export class OpenRouterHttpError extends Error {
   }
 }
 
+/** A 200 whose body is an `error` object: a provider failure routed through OpenRouter. Retried like a network error. */
+export class OpenRouterInBandError extends Error {
+  override readonly name = "OpenRouterInBandError";
+}
+
 /**
  * An attempt that was aborted, re-thrown under a name {@link isRetryable}
  * recognizes and a message that says WHO aborted it.
@@ -226,7 +231,12 @@ export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest):
       // Logged here rather than at the top of the next iteration so the number
       // names the attempt that actually failed, counting the way a human does.
       const wait = RETRY_DELAYS_MS[attempt - 1];
-      log.warn(`OpenRouter completion attempt ${attempt} of ${MAX_ATTEMPTS} failed (${(err as Error)?.message}) — retrying in ${wait}ms`);
+      // Name and status only: the message carries OpenRouter's response body or
+      // the provider's in-band error, and either can echo the prompt (a chat's
+      // first message for a title, a tool call's input for a review).
+      const status = (err as { status?: unknown })?.status;
+      const what = `${err instanceof Error ? err.name : typeof err}${typeof status === "number" ? ` HTTP ${status}` : ""}`;
+      log.warn(`OpenRouter completion attempt ${attempt} of ${MAX_ATTEMPTS} failed (${what}) — retrying in ${wait}ms`);
       await delay(wait);
     }
   }
@@ -290,7 +300,7 @@ async function sendCompletion(opts: {
   const json = (await res.json()) as RawCompletionResponse;
   // A 200 with an `error` object happens on provider-side failures routed
   // through OR. Surface it as an error rather than as an empty title.
-  if (json.error?.message) throw new Error(`OpenRouter returned an error: ${json.error.message}`);
+  if (json.error?.message) throw new OpenRouterInBandError(`OpenRouter returned an error: ${json.error.message}`);
 
   const content = json.choices?.[0]?.message?.content;
   const text = typeof content === "string" ? content.trim() : "";
