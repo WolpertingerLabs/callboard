@@ -171,14 +171,26 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
   if (origin?.harness && origin.harness !== "claude-code" && origin.profileId !== DEFAULT_API_PROFILE_ID) {
     log.debug(`quickCompletion — backend=${origin.harness} (the chat's own API profile), effort=${effort}`);
     const started = Date.now();
-    const text = await runChatModelCompletion({
-      provider: origin.harness,
-      prompt,
-      ...(systemPrompt && { systemPrompt }),
-      settings,
-      ...(signal && { signal }),
-      timeoutMs: CHAT_HARNESS_UTILITY_TIMEOUT_MS,
-    });
+    let text: string;
+    try {
+      text = await runChatModelCompletion({
+        provider: origin.harness,
+        prompt,
+        ...(systemPrompt && { systemPrompt }),
+        settings,
+        ...(signal && { signal }),
+        timeoutMs: CHAT_HARNESS_UTILITY_TIMEOUT_MS,
+      });
+    } catch (err) {
+      // Callers degrade quietly (a default title, a review escalated to the
+      // human), so this is the one place a broken profile shows up, e.g. a pi
+      // profile still naming a model pi has since retired. The message names
+      // the model and provider, never the prompt.
+      if (!signal?.aborted) {
+        log.warn(`quickCompletion on ${origin.harness} API profile "${origin.profileId}" failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      throw err;
+    }
     return { text, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, durationMs: Date.now() - started };
   }
 

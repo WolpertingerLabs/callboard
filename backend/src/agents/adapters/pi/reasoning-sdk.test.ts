@@ -25,6 +25,27 @@ describe("pi SDK thinking effort conformance", () => {
     expect(() => assertPiModelReasoningEffort(model, "xhigh")).toThrow("cannot express");
     expect(() => assertPiModelReasoningEffort(model, "high")).not.toThrow();
   });
+  it("names a slug in neither catalog instead of offering effort none", async () => {
+    // What happened to `openai/o3` after pi 1.10 dropped it and OpenRouter
+    // stopped listing it: synthesis has no data, so `reasoning: false` is a guess.
+    const agentDir = resolvePiAgentDir();
+    const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false });
+    const unlisted = findPiModel(runtime, "openrouter", "openai/callboard-test-unlisted", null)!;
+    expect(() => assertPiModelReasoningEffort(unlisted, "high")).toThrow(/neither pi's model catalog nor OpenRouter's model listing/);
+    expect(() => assertPiModelReasoningEffort(unlisted, "none")).not.toThrow();
+    expect(() => assertPiModelReasoningEffort(unlisted, undefined)).not.toThrow();
+
+    // A listed slug without reasoning keeps the ordinary refusal.
+    const listed = findPiModel(runtime, "openrouter", "openai/callboard-test-listed", {
+      id: "openai/callboard-test-listed",
+      name: "Listed",
+      contextLength: 1000,
+      promptPrice: "0",
+      completionPrice: "0",
+      supportedParameters: [],
+    })!;
+    expect(() => assertPiModelReasoningEffort(listed, "high")).toThrow(/choose one of: none/);
+  });
   it("keeps explicit SDK null restrictions and supported xhigh mappings", () => {
     const model = { reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "xhigh" } };
     expect(piModelReasoningEfforts(model)).toEqual(sdk.getSupportedThinkingLevels(model as never).map((level: string) => (level === "off" ? "none" : level)));

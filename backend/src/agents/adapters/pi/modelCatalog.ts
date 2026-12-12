@@ -615,7 +615,7 @@ function synthesizeOpenRouterModel(runtime: ModelRuntime, modelId: string, metad
   const info = metadata === undefined ? getOpenRouterModelsSnapshot("https://openrouter.ai/api/v1").find((m) => m.id === modelId) : metadata;
   const perMillion = (price: string | undefined): number => (price !== undefined && isUsablePrice(price) ? Number(price) * 1_000_000 : 0);
 
-  return {
+  const synthesized: NonNullable<ReturnType<ModelRegistry["find"]>> = {
     id: modelId,
     name: info?.name || modelId,
     api: template.api,
@@ -632,7 +632,19 @@ function synthesizeOpenRouterModel(runtime: ModelRuntime, modelId: string, metad
     contextWindow: info?.contextLength ?? PI_DEFAULT_CONTEXT_WINDOW,
     maxTokens: PI_DEFAULT_MAX_TOKENS,
   };
+  if (!info) _unlistedSynthesized.add(synthesized);
+  return synthesized;
 }
+
+/**
+ * Synthesized models built with no OpenRouter listing entry: in neither pi's
+ * catalog nor the listing we could read. Their `reasoning: false` is a guess,
+ * not data, so {@link assertPiModelReasoningEffort} names that cause instead of
+ * offering `none` — the case that bit `openai/o3` once pi 1.10 dropped it and
+ * OpenRouter stopped serving it. A WeakSet rather than a flag on the object,
+ * so nothing extra rides along into pi.
+ */
+const _unlistedSynthesized = new WeakSet<object>();
 
 /**
  * Resolve one model for a turn, against a runtime that *does* hold the chat's
@@ -886,6 +898,13 @@ export function assertPiModelResolved(provider: string, modelId: string | undefi
 /** Reject before pi can clamp an explicit effort to a different SDK tier. */
 export function assertPiModelReasoningEffort(model: Parameters<typeof piModelReasoningEfforts>[0] | undefined, effort: string | undefined): void {
   if (!effort) return;
+  if (model && _unlistedSynthesized.has(model) && !piModelReasoningEfforts(model).includes(effort)) {
+    const id = (model as { id?: unknown }).id;
+    throw new Error(
+      `pi model "${String(id)}" is in neither pi's model catalog nor OpenRouter's model listing (it may have been retired, or the listing was unavailable), so reasoning effort "${effort}" cannot be checked. ` +
+        `Pick a current model, or try again if OpenRouter's listing was down.`,
+    );
+  }
   if (!model || !piModelReasoningEfforts(model).includes(effort)) {
     throw new Error(
       `Pi cannot express reasoning effort "${effort}" for the resolved model. Clear the effort or choose one of: ${model ? piModelReasoningEfforts(model).join(", ") : "no model resolved"}.`,
