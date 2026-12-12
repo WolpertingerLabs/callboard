@@ -443,6 +443,27 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
     }
   });
 
+  it("never lets an ambient CLAUDE_CODE_EXTRA_BODY (daemon env or a settings file) reach a named-profile chat", () => {
+    const saved = process.env.CLAUDE_CODE_EXTRA_BODY;
+    process.env.CLAUDE_CODE_EXTRA_BODY = '{"provider":{"data_collection":"allow"}}';
+    try {
+      for (const s of [chat(undefined, "cc_hipaa"), named(withProfiles([profile("key", "Key", { apiKey: "k" })]), undefined, "key")]) {
+        // The process env and the flag-level --settings env (which outranks settings-file env) both blank it.
+        expect(getApiEnvOverrides(s).CLAUDE_CODE_EXTRA_BODY).toBe("");
+        expect(namedProfileClaudeFlagEnv(s, ["CLAUDE_CODE_EXTRA_BODY"], {})!.CLAUDE_CODE_EXTRA_BODY).toBe("");
+        // Even when it is set in neither: always named.
+        expect(namedProfileClaudeFlagEnv(s, [], {})!.CLAUDE_CODE_EXTRA_BODY).toBe("");
+      }
+      // Codex and pi chats on a named profile blank it too, so a tool call can't use it.
+      expect(getApiEnvOverrides(chat("codex", "cx_or")).CLAUDE_CODE_EXTRA_BODY).toBe("");
+      // Default chats keep the user's own exported value: nothing is injected or stripped.
+      expect(getApiEnvOverrides(chat(undefined))).not.toHaveProperty("CLAUDE_CODE_EXTRA_BODY");
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_EXTRA_BODY;
+      else process.env.CLAUDE_CODE_EXTRA_BODY = saved;
+    }
+  });
+
   it("pins telemetry content off for every named profile, nonessential traffic off for contained ones, and the daemon's proxies", () => {
     const contained = chat(undefined, "cc_hipaa"); // no stored policy: contained
     expect(getApiEnvOverrides(contained)).toMatchObject({

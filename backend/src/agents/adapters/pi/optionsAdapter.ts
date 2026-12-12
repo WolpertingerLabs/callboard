@@ -37,7 +37,7 @@ import {
   type CreateAgentSessionFromServicesOptions,
   type ToolDefinition as PiToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { EffortLevel } from "shared/types/index.js";
+import type { EffortLevel, OpenRouterRequestParams } from "shared/types/index.js";
 import { DATA_DIR } from "../../../utils/paths.js";
 import { createLogger } from "../../../utils/logger.js";
 import { customSkillsService } from "../../../services/custom-skills-service.js";
@@ -85,6 +85,11 @@ export interface PiRunOptions {
    * (an `APPEND_SYSTEM.md` it discovers). Additive: pi's own prompt is kept.
    */
   appendSystemPrompt?: string[];
+  /**
+   * The user's OpenRouter request parameters (`AgentSettings.piOpenRouterRequestParams`),
+   * merged into each request whose model is on the `openrouter` provider. See `openRouterParams.ts`.
+   */
+  openRouterRequestParams?: OpenRouterRequestParams;
 }
 
 /** pi's default provider when settings name none. */

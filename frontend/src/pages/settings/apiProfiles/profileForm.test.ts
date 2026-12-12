@@ -78,6 +78,71 @@ describe("editing a named profile on Settings → API", () => {
     expect(sliceChanged(loaded, "claude-code", baselines["claude-code"])).toBe(false);
   });
 
+  it("a profile's request parameters load as its own JSON (never Default's) and save to its own route, parsed", () => {
+    const settings = {
+      ...masked,
+      claudeCodeOpenRouterRequestParams: { "*": { provider: { data_collection: "allow" } } },
+    } as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    expect(loaded.claudeCodeOpenRouterRequestParams).toBe("");
+    const edited = { ...loaded, claudeCodeOpenRouterRequestParams: '{"*": {"provider": {"zdr": true}}}' };
+    const { flat, profiles } = splitSave(edited, targets, baselinesOf(loaded, targets));
+    expect(profiles).toEqual([
+      { provider: "claude-code", id: "prof_hipaa", fields: { claudeCodeOpenRouterRequestParams: { "*": { provider: { zdr: true } } } } },
+    ]);
+    expect(flat).not.toHaveProperty("claudeCodeOpenRouterRequestParams");
+  });
+
+  it("reformatting a profile's request parameters (whitespace only) is not an unsaved change and writes nothing", () => {
+    const settings = {
+      ...masked,
+      apiProfiles: {
+        ...masked.apiProfiles,
+        "claude-code": [
+          {
+            ...masked.apiProfiles!["claude-code"]![0],
+            fields: { ...masked.apiProfiles!["claude-code"]![0].fields, claudeCodeOpenRouterRequestParams: { "*": { zdr: true } } },
+          },
+        ],
+      },
+    } as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    const baselines = baselinesOf(loaded, targets);
+    const reformatted = { ...loaded, claudeCodeOpenRouterRequestParams: loaded.claudeCodeOpenRouterRequestParams + "\n\n" };
+    expect(sliceDirty(reformatted, settings, "claude-code", "prof_hipaa")).toBe(false);
+    expect(sliceChanged(reformatted, "claude-code", baselines["claude-code"])).toBe(false);
+    expect(splitSave(reformatted, targets, baselines).profiles).toEqual([]);
+  });
+
+  it.each([
+    ["cleared", ""],
+    ["replaced with {}", "{}"],
+  ])("a named profile's invalid stored value (a hand-edited string) shows as stored, and %s it is sent as a clear", (_name, draft) => {
+    const settings = {
+      ...masked,
+      apiProfiles: {
+        ...masked.apiProfiles,
+        "claude-code": [
+          {
+            ...masked.apiProfiles!["claude-code"]![0],
+            fields: { ...masked.apiProfiles!["claude-code"]![0].fields, claudeCodeOpenRouterRequestParams: "oops" },
+          },
+        ],
+      },
+    } as unknown as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    expect(loaded.claudeCodeOpenRouterRequestParams).toBe('"oops"');
+    const baselines = baselinesOf(loaded, targets);
+    const edited = { ...loaded, claudeCodeOpenRouterRequestParams: draft };
+    expect(sliceChanged(edited, "claude-code", baselines["claude-code"])).toBe(true);
+    expect(splitSave(edited, targets, baselines).profiles).toEqual([
+      { provider: "claude-code", id: "prof_hipaa", fields: { claudeCodeOpenRouterRequestParams: "" } },
+    ]);
+  });
+
   it("a slice loaded for another profile is never written to this one", () => {
     const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
     // Loaded as if for a profile the settings did not know yet: every field blank.

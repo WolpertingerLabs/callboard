@@ -266,7 +266,7 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
           // routing Claude Code through OpenRouter had that override applied to
           // their chats but NOT to their titles and branch names — those quietly
           // went to whatever the ambient environment pointed at.
-          ...getApiEnvOverrides(settings),
+          ...getApiEnvOverrides(settings, { claudeModel: model }),
           // Prevent "cannot be launched inside another Claude Code session" errors
           CLAUDECODE: undefined,
         },
