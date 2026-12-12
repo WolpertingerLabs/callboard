@@ -97,12 +97,26 @@ export interface ChatModelCompletionOptions {
   settings: EffectiveSettings;
 }
 
-export class ChatModelCompletionError extends Error {}
+/**
+ * Why a one-shot completion failed. `kind` and `cause` are for callers that
+ * log: the message of a `model_error` or `harness_error` can carry the
+ * provider's response text, which may echo the prompt back.
+ */
+export class ChatModelCompletionError extends Error {
+  override readonly name = "ChatModelCompletionError";
+  constructor(
+    message: string,
+    readonly kind: "cancelled" | "timeout" | "config" | "harness_error" | "model_error" | "no_text",
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+  }
+}
 
 /** Run `prompt` once on the chat's harness/model and return the assistant's text. */
 export async function runChatModelCompletion(opts: ChatModelCompletionOptions): Promise<string> {
   const { provider } = opts;
-  if (opts.signal?.aborted) throw new ChatModelCompletionError("Cancelled before it started");
+  if (opts.signal?.aborted) throw new ChatModelCompletionError("Cancelled before it started", "cancelled");
 
   const agentSettings = opts.settings;
   const workDir = mkdtempSync(join(tmpdir(), "callboard-chat-completion-"));
@@ -140,8 +154,12 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
       else if (event.type === "result" && event.status === "error") failure = event.reason || "the model returned an error";
     }
   } catch (err) {
-    if (abortController.signal.aborted) throw new ChatModelCompletionError(opts.signal?.aborted ? "Cancelled" : "The model took too long to answer");
-    throw new ChatModelCompletionError((err as Error).message || String(err));
+    if (abortController.signal.aborted) {
+      throw opts.signal?.aborted
+        ? new ChatModelCompletionError("Cancelled", "cancelled")
+        : new ChatModelCompletionError("The model took too long to answer", "timeout");
+    }
+    throw new ChatModelCompletionError((err as Error).message || String(err), "harness_error", { cause: err });
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onAbort);
@@ -156,7 +174,11 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
   }
 
   const text = texts.join("\n\n").trim();
-  if (!text) throw new ChatModelCompletionError(failure ? `The model did not answer: ${failure}` : "The model returned no text");
+  if (!text) {
+    throw failure
+      ? new ChatModelCompletionError(`The model did not answer: ${failure}`, "model_error")
+      : new ChatModelCompletionError("The model returned no text", "no_text");
+  }
   return text;
 }
 
@@ -199,7 +221,7 @@ async function addHarnessOptions(
   if (provider === "codex") {
     const codexRoute = await resolveCodexExecutionRoute(agentSettings, workDir);
     if (!codexRoute.mcpServerNames) {
-      throw new ChatModelCompletionError("Could not read the Codex configuration, so its MCP servers could not be switched off for the summary run");
+      throw new ChatModelCompletionError("Could not read the Codex configuration, so its MCP servers could not be switched off for the summary run", "config");
     }
     const codex = await buildCodexExtras({ ...ctx, codexRoute });
     // Lockdown forces read-only/never in the adapter whatever the global

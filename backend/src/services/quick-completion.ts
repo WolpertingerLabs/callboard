@@ -33,7 +33,8 @@ import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
 import { effectiveProvenance, type EffectiveSettings } from "./effective-settings.js";
-import { runChatModelCompletion } from "./chat-model-completion.js";
+import { ChatModelCompletionError, runChatModelCompletion } from "./chat-model-completion.js";
+import { PiModelRefusalError } from "../agents/adapters/pi/errors.js";
 import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
@@ -171,14 +172,30 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
   if (origin?.harness && origin.harness !== "claude-code" && origin.profileId !== DEFAULT_API_PROFILE_ID) {
     log.debug(`quickCompletion — backend=${origin.harness} (the chat's own API profile), effort=${effort}`);
     const started = Date.now();
-    const text = await runChatModelCompletion({
-      provider: origin.harness,
-      prompt,
-      ...(systemPrompt && { systemPrompt }),
-      settings,
-      ...(signal && { signal }),
-      timeoutMs: CHAT_HARNESS_UTILITY_TIMEOUT_MS,
-    });
+    let text: string;
+    try {
+      text = await runChatModelCompletion({
+        provider: origin.harness,
+        prompt,
+        ...(systemPrompt && { systemPrompt }),
+        settings,
+        ...(signal && { signal }),
+        timeoutMs: CHAT_HARNESS_UTILITY_TIMEOUT_MS,
+      });
+    } catch (err) {
+      // Callers degrade quietly (a default title, a review escalated to the
+      // human), so this is the one place a broken profile shows up, e.g. a pi
+      // profile still naming a model pi has since retired. Structure only: a
+      // provider's error body can echo the request, and the request is chat
+      // content. See describeHarnessFailure.
+      if (!signal?.aborted) {
+        const model = profileModelId(origin.harness, settings);
+        log.warn(
+          `quickCompletion on ${origin.harness} API profile "${origin.profileId}"${model ? ` (model "${model}")` : ""} failed: ${describeHarnessFailure(err)}`,
+        );
+      }
+      throw err;
+    }
     return { text, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, durationMs: Date.now() - started };
   }
 
@@ -314,11 +331,44 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
 
     return { text, usage, durationMs };
   } catch (err: any) {
-    log.error(`quickCompletion failed: ${err.message}`);
+    log.error(`quickCompletion failed: ${describeHarnessFailure(err)}`);
     throw err;
   } finally {
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** The model a chat-harness utility run uses: the profile's own, since quickCompletion names none. */
+function profileModelId(harness: string, settings: EffectiveSettings): string | undefined {
+  if (harness === "pi") return settings.piModel?.trim() || undefined;
+  if (harness === "codex") return (settings.codexUseOpenRouter ? settings.codexOpenRouterModel : settings.codexModel)?.trim() || undefined;
+  return undefined;
+}
+
+/**
+ * A log-safe description of a failed completion: a utility run (title,
+ * branch name, permission review) on any backend, or a chat-harness run such
+ * as a compression summary. Every catch that logs one of those uses this.
+ *
+ * Never the error text in general: a `model_error` carries the provider's
+ * response, and providers echo the request back (pydantic `detail[].input`,
+ * "could not parse request body {…}", `Invalid value: '…'`), so the prompt,
+ * built from the chat's messages or a tool call's input, would land in the
+ * log. Only Callboard's own refusals ({@link PiModelRefusalError}), whose
+ * messages are built from settings alone, and the fixed messages of the
+ * failure kinds Callboard raises itself are logged in full. A cause's message
+ * never is.
+ */
+export function describeHarnessFailure(err: unknown): string {
+  for (let e: unknown = err, depth = 0; e && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
+    if (e instanceof PiModelRefusalError) return `${e.name}/${e.code}: ${e.message}`;
+  }
+  if (err instanceof ChatModelCompletionError) {
+    const cause = err.cause instanceof Error ? ` (cause ${err.cause.name})` : "";
+    const own = err.kind === "cancelled" || err.kind === "timeout" || err.kind === "no_text" || err.kind === "config";
+    return `${err.name}/${err.kind}${cause}${own ? `: ${err.message}` : ""}`;
+  }
+  return err instanceof Error ? err.name : typeof err;
 }
 
 /** Promise that resolves to undefined after ms. Used as a race timeout. */
@@ -353,7 +403,7 @@ export async function generateChatTitle(firstMessage: string, settings: Effectiv
     if (!title || title.length > 100) return null;
     return title;
   } catch (err: any) {
-    log.warn(`generateChatTitle failed: ${err.message}`);
+    log.warn(`generateChatTitle failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }
@@ -391,7 +441,7 @@ export async function generateChatTitleFromTranscript(transcript: string, settin
     if (!title || title.length > 100) return null;
     return title;
   } catch (err: any) {
-    log.warn(`generateChatTitleFromTranscript failed: ${err.message}`);
+    log.warn(`generateChatTitleFromTranscript failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }
@@ -434,7 +484,7 @@ export async function generateBranchName(request: string, settings: EffectiveSet
 
     return branch;
   } catch (err: any) {
-    log.warn(`generateBranchName failed: ${err.message}`);
+    log.warn(`generateBranchName failed: ${describeHarnessFailure(err)}`);
     return null;
   }
 }

@@ -34,7 +34,7 @@
  */
 import { homedir } from "node:os";
 import type { PermissionCategory } from "../agents/permissions/ToolPermissionPolicy.js";
-import { quickCompletion, type QuickCompletionOptions, type QuickCompletionResult } from "./quick-completion.js";
+import { describeHarnessFailure, quickCompletion, type QuickCompletionOptions, type QuickCompletionResult } from "./quick-completion.js";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { createLogger } from "../utils/logger.js";
 import { redactToolInputForReview } from "./tool-input-redaction.js";
@@ -308,7 +308,7 @@ export async function reviewToolCall(req: ReviewRequest, opts: ReviewOptions): P
         reason: ended === "timeout" ? `Reviewer timed out after ${Math.round(timeoutMs / 1000)}s.` : "Review cancelled.",
         failure: ended,
       };
-    log.warn(`Reviewer call failed for ${req.toolName}: ${err instanceof Error ? err.message : String(err)}`);
+    log.warn(`Reviewer call failed for ${req.toolName}: ${describeHarnessFailure(err)}`);
     return { verdict: "escalate", reason: "Reviewer unavailable (error).", failure: "error" };
   } finally {
     clearTimeout(timer);

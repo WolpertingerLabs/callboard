@@ -60,7 +60,7 @@ import { sessionRegistry } from "../services/session-registry.js";
 import { getSessionProviders } from "../agents/factory.js";
 import { isRetiredProvider, isRoutableProvider, RETIRED_PROVIDER_LABELS, type InternalProviderKind } from "../agents/ports/AgentProvider.js";
 import { providerLabel } from "../agents/handoff.js";
-import { generateChatTitleFromTranscript } from "../services/quick-completion.js";
+import { describeHarnessFailure, generateChatTitleFromTranscript } from "../services/quick-completion.js";
 import {
   ASIDE_MAX_PROMPT_CHARS,
   ASIDE_ROLE,
@@ -2334,7 +2334,7 @@ chatsRouter.post("/:id/compress/preview", async (req, res) => {
       log.info(`Compression summary for ${chat.id} cancelled by the client`);
       return;
     }
-    log.error(`Compression summary for ${chat.id} failed: ${error}`);
+    log.error(`Compression summary for ${chat.id} failed: ${describeHarnessFailure(error)}`);
     if (!res.headersSent) res.status(502).json({ error: `Could not generate a summary: ${error.message}` });
   }
 });
