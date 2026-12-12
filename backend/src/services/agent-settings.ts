@@ -935,6 +935,11 @@ const CLAUDE_CODE_CREDENTIAL_VARS = [
   "CLAUDE_CODE_USE_ANTHROPIC_AWS",
   "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
   "CLAUDE_CODE_USE_GATEWAY",
+  // Not a credential, but it decides where a request ends up: on a gateway such
+  // as OpenRouter its `provider` object picks the upstream and its data policy
+  // (`data_collection`, `zdr`). So a named profile always sets it, to its own
+  // value or "", and an ambient one never joins.
+  "CLAUDE_CODE_EXTRA_BODY",
 ] as const;
 /** Claude Code's model variables; a named profile sets every one (blank ones to ""). */
 const CLAUDE_CODE_MODEL_VARS = [
@@ -965,12 +970,15 @@ export const CLAUDE_ROUTE_VAR_EXCEPTIONS: ReadonlySet<string> = new Set([
 /**
  * Whether `name` can choose where Claude Code sends a request, or with which
  * credential: every `ANTHROPIC_*` variable, every `CLAUDE_CODE_USE_*` provider
- * switch, Bedrock's bearer tokens, and the `CLAUDE_*` endpoints, tokens and
- * keys. A named profile sets those it uses and blanks every other one present.
+ * switch, Bedrock's bearer tokens, the `CLAUDE_*` endpoints, tokens and
+ * keys, and `CLAUDE_CODE_EXTRA_BODY` (JSON merged into every request body, which
+ * on a gateway can choose the upstream provider and its data policy). A named
+ * profile sets those it uses and blanks every other one present.
  */
 export function isClaudeRouteVar(name: string): boolean {
   if (CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name)) return false;
   return (
+    name === "CLAUDE_CODE_EXTRA_BODY" ||
     name.startsWith("ANTHROPIC_") ||
     name.startsWith("CLAUDE_CODE_USE_") ||
     name.startsWith("AWS_BEARER_TOKEN_") ||
