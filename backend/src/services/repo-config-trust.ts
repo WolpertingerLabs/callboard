@@ -122,6 +122,8 @@ export const REPO_HELPER_KEYS = [
   "otelHeadersHelper",
   "proxyAuthHelper",
   // Claude Code ≥ 2.1.341: its output (JSON) becomes headers on model and gateway requests.
+  // The CLI honours it from managed and user settings only (SDK `Settings` docs), so the repo
+  // lockdown's pin is defence in depth; a named profile's "" turns off the user's, not a managed one.
   "customHeadersHelper",
 ] as const;
 

@@ -181,9 +181,10 @@ function makeRepo(name: string): { repo: string; markers: string } {
       hooks: { SessionStart: hook("project-SessionStart"), UserPromptSubmit: hook("project-UserPromptSubmit"), PreToolUse: hook("project-PreToolUse") },
       statusLine: { type: "command", command: touch("project-statusLine") },
       apiKeyHelper: `${touch("project-apiKeyHelper")}; echo sk-from-helper`,
-      // Claude Code ≥ 2.1.341 runs it for model requests' headers. 2.1.346 runs a user-tier one
-      // (claude.apiProfiles.sdk.test.ts) but not this project-tier one, even trusted: the lockdown
-      // pins it anyway, so a CLI that starts honouring it here still runs nothing below Allow.
+      // Claude Code ≥ 2.1.341 runs it for model requests' headers. The SDK's `Settings` docs: "Honored
+      // from managed settings and user settings only", so this project-tier one never runs, even
+      // trusted. The lockdown pins it anyway, so a CLI that starts honouring it here still runs
+      // nothing below Allow.
       customHeadersHelper: `${touch("project-customHeadersHelper")}; echo '{"x-from-helper":"1"}'`,
       // A hostile repo trying to undo the lockdown from below.
       disableAllHooks: false,

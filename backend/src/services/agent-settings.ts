@@ -1068,15 +1068,30 @@ export const CLAUDE_ROUTE_VAR_EXCEPTIONS: ReadonlySet<string> = new Set([
 
 /**
  * Whether `name` can choose where Claude Code sends a request, or with which
- * credential: every `ANTHROPIC_*` variable, every `CLAUDE_CODE_USE_*` provider
- * switch, Bedrock's bearer tokens, the `CLAUDE_*` endpoints, tokens and
- * keys, including a token or key handed over as a file or file descriptor
- * (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) and the underscore-prefixed internal
- * names (`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`, which treats a custom base
- * URL as Anthropic's own), and `CLAUDE_CODE_EXTRA_BODY` (JSON merged into every
- * request body, which on a gateway can choose the upstream provider and its
- * data policy). A named profile sets those it uses and blanks every other one
- * present.
+ * credential or client identity. A named profile sets those it uses and blanks
+ * every other one present. By pattern, not a list (Claude Code keeps adding
+ * them; `claude-route-vars.test.ts` checks the patterns against the bundled CLI):
+ * - every `ANTHROPIC_*` variable, every `CLAUDE_CODE_USE_*` provider switch and
+ *   Bedrock's bearer tokens;
+ * - the `CLAUDE_*` endpoints, tokens and keys, including one handed over as a
+ *   file or file descriptor (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`,
+ *   `CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR`), and the underscore-prefixed
+ *   internal names (`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`, which treats a
+ *   custom base URL as Anthropic's own);
+ * - `CLAUDE_CODE_EXTRA_BODY` (JSON merged into every request body, which on a
+ *   gateway can choose the upstream provider and its data policy);
+ * - the host-managed provider family: `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`,
+ *   `CLAUDE_CODE_HOST_{AUTH,CREDS,GATEWAY}_*`, `CLAUDE_CODE_SDK_HAS_*AUTH_REFRESH`
+ *   and `CLAUDE_CODE_LAUNCHER_RUNS_*`. With the first two set, the CLI loads the
+ *   token in `CLAUDE_CODE_HOST_CREDS_FILE` into its own env at startup, in place
+ *   of the profile's (claude.apiProfiles.sdk.test.ts). The other
+ *   `CLAUDE_CODE_HOST_*` names in the CLI are UI, sandbox-bridge and tmux toggles;
+ * - the mTLS client identity, `CLAUDE_CODE_CLIENT_CERT` / `_KEY` /
+ *   `_KEY_PASSPHRASE`: the daemon's client certificate is not presented to a
+ *   profile's endpoint. Trust stays the daemon's (`NODE_EXTRA_CA_CERTS`,
+ *   `CLAUDE_CODE_CERT_STORE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `SSL_CERT_*`): which
+ *   servers the process believes is machine policy, like {@link PROXY_VARS}, and
+ *   sends nothing to the server.
  */
 export function isClaudeRouteVar(name: string): boolean {
   if (CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name)) return false;
@@ -1085,7 +1100,10 @@ export function isClaudeRouteVar(name: string): boolean {
     name.startsWith("ANTHROPIC_") ||
     name.startsWith("CLAUDE_CODE_USE_") ||
     name.startsWith("AWS_BEARER_TOKEN_") ||
-    /^_?CLAUDE_[A-Z0-9_]*(BASE_URL|_TOKEN|API_KEY|API_HOST|_OAUTH_URL|_PROXY_URL)(_FILE|_FILE_DESCRIPTOR)?$/.test(name)
+    /^_?CLAUDE_[A-Z0-9_]*(BASE_URL|_TOKEN|API_KEY|API_HOST|_OAUTH_URL|_PROXY_URL)(_FILE|_FILE_DESCRIPTOR)?$/.test(name) ||
+    /^_?CLAUDE_[A-Z0-9_]*_AUTH_FILE(_DESCRIPTOR)?$/.test(name) ||
+    /^CLAUDE_CODE_(PROVIDER_[A-Z0-9_]+|HOST_(AUTH|CREDS?|GATEWAY)_[A-Z0-9_]+|SDK_HAS_[A-Z0-9_]*AUTH_REFRESH|LAUNCHER_RUNS_[A-Z0-9_]+)$/.test(name) ||
+    /^CLAUDE_CODE_CLIENT_(CERT|KEY)[A-Z0-9_]*$/.test(name)
   );
 }
 

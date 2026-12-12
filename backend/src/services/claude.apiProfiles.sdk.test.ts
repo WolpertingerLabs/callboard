@@ -16,7 +16,10 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import https from "node:https";
+import type { TLSSocket } from "node:tls";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamEvent } from "shared/types/index.js";
@@ -77,6 +80,8 @@ interface Hit {
   apiKey?: string;
   /** Every request header, so a header a helper added shows up in a leak check. */
   headers: Record<string, string | string[] | undefined>;
+  /** The CN of the client certificate presented, on a TLS stand-in that asks for one. */
+  clientCert?: string;
   cachePaths: string[];
   body: string;
 }
@@ -88,9 +93,9 @@ function cachePaths(v: unknown, path = ""): string[] {
 }
 
 /** A Messages API / OpenAI-compatible stand-in recording every request it gets. */
-function stub() {
+function stub(listen: (handler: http.RequestListener) => http.Server = (h) => http.createServer(h)) {
   const hits: Hit[] = [];
-  const server = http.createServer((req, res) => {
+  const server = listen((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -105,6 +110,7 @@ function stub() {
         authorization: req.headers.authorization,
         apiKey: req.headers["x-api-key"] as string | undefined,
         headers: req.headers,
+        clientCert: [(req.socket as Partial<TLSSocket>).getPeerCertificate?.()?.subject?.CN].flat()[0],
         cachePaths: cachePaths(body),
         body: raw,
       });
@@ -484,6 +490,186 @@ describe("a chat on a named profile, with Claude Code's own settings files point
     // And its customHeadersHelper runs: what the profile case above blanks is live.
     expect(probed.every((h) => h.headers["x-helper-control"] === "HELPER-CONTROL")).toBe(true);
     rmSync(userSettings, { force: true });
+  }, 120_000);
+});
+
+/** Set env vars for the length of `fn`, then put back what was there. */
+async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+/** This process's start time as the CLI's host-creds check computes it (Linux /proc). */
+function procStartMs(pid: number): number {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+  const btime = Number(/^btime (\d+)/m.exec(readFileSync("/proc/stat", "utf8"))![1]);
+  return btime * 1000 + ticks * 10;
+}
+
+describe.runIf(process.platform === "linux")("a chat on a named profile, with the daemon started by a host that manages the provider", () => {
+  // A host launcher (Claude Desktop / Cowork style) hands Claude Code its
+  // credential in a file: CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST plus
+  // CLAUDE_CODE_HOST_CREDS_FILE, and the CLI loads the file's env at startup.
+  // Inherited by the daemon, that must not reach a named profile's endpoint.
+  let profileId = "";
+  let hostEnv: Record<string, string> = {};
+  beforeAll(() => {
+    const p = createApiProfile("claude-code", { name: "Host-managed gateway" });
+    updateApiProfile("claude-code", p.id, { fields: { apiBaseUrl: hipaa.url, authToken: "gw-token-5555", disablePromptCaching: true } });
+    profileId = p.id;
+    const file = join(root, "host-creds.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        env: { ANTHROPIC_AUTH_TOKEN: "HOSTCREDS-SECRET-TOKEN", ANTHROPIC_API_KEY: "HOSTCREDS-SECRET-KEY" },
+        expiresAt: null,
+        pid: process.pid,
+        procStart: procStartMs(process.pid),
+      }),
+    );
+    chmodSync(file, 0o600);
+    hostEnv = { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1", CLAUDE_CODE_HOST_CREDS_FILE: file };
+  });
+
+  it("control: a Default chat takes the host's credential from the file", async () => {
+    reset();
+    const repo = join(root, "repo-hostcreds-default");
+    mkdirSync(repo, { recursive: true });
+    await withEnv(hostEnv, () => turn({ prompt: "hostcreds-default-probe", folder: repo }));
+    const sent = messageHits(regular.hits).filter((h) => h.body.includes("hostcreds-default-probe"));
+    expect(sent.length).toBeGreaterThan(0);
+    // The fixture is live: without the profile's blanking, this is what a profile chat would send.
+    expect(sent.some((h) => h.authorization === "Bearer HOSTCREDS-SECRET-TOKEN")).toBe(true);
+  }, 120_000);
+
+  it("a named profile sends only its own token: the host's file, auth variable and client certificate are not used", async () => {
+    reset();
+    const repo = join(root, "repo-hostcreds-profile");
+    mkdirSync(repo, { recursive: true });
+    const env = {
+      ...hostEnv,
+      CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ANTHROPIC_AUTH_TOKEN",
+      // The daemon's mTLS identity, blanked too (a bogus path: read, it would fail the turn).
+      CLAUDE_CODE_CLIENT_CERT: join(root, "no-such-client.crt"),
+      CLAUDE_CODE_CLIENT_KEY: join(root, "no-such-client.key"),
+      CLAUDE_CODE_CLIENT_KEY_PASSPHRASE: "HOSTCREDS-SECRET-PASSPHRASE",
+    };
+    const chatId = await withEnv(env, () => turn({ prompt: "hostcreds-profile-probe", folder: repo, apiProfile: profileId }));
+    await withEnv(env, () => turn({ prompt: "hostcreds second turn", chatId }));
+    const sent = messageHits(hipaa.hits);
+    expect(sent.some((h) => h.body.includes("hostcreds second turn"))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer gw-token-5555");
+      expect(hit.apiKey).toBeUndefined();
+    }
+    expect(JSON.stringify(hipaa.hits)).not.toMatch(/HOSTCREDS/);
+    expect(regular.hits).toEqual([]);
+    expect(leaks(openrouter.hits)).toEqual([]);
+  }, 120_000);
+});
+
+/** A self-signed certificate for `cn` (and IP SAN 127.0.0.1): its key and cert paths. */
+function selfSigned(dir: string, cn: string): { key: string; cert: string } {
+  const key = join(dir, `${cn}.key`);
+  const cert = join(dir, `${cn}.crt`);
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      key,
+      "-out",
+      cert,
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${cn}`,
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { stdio: "ignore" },
+  );
+  return { key, cert };
+}
+
+const hasOpenssl = (() => {
+  try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+describe.runIf(hasOpenssl || !!process.env.CI)("a chat on a named profile, with the daemon's mTLS client certificate configured", () => {
+  // CLAUDE_CODE_CLIENT_CERT / _KEY present a client certificate on every TLS
+  // connection. The daemon's identity is not a named profile's to present.
+  const userSettings = join(home, ".claude", "settings.json");
+  const dir = join(root, "mtls");
+  let tls: ReturnType<typeof stub>;
+  let env: Record<string, string> = {};
+  let profileId = "";
+  beforeAll(async () => {
+    mkdirSync(dir, { recursive: true });
+    const server = selfSigned(dir, "127.0.0.1");
+    const client = selfSigned(dir, "daemon-client-identity");
+    // Asks for a client certificate and records it; accepts the request either way.
+    tls = stub((h) => https.createServer({ key: readFileSync(server.key), cert: readFileSync(server.cert), requestCert: true, rejectUnauthorized: false }, h));
+    await new Promise<void>((r) => tls.server.listen(0, "127.0.0.1", r));
+    tls.url = `https://127.0.0.1:${(tls.server.address() as { port: number }).port}`;
+    // Trust in the server is the daemon's and stays: only the identity is the profile's question.
+    env = { NODE_EXTRA_CA_CERTS: server.cert, CLAUDE_CODE_CLIENT_CERT: client.cert, CLAUDE_CODE_CLIENT_KEY: client.key };
+    const p = createApiProfile("claude-code", { name: "TLS gateway" });
+    updateApiProfile("claude-code", p.id, { fields: { apiBaseUrl: tls.url, authToken: "gw-token-6666", disablePromptCaching: true } });
+    profileId = p.id;
+  });
+  afterAll(() => {
+    tls?.server.close();
+    rmSync(userSettings, { force: true });
+  });
+
+  it("control: a Default chat presents the daemon's client certificate", async () => {
+    tls.hits.length = 0;
+    const repo = join(root, "repo-mtls-default");
+    mkdirSync(repo, { recursive: true });
+    // Default takes its endpoint from the user's settings.json env (see above).
+    writeFileSync(userSettings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: tls.url } }));
+    try {
+      await withEnv(env, () => turn({ prompt: "mtls-default-probe", folder: repo }));
+    } finally {
+      rmSync(userSettings, { force: true });
+    }
+    const sent = messageHits(tls.hits).filter((h) => h.body.includes("mtls-default-probe"));
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.every((h) => h.clientCert === "daemon-client-identity")).toBe(true);
+  }, 120_000);
+
+  it("a named profile's chat presents none", async () => {
+    tls.hits.length = 0;
+    const repo = join(root, "repo-mtls-profile");
+    mkdirSync(repo, { recursive: true });
+    await withEnv(env, () => turn({ prompt: "mtls-profile-probe", folder: repo, apiProfile: profileId }));
+    const sent = messageHits(tls.hits);
+    expect(sent.some((h) => h.body.includes("mtls-profile-probe"))).toBe(true);
+    for (const hit of sent) {
+      expect(hit.authorization).toBe("Bearer gw-token-6666");
+      expect(hit.clientCert).toBeUndefined();
+    }
   }, 120_000);
 });
 

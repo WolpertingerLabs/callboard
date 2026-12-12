@@ -421,6 +421,12 @@ describe("a chat on a named profile never takes a credential or endpoint it did 
       "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
       "CLAUDE_SESSION_IDENTITY_TOKEN_FILE",
       "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+      // A host launcher's credential file and auth variable, and the daemon's mTLS identity.
+      "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+      "CLAUDE_CODE_HOST_CREDS_FILE",
+      "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+      "CLAUDE_CODE_CLIENT_CERT",
+      "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
       "OPENAI_ORG_ID",
       "CODEX_NEW_API_KEY",
       "HOME",
