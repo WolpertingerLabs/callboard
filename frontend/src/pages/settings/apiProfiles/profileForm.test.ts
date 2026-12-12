@@ -116,6 +116,33 @@ describe("editing a named profile on Settings → API", () => {
     expect(splitSave(reformatted, targets, baselines).profiles).toEqual([]);
   });
 
+  it.each([
+    ["cleared", ""],
+    ["replaced with {}", "{}"],
+  ])("a named profile's invalid stored value (a hand-edited string) shows as stored, and %s it is sent as a clear", (_name, draft) => {
+    const settings = {
+      ...masked,
+      apiProfiles: {
+        ...masked.apiProfiles,
+        "claude-code": [
+          {
+            ...masked.apiProfiles!["claude-code"]![0],
+            fields: { ...masked.apiProfiles!["claude-code"]![0].fields, claudeCodeOpenRouterRequestParams: "oops" },
+          },
+        ],
+      },
+    } as unknown as AgentSettings;
+    const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
+    const loaded = loadTarget(formFromSettings(settings), settings, "claude-code", "prof_hipaa");
+    expect(loaded.claudeCodeOpenRouterRequestParams).toBe('"oops"');
+    const baselines = baselinesOf(loaded, targets);
+    const edited = { ...loaded, claudeCodeOpenRouterRequestParams: draft };
+    expect(sliceChanged(edited, "claude-code", baselines["claude-code"])).toBe(true);
+    expect(splitSave(edited, targets, baselines).profiles).toEqual([
+      { provider: "claude-code", id: "prof_hipaa", fields: { claudeCodeOpenRouterRequestParams: "" } },
+    ]);
+  });
+
   it("a slice loaded for another profile is never written to this one", () => {
     const targets = { ...DEFAULT_PROFILE_TARGETS, "claude-code": "prof_hipaa" };
     // Loaded as if for a profile the settings did not know yet: every field blank.

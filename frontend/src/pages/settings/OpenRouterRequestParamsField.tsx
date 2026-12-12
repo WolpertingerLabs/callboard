@@ -11,7 +11,7 @@
  * is part of the field's description, so the matching rules are read out.
  */
 import { useEffect, useState, type ReactNode } from "react";
-import { validateOpenRouterRequestParams } from "shared/types/index.js";
+import { validateOpenRouterRequestParamsText } from "shared/types/index.js";
 
 export const OPENROUTER_PROVIDER_ROUTING_DOCS = "https://openrouter.ai/docs/features/provider-routing";
 export const OPENROUTER_PRESETS_DOCS = "https://openrouter.ai/docs/features/presets";
@@ -32,7 +32,7 @@ export const REQUEST_PARAMS_ERROR_DELAY_MS = 400;
 
 /** The validator's errors for the field's text, or [] when it is valid (or blank). */
 export function requestParamsErrors(text: string): string[] {
-  return validateOpenRouterRequestParams(text).errors;
+  return validateOpenRouterRequestParamsText(text).errors;
 }
 
 /** `errors`, but only once they have held still for `delayMs`; nothing while they are changing or gone. */
@@ -113,12 +113,15 @@ export default function OpenRouterRequestParamsField({ id, label, envLabel, valu
           <div key={i}>{e}</div>
         ))}
       </div>
+      {/* The field's description: short, so a screen reader can read it every time focus enters. */}
       <div id={helpId} style={helpStyle}>
-        JSON merged into the request body. Keys are model slugs, or <code>*</code> for every model; a slug&apos;s entry is merged over <code>*</code>. A slug
-        must match the model exactly, ignoring case (and, for Claude Code, a trailing <code>[1m]</code>): <code>model:nitro</code> and{" "}
-        <code>model@preset/x</code> are their own keys. Keys Callboard sets itself (model, messages, tools, max_tokens, reasoning, metadata, …) can&apos;t be
-        overridden. Sampling keys such as <code>temperature</code> and <code>top_k</code> are allowed, but Anthropic models reject them while extended thinking
-        is on. See OpenRouter&apos;s{" "}
+        A JSON object keyed by model slug, or <code>*</code> for every model, merged into the request body.
+      </div>
+      <div style={helpStyle}>
+        A slug&apos;s entry is merged over <code>*</code>. A slug must match the model exactly, ignoring case (and, for Claude Code, a trailing{" "}
+        <code>[1m]</code>): <code>model:nitro</code> and <code>model@preset/x</code> are their own keys. Keys Callboard sets itself (model, messages, tools,
+        max_tokens, reasoning, metadata, …) can&apos;t be overridden. Sampling keys such as <code>temperature</code> and <code>top_k</code> are allowed, but
+        Anthropic models reject them while extended thinking is on. See OpenRouter&apos;s{" "}
         <a href={OPENROUTER_PROVIDER_ROUTING_DOCS} target="_blank" rel="noopener noreferrer" style={linkStyle}>
           provider routing
         </a>{" "}

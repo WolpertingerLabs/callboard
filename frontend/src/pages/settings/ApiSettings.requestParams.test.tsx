@@ -96,6 +96,39 @@ describe("Settings → API request parameters", () => {
     expect(lastSaveBody()).not.toHaveProperty("piOpenRouterRequestParams");
   });
 
+  it.each([
+    ["an array", ["secretarray"]],
+    ["a JSON string", '{"*": {"provider": {"order": ["sneaky"]}}}'],
+  ])("a stored non-object (%s) is shown, flagged and blocks Save until it is cleared, which removes it", async (_name, stored) => {
+    h.settings = { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-stored", claudeCodeOpenRouterRequestParams: stored };
+    render(<ApiSettings />);
+    const field = (await screen.findByLabelText(/^OpenRouter request parameters/)) as HTMLTextAreaElement;
+    // Shown as stored, never as an empty field that looks unconfigured.
+    expect(field.value).toBe(JSON.stringify(stored, null, 2));
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    await waitFor(() => expect(document.getElementById("claudeCodeOpenRouterRequestParams-error")?.textContent).toMatch(/Must be a JSON object/));
+
+    // A plain Save never drops it silently: it is refused.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Claude Code → OpenRouter request parameters: Must be a JSON object.* Fix it before saving\./)).toBeTruthy();
+    expect(h.updateAgentSettings).not.toHaveBeenCalled();
+
+    // Clearing it is a change, and removes the setting.
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(lastSaveBody()).toMatchObject({ claudeCodeOpenRouterRequestParams: "" });
+  });
+
+  it("replacing a stored non-object with {} clears it too", async () => {
+    h.settings = { claudeCodeUseOpenRouter: true, claudeCodeOpenRouterApiKey: "sk-or-stored", claudeCodeOpenRouterRequestParams: ["x"] };
+    render(<ApiSettings />);
+    fireEvent.change(await screen.findByLabelText(/^OpenRouter request parameters/), { target: { value: "{}" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.updateAgentSettings).toHaveBeenCalledTimes(1));
+    expect(lastSaveBody()).toMatchObject({ claudeCodeOpenRouterRequestParams: "" });
+  });
+
   it("a visible invalid field still blocks Save", async () => {
     h.settings = { piProviderId: "openrouter" };
     render(<ApiSettings />);
@@ -117,7 +150,11 @@ describe("Settings → API request parameters", () => {
       expect(error.getAttribute("aria-live")).toBe("polite");
       expect(error.getAttribute("role")).toBeNull();
       expect(field.getAttribute("aria-describedby")).toBe("claudeCodeOpenRouterRequestParams-error claudeCodeOpenRouterRequestParams-help");
-      expect(document.getElementById("claudeCodeOpenRouterRequestParams-help")?.textContent).toMatch(/match the model exactly/);
+      // A short description, not the whole help block with its JSON example.
+      const help = document.getElementById("claudeCodeOpenRouterRequestParams-help")!.textContent!;
+      expect(help).toMatch(/JSON object keyed by model slug/);
+      expect(help.length).toBeLessThan(120);
+      expect(help).not.toMatch(/pareto|allow_fallbacks/);
 
       fireEvent.change(field, { target: { value: '{"a b": {}, "a b ": {}}' } });
       // aria-invalid follows at once; the text waits for the pause.

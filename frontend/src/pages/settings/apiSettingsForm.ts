@@ -1,4 +1,4 @@
-import { formatOpenRouterRequestParams, validateOpenRouterRequestParams, type AgentSettings } from "shared/types/index.js";
+import { formatOpenRouterRequestParams, validateOpenRouterRequestParamsText, type AgentSettings } from "shared/types/index.js";
 
 /**
  * The editable fields of the API settings page, as the inputs hold them.
@@ -234,7 +234,7 @@ export const REQUEST_PARAMS_FORM_FIELDS = ["claudeCodeOpenRouterRequestParams", 
  * replaces it with the stored value.
  */
 function requestParamsForSave(text: string): AgentSettings["openRouterRequestParams"] {
-  const { value, errors } = validateOpenRouterRequestParams(text);
+  const { value, errors } = validateOpenRouterRequestParamsText(text);
   if (errors.length > 0) return undefined;
   return (value ?? "") as AgentSettings["openRouterRequestParams"];
 }
@@ -262,7 +262,7 @@ export function requestParamsFormError(form: ApiSettingsForm): string | undefine
     openRouterRequestParams: "OpenRouter request parameters",
   };
   for (const field of visibleRequestParamsFields(form)) {
-    const { errors } = validateOpenRouterRequestParams(form[field]);
+    const { errors } = validateOpenRouterRequestParamsText(form[field]);
     if (errors.length > 0) return `${names[field]}: ${errors[0]} Fix it before saving.`;
   }
   return undefined;
@@ -277,8 +277,8 @@ export function requestParamsFormError(form: ApiSettingsForm): string | undefine
 export function sameFormValue(key: keyof ApiSettingsForm, a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (!(REQUEST_PARAMS_FORM_FIELDS as readonly string[]).includes(key) || typeof a !== "string" || typeof b !== "string") return false;
-  const pa = validateOpenRouterRequestParams(a);
-  const pb = validateOpenRouterRequestParams(b);
+  const pa = validateOpenRouterRequestParamsText(a);
+  const pb = validateOpenRouterRequestParamsText(b);
   if (pa.errors.length > 0 || pb.errors.length > 0) return false;
   return JSON.stringify(pa.value ?? null) === JSON.stringify(pb.value ?? null);
 }
