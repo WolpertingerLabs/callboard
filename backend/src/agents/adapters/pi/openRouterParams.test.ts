@@ -7,13 +7,12 @@ import { afterAll, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const dataDir = mkdtempSync(join(tmpdir(), "callboard-pi-or-params-"));
 process.env.CALLBOARD_DATA_DIR = dataDir;
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
-const { applyPiOpenRouterParams, buildOpenRouterParamsExtension, composePiExtensions } = await import("./openRouterParams.js");
+const { applyPiOpenRouterParams, applyPiOpenRouterParamsToRuntime } = await import("./openRouterParams.js");
 const { buildPiExtras } = await import("../../../services/provider-session-options.js");
 const { effectiveSettingsForTest } = await import("../../../services/effective-settings.js");
 
@@ -62,60 +61,69 @@ describe("applyPiOpenRouterParams", () => {
     expect(applyPiOpenRouterParams({ "a/b": { zdr: true } }, { provider: "openrouter", id: "x/y" }, OPENAI_COMPLETIONS_PAYLOAD)).toBeUndefined();
   });
 
-  it("never lets a protected key through from a hand-edited value", () => {
-    const out = applyPiOpenRouterParams(
-      { "*": { model: "evil", max_tokens: 1, zdr: true } },
-      { provider: "openrouter", id: "m" },
-      { model: "m", max_tokens: 9 },
+  it("refuses a hand-edited protected key rather than drop it", () => {
+    expect(() => applyPiOpenRouterParams({ "*": { model: "evil", zdr: true } }, { provider: "openrouter", id: "m" }, { model: "m" })).toThrow(
+      /\["\*"\]\.model is set by Callboard/,
     );
-    expect(out).toEqual({ model: "m", max_tokens: 9, zdr: true });
   });
 });
 
-/** A stand-in for pi's ExtensionAPI that records handlers by event. */
-function fakePi() {
-  const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
-  const api = {
-    on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-      return () => {};
-    },
-  } as unknown as ExtensionAPI;
-  return { api, handlers };
+/** A runtime whose streamSimple records what pi-ai would do with the options: run onPayload on the built payload. */
+function fakeRuntime(built: Record<string, unknown>) {
+  const sent: unknown[] = [];
+  const runtime = {
+    streamSimple: (async (model: { provider: string; id: string }, _context: unknown, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
+      const next = await options?.onPayload?.(built, model);
+      sent.push(next === undefined ? built : next);
+      return {};
+    }) as never,
+  };
+  return { runtime, sent };
 }
 
-describe("the extension", () => {
-  it("registers before_provider_request, keyed on the request's model at call time", () => {
-    const { api, handlers } = fakePi();
-    void buildOpenRouterParamsExtension(PARAMS)!(api);
-    const [handler] = handlers.get("before_provider_request")!;
-    expect(
-      handler(
-        { type: "before_provider_request", payload: { model: "anthropic/claude-sonnet-4.6" } },
-        { model: { provider: "openrouter", id: "anthropic/claude-sonnet-4.6" } },
-      ),
-    ).toEqual({
-      model: "anthropic/claude-sonnet-4.6",
-      provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false },
-    });
-    expect(handler({ type: "before_provider_request", payload: { model: "x" } }, { model: { provider: "openrouter", id: "x" } })).toEqual({
-      model: "x",
-      provider: { zdr: true },
-    });
+describe("applyPiOpenRouterParamsToRuntime", () => {
+  const or = (id: string) => ({ provider: "openrouter", id });
+
+  it("applies the entry of each request's own model, including requests that pass no onPayload (compaction, summaries)", async () => {
+    const { runtime, sent } = fakeRuntime({ model: "x", messages: [] });
+    applyPiOpenRouterParamsToRuntime(runtime as never, PARAMS);
+    await (runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("anthropic/claude-sonnet-4.6"), {}, {});
+    await (runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("google/gemini-3.6-flash"), {}, undefined);
+    expect(sent).toEqual([
+      { model: "x", messages: [], provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false } },
+      { model: "x", messages: [], provider: { zdr: true } },
+    ]);
   });
 
-  it("is absent when there are no params", () => {
-    expect(buildOpenRouterParamsExtension(undefined)).toBeUndefined();
-    expect(buildOpenRouterParamsExtension({})).toBeUndefined();
+  it("runs the caller's onPayload first and merges over its result", async () => {
+    const { runtime, sent } = fakeRuntime({ model: "x" });
+    applyPiOpenRouterParamsToRuntime(runtime as never, PARAMS);
+    const prior = async (payload: unknown) => ({ ...(payload as object), provider: { only: ["a"] }, hook: true });
+    await (runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("m"), {}, { onPayload: prior });
+    expect(sent).toEqual([{ model: "x", hook: true, provider: { only: ["a"], zdr: true } }]);
   });
 
-  it("composes with the permission gate: both register, synchronously, and the gate alone is returned as is", () => {
-    const gate = (pi: ExtensionAPI) => void pi.on("tool_call", () => undefined);
-    expect(composePiExtensions(gate, undefined)).toBe(gate);
-    const { api, handlers } = fakePi();
-    const result = composePiExtensions(gate, buildOpenRouterParamsExtension(PARAMS))(api);
-    expect(result).toBeUndefined();
-    expect([...handlers.keys()].sort()).toEqual(["before_provider_request", "tool_call"]);
+  it("leaves other providers' requests, and the caller's result, untouched; is a no-op without params", async () => {
+    const { runtime, sent } = fakeRuntime({ model: "x" });
+    applyPiOpenRouterParamsToRuntime(runtime as never, PARAMS);
+    const prior = async () => ({ model: "x", hook: true });
+    await (runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)({ provider: "anthropic", id: "claude" }, {}, { onPayload: prior });
+    expect(sent).toEqual([{ model: "x", hook: true }]);
+
+    const bare = fakeRuntime({ model: "x" });
+    const original = bare.runtime.streamSimple;
+    applyPiOpenRouterParamsToRuntime(bare.runtime as never, undefined);
+    applyPiOpenRouterParamsToRuntime(bare.runtime as never, {});
+    expect(bare.runtime.streamSimple).toBe(original);
+  });
+
+  it("fails closed: an invalid value rejects the request instead of sending it without the params", async () => {
+    const { runtime, sent } = fakeRuntime({ model: "x" });
+    applyPiOpenRouterParamsToRuntime(runtime as never, { "*": { model: "SECRET-VALUE" } });
+    await expect((runtime.streamSimple as unknown as (...a: unknown[]) => Promise<unknown>)(or("m"), {}, {})).rejects.toThrow(
+      /piOpenRouterRequestParams are invalid, so this request was not sent/,
+    );
+    expect(sent).toEqual([]);
   });
 });
 
@@ -137,5 +145,11 @@ describe("buildPiExtras", () => {
     );
     expect(await buildPiExtras(ctx({ proxyMode: "local", piProviderId: "openrouter" }))).not.toHaveProperty("openRouterRequestParams");
     expect(await buildPiExtras(ctx({ proxyMode: "local", piOpenRouterRequestParams: {} }))).not.toHaveProperty("openRouterRequestParams");
+  });
+
+  it("refuses the turn when the stored value is invalid, naming the field and path, never the value", async () => {
+    await expect(buildPiExtras(ctx({ proxyMode: "local", piOpenRouterRequestParams: { "*": { messages: "SECRET-VALUE" } } as never }))).rejects.toThrow(
+      /^The saved piOpenRouterRequestParams are invalid, so this request was not sent: \["\*"\]\.messages is set by Callboard/,
+    );
   });
 });

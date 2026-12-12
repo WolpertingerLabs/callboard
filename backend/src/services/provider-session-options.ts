@@ -11,7 +11,7 @@
  */
 import { CALLBOARD_SERVER_KEYS, type GateContext } from "../agents/permissions/callboardToolPolicy.js";
 import { CALLBOARD_UI_SERVER } from "shared/types/callboard-ui-tools.js";
-import { normalizePermissions, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
+import { assertOpenRouterRequestParamsValid, normalizePermissions, type DefaultPermissions, type EffortLevel } from "shared/types/index.js";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { codexAllowsExternalMcp, withheldMcpServersNote, type CodexOptionsExtras } from "../agents/adapters/codex/optionsAdapter.js";
 import { codexPolicyNote, codexUnconfinedToolsBlocker, resolveCodexPolicy } from "../agents/adapters/codex/permissionAdapter.js";
@@ -444,6 +444,9 @@ export async function buildPiExtras(
     }
   }
 
+  // Fail closed: a pi turn never runs without the user's routing constraints.
+  assertOpenRouterRequestParamsValid(agentSettings.piOpenRouterRequestParams, "piOpenRouterRequestParams");
+
   const pi: PiAdapterOptions = {
     ...(agentSettings.piProviderId?.trim() && { providerId: agentSettings.piProviderId.trim() }),
     ...(piModel && { model: piModel }),
@@ -451,7 +454,8 @@ export async function buildPiExtras(
     ...(agentSettings.piBaseUrl?.trim() && { baseUrl: agentSettings.piBaseUrl.trim() }),
     ...(chatEffort && { effort: chatEffort }),
     ...(agentSettings.piDisablePromptCaching && { disablePromptCaching: true }),
-    // Applied by pi's request hook only when a request's model is on the openrouter provider.
+    // Applied to every request whose model is on the openrouter provider (see pi/openRouterParams.ts).
+    // Validated above: an invalid value refuses the turn rather than run without it.
     ...(agentSettings.piOpenRouterRequestParams &&
       Object.keys(agentSettings.piOpenRouterRequestParams).length > 0 && { openRouterRequestParams: agentSettings.piOpenRouterRequestParams }),
     ...(piResumePath && { resumeSessionPath: piResumePath }),

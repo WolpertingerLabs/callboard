@@ -177,15 +177,16 @@ describe("runOpenRouterCompletion — the request", () => {
     expect(sentBody()).not.toHaveProperty("provider.sort");
   });
 
-  it("drops protected keys from a hand-edited stored value, and applies nothing from an invalid one", async () => {
-    mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: { "*": { model: "evil", usage: { include: false }, zdr: true } } }));
+  it("fails closed: an invalid stored value (a hand-edited protected key, a bad shape) sends nothing and names the field, never the value", async () => {
     fetchMock.mockResolvedValue(okBody("x"));
-    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }));
-    expect(sentBody()).toMatchObject({ model: "m", usage: { include: true }, zdr: true });
-
-    mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: "not an object" as never }));
-    await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" }));
-    expect(Object.keys(sentBody(1)).sort()).toEqual(["messages", "model", "reasoning", "usage"]);
+    for (const bad of [{ "*": { model: "SECRET-VALUE", zdr: true } }, "not an object", { "*": { zdr: true }, "bad\tslug": { a: 1 } }]) {
+      mockGetAgentSettings.mockReturnValue(configured({ openRouterRequestParams: bad as never }));
+      const err = await runOpenRouterCompletion(withSettings({ prompt: "p", model: "m" })).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/^The saved openRouterRequestParams are invalid, so this request was not sent/);
+      expect((err as Error).message).not.toContain("SECRET-VALUE");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("sends no tools — a one-shot answer needs no capture apparatus", async () => {

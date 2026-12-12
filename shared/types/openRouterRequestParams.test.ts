@@ -5,6 +5,9 @@ import {
   deepMergeJson,
   formatOpenRouterRequestParams,
   resolveOpenRouterRequestParams,
+  OpenRouterRequestParamsError,
+  assertOpenRouterRequestParamsValid,
+  jsonErrorLocation,
   openRouterBaseSlug,
   validateOpenRouterRequestParams,
 } from "./openRouterRequestParams.js";
@@ -33,7 +36,7 @@ describe("validateOpenRouterRequestParams", () => {
 
   it("rejects non-objects, array entries, bad slugs and duplicate slugs", () => {
     expect(validateOpenRouterRequestParams("[1]").errors[0]).toMatch(/JSON object keyed by model slug/);
-    expect(validateOpenRouterRequestParams("{nope").errors[0]).toMatch(/Not valid JSON/);
+    expect(validateOpenRouterRequestParams("{nope").errors[0]).toBe("Not valid JSON (line 1, column 2).");
     expect(validateOpenRouterRequestParams({ "*": [1] }).errors[0]).toMatch(/\["\*"\] must be an object/);
     expect(validateOpenRouterRequestParams({ "*": "x" }).errors[0]).toMatch(/must be an object/);
     expect(validateOpenRouterRequestParams({ " ": {} }).errors[0]).toMatch(/slug is empty/);
@@ -75,9 +78,10 @@ describe("resolveOpenRouterRequestParams", () => {
     "*": { provider: { zdr: true, order: ["a"] }, user: "all" },
     "Anthropic/Claude-Sonnet-4.6": { provider: { order: ["anthropic"], allow_fallbacks: false } },
   };
+  const F = "openRouterRequestParams" as const;
 
   it("merges the slug's entry over '*', matching the slug case-insensitively", () => {
-    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6").params).toEqual({
+    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6", F)).toEqual({
       provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false },
       user: "all",
     });
@@ -85,29 +89,57 @@ describe("resolveOpenRouterRequestParams", () => {
 
   it("uses '*' alone for any other slug or no slug, and never falls back from a variant or preset", () => {
     const wildcard = { provider: { zdr: true, order: ["a"] }, user: "all" };
-    expect(resolveOpenRouterRequestParams(stored, "other/model").params).toEqual(wildcard);
-    expect(resolveOpenRouterRequestParams(stored, undefined).params).toEqual(wildcard);
-    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6:nitro").params).toEqual(wildcard);
-    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6@preset/x").params).toEqual(wildcard);
+    expect(resolveOpenRouterRequestParams(stored, "other/model", F)).toEqual(wildcard);
+    expect(resolveOpenRouterRequestParams(stored, undefined, F)).toEqual(wildcard);
+    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6:nitro", F)).toEqual(wildcard);
+    expect(resolveOpenRouterRequestParams(stored, "anthropic/claude-sonnet-4.6@preset/x", F)).toEqual(wildcard);
   });
 
   it("applies a slug entry without '*', and nothing when neither applies", () => {
-    expect(resolveOpenRouterRequestParams({ "x/y": { a: 1 } }, "x/y").params).toEqual({ a: 1 });
-    expect(resolveOpenRouterRequestParams({ "x/y": { a: 1 } }, "z/z").params).toBeUndefined();
-    expect(resolveOpenRouterRequestParams(undefined, "x/y")).toEqual({ params: undefined, dropped: [], invalid: false });
+    expect(resolveOpenRouterRequestParams({ "x/y": { a: 1 } }, "x/y", F)).toEqual({ a: 1 });
+    expect(resolveOpenRouterRequestParams({ "x/y": { a: 1 } }, "z/z", F)).toBeUndefined();
+    expect(resolveOpenRouterRequestParams(undefined, "x/y", F)).toBeUndefined();
   });
 
-  it("strips protected keys from a hand-edited value and reports them by name", () => {
-    expect(resolveOpenRouterRequestParams({ "*": { model: "evil", provider: { zdr: true } } }, "x")).toEqual({
-      params: { provider: { zdr: true } },
-      dropped: ["model"],
-      invalid: false,
-    });
+  it("fails closed on an invalid stored value, a hand-edited protected key included, naming the field and path but never a value", () => {
+    for (const bad of [
+      { "*": { model: "SECRET-VALUE", provider: { zdr: true } } },
+      { "*": { provider: { zdr: true } }, "bad\tslug": { a: 1 } },
+      { "*": ["SECRET-VALUE"] },
+      '{"*": {"x": SECRET-VALUE}}',
+    ]) {
+      let caught: unknown;
+      try {
+        resolveOpenRouterRequestParams(bad, "x", "piOpenRouterRequestParams");
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(OpenRouterRequestParamsError);
+      const err = caught as OpenRouterRequestParamsError;
+      expect(err.field).toBe("piOpenRouterRequestParams");
+      expect(err.message).toMatch(/^The saved piOpenRouterRequestParams are invalid, so this request was not sent: /);
+      expect(err.message).not.toContain("SECRET-VALUE");
+    }
+    expect(() => assertOpenRouterRequestParamsValid({ "*": { max_tokens: 1 } }, F)).toThrow(/\["\*"\]\.max_tokens is set by Callboard/);
+    expect(() => assertOpenRouterRequestParamsValid(undefined, F)).not.toThrow();
+  });
+});
+
+describe("JSON syntax errors", () => {
+  it("report the line and column only, never any part of the input", () => {
+    const text = '{\n  "*": {"provider": {"order": [hunter2-secret-value]}}\n}';
+    const { errors } = validateOpenRouterRequestParams(text);
+    expect(errors).toEqual(["Not valid JSON (line 2, column 32)."]);
+    expect(errors.join(" ")).not.toMatch(/hunter|secret|order/);
   });
 
-  it("applies nothing from an invalid stored value", () => {
-    expect(resolveOpenRouterRequestParams("garbage", "x")).toMatchObject({ params: undefined, invalid: true });
-    expect(resolveOpenRouterRequestParams({ "*": [1] }, "x")).toMatchObject({ params: undefined, invalid: true });
+  it("locate the common mistakes", () => {
+    expect(jsonErrorLocation("{bad")).toEqual({ line: 1, column: 2 });
+    expect(jsonErrorLocation('{"a": 1,}')).toEqual({ line: 1, column: 9 });
+    expect(jsonErrorLocation('{"a": "x}')).toEqual({ line: 1, column: 10 });
+    expect(jsonErrorLocation('{"a": 1}\n  trailing')).toEqual({ line: 2, column: 3 });
+    expect(jsonErrorLocation('{"a": tru}')).toEqual({ line: 1, column: 10 });
+    expect(jsonErrorLocation('{"a": "\\q"}')).toEqual({ line: 1, column: 8 });
   });
 });
 

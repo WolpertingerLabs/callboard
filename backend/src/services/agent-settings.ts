@@ -783,12 +783,16 @@ export function resolveSessionModel(
   return resolveModelAlias(pc, provider, settings) ?? resolveModelAlias(def, provider, settings);
 }
 
-const warnedOnce = new Set<string>();
-/** A warning about stored settings, logged once per daemon rather than on every read. */
-function warnOnce(message: string): void {
-  if (warnedOnce.has(message)) return;
-  warnedOnce.add(message);
-  log.warn(message);
+/** What a {@link getApiEnvOverrides} caller is about to do. */
+export interface ApiEnvOptions {
+  /** The Claude Code chat's main model, which picks its request parameters' entry. */
+  claudeModel?: string;
+  /**
+   * The caller sends no content to a provider (a status card, a model listing,
+   * a route probe): no `CLAUDE_CODE_EXTRA_BODY` is built, so invalid request
+   * parameters can't break it. Never for anything that sends a prompt.
+   */
+  sendsNoContent?: boolean;
 }
 
 /** Claude Code's role aliases, and the routed env variable each resolves through. */
@@ -826,13 +830,15 @@ export function routedClaudeMainModel(claudeModel: string | undefined, env: Reco
  *
  * One blob per process: Claude Code sends it on every request (main loop,
  * background Haiku calls, subagents), merging it over its own body shallowly.
- * Protected keys never get here. Logs key names only, never values.
+ * An invalid stored value throws `OpenRouterRequestParamsError` (fail closed):
+ * the process never starts without the user's routing constraints.
  */
 export function claudeCodeExtraBody(s: EffectiveSettings, claudeModel: string | undefined, env: Record<string, string | undefined>): string | undefined {
-  const { params, dropped, invalid } = resolveOpenRouterRequestParams(s.claudeCodeOpenRouterRequestParams, routedClaudeMainModel(claudeModel, env));
-  // Once per message: this runs on every env build (status cards included), and a hand-edited file stays wrong until fixed.
-  if (invalid) warnOnce("Claude Code OpenRouter request parameters in settings are invalid and were not applied. Fix them in Settings → API → Claude Code.");
-  if (dropped.length > 0) warnOnce(`Claude Code OpenRouter request parameters: ignored keys Callboard sets itself (${dropped.join(", ")})`);
+  const params = resolveOpenRouterRequestParams(
+    s.claudeCodeOpenRouterRequestParams,
+    routedClaudeMainModel(claudeModel, env),
+    "claudeCodeOpenRouterRequestParams",
+  );
   return params ? JSON.stringify(params) : undefined;
 }
 
@@ -858,11 +864,14 @@ export function defaultClaudeExtraBodyFlagEnv(settings: EffectiveSettings, claud
  *
  * `claudeModel` is the Claude Code chat's main model (`options.model`), when
  * known: it picks which entry of `claudeCodeOpenRouterRequestParams` goes into
- * `CLAUDE_CODE_EXTRA_BODY` (see {@link claudeCodeExtraBody}).
+ * `CLAUDE_CODE_EXTRA_BODY` (see {@link claudeCodeExtraBody}). Invalid stored
+ * parameters throw `OpenRouterRequestParamsError`, unless `sendsNoContent`:
+ * a caller that sends no content to a provider (status cards, model listings,
+ * route probes) gets no `CLAUDE_CODE_EXTRA_BODY` at all and never throws for it.
  */
-export function getApiEnvOverrides(settings: EffectiveSettings, opts: { claudeModel?: string } = {}): Record<string, string> {
+export function getApiEnvOverrides(settings: EffectiveSettings, opts: ApiEnvOptions = {}): Record<string, string> {
   const isolated = isolatedHarness(settings);
-  if (isolated) return isolatedProfileEnv(settings, isolated, opts.claudeModel);
+  if (isolated) return isolatedProfileEnv(settings, isolated, opts);
   // The legacy model relocation applies to the top-level fields only, which
   // every read has already migrated; this pass is for callers holding a
   // legacy-shaped object. A profile's fields are never legacy — its native
@@ -934,7 +943,7 @@ export function getApiEnvOverrides(settings: EffectiveSettings, opts: { claudeMo
     // with none, an exported value of the user's own is left alone, like every
     // other variable here. When set, `apiProfileContributor` also sets it at
     // flag level, so a settings file's `env` can't replace it.
-    const extraBody = claudeCodeExtraBody(s, opts.claudeModel, { ...process.env, ...env });
+    const extraBody = opts.sendsNoContent ? undefined : claudeCodeExtraBody(s, opts.claudeModel, { ...process.env, ...env });
     if (extraBody) env.CLAUDE_CODE_EXTRA_BODY = extraBody;
   } else {
     if (isClaudeCodeSubscriptionRoutedThroughOpenRouter(s)) {
@@ -1140,7 +1149,7 @@ const CODEX_CREDENTIAL_VARS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_K
  * - refuses ({@link ApiProfileConfigError}) a profile its mode can't run on.
  * Chats on Default never get here, so their env is unchanged.
  */
-function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider, claudeModel: string | undefined): Record<string, string> {
+function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProvider, opts: ApiEnvOptions): Record<string, string> {
   const provenance = effectiveProvenance(s);
   assertNamedHarnessProfileUsable(s, harness, provenance?.profileName ?? "(unnamed)");
   const env: Record<string, string> = {};
@@ -1169,7 +1178,7 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
       set("ANTHROPIC_DEFAULT_HAIKU_MODEL", s.claudeCodeOpenRouterHaikuModel || roles.haiku);
       set("CLAUDE_CODE_SUBAGENT_MODEL", s.claudeCodeOpenRouterSubagentModel || roles.sonnet);
       // The profile's own request parameters, or "" (set above) — never an ambient value.
-      set("CLAUDE_CODE_EXTRA_BODY", claudeCodeExtraBody(s, claudeModel, env));
+      if (!opts.sendsNoContent) set("CLAUDE_CODE_EXTRA_BODY", claudeCodeExtraBody(s, opts.claudeModel, env));
     } else {
       const manual = Boolean(s.apiKey?.trim() || s.authToken?.trim());
       if (s.claudeCodeSubscriptionViaOpenRouter && !manual) {

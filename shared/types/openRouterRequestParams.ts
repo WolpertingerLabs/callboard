@@ -147,8 +147,10 @@ export function validateOpenRouterRequestParams(input: unknown): { value: OpenRo
     if (!input.trim()) return { value: undefined, errors: [] };
     try {
       parsed = JSON.parse(input);
-    } catch (err) {
-      return { value: undefined, errors: [`Not valid JSON: ${(err as Error).message}`] };
+    } catch {
+      // Never the engine's message: V8 quotes the text around the bad token.
+      const { line, column } = jsonErrorLocation(input);
+      return { value: undefined, errors: [`Not valid JSON (line ${line}, column ${column}).`] };
     }
   }
   if (!isPlainObject(parsed)) {
@@ -196,6 +198,131 @@ export function validateOpenRouterRequestParams(input: unknown): { value: OpenRo
   return { value: Object.keys(out).length > 0 ? out : undefined, errors: [] };
 }
 
+/**
+ * Where the first JSON syntax error in `text` is, as a 1-based line and
+ * column, for a text `JSON.parse` refused. A small scanner of its own rather
+ * than the engine's message, which quotes the input around the bad token.
+ */
+export function jsonErrorLocation(text: string): { line: number; column: number } {
+  const offset = jsonErrorOffset(text);
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text[i] === "\n") {
+      line++;
+      lineStart = i + 1;
+    }
+  }
+  return { line, column: offset - lineStart + 1 };
+}
+
+const NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+/** The offset of the first syntax error, or `text.length` if it ends early. */
+function jsonErrorOffset(text: string): number {
+  let i = 0;
+  const fail = (at: number): never => {
+    throw at;
+  };
+  const ws = () => {
+    while (i < text.length && " \t\n\r".includes(text[i])) i++;
+  };
+  const literal = (word: string) => {
+    for (const ch of word) {
+      if (text[i] !== ch) fail(i);
+      i++;
+    }
+  };
+  const string = () => {
+    i++; // opening quote
+    for (;;) {
+      if (i >= text.length) fail(i);
+      const ch = text[i];
+      if (ch === '"') {
+        i++;
+        return;
+      }
+      if (ch < " ") fail(i);
+      if (ch === "\\") {
+        const next = text[i + 1];
+        if (next === "u") {
+          if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) fail(i);
+          i += 6;
+        } else if (next !== undefined && '"\\/bfnrt'.includes(next)) i += 2;
+        else fail(i);
+      } else i++;
+    }
+  };
+  const value = (depth: number): void => {
+    if (depth > 1000) fail(i);
+    ws();
+    const ch = text[i];
+    if (ch === "{") {
+      i++;
+      ws();
+      if (text[i] === "}") {
+        i++;
+        return;
+      }
+      for (;;) {
+        ws();
+        if (text[i] !== '"') fail(i);
+        string();
+        ws();
+        if (text[i] !== ":") fail(i);
+        i++;
+        value(depth + 1);
+        ws();
+        if (text[i] === ",") {
+          i++;
+          continue;
+        }
+        if (text[i] === "}") {
+          i++;
+          return;
+        }
+        fail(i);
+      }
+    }
+    if (ch === "[") {
+      i++;
+      ws();
+      if (text[i] === "]") {
+        i++;
+        return;
+      }
+      for (;;) {
+        value(depth + 1);
+        ws();
+        if (text[i] === ",") {
+          i++;
+          continue;
+        }
+        if (text[i] === "]") {
+          i++;
+          return;
+        }
+        fail(i);
+      }
+    }
+    if (ch === '"') return string();
+    if (ch === "t") return literal("true");
+    if (ch === "f") return literal("false");
+    if (ch === "n") return literal("null");
+    NUMBER_RE.lastIndex = i;
+    const m = NUMBER_RE.exec(text);
+    if (!m) fail(i);
+    i += m![0].length;
+  };
+  try {
+    value(0);
+    ws();
+    return i < text.length ? i : text.length;
+  } catch (at) {
+    return typeof at === "number" ? at : 0;
+  }
+}
+
 /** A structural copy built from own enumerable keys only: no prototype is ever written through. */
 function cloneJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(cloneJson);
@@ -232,43 +359,58 @@ function entryFor(params: OpenRouterRequestParams, slug: string): Record<string,
   return undefined;
 }
 
+/** The settings fields that hold request parameters, as named in errors. */
+export type OpenRouterRequestParamsField = "claudeCodeOpenRouterRequestParams" | "piOpenRouterRequestParams" | "openRouterRequestParams";
+
+/**
+ * A stored request-parameters value that does not validate. Work that would
+ * send content under it is refused rather than sent without the user's routing
+ * constraints (a dropped `zdr: true` is not a safe default). The message names
+ * the field and key paths, never a value.
+ */
+export class OpenRouterRequestParamsError extends Error {
+  constructor(
+    readonly field: OpenRouterRequestParamsField,
+    readonly problems: string[],
+  ) {
+    super(`The saved ${field} are invalid, so this request was not sent: ${problems.join(" ")} Fix them in Settings → API.`);
+    this.name = "OpenRouterRequestParamsError";
+  }
+}
+
 /**
  * The params that apply to a request for `slug`: `"*"` deep-merged with the
- * slug's own entry. With no slug, `"*"` alone. Run-time safe on stored data: an
- * invalid stored value applies nothing, and protected keys are dropped (save
- * refuses them; this only matters for a hand-edited file). Returns `undefined`
- * when nothing applies, plus the keys that were dropped so the caller can warn
- * by name.
+ * slug's own entry. With no slug, `"*"` alone. `undefined` when nothing
+ * applies.
+ *
+ * Fails closed: a stored value that does not validate, a protected key in a
+ * hand-edited file included, throws {@link OpenRouterRequestParamsError}. It is
+ * never partly applied or dropped.
  */
 export function resolveOpenRouterRequestParams(
   stored: unknown,
   slug: string | undefined,
-): { params: Record<string, unknown> | undefined; dropped: string[]; invalid: boolean } {
-  if (stored === undefined || stored === null) return { params: undefined, dropped: [], invalid: false };
-  // Validate structure (shape, prototype keys, caps); protected keys are stripped below rather than refusing everything.
-  const relaxed = isPlainObject(stored)
-    ? Object.fromEntries(
-        Object.entries(stored).map(([k, v]) => [
-          k,
-          isPlainObject(v) ? Object.fromEntries(Object.entries(v).filter(([key]) => !OPENROUTER_PROTECTED_PARAM_KEYS.has(key))) : v,
-        ]),
-      )
-    : stored;
-  const { value, errors } = validateOpenRouterRequestParams(relaxed);
-  if (errors.length > 0) return { params: undefined, dropped: [], invalid: true };
-  const dropped = isPlainObject(stored)
-    ? [...new Set(Object.values(stored).flatMap((v) => (isPlainObject(v) ? Object.keys(v).filter((k) => OPENROUTER_PROTECTED_PARAM_KEYS.has(k)) : [])))]
-    : [];
-  if (!value) return { params: undefined, dropped, invalid: false };
+  field: OpenRouterRequestParamsField,
+): Record<string, unknown> | undefined {
+  const { value, errors } = validateOpenRouterRequestParams(stored);
+  if (errors.length > 0) throw new OpenRouterRequestParamsError(field, errors);
+  if (!value) return undefined;
   const wildcard = value[OPENROUTER_PARAMS_WILDCARD] ?? {};
   const own = slug ? (entryFor(value, slug) ?? {}) : {};
   const merged = deepMergeJson(wildcard, own);
-  return { params: Object.keys(merged).length > 0 ? merged : undefined, dropped, invalid: false };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+/** Throws {@link OpenRouterRequestParamsError} unless the stored value validates. */
+export function assertOpenRouterRequestParamsValid(stored: unknown, field: OpenRouterRequestParamsField): void {
+  const { errors } = validateOpenRouterRequestParams(stored);
+  if (errors.length > 0) throw new OpenRouterRequestParamsError(field, errors);
 }
 
 /**
  * Merge resolved params over a request body. The user wins on every key they
- * set (protected keys never reach here). Returns a new object; `body` is not
+ * set (protected keys never reach here: resolution refuses them; dropping them
+ * again is belt and braces). Returns a new object; `body` is not
  * mutated.
  */
 export function applyOpenRouterRequestParams<T extends Record<string, unknown>>(body: T, params: Record<string, unknown> | undefined): T {

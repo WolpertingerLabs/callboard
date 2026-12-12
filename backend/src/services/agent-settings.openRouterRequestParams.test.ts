@@ -17,6 +17,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const { getApiEnvOverrides, namedProfileClaudeFlagEnv, routedClaudeMainModel } = await import("./agent-settings.js");
 const { resolveEffectiveSettings, effectiveSettingsForTest } = await import("./effective-settings.js");
+const { OpenRouterRequestParamsError } = await import("shared");
 const { apiProfileContributor } = await import("./api-profile-spawn.js");
 
 const PARAMS = {
@@ -81,9 +82,16 @@ describe("CLAUDE_CODE_EXTRA_BODY on the Default profile", () => {
     expect(body(getApiEnvOverrides(effectiveSettingsForTest(routed())))).toEqual({ provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false } });
   });
 
-  it("drops protected keys from a hand-edited value", () => {
-    const env = getApiEnvOverrides(effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: { "*": { max_tokens: 1, zdr: true } } })));
-    expect(body(env)).toEqual({ zdr: true });
+  it("fails closed on an invalid stored value: the env build throws, naming the field and path, never the value", () => {
+    const bad = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: { "*": { max_tokens: "SECRET-VALUE", zdr: true } } as never }));
+    expect(() => getApiEnvOverrides(bad)).toThrow(OpenRouterRequestParamsError);
+    expect(() => getApiEnvOverrides(bad)).toThrow(/claudeCodeOpenRouterRequestParams are invalid.*\["\*"\]\.max_tokens/);
+    expect(() => getApiEnvOverrides(bad)).not.toThrow(/SECRET-VALUE/);
+    // Work that sends no content (status cards, model listings, route probes) is unaffected and gets no body.
+    expect(getApiEnvOverrides(bad, { sendsNoContent: true })).not.toHaveProperty("CLAUDE_CODE_EXTRA_BODY");
+    // Not routed through OpenRouter: the field is not used, so it can't block anything.
+    const native = effectiveSettingsForTest({ proxyMode: "local", claudeCodeOpenRouterRequestParams: { "*": { max_tokens: 1 } } as never });
+    expect(() => getApiEnvOverrides(native)).not.toThrow();
   });
 });
 
@@ -129,6 +137,13 @@ describe("the flag-level env (beats settings-file env)", () => {
     expect(body((next!.settings as { env: Record<string, string> }).env)).toEqual({ provider: { zdr: true, order: ["openai"] } });
   });
 
+  it("a routed Default chat with an invalid value refuses the spawn", async () => {
+    const s = effectiveSettingsForTest(routed({ claudeCodeOpenRouterRequestParams: { "*": { model: "x" } } as never }));
+    await expect(Promise.resolve().then(() => apiProfileContributor(() => s).contribute(ctx()))).rejects.toThrow(
+      /claudeCodeOpenRouterRequestParams are invalid/,
+    );
+  });
+
   it("a Default chat that is not routed, or has no parameters, gets nothing: the user's own value stays theirs", async () => {
     for (const settings of [
       { proxyMode: "local", claudeCodeOpenRouterRequestParams: PARAMS } as AgentSettings,
@@ -164,6 +179,40 @@ describe("the flag-level env (beats settings-file env)", () => {
       expect(getApiEnvOverrides(s).CLAUDE_CODE_EXTRA_BODY).toBe("");
       const out = await apiProfileContributor(() => s).contribute(ctx({ CLAUDE_CODE_EXTRA_BODY: "ambient" }));
       expect((out!.settings as { env: Record<string, string> }).env.CLAUDE_CODE_EXTRA_BODY).toBe("");
+    });
+
+    it("picks the entry of the chat's own model (or role alias) through the profile's slugs, never the daemon's ambient ANTHROPIC_MODEL", () => {
+      const saved = process.env.ANTHROPIC_MODEL;
+      process.env.ANTHROPIC_MODEL = "openai/gpt-5.5";
+      try {
+        const s = named(
+          withProfile({
+            ...routedFields,
+            claudeCodeOpenRouterSonnetModel: "anthropic/claude-sonnet-4.6",
+            claudeCodeOpenRouterRequestParams: PARAMS,
+          }),
+        );
+        const want = { provider: { zdr: true, order: ["anthropic"], allow_fallbacks: false } };
+        // No per-chat model: the profile's own main model, not the ambient one.
+        expect(body(getApiEnvOverrides(s))).toEqual(want);
+        expect(body(namedProfileClaudeFlagEnv(s, [], {})!)).toEqual(want);
+        // A per-chat role alias resolves through the profile's routed role slug.
+        expect(body(getApiEnvOverrides(s, { claudeModel: "sonnet" }))).toEqual(want);
+        expect(body(namedProfileClaudeFlagEnv(s, [], {}, "sonnet")!)).toEqual(want);
+        // A per-chat slug picks its own entry.
+        expect(body(getApiEnvOverrides(s, { claudeModel: "openai/gpt-5.5" }))).toEqual({ provider: { zdr: true, order: ["openai"] } });
+      } finally {
+        if (saved === undefined) delete process.env.ANTHROPIC_MODEL;
+        else process.env.ANTHROPIC_MODEL = saved;
+      }
+    });
+
+    it("fails closed on the profile's own invalid value, in the env build and at spawn", async () => {
+      const s = named(withProfile({ ...routedFields, claudeCodeOpenRouterRequestParams: { "*": { messages: [] } } as never }));
+      expect(() => getApiEnvOverrides(s)).toThrow(/claudeCodeOpenRouterRequestParams are invalid/);
+      await expect(Promise.resolve().then(() => apiProfileContributor(() => s).contribute(ctx()))).rejects.toThrow(
+        /claudeCodeOpenRouterRequestParams are invalid/,
+      );
     });
 
     it("a profile that isn't routed through OpenRouter never sends its parameters", () => {

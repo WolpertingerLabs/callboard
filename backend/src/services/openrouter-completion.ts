@@ -105,12 +105,11 @@ export function resolveUtilityModel(tier: "haiku" | "sonnet" | "opus", s: Effect
 /**
  * `body` with the user's {@link AgentSettings.openRouterRequestParams} for its
  * model merged over it. Logs key names only, never values. An invalid stored
- * value applies nothing (with a warning) rather than failing the call.
+ * value throws `OpenRouterRequestParamsError` before anything is sent: the
+ * request never goes out without the user's routing constraints.
  */
 export function withUserRequestParams<T extends Record<string, unknown> & { model: string }>(body: T, settings: EffectiveSettings, what: string): T {
-  const { params, dropped, invalid } = resolveOpenRouterRequestParams(settings.openRouterRequestParams, body.model);
-  if (invalid) log.warn(`OpenRouter request parameters in settings are invalid and were not applied to this ${what}. Fix them in Settings → API → OpenRouter.`);
-  if (dropped.length > 0) log.warn(`OpenRouter request parameters: ignored keys Callboard sets itself (${dropped.join(", ")})`);
+  const params = resolveOpenRouterRequestParams(settings.openRouterRequestParams, body.model, "openRouterRequestParams");
   if (!params) return body;
   log.debug(`OpenRouter request parameters applied to ${what} (keys: ${Object.keys(params).join(", ")})`);
   return applyOpenRouterRequestParams(body, params);

@@ -146,7 +146,7 @@ foldersRouter.get("/repo-config", (req: Request, res: Response) => {
     defines: scanRepoExecutableConfig(folder),
     // The operator's own hooks, off too in a locked-down session. Same env the
     // session's CLI gets (claude.ts), so the same user tier.
-    userDefines: scanUserHookConfig({ ...process.env, ...getApiEnvOverrides(settings) }),
+    userDefines: scanUserHookConfig({ ...process.env, ...getApiEnvOverrides(settings, { sendsNoContent: true }) }),
     ...(codeExecution && { decision: decideRepoConfig({ cwd: folder, codeExecution, mode }) }),
   });
 });
