@@ -469,11 +469,11 @@ const KEYBOARD_TABLE: Array<[string, Selector, { query: string; lastMatch: strin
   ["pi (compact)", ((p) => <PiModelSelector {...p} compact />) as Selector, { query: "vend", lastMatch: "vendor/p", firstMatch: "vendor/p" }],
 ];
 
-/** A host that owns the value, as every real one does. */
-function renderHosted(Component: Selector) {
+/** A host that owns the value, as every real one does; `initial` is what the field already holds. */
+function renderHosted(Component: Selector, initial = "") {
   const saved = vi.fn();
   function Host() {
-    const [value, setValue] = useState("");
+    const [value, setValue] = useState(initial);
     return (
       <Component
         value={value}
@@ -493,6 +493,33 @@ async function waitForCatalog() {
 }
 
 describe.each(KEYBOARD_TABLE)("%s picker: the footer in arrow-key order", (_name, Component, { query, lastMatch, firstMatch }) => {
+  it("text typed across an Escape (e.g. `so`, Escape, `n`): ↓ past the last match stays on it, and Enter saves it", async () => {
+    const { input, saved } = renderHosted(Component);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    fireEvent.change(input, { target: { value: query.slice(0, -1) } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.change(input, { target: { value: query } });
+    const n = screen.getAllByRole("option").length;
+    for (let i = 0; i < n + 2; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved).toHaveBeenLastCalledWith(lastMatch);
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+  });
+
+  it("refocusing a field that already holds a value: ↓ past the last match stays on it, and Enter saves it", async () => {
+    const { input, saved } = renderHosted(Component, query);
+    fireEvent.focus(input);
+    await waitForCatalog();
+    const n = screen.getAllByRole("option").length;
+    for (let i = 0; i < n + 10; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved).toHaveBeenLastCalledWith(lastMatch);
+    expect(api.refreshModelCatalog).not.toHaveBeenCalled();
+  });
+
   it("typed text with matches: ↓ past the last match stays on it, and Enter saves it", async () => {
     const { input, saved } = renderHosted(Component);
     fireEvent.focus(input);

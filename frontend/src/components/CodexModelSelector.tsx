@@ -103,7 +103,7 @@ export default function CodexModelSelector({ id, value, onChange, placeholder }:
       setOpen(true);
       return;
     }
-    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight })) return;
+    if (footer.onKeyDown(e, { open, highlight, count: matches.length, setHighlight, empty: value.trim() === "" })) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setHighlight((h) => Math.min(h + 1, matches.length - 1));

@@ -20,8 +20,7 @@ import { visuallyHidden } from "../utils/visuallyHidden";
  * ## Never in the way of free text
  *
  * The footer acts only when it was explicitly reached — arrow-keyed past the
- * last model while browsing (not after typing, unless nothing matches), or
- * clicked. It is never highlighted by default, so Enter with
+ * last model with the field empty, or with nothing matching — or clicked. It is never highlighted by default, so Enter with
  * nothing highlighted, a typed id with no matches, Tab and blur all do exactly
  * what they did before it existed. It is out of the Tab order for the same
  * reason (Tab from the field still goes to the next field).
@@ -108,17 +107,16 @@ export interface ModelListFooterState {
   /** The keyboard is on the footer (explicitly; never by default). */
   footerActive: boolean;
   setFooterActive: (active: boolean) => void;
-  /**
-   * The user typed into the field. Leaves the footer, and takes it out of
-   * arrow-key order while there are matches: typing `son` then ↓ Enter must
-   * save `sonnet`, exactly as before the footer existed.
-   */
+  /** The user typed into the field: the highlight leaves the footer. */
   onType: () => void;
   /**
    * Handle a key for the footer before the picker's own handler. Returns true
    * when it consumed the key. `highlight`/`count` are the picker's own.
    */
-  onKeyDown: (e: KeyboardEvent<HTMLInputElement>, ctx: { open: boolean; highlight: number; count: number; setHighlight: (h: number) => void }) => boolean;
+  onKeyDown: (
+    e: KeyboardEvent<HTMLInputElement>,
+    ctx: { open: boolean; highlight: number; count: number; setHighlight: (h: number) => void; empty: boolean },
+  ) => boolean;
   /** Start a refresh from this picker (the footer's click). */
   refresh: () => void;
   /** Live-region text; render it with {@link ModelListAnnouncer}. */
@@ -142,12 +140,7 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const footerActive = activeAt !== null;
   const setFooterActive = (active: boolean) => setActiveAt(active ? Date.now() : null);
-  // Typed since the dropdown opened: the user is filtering, not browsing.
-  const [typed, setTyped] = useState(false);
-  const onType = () => {
-    setActiveAt(null);
-    setTyped(true);
-  };
+  const onType = () => setActiveAt(null);
 
   // Opening or closing the dropdown always leaves the footer and forgets this
   // picker's refresh (adjusting state during render, React's pattern for
@@ -157,7 +150,6 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     setPrevOpen(open);
     setActiveAt(null);
     setStartedAt(null);
-    setTyped(false);
   }
 
   // Opening re-reads the list in the background (shared and rate-limited in
@@ -187,7 +179,7 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     void catalog.refresh();
   };
 
-  const onKeyDown: ModelListFooterState["onKeyDown"] = (e, { open: isOpen, highlight, count, setHighlight }) => {
+  const onKeyDown: ModelListFooterState["onKeyDown"] = (e, { open: isOpen, highlight, count, setHighlight, empty }) => {
     if (!isOpen) return false;
     if (e.key === "ArrowDown") {
       if (footerActive) {
@@ -195,11 +187,12 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
         return true;
       }
       // Only past the last model — the footer is never where the keyboard
-      // starts — and only while browsing (nothing typed since opening) or when
-      // nothing matches. With typed text and matches, ↓ stops at the last
-      // match as it always did, so ↓ Enter still saves it. The mouse can
-      // always reach the footer.
-      if (count === 0 || (!typed && highlight >= count - 1)) {
+      // starts — and only when the field is empty (browsing the whole list)
+      // or nothing matches. With any text and matches, ↓ stops at the last
+      // match as it always did, so ↓ Enter still saves it: however the text
+      // got there (typed now, typed before an Escape, or already saved in the
+      // field). The mouse can always reach the footer.
+      if (count === 0 || (empty && highlight >= count - 1)) {
         e.preventDefault();
         setFooterActive(true);
         return true;

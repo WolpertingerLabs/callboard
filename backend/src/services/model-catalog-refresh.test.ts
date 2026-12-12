@@ -186,6 +186,13 @@ describe("pi's OpenRouter list at the main OpenRouter list's own URL (the defaul
     expect(mocks.forceRevalidatePiCatalog).toHaveBeenCalledTimes(1);
   });
 
+  it("a pi gateway written with a trailing slash is still the same URL: one fetch", async () => {
+    mocks.settings = { piProviderId: "openrouter", piBaseUrl: "https://openrouter.ai/api/v1//" };
+    await refreshModelCatalog("openrouter");
+    await refreshModelCatalog("pi", { piProviderId: "openrouter" });
+    expect(mocks.forceRefreshOpenRouterModels.mock.calls).toEqual([[]]);
+  });
+
   it("a pi press then an OpenRouter press inside the window fetch it once, and the second is served as checked", async () => {
     await refreshModelCatalog("pi", { piProviderId: "openrouter" });
     const or = await refreshModelCatalog("openrouter");
