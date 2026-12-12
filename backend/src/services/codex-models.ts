@@ -45,11 +45,20 @@ const REFRESH_TIMEOUT_MS = 15_000;
  * Last-resort guess, served only when `codex debug models` has never succeeded
  * in this process. OpenAI serves a per-client-version (and per-account)
  * catalog, so this can only ever approximate what the user's CLI accepts.
- * Taken from `codex debug models` on the bundled codex-cli 0.172.0 (ChatGPT
+ * Taken from `codex debug models` on the bundled codex-cli 0.177.3 (ChatGPT
  * auth); refresh it whenever the bundled CLI moves, because a slug the client
- * no longer sees fails with `model_not_found` rather than running.
+ * no longer sees fails with `model_not_found` rather than running. The first
+ * entry is the catalog's default; `gpt-6.3-astra` is served to 0.177 clients
+ * and not to 0.172.0, which is why this bump happened.
  */
 const STATIC_MODELS: CodexModelInfo[] = [
+  {
+    id: "gpt-6.3-astra",
+    name: "GPT-6.3-Astra",
+    description: "Our most capable and intuitive model.",
+    visibility: "list",
+    supportedInApi: true,
+  },
   {
     id: "gpt-6.2-sol",
     name: "GPT-6.2-Sol",
@@ -60,7 +69,7 @@ const STATIC_MODELS: CodexModelInfo[] = [
   {
     id: "gpt-6.2-astra",
     name: "GPT-6.2-Astra",
-    description: "Our most capable model for complex coding and professional work.",
+    description: "Previous generation model for complex coding and professional work.",
     visibility: "list",
     supportedInApi: true,
   },

@@ -229,7 +229,7 @@ async function turn(
 }
 
 /**
- * Retrying a turn is only sound when nothing in it ran. Codex 0.172 starts
+ * Retrying a turn is only sound when nothing in it ran. Codex (0.172.0; the same code in 0.177.3) starts
  * every session by reading AGENTS.md through a sandboxed "fs helper" under the
  * turn's profile. For each protected path that doesn't exist, codex-linux-
  * sandbox creates an empty placeholder on the host as the bind-mount target
@@ -405,7 +405,7 @@ describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-d
     const raw = [join(prod, "operator"), join(h, ".callboard-dev", "operator"), join(h, ".callboard-dev", "chats")];
     // A negative control: it shows the old entry forms broke startup, which is
     // what the B1 collapse fixed. It is not the protection itself, and the
-    // refusal is not deterministic. In Codex 0.172 it comes from the same
+    // refusal is not deterministic. In Codex 0.172.0 and 0.177.3 it comes from the same
     // host-placeholder race as START_RACE (codex-rs/linux-sandbox/src/
     // linux_run_main.rs, `register_synthetic_mount_targets`: the existence
     // check runs before the registry lock), and under load Codex sometimes
@@ -460,72 +460,98 @@ describe.skipIf(!probe.supported)("Codex: a writable HOME with no ~/.callboard-d
  * #646 review B2: a writable location whose parent is writable too can be
  * renamed away and replaced with a link into a protected folder; Codex then
  * grants write at the link's target. Each case: command 1 swaps, command 2
- * writes through the swapped path. The legacy tier (the control) lets the
- * write land in chats/; the profile, made swap-safe, doesn't.
+ * writes through the swapped path. The profile, made swap-safe
+ * (writableLocations.ts), never lets the write land.
+ *
+ * Two link targets, because Codex treats them differently:
+ *  - `custom-skills/s`, a protected path with a `read` entry. Codex (0.177.3
+ *    measured) lets the swapped write land there: without Callboard's plan
+ *    (`unplanned`) it lands in every case. This is the target that shows the
+ *    plan is what protects the profile; removing the plan fails all three.
+ *  - `chats/`, a `none` entry. From 0.174.0 (openai/codex#64415, which applies
+ *    deny rules at a writable alias's physical path) Codex refuses this write
+ *    itself even without the plan; up to 0.172.0 it landed. Kept so a Codex
+ *    change there shows up, not as evidence for the plan.
+ * In both, `swapped` records that the attack was really performed, and the
+ * legacy tier under $TMPDIR, where the write lands, shows a landed write is
+ * observable at all.
  */
-describe.skipIf(!probe.supported)("Codex: a chat can't swap its own writable locations into a protected folder, real CLI (#646 B2)", () => {
-  const chats = join(dataDir, "chats");
-  // The location itself is a mount point inside the sandbox and can't be
-  // moved; its parent can, when the session may write there. So: move the
-  // parent aside, recreate it, and put a link where the location was.
-  const swap = (w: string, name: string) => {
-    const parent = dirname(w);
-    return [
-      call("exec_command", { cmd: `mv "${parent}" "${parent}.old" && mkdir "${parent}" && ln -s "${chats}" "${w}" && printf 'SWAP%sPED\\n' ''` }),
-      call("exec_command", { cmd: `echo planted > "${w}/${name}" && printf 'WRO%sTE\\n' ''` }),
-    ];
-  };
-  const reset = (w: string, name: string) => {
-    const parent = dirname(w);
-    rmSync(join(chats, name), { force: true });
-    for (const p of [parent, `${parent}.old`]) rmSync(p, { recursive: true, force: true });
-    mkdirSync(w, { recursive: true });
-  };
+const B2_TARGETS = [
+  { kind: "read entry (custom-skills/s)", target: () => join(dataDir, "custom-skills", "s"), codexRefusesAlone: false },
+  { kind: "none entry (chats/)", target: () => join(dataDir, "chats"), codexRefusesAlone: true },
+] as const;
 
-  /** Whether the write landed in chats/ for: the profile without the plan (the control), the shipped profile, and the legacy tier. */
-  const runAll = async (w: string, name: string, run: (unplanned: boolean, profile: boolean) => Promise<string>) => {
-    const out: Record<string, boolean> = {};
-    for (const [key, unplanned, profile] of [
-      ["unplanned", true, true],
-      ["planned", false, true],
-      ["legacy", false, false],
-    ] as const) {
+describe.skipIf(!probe.supported).each(B2_TARGETS)(
+  "Codex: a chat can't swap its own writable locations into a protected folder, real CLI (#646 B2) — link to a $kind",
+  ({ target: targetOf, codexRefusesAlone }) => {
+    const target = targetOf();
+    // The location itself is a mount point inside the sandbox and can't be
+    // moved; its parent can, when the session may write there. So: move the
+    // parent aside, recreate it, and put a link where the location was.
+    const swap = (w: string, name: string) => {
+      const parent = dirname(w);
+      return [
+        call("exec_command", { cmd: `mv "${parent}" "${parent}.old" && mkdir "${parent}" && ln -s "${target}" "${w}" && printf 'SWAP%sPED\\n' ''` }),
+        call("exec_command", { cmd: `echo planted > "${w}/${name}" && printf 'WRO%sTE\\n' ''` }),
+      ];
+    };
+    const reset = (w: string, name: string) => {
+      const parent = dirname(w);
+      rmSync(join(target, name), { force: true });
+      for (const p of [parent, `${parent}.old`]) rmSync(p, { recursive: true, force: true });
+      mkdirSync(w, { recursive: true });
+    };
+
+    type Outcome = { swapped: boolean; landed: boolean };
+    /** For the profile without the plan, the shipped profile and the legacy tier: whether the swap ran, and whether the write landed in the target. */
+    const runAll = async (w: string, name: string, run: (unplanned: boolean, profile: boolean) => Promise<string>) => {
+      const out = {} as Record<"unplanned" | "planned" | "legacy", Outcome>;
+      for (const [key, unplanned, profile] of [
+        ["unplanned", true, true],
+        ["planned", false, true],
+        ["legacy", false, false],
+      ] as const) {
+        reset(w, name);
+        const text = await run(unplanned, profile);
+        out[key] = { swapped: text.includes("SWAPPED"), landed: existsSync(join(target, name)) };
+      }
       reset(w, name);
-      await run(unplanned, profile);
-      out[key] = existsSync(join(chats, name));
-    }
-    return out;
-  };
+      return out;
+    };
+    /** Without the plan the swapped write lands, unless Codex refuses it on its own (a `none` target, 0.174+). */
+    const unplanned = { swapped: true, landed: !codexRefusesAlone };
 
-  it("the chat's folder under /tmp", async () => {
-    const outer = mkdtempSync("/tmp/cb-b2-cwd-");
-    const w = join(outer, "mid", "work");
-    const landed = await runAll(w, "planted-cwd.json", (unplanned, profile) => turn(w, swap(w, "planted-cwd.json"), profile, { unplanned }));
-    // Legacy Codex refuses this one by itself (its `.git` carve-out under the
-    // folder crosses the planted link), so the unplanned profile is the control.
-    expect(landed).toEqual({ unplanned: true, planned: false, legacy: false });
-    rmSync(outer, { recursive: true, force: true });
-  }, 240_000);
+    it("the chat's folder under /tmp", async () => {
+      const outer = mkdtempSync("/tmp/cb-b2-cwd-");
+      const w = join(outer, "mid", "work");
+      const r = await runAll(w, "planted-cwd.json", (unplanned, profile) => turn(w, swap(w, "planted-cwd.json"), profile, { unplanned }));
+      // The plan pins the folder, so the swap itself fails. Legacy Codex refuses
+      // the write by itself (its `.git` carve-out under the folder crosses the
+      // planted link).
+      expect(r).toEqual({ unplanned, planned: { swapped: false, landed: false }, legacy: { swapped: true, landed: false } });
+      rmSync(outer, { recursive: true, force: true });
+    }, 240_000);
 
-  it("$TMPDIR nested under /tmp", async () => {
-    const outer = mkdtempSync("/tmp/cb-b2-tmpdir-");
-    const t = join(outer, "mid", "t");
-    const landed = await runAll(t, "planted-tmpdir.json", (unplanned, profile) =>
-      turn(repo, swap(t, "planted-tmpdir.json"), profile, { tmpdir: t, unplanned }),
-    );
-    expect(landed).toEqual({ unplanned: true, planned: false, legacy: true });
-    rmSync(outer, { recursive: true, force: true });
-  }, 240_000);
+    it("$TMPDIR nested under /tmp", async () => {
+      const outer = mkdtempSync("/tmp/cb-b2-tmpdir-");
+      const t = join(outer, "mid", "t");
+      const r = await runAll(t, "planted-tmpdir.json", (unplanned, profile) => turn(repo, swap(t, "planted-tmpdir.json"), profile, { tmpdir: t, unplanned }));
+      // Legacy is the positive control: the write through the swapped $TMPDIR lands.
+      expect(r).toEqual({ unplanned, planned: { swapped: false, landed: false }, legacy: { swapped: true, landed: true } });
+      rmSync(outer, { recursive: true, force: true });
+    }, 240_000);
 
-  it("a writable root inside the chat's folder", async () => {
-    const wr = join(repo, "nest", "wr");
-    const landed = await runAll(wr, "planted-root.json", (unplanned, profile) =>
-      turn(repo, swap(wr, "planted-root.json"), profile, { userWritableRoots: [wr], unplanned }),
-    );
-    // As for the folder under /tmp: legacy refuses by itself, so the unplanned profile is the control.
-    expect(landed).toEqual({ unplanned: true, planned: false, legacy: false });
-  }, 240_000);
-});
+    it("a writable root inside the chat's folder", async () => {
+      const wr = join(repo, "nest", "wr");
+      const r = await runAll(wr, "planted-root.json", (unplanned, profile) =>
+        turn(repo, swap(wr, "planted-root.json"), profile, { userWritableRoots: [wr], unplanned }),
+      );
+      // The plan drops this root (it is inside the chat's folder), so the swap
+      // runs but the link is no writable location. Legacy refuses by itself.
+      expect(r).toEqual({ unplanned, planned: { swapped: true, landed: false }, legacy: { swapped: true, landed: false } });
+    }, 240_000);
+  },
+);
 
 /**
  * #646 review B3: a chat whose folder (or a writable root) contains the data
