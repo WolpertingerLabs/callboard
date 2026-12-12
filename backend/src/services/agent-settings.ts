@@ -946,7 +946,7 @@ const CLAUDE_CODE_MODEL_VARS = [
   "CLAUDE_CODE_SUBAGENT_MODEL",
 ] as const;
 /** The claude.ai login's variables: left alone in the login's own modes, blanked in every other. */
-const CLAUDE_LOGIN_VARS = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"]);
+const CLAUDE_LOGIN_VARS = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"]);
 /**
  * Matches {@link isClaudeRouteVar}'s prefixes but configures Claude Code, not
  * where it sends a request: blanking them would only cost a named-profile
@@ -966,7 +966,11 @@ export const CLAUDE_ROUTE_VAR_EXCEPTIONS: ReadonlySet<string> = new Set([
  * Whether `name` can choose where Claude Code sends a request, or with which
  * credential: every `ANTHROPIC_*` variable, every `CLAUDE_CODE_USE_*` provider
  * switch, Bedrock's bearer tokens, and the `CLAUDE_*` endpoints, tokens and
- * keys. A named profile sets those it uses and blanks every other one present.
+ * keys, including a token or key handed over as a file or file descriptor
+ * (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) and the underscore-prefixed internal
+ * names (`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`, which treats a custom base
+ * URL as Anthropic's own). A named profile sets those it uses and blanks every
+ * other one present.
  */
 export function isClaudeRouteVar(name: string): boolean {
   if (CLAUDE_ROUTE_VAR_EXCEPTIONS.has(name)) return false;
@@ -974,7 +978,7 @@ export function isClaudeRouteVar(name: string): boolean {
     name.startsWith("ANTHROPIC_") ||
     name.startsWith("CLAUDE_CODE_USE_") ||
     name.startsWith("AWS_BEARER_TOKEN_") ||
-    /^CLAUDE_[A-Z0-9_]*(BASE_URL|_TOKEN|API_KEY|API_HOST|_OAUTH_URL|_PROXY_URL)$/.test(name)
+    /^_?CLAUDE_[A-Z0-9_]*(BASE_URL|_TOKEN|API_KEY|API_HOST|_OAUTH_URL|_PROXY_URL)(_FILE|_FILE_DESCRIPTOR)?$/.test(name)
   );
 }
 

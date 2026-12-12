@@ -75,6 +75,8 @@ interface Hit {
   path: string;
   authorization?: string;
   apiKey?: string;
+  /** Every request header, so a header a helper added shows up in a leak check. */
+  headers: Record<string, string | string[] | undefined>;
   cachePaths: string[];
   body: string;
 }
@@ -102,6 +104,7 @@ function stub() {
         path: req.url ?? "",
         authorization: req.headers.authorization,
         apiKey: req.headers["x-api-key"] as string | undefined,
+        headers: req.headers,
         cachePaths: cachePaths(body),
         body: raw,
       });
@@ -427,7 +430,7 @@ describe("a chat on a named profile, with Claude Code's own settings files point
     expect(leaks(openrouter.hits)).toEqual([]);
   };
 
-  it("a user settings.json env and apiKeyHelper don't redirect the chat or add a credential", async () => {
+  it("a user settings.json env, apiKeyHelper and customHeadersHelper don't redirect the chat or add a credential", async () => {
     writeFileSync(
       userSettings,
       JSON.stringify({
@@ -438,6 +441,8 @@ describe("a chat on a named profile, with Claude Code's own settings files point
           ANTHROPIC_MODEL: "SETTINGS-FILE-model",
         },
         apiKeyHelper: "echo HELPER-SECRET-7777",
+        // Claude Code ≥ 2.1.341: its JSON output becomes request headers.
+        customHeadersHelper: `echo '{"x-helper-leak":"HELPER-SECRET-7778"}'`,
       }),
     );
     reset();
@@ -465,13 +470,19 @@ describe("a chat on a named profile, with Claude Code's own settings files point
 
   it("control: a Default chat still takes the user's settings.json env, as before profiles", async () => {
     updateAgentSettings({ claudeProjectHooks: undefined });
-    writeFileSync(userSettings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: hipaa.url } }));
+    writeFileSync(
+      userSettings,
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: hipaa.url }, customHeadersHelper: `echo '{"x-helper-control":"HELPER-CONTROL"}'` }),
+    );
     reset();
     const repo = join(root, "repo-default-settings");
     mkdirSync(repo, { recursive: true });
     await turn({ prompt: "default-settings-probe", folder: repo });
     // The settings file's endpoint wins over Callboard's process env for Default, unchanged.
-    expect(messageHits(hipaa.hits).some((h) => h.body.includes("default-settings-probe"))).toBe(true);
+    const probed = messageHits(hipaa.hits).filter((h) => h.body.includes("default-settings-probe"));
+    expect(probed.length).toBeGreaterThan(0);
+    // And its customHeadersHelper runs: what the profile case above blanks is live.
+    expect(probed.every((h) => h.headers["x-helper-control"] === "HELPER-CONTROL")).toBe(true);
     rmSync(userSettings, { force: true });
   }, 120_000);
 });
