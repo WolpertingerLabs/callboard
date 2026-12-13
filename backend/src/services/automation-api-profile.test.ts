@@ -25,7 +25,7 @@ vi.mock("node-cron", () => ({
     validate: () => true,
     schedule: (_expr: string, fn: () => unknown) => {
       scheduled.push(fn);
-      return { stop: () => {} };
+      return { destroy: () => {} };
     },
   },
 }));

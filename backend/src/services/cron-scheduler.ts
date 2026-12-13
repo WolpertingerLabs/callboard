@@ -5,7 +5,7 @@
  * Provides functions to sync the scheduler when jobs are created/updated/deleted
  * via the API.
  */
-import cron from "node-cron";
+import cron, { type ScheduledTask } from "node-cron";
 import { CronExpressionParser } from "cron-parser";
 import { listAgents, getAgent } from "./agent-file-service.js";
 import { listCronJobs, updateCronJob, ensureDefaultCronJobs } from "./agent-cron-jobs.js";
@@ -26,7 +26,7 @@ const log = createLogger("cron-scheduler");
 interface ScheduledEntry {
   alias: string;
   jobId: string;
-  task: cron.ScheduledTask;
+  task: ScheduledTask;
 }
 
 /** The scheduler's key for one agent's job. Aliases cannot contain ":", so the pair is unambiguous. */
@@ -225,7 +225,9 @@ export function cancelJob(alias: string, jobId: string): void {
   const key = jobKey(alias, jobId);
   const entry = scheduledTasks.get(key);
   if (entry) {
-    entry.task.stop();
+    // destroy(), not stop(): node-cron 4 keeps every task in a global registry
+    // until it is destroyed, so a stopped task would leak on each reschedule.
+    void entry.task.destroy();
     scheduledTasks.delete(key);
     runningChatIds.delete(key);
     log.debug(`Cancelled job ${jobId} for agent ${alias}`);
@@ -267,7 +269,7 @@ function computeAndStoreNextRun(alias: string, job: CronJob, timezone?: string):
  */
 export function shutdownScheduler(): void {
   for (const { alias, jobId, task } of scheduledTasks.values()) {
-    task.stop();
+    void task.destroy();
     log.debug(`Shutdown: stopped job ${jobId} for agent ${alias}`);
   }
   scheduledTasks.clear();

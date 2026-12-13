@@ -20,7 +20,7 @@ interface FakeTask {
   expr: string;
   fire: () => unknown;
   stopped: boolean;
-  stop(): void;
+  destroy(): void;
 }
 const cronStub = vi.hoisted(() => ({ tasks: [] as FakeTask[], failAfter: Infinity }));
 vi.mock("node-cron", async (importOriginal) => {
@@ -34,7 +34,7 @@ vi.mock("node-cron", async (importOriginal) => {
           expr,
           fire,
           stopped: false,
-          stop() {
+          destroy() {
             task.stopped = true;
           },
         };
