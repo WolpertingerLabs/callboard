@@ -5,14 +5,25 @@ import { findLatestTaskListIndex } from "../utils/taskListNav";
 /** How long a jumped-to message keeps its highlight. */
 const FLASH_MS = 2000;
 
+/** How many frames a jump into a fold waits for the opened group's rows to mount. */
+const REVEAL_FRAMES = 5;
+
 /**
- * Scroll the transcript row for message `index` into view and outline it
- * briefly. Looks inside `container` only: the rows are rendered there, and
- * nowhere else carries `data-message-index`. Returns whether a row was found.
+ * Per transcript container: open whatever fold hides message `index`, saying
+ * whether one did. Registered by the chat that renders the folds (see
+ * `utils/actionGrouping.ts`), so every caller of {@link flashMessage} can land
+ * inside a collapsed group without knowing groups exist.
  */
-export function flashMessage(container: HTMLElement | null, index: number): boolean {
-  const el = container?.querySelector<HTMLElement>(`[data-message-index="${index}"]`);
-  if (!el) return false;
+const revealers = new WeakMap<Element, (index: number) => boolean>();
+
+export function registerMessageRevealer(container: Element, reveal: (index: number) => boolean): () => void {
+  revealers.set(container, reveal);
+  return () => {
+    if (revealers.get(container) === reveal) revealers.delete(container);
+  };
+}
+
+function flashRow(el: HTMLElement): void {
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.style.outline = "2px solid var(--accent)";
   el.style.borderRadius = "8px";
@@ -20,6 +31,31 @@ export function flashMessage(container: HTMLElement | null, index: number): bool
     el.style.outline = "";
     el.style.borderRadius = "";
   }, FLASH_MS);
+}
+
+/**
+ * Scroll the transcript row for message `index` into view and outline it
+ * briefly. Looks inside `container` only: the rows are rendered there, and
+ * nowhere else carries `data-message-index`. A row folded into a collapsed
+ * action group is revealed first and flashed once it mounts. Returns whether a
+ * row was found (or is being revealed).
+ */
+export function flashMessage(container: HTMLElement | null, index: number): boolean {
+  const find = () => container?.querySelector<HTMLElement>(`[data-message-index="${index}"]`) ?? null;
+  const el = find();
+  if (el) {
+    flashRow(el);
+    return true;
+  }
+  const reveal = container ? revealers.get(container) : undefined;
+  if (!reveal?.(index)) return false;
+  let frames = 0;
+  const retry = () => {
+    const row = find();
+    if (row) flashRow(row);
+    else if (++frames < REVEAL_FRAMES) requestAnimationFrame(retry);
+  };
+  requestAnimationFrame(retry);
   return true;
 }
 
