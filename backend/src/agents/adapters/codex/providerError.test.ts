@@ -130,7 +130,8 @@ describe("Codex reload: task_complete.error", () => {
     const messages = parseCodexRollout(p);
     expect(messages).toEqual([
       { role: "user", type: "text", content: "consolidate memory", timestamp: "2026-11-28T08:00:01.000Z" },
-      { role: "system", type: "system", subtype: "session_error", content: CAUSE_DISPLAY, timestamp: "2026-11-28T08:00:09.000Z" },
+      // The turn's last message, so it carries the turn end (sessionParser.endsTurn.test.ts).
+      { role: "system", type: "system", subtype: "session_error", content: CAUSE_DISPLAY, timestamp: "2026-11-28T08:00:09.000Z", endsTurn: true },
     ]);
     // Same text the live run reported for the same failure.
     const live = results(await collect([{ type: "error", message: CAUSE }]));

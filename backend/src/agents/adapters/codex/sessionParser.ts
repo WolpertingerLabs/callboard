@@ -704,6 +704,12 @@ export function parseCodexRollout(filePath: string): ParsedMessage[] {
           ...(typeof line.timestamp === "string" && { timestamp: line.timestamp }),
         });
       }
+      // The turn ended here (`ParsedMessage.endsTurn`): whatever comes next
+      // starts a new one. Codex writes no stop reason, so without this the
+      // last reply of one task reads as the lead-in to the next (a native
+      // child's next task opens with a folded NEW_TASK report, not a prompt).
+      const last = messages[messages.length - 1];
+      if (last) last.endsTurn = true;
       continue;
     }
 
