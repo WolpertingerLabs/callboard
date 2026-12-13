@@ -17,8 +17,10 @@
 //   4. computer-use's docker/package-lock.json (the sandbox image's `npm ci`)
 //      records exactly computer-use's dependency ranges, and resolves each
 //      runtime dependency at the version the root lockfile gives
-//      computer-use. Otherwise every user's image rebuild fails, or ships
-//      versions callboard was never tested with.
+//      computer-use, with no stray entries nothing depends on. Otherwise
+//      every user's image rebuild fails, or ships versions callboard was
+//      never tested with. Indirect dependencies are not compared: they
+//      resolve on their own (hoisting differs, and a fresh resolve is newer).
 //
 // `--registry` runs a separate, network-dependent check instead (never in
 // CI): the pinned drawlatch (= this release's version) must already be on npm. The workspace links
@@ -266,7 +268,40 @@ export function dockerLockErrors(state) {
     else if (inRoot && inDocker !== inRoot)
       errors.push(`${DOCKER_LOCK} resolves ${name} at ${inDocker}, but callboard runs computer-use with ${inRoot} (package-lock.json). ${DOCKER_LOCK_FIX}`);
   }
+  for (const key of unreachableLockEntries(dockerLock))
+    errors.push(`${DOCKER_LOCK} has a stray entry "${key}" that nothing depends on, which \`npm ci\` would install. ${DOCKER_LOCK_FIX}`);
   return errors.map((error) => `docker lockfile: ${error}`);
+}
+
+/**
+ * The `node_modules/...` entries of a v3 lockfile that no dependency reaches
+ * from the root (every dependency block, optional and peer ones included),
+ * resolving each name as Node does: the dependent's own node_modules first,
+ * then each enclosing one up to the top.
+ */
+export function unreachableLockEntries(lockfile) {
+  const packages = lockfile?.packages ?? {};
+  const reached = new Set([""]);
+  const queue = [""];
+  const resolve = (from, name) => {
+    for (let dir = from; ; dir = dir.includes("/node_modules/") ? dir.slice(0, dir.lastIndexOf("/node_modules/")) : "") {
+      const key = dir ? `${dir}/node_modules/${name}` : `node_modules/${name}`;
+      if (key in packages) return key;
+      if (!dir) return undefined;
+    }
+  };
+  while (queue.length) {
+    const from = queue.shift();
+    for (const block of DEP_BLOCKS)
+      for (const name of Object.keys(packages[from]?.[block] ?? {})) {
+        const key = resolve(from, name);
+        if (key && !reached.has(key)) {
+          reached.add(key);
+          queue.push(key);
+        }
+      }
+  }
+  return Object.keys(packages).filter((key) => key !== "" && !reached.has(key));
 }
 
 /** {@link dockerLockErrors} for the repo at `root`; an unreadable file is check 3's to report. */

@@ -23,6 +23,7 @@ import {
   blankComments,
   dockerLockErrors,
   drawlatchRegistryErrors,
+  unreachableLockEntries,
   importedPackages,
   lockstepErrors,
   repoDockerLockErrors,
@@ -188,7 +189,11 @@ describe("dockerLockErrors", () => {
   });
 
   it("fails on a dependency missing from either side", () => {
-    expect(dockerLockErrors(state({ lockDeps: { zod: deps.zod } }))).toHaveLength(1);
+    // The lockfile's root block lacks the sdk, so its entry is also stray.
+    expect(dockerLockErrors(state({ lockDeps: { zod: deps.zod } }))).toEqual([
+      expect.stringMatching(/packages\[""\]\.dependencies/),
+      expect.stringMatching(/stray entry "node_modules\/@modelcontextprotocol\/sdk"/),
+    ]);
     const extra = { ...deps, ws: "^8.0.0" };
     expect(dockerLockErrors(state({ manifestDeps: extra, lockDeps: extra }))).toEqual([expect.stringMatching(/doesn't resolve ws/)]);
   });
@@ -201,6 +206,37 @@ describe("dockerLockErrors", () => {
 
   it("fails when only the resolved version drifts from the root lockfile", () => {
     expect(dockerLockErrors(state({ rootSdk: "1.33.0" }))).toHaveLength(1);
+  });
+
+  it("fails on a stray entry nothing depends on", () => {
+    const s = state();
+    s.dockerLock.packages["node_modules/left-pad"] = { version: "1.3.0" };
+    expect(dockerLockErrors(s)).toEqual([expect.stringMatching(/stray entry "node_modules\/left-pad" that nothing depends on/)]);
+  });
+});
+
+describe("unreachableLockEntries", () => {
+  it("follows every dependency block, resolving nested copies before hoisted ones", () => {
+    const lock = {
+      packages: {
+        "": { dependencies: { a: "^1" }, optionalDependencies: { opt: "^1" } },
+        "node_modules/a": { dependencies: { b: "^2" }, peerDependencies: { p: "^1" } },
+        "node_modules/a/node_modules/b": { dependencies: { c: "^1" } },
+        "node_modules/b": {},
+        "node_modules/c": {},
+        "node_modules/p": {},
+        "node_modules/opt": {},
+        "node_modules/a/node_modules/stray": {},
+      },
+    };
+    // a's b is its nested copy, so the hoisted b is reached by nothing; c resolves upward from the nested b.
+    expect(unreachableLockEntries(lock).sort()).toEqual(["node_modules/a/node_modules/stray", "node_modules/b"]);
+  });
+
+  it("finds nothing stray in the committed docker lockfile", async () => {
+    const { readFileSync } = await import("node:fs");
+    const lock = JSON.parse(readFileSync(join(import.meta.dirname, "../packages/computer-use/docker/package-lock.json"), "utf8"));
+    expect(unreachableLockEntries(lock)).toEqual([]);
   });
 });
 
