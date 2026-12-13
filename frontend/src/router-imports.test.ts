@@ -63,7 +63,10 @@ const files = sourceFiles(SRC).map((file) => ({ rel: file.slice(SRC.length + 1),
 
 describe("router imports", () => {
   it("never name react-router-dom as a module", () => {
-    expect(files.filter((f) => moduleSpecifiers(f.rel, f.text).some(isOldPackage)).map((f) => f.rel)).toEqual([]);
+    // Only a file that contains the name can name it as a module; parsing the rest
+    // (hundreds of files) took ~9s under CI coverage and timed the test out.
+    const candidates = files.filter((f) => f.text.includes(OLD_PACKAGE));
+    expect(candidates.filter((f) => moduleSpecifiers(f.rel, f.text).some(isOldPackage)).map((f) => f.rel)).toEqual([]);
     expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies })).not.toContain(OLD_PACKAGE);
   });
 
