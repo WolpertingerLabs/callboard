@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router";
 import { Check, Copy, Plus, Trash2, Users } from "lucide-react";
 import type { AdminCaller } from "drawlatch-admin-types";
 import { api, isDaemonDown } from "../api";

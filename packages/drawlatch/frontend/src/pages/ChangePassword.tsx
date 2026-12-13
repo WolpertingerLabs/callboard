@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { changePassword, type AuthError } from "../auth";
 import DaemonOffline from "../components/DaemonOffline";
 import { useToast } from "../components/Toast";

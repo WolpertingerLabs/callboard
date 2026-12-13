@@ -7,7 +7,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import {
   AlertTriangle,
   ArrowRight,

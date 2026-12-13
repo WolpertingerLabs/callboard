@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router";
 import { ArrowRight, KeyRound, PlugZap, RotateCcw, Trash2, UserX } from "lucide-react";
 import type {
   AdminCaller,
