@@ -273,9 +273,12 @@ write every currently loaded group key for that chat.
   pending set for the badge. Stats also carry `timestamps` (distinct parsable
   stamps, for the "fewer than two" rule) and the group carries `indices` (every
   folded transcript index), which `groupKeysByIndex` uses for the jump fallback.
-- **A pending render call folds.** `parseUiToolResult` needs the result, so a
-  `render_file`/canvas/artifact call folds while it runs and leaves the fold
-  when its result lands. A failed render renders as a plain tool row, and folds.
+- **A pending render or image Read is visible** (review round 1). While a call
+  has no result, visibility is predicted from the call: a callboard UI render
+  (`callboardUiTool`, any alias or namespace) or Claude's `Read` of a
+  `.png/.jpg/.jpeg/.gif/.webp` file. Otherwise it would sit in the fold and pop
+  out when its result landed, splitting the run. A call whose result then
+  carries no image or render folds afterwards (rarer).
 - **Jump fallback.** `flashMessage` asks a per-container revealer (registered
   by `Chat`) to open the group holding the index, then retries for a few frames.
   The reveal is not remembered: only the user's own clicks are stored.
@@ -291,3 +294,22 @@ write every currently loaded group key for that chat.
   markers and user-message navigation only target `text` rows; the card has no
   `data-quote-content` (asides) and no read-aloud control; the debug panel
   reads `messages`, not the DOM.
+- **Review round 1.**
+  - A run split by visible *tool* rows marks each tail group with
+    `inheritsFrom` (the run's first group). A tail with no remembered state of
+    its own takes that group's, so an opened live group doesn't look as if it
+    snapped shut after a screenshot. Text or a system row starts a fresh run.
+  - A user toggle releases the bottom pin (`unlatch()`) and keeps the clicked
+    control's spot: the header stays where it was, and the new "Hide N
+    actions" row at the end of an open group brings the header to where that
+    row was. The jump fallback does not do this (it scrolls on its own).
+  - A group is live only if no in-flight (just-sent) message follows it
+    (`liveGroupIndex`).
+  - Not done: a `· N failed` count. `ParsedMessage` has no error flag on tool
+    results, and the plan doesn't invent one.
+  - Storage caps tightened to 40 chats × 80 keys (under ~200KB with long keys).
+  - A jump's reveal is held apart from the stored states and ranked above
+    them, so a cross-tab re-read can't close it; the user's own toggle clears it.
+  - The open body is memoised on `[group.items, renderItem]`, so the header's
+    own ticks don't rebuild it.
+  - The setting uses native radio inputs (one name), for arrow keys and one tab stop.
