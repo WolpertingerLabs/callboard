@@ -155,6 +155,23 @@ export function rejectEntryReason(entry: AdmZip.IZipEntry): string | null {
  * allocation and the inflate, and the caller has already bounded it by the
  * ratio and total-size checks. Throws on CRC or format errors.
  */
+/**
+ * What may be said about an error from adm-zip, to a client or in a log: its
+ * code (zlib and fs errors have one) or its name, never its message. adm-zip
+ * 0.6.1 builds templated messages ("Duplicate entry name {0}", "CRC32
+ * checksum failed {0}") by overwriting the template in a closure, so after
+ * the first one in a process every later one names the first entry ever seen,
+ * which may be from another user's upload.
+ */
+export function zipErrorLabel(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === "string" && code !== "") return code;
+  return error instanceof Error ? error.name : "unknown error";
+}
+
+/** The fixed 400 for an archive with two entries of one name (no name: see {@link zipErrorLabel}). */
+export const DUPLICATE_ENTRY_ERROR = "Zip contains duplicate entry names";
+
 export function readEntryData(entry: AdmZip.IZipEntry): Buffer {
   if (entry.header.size === 0) return Buffer.alloc(0);
   return entry.getData();
@@ -473,7 +490,7 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
     res.setHeader("Content-Disposition", `attachment; filename="${alias}-export.zip"`);
     res.send(body);
   } catch (error) {
-    log.error(`Export archive error for ${alias}: ${(error as Error).message}`);
+    log.error(`Export archive error for ${alias}: ${zipErrorLabel(error)}`);
     res.status(500).json({ error: "Failed to create export archive" });
   }
 });
@@ -495,8 +512,9 @@ agentExportImportRouter.post(
     try {
       entries = new AdmZip(req.file.buffer).getEntries();
     } catch (error) {
-      const duplicate = /Duplicate entry name "(.*)"/.exec((error as Error).message);
-      res.status(400).json({ error: duplicate ? `Zip contains duplicate entry: ${duplicate[1]}` : "Invalid zip file" });
+      // Matched on adm-zip's fixed prefix only; the name after it can be stale (zipErrorLabel).
+      const duplicate = (error as Error)?.message?.startsWith("ADM-ZIP: Duplicate entry name");
+      res.status(400).json({ error: duplicate ? DUPLICATE_ENTRY_ERROR : "Invalid zip file" });
       return;
     }
 
@@ -537,7 +555,7 @@ agentExportImportRouter.post(
     // does (GHSA-p634-w6r4-rjp2), so one archive could carry two agent.json.
     const duplicate = entryNames.find((name, i) => entryNames.indexOf(name) !== i);
     if (duplicate) {
-      res.status(400).json({ error: `Zip contains duplicate entry: ${duplicate}` });
+      res.status(400).json({ error: DUPLICATE_ENTRY_ERROR });
       return;
     }
 
@@ -573,7 +591,7 @@ agentExportImportRouter.post(
       try {
         contents.set(entry.entryName, readEntryData(entry));
       } catch (error) {
-        log.warn(`Import rejected — could not read ${entry.entryName}: ${(error as Error).message}`);
+        log.warn(`Import rejected — could not read ${entry.entryName}: ${zipErrorLabel(error)}`);
         res.status(400).json({ error: `Could not read ${entry.entryName} from zip` });
         return;
       }

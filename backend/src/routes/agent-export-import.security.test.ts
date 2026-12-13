@@ -48,7 +48,7 @@ vi.mock("../services/agent-file-service.js", async (importOriginal) => {
   };
 });
 
-const { agentExportImportRouter, readEntryData, workspaceFs } = await import("./agent-export-import.js");
+const { agentExportImportRouter, readEntryData, workspaceFs, zipErrorLabel } = await import("./agent-export-import.js");
 const { WORKSPACES_DIR } = await import("../utils/paths.js");
 
 let server: RawServer;
@@ -226,6 +226,29 @@ describe("agent import: hostile archives", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/duplicate/);
     expect(agentCreated("probe") || agentCreated("other")).toBe(false);
+  });
+
+  it("never echoes adm-zip's duplicate-entry name, which goes stale after the first one in a process", async () => {
+    // adm-zip 0.6.1 overwrites its message template on first use, so a later
+    // archive's error would name this one's entry.
+    const first = baseZip();
+    first.addFile("workspace/SECRET-FIRST.mX", Buffer.from("a"));
+    first.addFile("workspace/SECRET-FIRST.md", Buffer.from("b"));
+    const second = baseZip();
+    second.addFile("workspace/OTHER.mX", Buffer.from("a"));
+    second.addFile("workspace/OTHER.md", Buffer.from("b"));
+    const a = await upload(rename(first.toBuffer(), "workspace/SECRET-FIRST.mX", "workspace/SECRET-FIRST.md"));
+    const b = await upload(rename(second.toBuffer(), "workspace/OTHER.mX", "workspace/OTHER.md"));
+    for (const res of [a, b]) {
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Zip contains duplicate entry names");
+    }
+  });
+
+  it("zipErrorLabel gives a code or name, never adm-zip's message", () => {
+    expect(zipErrorLabel(new Error('ADM-ZIP: CRC32 checksum failed "someone-else.md"'))).toBe("Error");
+    expect(zipErrorLabel(Object.assign(new Error("incorrect header check"), { code: "Z_DATA_ERROR" }))).toBe("Z_DATA_ERROR");
+    expect(zipErrorLabel("x")).toBe("unknown error");
   });
 
   it("refuses an entry declaring a huge size from a few bytes (GHSA-7q85 PoC)", async () => {
