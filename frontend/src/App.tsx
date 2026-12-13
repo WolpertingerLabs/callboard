@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { BrowserRouter, Routes, Route, Navigate, matchPath } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, matchPath } from "react-router";
 import SplitLayout from "./components/SplitLayout";
 import Login from "./pages/Login";
 import ArtifactPage from "./pages/ArtifactPage";
@@ -201,7 +201,11 @@ export default function App() {
 
   return (
     <SessionProvider>
-      <BrowserRouter>
+      {/* useTransitions={false}: location updates apply at once, as in v6, not in a
+          React transition (v7's default). Chat's view key, the aside panel's
+          navigation and SpaceContext's POP handling were written against that
+          timing; tests get the same through testing/router.tsx. */}
+      <BrowserRouter useTransitions={false}>
         {/* Inside the router: the active space lives in ?space= and follows /chat/:id. */}
         <SpaceProvider>
           <Routes>

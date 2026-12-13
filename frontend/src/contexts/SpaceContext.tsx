@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { matchPath, useLocation, useNavigate, useNavigationType } from "react-router-dom";
+import { matchPath, useLocation, useNavigate, useNavigationType } from "react-router";
 import type { SpaceListItem } from "shared/types/space.js";
 import { ALL_SPACES, DEFAULT_SPACE_ID } from "shared/types/space.js";
 import { getChatSpace, listSpaces } from "../api";

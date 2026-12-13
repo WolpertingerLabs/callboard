@@ -14,7 +14,8 @@
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Routes, Route } from "react-router";
 import Chat from "./Chat";
 import { getComposerDraft, NEW_CHAT_DRAFT_KEY, saveComposerDraft } from "../utils/localStorage";
 

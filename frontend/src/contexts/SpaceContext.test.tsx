@@ -6,7 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { useLocation, useNavigate } from "react-router";
 import { getChatSpace, listSpaces } from "../api";
 import { SpaceProvider, initialSpaceId, useSpaces } from "./SpaceContext";
 

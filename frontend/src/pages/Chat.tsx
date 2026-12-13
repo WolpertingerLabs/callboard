@@ -6,7 +6,7 @@ import { usePendingFeedback } from "../hooks/usePendingFeedback";
 import { useComputerUseController } from "../hooks/useComputerUseController";
 import ComputerUsePanel from "../components/ComputerUsePanel";
 import { memo, useId, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, type Dispatch, type ReactNode, type SetStateAction } from "react";
-import { useParams, useNavigate, useSearchParams, useLocation, useNavigationType } from "react-router-dom";
+import { useParams, useNavigate, useSearchParams, useLocation, useNavigationType } from "react-router";
 import {
   RotateCw,
   CheckSquare,

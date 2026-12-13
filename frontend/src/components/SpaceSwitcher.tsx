@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { ChevronDown, Check, Layers, Settings2, X } from "lucide-react";
 import type { CardSummary } from "shared/types/index.js";
 import { ALL_SPACES, DEFAULT_SPACE_ID } from "shared/types/space.js";

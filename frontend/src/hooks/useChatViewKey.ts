@@ -16,7 +16,7 @@
  * as it does without a panel.
  */
 import { useState } from "react";
-import type { Location, NavigationType } from "react-router-dom";
+import type { Location, NavigationType } from "react-router";
 
 export const ASIDE_PARAM = "aside";
 

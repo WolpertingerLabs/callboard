@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { ChatTreeNode } from "../api";
 import { declarationsJsdomIgnores, injectCss, readCss } from "../testing/cssCascade";
 import ForkPointMarker from "./ForkPointMarker";

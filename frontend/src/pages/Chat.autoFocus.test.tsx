@@ -7,7 +7,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Routes, Route } from "react-router";
 import Chat from "./Chat";
 import { NEW_CHAT_DRAFT_KEY, saveComposerDraft } from "../utils/localStorage";
 

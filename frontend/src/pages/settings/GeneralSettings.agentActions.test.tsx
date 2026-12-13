@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../../testing/router";
 import GeneralSettings from "./GeneralSettings";
 import { AGENT_ACTIONS_DISPLAY_CHANGE_EVENT, getAgentActionsDisplay } from "../../utils/localStorage";
 

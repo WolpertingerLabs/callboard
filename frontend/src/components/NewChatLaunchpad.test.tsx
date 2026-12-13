@@ -18,7 +18,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import NewChatLaunchpad from "./NewChatLaunchpad";
 import type { ResolvedFavorites } from "../hooks/useResolvedFavorites";
 import type { CustomSkillListItem, JobDefinition } from "../api";

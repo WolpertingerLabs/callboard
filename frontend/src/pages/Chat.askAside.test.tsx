@@ -9,7 +9,8 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useLocation, useNavigate } from "react-router";
 import type { ReactNode } from "react";
 import Chat from "./Chat";
 import { addQuote, getQuotes, resetQuoteTraysForTests } from "../hooks/useQuoteTray";
