@@ -31,6 +31,7 @@ import { executeAgent } from "./agent-executor.js";
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { scheduleJob, cancelJob } from "./cron-scheduler.js";
+import { cronScheduleProblem } from "./cron-schedule.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
@@ -435,6 +436,8 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
+            const scheduleProblem = cronScheduleProblem(args.schedule);
+            if (scheduleProblem) return textResult(`Error creating cron job: schedule ${scheduleProblem}`);
             const job = createCronJob(agentAlias, {
               name: args.name,
               schedule: args.schedule,
@@ -481,6 +484,10 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
+            if (args.schedule !== undefined) {
+              const scheduleProblem = cronScheduleProblem(args.schedule);
+              if (scheduleProblem) return textResult(`Error updating cron job: schedule ${scheduleProblem}`);
+            }
             const updates: Partial<CronJob> = {};
             if (args.name !== undefined) updates.name = args.name;
             if (args.schedule !== undefined) updates.schedule = args.schedule;
@@ -496,11 +503,9 @@ export function buildAgentToolsSpec(
               return textResult(`Cron job "${args.jobId}" not found`);
             }
 
-            // Sync scheduler: cancel old schedule, re-schedule if active
-            cancelJob(agentAlias, args.jobId);
-            if (updated.status === "active") {
-              scheduleJob(agentAlias, updated);
-            }
+            // Sync scheduler: scheduleJob replaces the old task only once the new one is running.
+            if (updated.status === "active") scheduleJob(agentAlias, updated);
+            else cancelJob(agentAlias, args.jobId);
 
             log.info(`Agent ${agentAlias} updated cron job: ${args.jobId}`);
             return textResult(JSON.stringify(updated, null, 2));

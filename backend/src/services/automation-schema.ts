@@ -17,10 +17,10 @@
  *   agent's other entries, or any other agent's, down with it.
  */
 import { existsSync, readFileSync, statSync } from "fs";
-import cron from "node-cron";
 import type { CronAction, CronJob, FilterCondition, QuietHours, Trigger, TriggerDebounce } from "shared";
 import { createLogger } from "../utils/logger.js";
 import { regexConditionProblem } from "../utils/safe-regex.js";
+import { cronScheduleProblem } from "./cron-schedule.js";
 
 const log = createLogger("automation-schema");
 
@@ -252,9 +252,8 @@ export function validateImportedCronJobs(raw: unknown): string[] {
     p.string(job, "description", { required: true, max: MAX_LONG_STRING });
     p.oneOf(job, "type", CRON_TYPES);
     p.oneOf(job, "status", CRON_STATUSES);
-    if (typeof job.schedule !== "string" || job.schedule.length > 256 || !cron.validate(job.schedule)) {
-      p.add("schedule must be a valid cron expression");
-    }
+    const scheduleProblem = cronScheduleProblem(job.schedule);
+    if (scheduleProblem) p.add(`schedule ${scheduleProblem}`);
     checkAction(p, job.action);
     p.boolean(job, "isDefault");
     p.boolean(job, "skipIfRunning");

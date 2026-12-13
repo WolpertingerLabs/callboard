@@ -4,6 +4,7 @@ import type { Request, Response } from "express";
 import { getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "../services/agent-cron-jobs.js";
 import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
+import { cronScheduleProblem } from "../services/cron-schedule.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
@@ -64,6 +65,12 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
+  const scheduleProblem = cronScheduleProblem(schedule.trim());
+  if (scheduleProblem) {
+    res.status(400).json({ error: `schedule ${scheduleProblem}` });
+    return;
+  }
+
   const qhError = validateQuietHours(quietHours);
   if (qhError) {
     res.status(400).json({ error: qhError });
@@ -104,6 +111,14 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   // Strip protected fields — isDefault and id cannot be changed via API
   const { id: _id, isDefault: _isDefault, ...safeUpdates } = req.body as Partial<CronJob>;
 
+  if (safeUpdates.schedule !== undefined) {
+    const scheduleProblem = cronScheduleProblem(safeUpdates.schedule);
+    if (scheduleProblem) {
+      res.status(400).json({ error: `schedule ${scheduleProblem}` });
+      return;
+    }
+  }
+
   const qhError = validateQuietHours(safeUpdates.quietHours);
   if (qhError) {
     res.status(400).json({ error: qhError });
@@ -126,11 +141,9 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
     return;
   }
 
-  // Sync scheduler: cancel old schedule, re-schedule if active
-  cancelJob(alias, jobId);
-  if (job.status === "active") {
-    scheduleJob(alias, job);
-  }
+  // Sync scheduler: scheduleJob replaces the old task only once the new one is running.
+  if (job.status === "active") scheduleJob(alias, job);
+  else cancelJob(alias, jobId);
 
   res.json({ job });
 });

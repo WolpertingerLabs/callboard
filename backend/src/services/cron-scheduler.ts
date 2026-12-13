@@ -90,9 +90,12 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
 
 /**
  * Schedule a single cron job. If this agent already has a job with the same
- * ID scheduled, it is cancelled first. Another agent's job is never touched.
+ * ID scheduled, it is replaced once the new task is running; if the new one
+ * can't be scheduled, the old one is left as it was. Another agent's job is
+ * never touched.
  *
- * Returns true if the job was scheduled successfully.
+ * Returns true if the job was scheduled successfully; never throws for a bad
+ * schedule or timezone (it logs and returns false).
  */
 export function scheduleJob(alias: string, job: CronJob): boolean {
   // Validate cron expression
@@ -101,8 +104,6 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     return false;
   }
 
-  // Cancel this agent's existing task for the job, if present
-  cancelJob(alias, job.id);
   const key = jobKey(alias, job.id);
 
   // Resolve the agent's timezone (if configured) so cron fires in the user's local time
@@ -196,18 +197,30 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     computeAndStoreNextRun(alias, job, timezone);
   };
 
-  const task = cron.schedule(
-    job.schedule,
-    () =>
-      fire().catch((error: Error) => {
-        // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
-        log.error(`Cron job ${job.id} for agent ${alias} failed: ${error.message}`);
-      }),
-    {
-      ...(timezone ? { timezone } : {}),
-    },
-  );
+  // node-cron 4's validate() accepts some schedules that can never fire
+  // (`0 0 L-30 2 *`), and schedule() then throws; an unknown timezone throws
+  // too. Either way nothing is left in node-cron's registry, and the job's
+  // existing task, if any, keeps running: it is replaced only below.
+  let task: ScheduledTask;
+  try {
+    task = cron.schedule(
+      job.schedule,
+      () =>
+        fire().catch((error: Error) => {
+          // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
+          log.error(`Cron job ${job.id} for agent ${alias} failed: ${error.message}`);
+        }),
+      {
+        ...(timezone ? { timezone } : {}),
+      },
+    );
+  } catch (error) {
+    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${job.schedule}": ${(error as Error).message}`);
+    return false;
+  }
 
+  // Replace this agent's existing task for the job, if present
+  cancelJob(alias, job.id);
   scheduledTasks.set(key, { alias, jobId: job.id, task });
 
   // Set initial nextRun

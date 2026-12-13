@@ -23,6 +23,8 @@ const scheduled = vi.hoisted(() => [] as Array<() => unknown>);
 vi.mock("node-cron", () => ({
   default: {
     validate: () => true,
+    // cronScheduleProblem's never-fires probe: a task that always has a next run.
+    createTask: () => ({ getNextRuns: () => [new Date()], destroy: () => {} }),
     schedule: (_expr: string, fn: () => unknown) => {
       scheduled.push(fn);
       return { destroy: () => {} };
