@@ -11,7 +11,8 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useLocation } from "react-router";
 import Chat from "./Chat";
 import { resetQuoteTraysForTests } from "../hooks/useQuoteTray";
 

@@ -7,7 +7,8 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useNavigate } from "react-router";
 import { READ_ALOUD_NOT_CONFIGURED_MESSAGE } from "shared/types/readAloud.js";
 import { installMediaStubs } from "../testing/mediaStubs";
 import { getSnapshot, resetReadAloudPlayerForTesting } from "../utils/readAloudPlayer";

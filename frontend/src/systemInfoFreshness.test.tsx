@@ -34,7 +34,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "./testing/router";
 import type { ReactNode } from "react";
 import type { AgentConfig } from "shared/types/index.js";
 

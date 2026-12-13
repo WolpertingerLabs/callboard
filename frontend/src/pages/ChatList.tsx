@@ -1,7 +1,7 @@
 import { filterChatRows } from "shared/types/chat-filters.js";
 import { publishChatView, stopChatViewPublisher } from "../utils/chat-view.js";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, FileText, Layers, Trash2 } from "lucide-react";
 import {
   listChats,

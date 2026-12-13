@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import { normalizePermissions } from "shared/types/permissions.js";
 import NewChatPanel from "./NewChatPanel";
 import ChatPermissionsModal from "./ChatPermissionsModal";

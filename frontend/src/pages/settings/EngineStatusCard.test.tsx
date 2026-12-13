@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../../testing/router";
 import type { EngineInstallGuidance, EngineStatus } from "../../api";
 import EngineStatusCard, { engineStatusDot } from "./EngineStatusCard";
 

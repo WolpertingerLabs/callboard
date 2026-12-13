@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import type { InterruptedChatItem, InterruptedRunGroup } from "shared/types/interruptedRuns.js";
 import { continueInterruptedChats, dismissInterruptedChats, getInterruptedChats } from "../api";

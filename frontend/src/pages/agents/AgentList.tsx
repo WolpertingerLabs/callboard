@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { Plus, Trash2, Bot, ChevronRight, ChevronLeft, Download, Upload } from "lucide-react";
 import { useIsMobile } from "../../hooks/useIsMobile";
 import { listAgents, deleteAgent, toggleAgent, getAgentExportUrl, importAgent } from "../../api";

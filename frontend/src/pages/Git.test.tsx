@@ -6,7 +6,8 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
-import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useParams } from "react-router";
 import type { CardSummary } from "../api";
 import { getGitOverview, listCards } from "../api";
 import type { SpaceListItem } from "shared/types/space.js";

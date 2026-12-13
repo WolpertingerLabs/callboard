@@ -15,7 +15,7 @@
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import { resetChatTreeCollapse } from "../hooks/useChatTreeCollapse";
 import { resetChatSectionExpansion } from "../hooks/useChatSectionExpansion";
 import type { Chat, ChatTreeNode } from "../api";

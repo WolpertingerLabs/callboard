@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useNavigate } from "react-router";
 import Chat from "./Chat";
 import { computerUseClient as client } from "../api/computerUse";
 import { stopChat, getPending, respondToChat, type PendingAction } from "../api";

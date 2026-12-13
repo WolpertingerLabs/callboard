@@ -13,7 +13,8 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import Chat from "./Chat";
 import { resetQuoteTraysForTests } from "../hooks/useQuoteTray";
 import { saveDefaultApiProfile } from "../utils/localStorage";
