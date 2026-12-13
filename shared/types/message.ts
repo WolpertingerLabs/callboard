@@ -199,6 +199,22 @@ export interface ParsedMessage {
    */
   stopReason?: string | null;
   /**
+   * On the last message of an engine turn: the engine's own transcript says
+   * the turn ended here. Set by a parser only from an explicit turn-end
+   * record, never inferred from what follows:
+   *
+   *   codex        the turn's closing `task_complete` event
+   *   claude-code  not set; `stopReason: "end_turn"` already says it
+   *
+   * Separate from {@link stopReason}, which is the engine's own vocabulary for
+   * why the *model* stopped, shown verbatim in the debug panel (and absent for
+   * Codex, see above). This is a structural fact about the transcript, "a new
+   * turn starts after this", which the action-group duration uses so the idle
+   * time between two turns never counts as work. Absent ⇒ unknown, not "the
+   * turn goes on".
+   */
+  endsTurn?: true;
+  /**
    * Speed mode: "standard" or "fast". Anthropic-only — it comes off
    * `usage.speed` in the Claude Code JSONL, and no other engine has the
    * concept, let alone the field.

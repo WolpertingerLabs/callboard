@@ -301,10 +301,14 @@ describe("duration bounds: the rows either side of a run", () => {
       ["a compaction summary", text("summary", "user", 4, { isCompactSummary: true })],
       ["a compression summary", text(`${COMPRESSION_SUMMARY_HEADINGS.before}\n…`, "user", 4)],
       ["a local command's output (flagged)", text("<local-command-stdout>ok</local-command-stdout>", "user", 4, { isCommandOutput: true })],
+      // The flag alone, on text the text check doesn't recognise: the parser's word is enough.
+      ["a row the parser flagged as command output", text("(unprojected command envelope)", "user", 4, { isCommandOutput: true })],
+      ["a sub-agent's opening brief", text("You are a research helper. Find …", "user", 4, { teamName: "red" })],
       ["a local command's output (by text)", text("<local-command-stdout>ok</local-command-stdout>", "user", 4)],
       ["a handoff preamble", text('<conversation_handoff from="claude">…</conversation_handoff>', "user", 4)],
       ["the Continue prompt", text(CONTINUE_PROMPT, "user", 4)],
       ["a reply that ended its turn (a hidden prompt follows)", reply(4, { stopReason: "end_turn" })],
+      ["a reply that ended a Codex turn (no stop reason; the next task opens with a folded report)", reply(4, { endsTurn: true })],
       ["a sub-agent's text", reply(4, { teamName: "red" })],
       ["a synthetic API error", text("API Error: 500 overloaded", "assistant", 4, { model: "<synthetic>" })],
       ["a system row", { ...system("interrupted"), timestamp: at(4) }],
@@ -358,6 +362,13 @@ describe("duration bounds: the rows either side of a run", () => {
       expect(span([], [reply(11 + CAP_S)])).toEqual({ start: 10, ms: (CAP_S + 1) * 1000 });
       expect(span([], [reply(12 + CAP_S)])).toEqual({ start: 10, ms: 1000 });
     });
+  });
+
+  it("does not count the idle time between a Codex native child's tasks", () => {
+    // Task 1 ends with its reply and `task_complete` (endsTurn); task 2 opens
+    // minutes later with a NEW_TASK report, which folds into task 2's run.
+    const [group] = groups(timeline([reply(0, { endsTurn: true }), agentReport("NEW_TASK", 159), ...call("exec", { cmd: "ls" }, "x", 160), reply(170)]));
+    expect(group.stats).toMatchObject({ spanStartMs: T0 + 159_000, spanMs: 11_000 });
   });
 
   it("widens both ends at once", () => {

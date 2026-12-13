@@ -325,9 +325,16 @@ write every currently loaded group key for that chat.
     commands included; not a compaction/compression summary, local-command
     output, handoff preamble, Continue prompt or restart briefing) or the
     agent's own text (not a sub-agent's, not a synthetic API error, and not a
-    reply with `stopReason: "end_turn"`: a run after that belongs to a turn
-    whose prompt the transcript hides, e.g. Claude's dropped `isMeta` wake-up
-    prompts). Anything else (dividers, errors, system rows, visible tool rows)
+    reply that ended its turn: a run after that belongs to a turn whose prompt
+    the transcript doesn't show as a row, e.g. Claude's dropped `isMeta`
+    wake-up prompts, or a Codex native child's next task, which opens with a
+    folded NEW_TASK report). Claude says a turn ended with `stopReason:
+    "end_turn"`. Codex records no stop reason, and inventing one would put
+    callboard's inference in the engine's debug-panel column, so the Codex
+    parser sets a new optional `ParsedMessage.endsTurn` on a turn's last
+    message from the turn's own `task_complete`. The live view gets the
+    previous turn's text from the end-of-run refetch through that same parser,
+    so live and reload agree. Anything else (dividers, errors, system rows, visible tool rows)
     gives nothing: the run starts at its own first stamp.
   - **End**: the row just after the run, if it is the agent's text or a
     visible tool row (render, question, task list, image). For a tool row,
@@ -346,12 +353,20 @@ write every currently loaded group key for that chat.
     run, checked against the raw JSONL for a turn starting in between:
     prompt → run median 3.1s, p99 29s, max 126s; agent text → run median
     1.8s, p99 42s, max 268s (a long `Write` after "Writing X now."); run →
-    reply median 0.0s, p99 16s, max 160s; run → visible tool call max 8s. The
-    one hidden-turn case (382s, a scheduled wake-up) is the only preceding text
-    with a longer gap, and its text says `end_turn`; 99.9% of preceding texts
-    say `tool_use` and share the run's request id. Ten minutes clears every
-    within-turn gap and is Claude Code's default API request timeout; it is the
-    backstop for turn boundaries no row shows (Codex has no stop reason).
+    reply median 0.0s, p99 16s, max 160s; run → visible tool call max 8s.
+    Within a turn, 99.9% of Claude texts before a run say `tool_use` and share
+    the run's request id. Turn boundaries hidden behind a run's preceding text
+    are refused by the turn-end check, not by the cap, because their gaps are
+    often short: Claude's one case was 382s (a scheduled wake-up, `end_turn`),
+    and Codex native children had seven (0.3s, 42s, 61s, 74s, 122s, 123s, 159s;
+    every one with `task_complete, task_started` in between, found in review).
+    Ten minutes clears every within-turn gap and is Claude Code's default API
+    request timeout. It is only a sanity limit for what no marker covers (older
+    transcripts, clock jumps, three Codex bounds about 14h out). A bound past
+    it is refused, not clamped.
     Effect: settled durations median 15.3s → 22.0s, p90 1m30s → 1m34s (Claude
-    median 15.2s → 21.9s; Codex 1m10s → 1m23s); 99% of groups widen, by a
-    median 3.5s, p90 15.6s, max 4m27s; 1,082 one-stamp groups gain a duration.
+    median 15.2s → 21.9s); 99% of groups widen, by a median 3.5s, p90 15.6s,
+    max 4m27s; 1,082 one-stamp groups gain a duration. Codex, rescanned with the
+    turn-end check (79 groups): own span median 1m12s, the first rule 1m33s,
+    now 1m23s (p90 7m30s → 7m34s); the turn-end check changes exactly those
+    seven Codex groups and no Claude group.

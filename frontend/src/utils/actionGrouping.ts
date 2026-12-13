@@ -156,10 +156,16 @@ function parseTimestamp(timestamp: string | undefined): number | null {
  * checked against the raw logs for a turn starting in between, that gap was
  * at most 268s within a turn (a long `Write` after "Writing X now."; p99 42s).
  * Ten minutes clears all of it with room to spare and is Claude Code's default
- * API request timeout, the most one response can take. It is the backstop for
- * a turn boundary no row shows — a Codex turn, or a Claude reply without a
- * stop reason (see {@link precedingBoundMs}) — where the gap is idle time, up
- * to hours, that must not count as work.
+ * API request timeout, the most one response can take.
+ *
+ * The cap is not what finds turn boundaries: a reply that ended its turn is
+ * refused outright (`stopReason: "end_turn"`, `endsTurn`; see
+ * {@link precedingBoundMs}), however short the gap — idle time between two
+ * turns is often only minutes. The cap is a sanity limit for what neither
+ * marks: a transcript from an older parser or engine, a clock jump, a bound
+ * from a different session stitched in (the scan found three Codex start
+ * bounds about 14h out, all refused here). Refused, not clamped: clamping
+ * would add up to ten phantom minutes.
  */
 export const SPAN_BOUND_MAX_MS = 10 * 60_000;
 
@@ -175,7 +181,12 @@ function isAgentText(message: ParsedMessage): boolean {
  * whose stamp says nothing about when the model started on the run.
  */
 function isUserPrompt(message: ParsedMessage): boolean {
+  // A sub-agent's "user" text is its opening brief from the parent agent.
   if (message.role !== "user" || message.type !== "text" || message.teamName) return false;
+  // `isCommandOutput` is redundant today (the Claude parser sets it only on
+  // text `isLocalCommandText` matches) but kept: the parser's flag is the
+  // statement of intent, and it stays right if the parser learns a shape the
+  // text check doesn't.
   if (message.isCommandOutput || isSummaryTurn(message) || isContinuePrompt(message)) return false;
   const content = message.content ?? "";
   return !isLocalCommandText(content) && !isHandoffPreambleText(content);
@@ -195,10 +206,13 @@ function precedingBoundMs(prev: TimelineItem | undefined, startMs: number): numb
   const { message } = prev;
   if (isAgentText(message)) {
     // A reply that ended its turn: the run belongs to a later turn whose
-    // prompt the transcript doesn't show (Claude drops `isMeta` prompts, such
-    // as a scheduled wake-up), so the gap is idle time. Within a turn the text
-    // before a tool call stops for `tool_use`, in the same response.
-    if (message.stopReason === "end_turn") return null;
+    // prompt the transcript doesn't show as a row (Claude drops `isMeta`
+    // prompts, such as a scheduled wake-up; a Codex native child's next task
+    // opens with a NEW_TASK report, which folds), so the gap is idle time.
+    // Claude says so with `stopReason: "end_turn"` (within a turn, text before
+    // a tool call stops for `tool_use`, in the same response); Codex has no
+    // stop reason, and its parser marks the turn's last message `endsTurn`.
+    if (message.stopReason === "end_turn" || message.endsTurn) return null;
   } else if (!isUserPrompt(message)) return null;
   return withinBound(parseTimestamp(message.timestamp), startMs, true);
 }
