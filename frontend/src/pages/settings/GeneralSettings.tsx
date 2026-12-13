@@ -1,8 +1,33 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
-import { Sun, Moon, Monitor, RefreshCw, Trash2, Sparkles, Palette, FolderX, Plus, RotateCcw, Contact, PhoneOutgoing, Pin, PlayCircle } from "lucide-react";
-import { getMaxTurns, saveMaxTurns, getThemeMode, saveThemeMode, getCustomThemeName, saveCustomThemeName } from "../../utils/localStorage";
-import type { ThemeMode } from "../../utils/localStorage";
+import {
+  Sun,
+  Moon,
+  Monitor,
+  RefreshCw,
+  Trash2,
+  Sparkles,
+  Palette,
+  FolderX,
+  Plus,
+  RotateCcw,
+  Contact,
+  PhoneOutgoing,
+  Pin,
+  PlayCircle,
+  ListCollapse,
+} from "lucide-react";
+import {
+  getMaxTurns,
+  saveMaxTurns,
+  getThemeMode,
+  saveThemeMode,
+  getCustomThemeName,
+  saveCustomThemeName,
+  getAgentActionsDisplay,
+  saveAgentActionsDisplay,
+} from "../../utils/localStorage";
+import type { AgentActionsDisplay, ThemeMode } from "../../utils/localStorage";
 import {
   fetchInstanceName,
   updateInstanceName,
@@ -43,6 +68,7 @@ const INSTANCE_NAME_MAX_LENGTH = 64;
 
 export default function GeneralSettings() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getThemeMode());
+  const [agentActions, setAgentActions] = useState<AgentActionsDisplay>(() => getAgentActionsDisplay());
   const [maxTurns, setMaxTurns] = useState(() => getMaxTurns());
   const [saved, setSaved] = useState(false);
   const [instanceName, setInstanceName] = useState("");
@@ -318,6 +344,11 @@ export default function GeneralSettings() {
     setThemeMode(mode);
     saveThemeMode(mode);
     window.dispatchEvent(new Event("theme-change"));
+  };
+
+  const handleAgentActionsChange = (mode: AgentActionsDisplay) => {
+    setAgentActions(mode);
+    saveAgentActionsDisplay(mode);
   };
 
   const handleSelectTheme = (name: string | null) => {
@@ -714,7 +745,12 @@ export default function GeneralSettings() {
                     (drawlatchDashboardUrl ? (
                       <>
                         {" "}
-                        <a href={drawlatchDashboardUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}>
+                        <a
+                          href={drawlatchDashboardUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ color: "var(--warning)", fontWeight: 600, textDecoration: "underline" }}
+                        >
                           Add it in the drawlatch dashboard
                         </a>
                         .
@@ -812,6 +848,60 @@ export default function GeneralSettings() {
               }}
             >
               {icon}
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Agent actions: fold runs of tool calls and thinking into a summary (per browser) */}
+      <div
+        style={{
+          border: "1px solid var(--border)",
+          borderRadius: 8,
+          padding: 20,
+          background: "var(--bg)",
+          marginBottom: 16,
+        }}
+      >
+        <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 8 }}>
+          <ListCollapse size={16} style={{ color: "var(--accent-text)" }} />
+          <span id="agentActionsLabel" style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>
+            Agent actions
+          </span>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
+          Tool calls and thinking between messages. Each chat remembers groups you open or close.
+        </div>
+        <div
+          role="radiogroup"
+          aria-labelledby="agentActionsLabel"
+          style={{ display: "flex", borderRadius: 8, border: "1px solid var(--border)", overflow: "hidden" }}
+        >
+          {(
+            [
+              { mode: "collapsed", label: "Collapsed into a summary" },
+              { mode: "expanded", label: "Expanded" },
+            ] as const
+          ).map(({ mode, label }, idx) => (
+            <button
+              key={mode}
+              role="radio"
+              aria-checked={agentActions === mode}
+              onClick={() => handleAgentActionsChange(mode)}
+              style={{
+                flex: 1,
+                padding: "10px 12px",
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
+                border: "none",
+                borderRight: idx === 0 ? "1px solid var(--border)" : "none",
+                background: agentActions === mode ? "var(--accent)" : "var(--surface)",
+                color: agentActions === mode ? "var(--text-on-accent)" : "var(--text)",
+                transition: "background 0.15s, color 0.15s",
+              }}
+            >
               {label}
             </button>
           ))}
@@ -1152,8 +1242,8 @@ export default function GeneralSettings() {
             </label>
             <div id="unpinOnArchive-note" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
               <div>
-                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears the
-                pin on every pinned chat in that tree.
+                Archiving acts on the whole conversation tree &mdash; a top-level chat and every chat under it &mdash; so archiving any chat in a tree clears
+                the pin on every pinned chat in that tree.
               </div>
               <div style={{ marginTop: 6 }}>
                 Whichever way this is set, an archived conversation&rsquo;s chats leave the sidebar: it drops them from the list entirely unless the{" "}
