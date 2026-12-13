@@ -120,7 +120,8 @@ import {
   isRestartContinueMessage,
   summarizeRestartBriefing,
 } from "../utils/continueAfterInterrupt";
-import { flashMessage, useMessageNavigation } from "../hooks/useMessageNavigation";
+import { flashMessage, registerMessageRevealer, useMessageNavigation } from "../hooks/useMessageNavigation";
+import { useActionGroupExpansion, useAgentActionsDisplay } from "../hooks/useActionGroupExpansion";
 import { useStableStarred, useStarredMessages, useStarredNavigation } from "../hooks/useStarredMessages";
 import { resolveStarred, starKeysByIndex } from "../utils/starredMessages";
 import StarredMessageNavigator from "../components/StarredMessageNavigator";
@@ -151,6 +152,7 @@ import { apiProfileProviderOf, chooseApiProfile, confirmLeavingContained, leaves
 
 const FORK_PROVIDER_LABELS: Record<ForkProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi" };
 import ToolCallBubble from "../components/ToolCallBubble";
+import ActionGroupRow from "../components/ActionGroupRow";
 import { ChatGalleryProvider } from "../components/gallery/ChatGallery";
 import SandboxDeliveries from "../components/SandboxDeliveries";
 import { ServeChatContext } from "../contexts/ServeChatContext";
@@ -189,6 +191,7 @@ import {
 } from "../utils/localStorage";
 import ProviderConfigPicker from "../components/ProviderConfigPicker";
 import { groupToolMessages, type DisplayItem } from "../utils/toolGrouping";
+import { groupAgentActions, groupKeysByIndex, liveGroupIndex, type ActionGroup } from "../utils/actionGrouping";
 import { abandonedTaskMarker, backgroundTailChatId, pendingBackgroundTaskIds } from "../utils/backgroundTasks";
 import { sameActivityPayload } from "../utils/activitySnapshot";
 import { errorMessage } from "../utils/errorMessage";
@@ -4736,6 +4739,143 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     [unlatch],
   );
 
+  // Runs of agent actions between messages, folded into summary rows (see
+  // utils/actionGrouping.ts). Each chat remembers the groups the user opened or
+  // closed; the rest follow the "Agent actions" setting.
+  const timeline = useMemo(() => groupAgentActions(displayItems, pendingBackgroundIds), [displayItems, pendingBackgroundIds]);
+  const agentActionsDisplay = useAgentActionsDisplay();
+  const actionGroups = useActionGroupExpansion(id, agentActionsDisplay === "expanded");
+  const liveGroupIndexValue = liveGroupIndex(timeline, streaming, visibleInFlightMessages.length);
+
+  // A user toggle releases the bottom pin (otherwise the rows it adds or
+  // removes go above the viewport and throw the header off screen) and keeps
+  // the clicked spot where it was: the header for a header click; for the
+  // "Hide" row at a group's end, the header lands where that row was.
+  const { toggle: toggleActionGroup } = actionGroups;
+  const toggleAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const handleActionGroupToggle = useCallback(
+    (group: ActionGroup, anchorTop: number) => {
+      unlatch();
+      suppressRelatchRef.current = true;
+      toggleAnchorRef.current = { key: group.key, top: anchorTop };
+      toggleActionGroup(group.key, group.inheritsFrom);
+    },
+    [toggleActionGroup, unlatch],
+  );
+  useLayoutEffect(() => {
+    const anchor = toggleAnchorRef.current;
+    const container = chatContainerRef.current;
+    if (!anchor || !container) return;
+    toggleAnchorRef.current = null;
+    const header = container.querySelector<HTMLElement>(`[data-action-group-key="${anchor.key.replace(/["\\]/g, "\\$&")}"] > button`);
+    if (!header) return;
+    const delta = header.getBoundingClientRect().top - anchor.top;
+    if (delta !== 0) container.scrollTop += delta;
+  });
+  // A jump (user message, star, render, task list) to a row inside a closed
+  // group opens it first. No current target is folded — the grouping test
+  // asserts that — so this is the safety net for one that is.
+  const groupKeyByIndex = useMemo(() => groupKeysByIndex(timeline), [timeline]);
+  useEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container) return;
+    return registerMessageRevealer(container, (index) => {
+      const key = groupKeyByIndex.get(index);
+      if (key === undefined || actionGroups.isOpen(key)) return false;
+      actionGroups.reveal(key);
+      return true;
+    });
+  });
+
+  // One transcript row, as it renders on the timeline or inside an open group.
+  const renderItem = useCallback(
+    (item: DisplayItem): ReactNode => {
+      if (item.kind === "tool_group") {
+        return (
+          <div key={`tool-${item.originalIndices[0]}`} data-message-index={item.originalIndices[0]}>
+            <ToolCallBubble
+              toolUse={item.toolUse}
+              toolResult={item.toolResult}
+              isRunning={item.toolResult === null && streaming}
+              backgroundPending={!!item.toolResult?.backgroundTaskId && !!pendingBackgroundIds?.has(item.toolResult.backgroundTaskId)}
+              chatId={tailChatId}
+              ownerChatId={id}
+            />
+          </div>
+        );
+      }
+      // The Continue button's prompt: a divider, like the
+      // interruption it answers, rather than a bubble of
+      // boilerplate the user never typed.
+      if (isContinuePrompt(item.message)) {
+        const afterRestart = isRestartContinueMessage(item.message);
+        return (
+          <div key={item.originalIndex} data-message-index={item.originalIndex}>
+            <ContinuedDivider afterRestart={afterRestart} briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined} />
+          </div>
+        );
+      }
+      // Forkable: persisted conversational text messages on the
+      // main timeline. Subagent messages are excluded — they
+      // aren't a point in the main thread to branch from. Every
+      // harness can be forked now: same-harness forks copy the
+      // native session log where the provider supports it, and a
+      // cross-harness fork seeds the target from the parsed
+      // history.
+      // `handleFork` is stable and takes the message's timestamp, so
+      // the memoized bubble isn't handed a fresh closure per render.
+      const canFork = item.message.type === "text" && !item.message.teamName && !!item.message.timestamp && !!id && forkSourceProvider !== null;
+      const starKey = id ? starKeys.get(item.originalIndex) : undefined;
+      return (
+        <div key={item.originalIndex} data-message-index={item.originalIndex}>
+          <MessageBubble
+            message={item.message}
+            teamColorMap={teamColorMap}
+            onFork={canFork ? handleFork : undefined}
+            forkCurrentProvider={forkSourceProvider ?? undefined}
+            // Not while a run is in flight: the backend refuses a
+            // chat that is streaming, and the transcript is still
+            // growing under the message the user would pick.
+            onRewrite={canFork && !streaming ? handleRewrite : undefined}
+            // Where a rerun can start from: a user message that can be sent
+            // again (not a slash command or a compaction summary), or a
+            // reply whose prompt is one.
+            onRerun={
+              canFork && !streaming && (item.message.role === "assistant" ? replyRerunnable[item.originalIndex] : isRerunPrompt(item.message))
+                ? handleRerun
+                : undefined
+            }
+            forks={forkMarkers.get(item.originalIndex)}
+            starKey={starKey}
+            starred={!!starKey && starredKeys.has(starKey)}
+            onToggleStar={starKey ? toggleStar : undefined}
+            onInsertIntoMain={embedded?.insertIntoMain && item.message.role === "assistant" && hasMarkerSlot(item.message) ? handleInsertIntoMain : undefined}
+            readAloud={readAloud}
+          />
+        </div>
+      );
+    },
+    [
+      streaming,
+      pendingBackgroundIds,
+      tailChatId,
+      id,
+      forkSourceProvider,
+      starKeys,
+      teamColorMap,
+      handleFork,
+      handleRewrite,
+      replyRerunnable,
+      handleRerun,
+      forkMarkers,
+      starredKeys,
+      toggleStar,
+      embedded?.insertIntoMain,
+      handleInsertIntoMain,
+      readAloud,
+    ],
+  );
+
   const [draftSuccessCallback, setDraftSuccessCallback] = useState<(() => void) | null>(null);
   const [draftImages, setDraftImages] = useState<File[]>([]);
   const [draftKeptImages, setDraftKeptImages] = useState<QueueItemImage[]>([]);
@@ -5663,77 +5803,20 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       No messages in this conversation
                     </div>
                   )}
-                  {displayItems.map((item) => {
-                    if (item.kind === "tool_group") {
-                      return (
-                        <div key={`tool-${item.originalIndices[0]}`} data-message-index={item.originalIndices[0]}>
-                          <ToolCallBubble
-                            toolUse={item.toolUse}
-                            toolResult={item.toolResult}
-                            isRunning={item.toolResult === null && streaming}
-                            backgroundPending={!!item.toolResult?.backgroundTaskId && !!pendingBackgroundIds?.has(item.toolResult.backgroundTaskId)}
-                            chatId={tailChatId}
-                            ownerChatId={id}
-                          />
-                        </div>
-                      );
-                    }
-                    // The Continue button's prompt: a divider, like the
-                    // interruption it answers, rather than a bubble of
-                    // boilerplate the user never typed.
-                    if (isContinuePrompt(item.message)) {
-                      const afterRestart = isRestartContinueMessage(item.message);
-                      return (
-                        <div key={item.originalIndex} data-message-index={item.originalIndex}>
-                          <ContinuedDivider
-                            afterRestart={afterRestart}
-                            briefing={afterRestart ? summarizeRestartBriefing(item.message.content ?? "") : undefined}
-                          />
-                        </div>
-                      );
-                    }
-                    // Forkable: persisted conversational text messages on the
-                    // main timeline. Subagent messages are excluded — they
-                    // aren't a point in the main thread to branch from. Every
-                    // harness can be forked now: same-harness forks copy the
-                    // native session log where the provider supports it, and a
-                    // cross-harness fork seeds the target from the parsed
-                    // history.
-                    // `handleFork` is stable and takes the message's timestamp, so
-                    // the memoized bubble isn't handed a fresh closure per render.
-                    const canFork = item.message.type === "text" && !item.message.teamName && !!item.message.timestamp && !!id && forkSourceProvider !== null;
-                    const starKey = id ? starKeys.get(item.originalIndex) : undefined;
-                    return (
-                      <div key={item.originalIndex} data-message-index={item.originalIndex}>
-                        <MessageBubble
-                          message={item.message}
-                          teamColorMap={teamColorMap}
-                          onFork={canFork ? handleFork : undefined}
-                          forkCurrentProvider={forkSourceProvider ?? undefined}
-                          // Not while a run is in flight: the backend refuses a
-                          // chat that is streaming, and the transcript is still
-                          // growing under the message the user would pick.
-                          onRewrite={canFork && !streaming ? handleRewrite : undefined}
-                          // Where a rerun can start from: a user message that can be sent
-                          // again (not a slash command or a compaction summary), or a
-                          // reply whose prompt is one.
-                          onRerun={
-                            canFork && !streaming && (item.message.role === "assistant" ? replyRerunnable[item.originalIndex] : isRerunPrompt(item.message))
-                              ? handleRerun
-                              : undefined
-                          }
-                          forks={forkMarkers.get(item.originalIndex)}
-                          starKey={starKey}
-                          starred={!!starKey && starredKeys.has(starKey)}
-                          onToggleStar={starKey ? toggleStar : undefined}
-                          onInsertIntoMain={
-                            embedded?.insertIntoMain && item.message.role === "assistant" && hasMarkerSlot(item.message) ? handleInsertIntoMain : undefined
-                          }
-                          readAloud={readAloud}
-                        />
-                      </div>
-                    );
-                  })}
+                  {timeline.map((item, i) =>
+                    item.kind === "action_group" ? (
+                      <ActionGroupRow
+                        key={`group-${item.key}`}
+                        group={item}
+                        open={actionGroups.isOpen(item.key, item.inheritsFrom)}
+                        live={liveGroupIndexValue === i}
+                        onToggle={handleActionGroupToggle}
+                        renderItem={renderItem}
+                      />
+                    ) : (
+                      renderItem(item)
+                    ),
+                  )}
                   <InFlightBubbles messages={visibleInFlightMessages} />
                   {(networkError || streamUnavailable) && (
                     <div

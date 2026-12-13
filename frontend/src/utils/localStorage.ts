@@ -203,7 +203,16 @@ interface LocalStorageData {
    * Absent or unknown = 1×.
    */
   readAloudRate?: number;
+  /**
+   * Whether runs of agent actions (tool calls, thinking) between messages
+   * start folded into a summary row or open. Absent or unknown = collapsed.
+   * A chat's own toggles (see {@link getActionGroupStates}) beat this.
+   */
+  agentActionsDisplay?: AgentActionsDisplay;
 }
+
+export type AgentActionsDisplay = "collapsed" | "expanded";
+const AGENT_ACTIONS_DISPLAYS: readonly AgentActionsDisplay[] = ["collapsed", "expanded"];
 
 /** A harness, and optionally a model on it, for an aside. */
 export interface AsideTarget {
@@ -445,6 +454,89 @@ export function getChatTreeCardExpandedKeys(): Set<string> {
 export function saveChatTreeCardExpanded(rootKey: string, expanded: boolean, now = Date.now()): void {
   saveIdRecord(CHAT_TREE_CARDS_EXPANDED_KEY, rootKey, expanded, now);
 }
+
+/**
+ * The action groups (folded runs of tool calls and thinking, see
+ * `utils/actionGrouping.ts`) the user has explicitly opened or closed, per
+ * chat. Only explicit toggles are stored, as `true`/`false`: an unstored group
+ * follows the current default, so changing the default re-flows every group the
+ * user never touched and leaves the ones they did alone.
+ *
+ * Keyed by chat id: expansion is owned view state, never keyed on `cwd`. Its own
+ * key, like the composer drafts, so a click does not re-serialise the settings
+ * blob.
+ */
+export const ACTION_GROUPS_KEY = "callboard-action-groups";
+/**
+ * Most chats remembered; past it the least recently toggled go first. With
+ * {@link ACTION_GROUPS_MAX_KEYS} this keeps the record under ~200KB even with
+ * long keys, well clear of the origin quota the drafts and settings share
+ * (writes past it fail silently).
+ */
+export const ACTION_GROUPS_MAX_CHATS = 40;
+/** Most groups remembered per chat; past it the oldest toggles go first. */
+export const ACTION_GROUPS_MAX_KEYS = 80;
+
+interface ActionGroupsEntry {
+  /** Epoch ms of the chat's last toggle; what chat eviction orders by. */
+  at: number;
+  /** Group key → open. Insertion order is toggle order (re-toggling moves a key to the end). */
+  open: Record<string, boolean>;
+}
+
+function readActionGroups(): Record<string, ActionGroupsEntry> {
+  try {
+    const parsed: unknown = JSON.parse(readStorageItem(ACTION_GROUPS_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    // Shared with other bundles and hand edits: keep only well-formed entries.
+    const out: Record<string, ActionGroupsEntry> = {};
+    for (const [chatId, entry] of Object.entries(parsed)) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const { at, open } = entry as { at?: unknown; open?: unknown };
+      if (typeof at !== "number" || !Number.isFinite(at) || !open || typeof open !== "object" || Array.isArray(open)) continue;
+      out[chatId] = { at, open: Object.fromEntries(Object.entries(open).filter((e): e is [string, boolean] => typeof e[1] === "boolean")) };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** The groups in one chat the user has explicitly opened (`true`) or closed (`false`). */
+export function getActionGroupStates(chatId: string): Record<string, boolean> {
+  return readActionGroups()[chatId]?.open ?? {};
+}
+
+/**
+ * Remember an explicit open/close of one group in one chat. Read-modify-write
+ * of the whole record, so another tab's chats survive; bounded on every write.
+ */
+export function saveActionGroupState(chatId: string, groupKey: string, open: boolean, now = Date.now()): void {
+  const all = readActionGroups();
+  const states = { ...all[chatId]?.open };
+  delete states[groupKey];
+  states[groupKey] = open;
+  const keys = Object.keys(states);
+  for (const stale of keys.slice(0, Math.max(0, keys.length - ACTION_GROUPS_MAX_KEYS))) delete states[stale];
+  all[chatId] = { at: now, open: states };
+  const kept = Object.entries(all)
+    .sort(([, a], [, b]) => b.at - a.at)
+    .slice(0, ACTION_GROUPS_MAX_CHATS);
+  writeStorageItem(ACTION_GROUPS_KEY, JSON.stringify(Object.fromEntries(kept)));
+}
+
+/** Whether runs of agent actions start collapsed into a summary (the default) or expanded. */
+export function getAgentActionsDisplay(): AgentActionsDisplay {
+  return readEnum(getStorageData().agentActionsDisplay, AGENT_ACTIONS_DISPLAYS, "collapsed");
+}
+
+export function saveAgentActionsDisplay(mode: AgentActionsDisplay): void {
+  updateStorage({ agentActionsDisplay: mode });
+  window.dispatchEvent(new Event(AGENT_ACTIONS_DISPLAY_CHANGE_EVENT));
+}
+
+/** Same-tab notification that {@link saveAgentActionsDisplay} ran; the `storage` event covers other tabs. */
+export const AGENT_ACTIONS_DISPLAY_CHANGE_EVENT = "agent-actions-display-change";
 
 export function getDefaultPermissions(): DefaultPermissions {
   const data = getStorageData();
