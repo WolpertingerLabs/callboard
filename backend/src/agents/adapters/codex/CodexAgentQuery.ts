@@ -22,19 +22,32 @@
  * underlying CLI process. callboard's own abortController (passed via options)
  * is forwarded into the same internal controller, so either path kills the run.
  *
+ * **One process per thread.** The abort does not wait for the child to exit,
+ * and the CLI refuses to resume a thread another process still writes. So a
+ * resume waits for the previous run on its thread to drain first, and retries
+ * a resume refused with that conflict (see threadWriter.ts).
+ *
  * @see plans/codex-adapter-job.md (Step 4 adapter-core)
  * @see plans/codex-spike-findings.md
  */
 import { dirname, join } from "node:path";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import type { Codex, Input, ThreadOptions, UserInput } from "@openai/codex-sdk";
+import type { Codex, Input, ThreadEvent, ThreadOptions, UserInput } from "@openai/codex-sdk";
 import type { AgentQuery } from "../../ports/AgentProvider.js";
 import type { AgentEvent } from "../../ports/events.js";
 import { translateCodexEvents } from "./messageAdapter.js";
 import { RolloutTail } from "./rolloutTail.js";
 import type { CodexToolServerHandle } from "./toolAdapter.js";
 import type { CodexModelNotFoundContext } from "./modelNotFound.js";
+import {
+  CODEX_THREAD_BUSY_MESSAGE,
+  CODEX_THREAD_WRITER_TIMING,
+  currentThreadWriter,
+  isThreadWriterConflict,
+  registerThreadWriter,
+  waitBounded,
+} from "./threadWriter.js";
 import { createLogger } from "../../../utils/logger.js";
 
 const log = createLogger("codex-adapter");
@@ -102,8 +115,20 @@ export class CodexAgentQuery implements AgentQuery {
   }
 
   private async *iterate(): AsyncIterable<AgentEvent> {
-    const { codex, resumeId, threadOptions } = this.params;
+    const { resumeId, threadOptions } = this.params;
+    const signal = this.abortController.signal;
     log.debug(`iterate() start — resumeId=${resumeId ?? "(new thread)"}, cwd=${threadOptions.workingDirectory ?? "(default)"}`);
+
+    // This run's claim on the thread (see threadWriter.ts). `released` settles
+    // once no `codex exec` this run spawned is alive: when the stream of the
+    // attempt that ran has drained, and in any case when this generator ends
+    // (every child it spawned has been drained by then). Registered before
+    // waiting, so a run started after this one queues behind it rather than
+    // behind the run this one is waiting for.
+    let releaseWriter!: () => void;
+    const released = new Promise<void>((resolve) => (releaseWriter = resolve));
+    const previousWriter = resumeId ? currentThreadWriter(resumeId) : undefined;
+    if (resumeId) registerThreadWriter(resumeId, released);
 
     // The temp model_instructions_file must survive until the CLI subprocess has
     // spawned and read it; the safest moment to remove it is once the run ends,
@@ -123,26 +148,92 @@ export class CodexAgentQuery implements AgentQuery {
 
       // close() may have fired during prompt resolution — don't spawn a turn
       // we'd immediately have to kill.
-      if (this.aborted || this.abortController.signal.aborted) {
+      if (this.aborted || signal.aborted) {
         log.debug("iterate() aborted before turn start");
         return;
       }
 
-      const thread = resumeId ? codex.resumeThread(resumeId, threadOptions) : codex.startThread(threadOptions);
-      log.debug(`iterate() runStreamed — resumeId=${resumeId ?? "(new)"}`);
-      const { events } = await thread.runStreamed(input, { signal: this.abortController.signal });
-
-      if (this.aborted || this.abortController.signal.aborted) {
-        log.debug("iterate() aborted after runStreamed");
-        return;
+      // The previous run on this thread (typically the one a follow-up message
+      // just interrupted) may still be shutting down and holding the thread.
+      if (previousWriter) {
+        const started = Date.now();
+        const outcome = await waitBounded(previousWriter, CODEX_THREAD_WRITER_TIMING.releaseWaitMs, signal);
+        if (outcome === "aborted") {
+          log.debug("iterate() aborted while waiting for the previous run on the thread");
+          return;
+        }
+        if (outcome === "timeout") log.warn(`previous Codex run on thread ${resumeId} still running after ${Date.now() - started}ms; resuming anyway`);
+        else log.debug(`previous Codex run on thread ${resumeId} exited after ${Date.now() - started}ms`);
       }
 
-      yield* this.withCompactionEvents(translateCodexEvents(events, this.params.errorContext));
+      yield* this.withCompactionEvents(this.runAttempts(input, releaseWriter), (threadId) => {
+        // A new thread's id is known only now. The run that resumes it next is
+        // started after callboard has seen this id, so it will find this entry.
+        if (!resumeId) registerThreadWriter(threadId, released);
+      });
       log.debug("iterate() finished");
     } finally {
+      releaseWriter();
       this.cleanupPromptImages();
       this.cleanupInstructionsFile();
       await this.closeToolServers();
+    }
+  }
+
+  /**
+   * Spawn the turn, and spawn it again if the CLI refuses to resume a thread
+   * another process still holds.
+   *
+   * Only a refusal of one exact shape is retried: a resume whose stream ended
+   * having emitted no event at all, by throwing the writer conflict. That is
+   * the CLI exiting at thread/resume, which comes before `thread.started` and
+   * before turn/start submits the prompt, so the refused attempt recorded
+   * nothing and a retry cannot deliver the prompt twice. (Checked against the
+   * real CLI: a refused prompt is in no rollout.) A conflict after any event,
+   * or on a new thread, goes out as the error it is.
+   *
+   * Runs inside the compaction pump, so the rollout tail is already watching
+   * while it waits.
+   */
+  private async *runAttempts(input: Input, releaseWriter: () => void): AsyncIterable<AgentEvent> {
+    const { codex, resumeId, threadOptions } = this.params;
+    const signal = this.abortController.signal;
+    for (let attempt = 0; ; attempt++) {
+      const thread = resumeId ? codex.resumeThread(resumeId, threadOptions) : codex.startThread(threadOptions);
+      log.debug(`iterate() runStreamed — resumeId=${resumeId ?? "(new)"}, attempt=${attempt + 1}`);
+      const { events } = await thread.runStreamed(input, { signal });
+
+      if (this.aborted || signal.aborted) {
+        // The child was spawned and is being killed. Wait for it to exit, so
+        // the next run on the thread doesn't find it still holding the thread.
+        log.debug("iterate() aborted after runStreamed");
+        await drainQuietly(events);
+        return;
+      }
+
+      const attemptState = { refused: false };
+      const guarded = refusedResumeGuard(events, resumeId !== null, attemptState);
+      // The SDK stream ends only after the child has exited, so its drain is
+      // the moment the thread is free — reported even if the consumer has
+      // stopped reading, since the pump drives this to the end regardless.
+      yield* translateCodexEvents(
+        onDrained(guarded, () => {
+          if (!attemptState.refused) releaseWriter();
+        }),
+        this.params.errorContext,
+      );
+      if (!attemptState.refused) return;
+
+      if (this.aborted || signal.aborted) return;
+      const delay = CODEX_THREAD_WRITER_TIMING.retryDelaysMs[attempt];
+      if (delay === undefined) {
+        log.warn(`resume of thread ${resumeId} refused: the thread still has an active writer after ${attempt + 1} attempt(s); giving up`);
+        releaseWriter();
+        yield { type: "result", status: "error", reason: CODEX_THREAD_BUSY_MESSAGE };
+        return;
+      }
+      log.warn(`resume of thread ${resumeId} refused: the thread still has an active writer (attempt ${attempt + 1}); retrying in ${delay}ms`);
+      if ((await waitBounded(null, delay, signal)) === "aborted") return;
     }
   }
 
@@ -162,7 +253,7 @@ export class CodexAgentQuery implements AgentQuery {
    * otherwise from `session_started`) and stopped in a `finally`, so normal
    * completion, a thrown error, and an abort all tear it down.
    */
-  private async *withCompactionEvents(source: AsyncIterable<AgentEvent>): AsyncIterable<AgentEvent> {
+  private async *withCompactionEvents(source: AsyncIterable<AgentEvent>, onThreadId?: (threadId: string) => void): AsyncIterable<AgentEvent> {
     const queue: AgentEvent[] = [];
     let notify: (() => void) | null = null;
     let pendingWake = false;
@@ -202,7 +293,10 @@ export class CodexAgentQuery implements AgentQuery {
     const pump = (async () => {
       try {
         for await (const event of source) {
-          if (event.type === "session_started") startTail(event.sessionId);
+          if (event.type === "session_started") {
+            onThreadId?.(event.sessionId);
+            startTail(event.sessionId);
+          }
           queue.push(event);
           wake();
         }
@@ -311,6 +405,51 @@ export class CodexAgentQuery implements AgentQuery {
     this.cleanupInstructionsFile();
     this.cleanupPromptImages();
     await this.closeToolServers();
+  }
+}
+
+/**
+ * `events`, except that a resume refused with the writer conflict before it
+ * emitted anything ends quietly with `state.refused` set, instead of throwing
+ * the CLI's stderr into the translator (which would log it and show it).
+ * Every other failure, and the conflict after any event, is thrown as before.
+ */
+async function* refusedResumeGuard(events: AsyncIterable<ThreadEvent>, isResume: boolean, state: { refused: boolean }): AsyncIterable<ThreadEvent> {
+  let emitted = false;
+  try {
+    for await (const event of events) {
+      emitted = true;
+      yield event;
+    }
+  } catch (err) {
+    if (isResume && !emitted && isThreadWriterConflict(err)) {
+      state.refused = true;
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * `source`, calling `done` once it has ended by any path. The SDK's generator
+ * ends only after the `codex exec` child has exited, so for the SDK stream this
+ * is "the process is gone". The run's pump drives it to the end (it never
+ * stops early), so this fires even if the consumer stops reading.
+ */
+async function* onDrained<T>(source: AsyncIterable<T>, done: () => void): AsyncIterable<T> {
+  try {
+    yield* source;
+  } finally {
+    done();
+  }
+}
+
+/** Read `source` to its end, ignoring its events and its error (an aborted run's AbortError). */
+async function drainQuietly(source: AsyncIterable<unknown>): Promise<void> {
+  try {
+    for await (const _ of source) void _;
+  } catch {
+    // The abort we asked for, or the child's exit after it.
   }
 }
 

@@ -661,7 +661,10 @@ export function parseCodexRollout(filePath: string): ParsedMessage[] {
     // A turn interrupted with SIGINT (the CLI's own Ctrl-C). The same boundary
     // marker the Claude Code parser makes of "[Request interrupted by user]",
     // so the transcript shows where the work stopped. Callboard's Stop is a
-    // SIGTERM, which writes no record — Chat.stoppedByUserAt covers that one.
+    // SIGTERM: through 0.153.4 that wrote no record (Chat.stoppedByUserAt
+    // covers it), while 0.177.3 can write this one, `reason: "interrupted"`,
+    // during its graceful shutdown. Its `<turn_aborted>` notice is then a
+    // separate developer-role message, never merged into the user's text.
     // Only an interrupt: a turn `replaced` by a newer prompt is followed by
     // that prompt, which says everything the marker would.
     if (line.type === "event_msg" && line.payload?.type === "turn_aborted") {
