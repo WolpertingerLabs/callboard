@@ -125,10 +125,16 @@ export class CodexAgentQuery implements AgentQuery {
     // (every child it spawned has been drained by then). Registered before
     // waiting, so a run started after this one queues behind it rather than
     // behind the run this one is waiting for.
+    //
+    // The registered entry also waits for that previous run. Otherwise a run
+    // aborted while waiting (A running, B interrupts it, C interrupts B before
+    // A has exited) would release at once, and C would resume while A still
+    // holds the thread. C's own wait stays bounded, so a predecessor that
+    // never exits costs it the timeout, not a hang.
     let releaseWriter!: () => void;
     const released = new Promise<void>((resolve) => (releaseWriter = resolve));
     const previousWriter = resumeId ? currentThreadWriter(resumeId) : undefined;
-    if (resumeId) registerThreadWriter(resumeId, released);
+    if (resumeId) registerThreadWriter(resumeId, previousWriter ? Promise.all([released, previousWriter]).then(() => undefined) : released);
 
     // The temp model_instructions_file must survive until the CLI subprocess has
     // spawned and read it; the safest moment to remove it is once the run ends,
@@ -184,6 +190,12 @@ export class CodexAgentQuery implements AgentQuery {
    * Spawn the turn, and spawn it again if the CLI refuses to resume a thread
    * another process still holds.
    *
+   * Spawning is lazy in the SDK: `codex exec` starts on the first read of the
+   * stream `runStreamed` returns, which is translateCodexEvents' first pull
+   * here, and the stream ends only after that child has exited. Every stream
+   * read below is one this run goes on to consume; none is read just to
+   * drain it.
+   *
    * Only a refusal of one exact shape is retried: a resume whose stream ended
    * having emitted no event at all, by throwing the writer conflict. That is
    * the CLI exiting at thread/resume, which comes before `thread.started` and
@@ -203,11 +215,12 @@ export class CodexAgentQuery implements AgentQuery {
       log.debug(`iterate() runStreamed — resumeId=${resumeId ?? "(new)"}, attempt=${attempt + 1}`);
       const { events } = await thread.runStreamed(input, { signal });
 
+      // Nothing has been spawned yet: the SDK's `runStreamed` only hands back
+      // its generator, and `codex exec` starts on the first read. So an abort
+      // here leaves no child behind, and the stream must not be read (that
+      // would start one just to kill it).
       if (this.aborted || signal.aborted) {
-        // The child was spawned and is being killed. Wait for it to exit, so
-        // the next run on the thread doesn't find it still holding the thread.
         log.debug("iterate() aborted after runStreamed");
-        await drainQuietly(events);
         return;
       }
 
@@ -441,15 +454,6 @@ async function* onDrained<T>(source: AsyncIterable<T>, done: () => void): AsyncI
     yield* source;
   } finally {
     done();
-  }
-}
-
-/** Read `source` to its end, ignoring its events and its error (an aborted run's AbortError). */
-async function drainQuietly(source: AsyncIterable<unknown>): Promise<void> {
-  try {
-    for await (const _ of source) void _;
-  } catch {
-    // The abort we asked for, or the child's exit after it.
   }
 }
 

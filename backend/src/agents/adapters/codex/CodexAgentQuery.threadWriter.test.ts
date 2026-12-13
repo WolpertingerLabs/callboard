@@ -48,20 +48,48 @@ function abortError(): Error {
   return err;
 }
 
-/** A Codex stub that plays one scripted behaviour per spawn and records the spawns. */
-function fakeCodex(behaviours: Behaviour[]): { codex: Codex; spawns: Array<{ kind: "start" | "resume"; threadId?: string }> } {
-  const spawns: Array<{ kind: "start" | "resume"; threadId?: string }> = [];
+interface Spawn {
+  kind: "start" | "resume";
+  threadId?: string;
+  prompt: string;
+}
+
+/**
+ * A Codex stub that plays one scripted behaviour per spawn and records the
+ * spawns. Like the real SDK, `runStreamed` only hands back a generator and the
+ * "process" starts on the stream's first read: that is when a spawn is counted
+ * and its behaviour picked. `gate`, when set, holds `runStreamed` itself open
+ * until it resolves.
+ */
+function fakeCodex(behaviours: Behaviour[], opts: { gate?: Promise<void> } = {}): { codex: Codex; spawns: Spawn[]; runStreamedCalls: () => number } {
+  const spawns: Spawn[] = [];
+  let calls = 0;
   const thread = (kind: "start" | "resume", threadId?: string) => ({
-    runStreamed: async (_input: unknown, opts: { signal: AbortSignal }) => {
-      spawns.push({ kind, threadId });
-      const next = behaviours.shift();
-      if (!next) throw new Error("unexpected spawn");
-      return { events: next(opts.signal) };
+    runStreamed: async (input: unknown, runOpts: { signal: AbortSignal }) => {
+      calls++;
+      await opts.gate;
+      let inner: AsyncIterator<ThreadEvent> | null = null;
+      const start = (): AsyncIterator<ThreadEvent> => {
+        spawns.push({ kind, threadId, prompt: String(input) });
+        const next = behaviours.shift();
+        if (!next) throw new Error("unexpected spawn");
+        return next(runOpts.signal)[Symbol.asyncIterator]();
+      };
+      const events: AsyncIterable<ThreadEvent> = {
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            inner ??= start();
+            return inner.next();
+          },
+        }),
+      };
+      return { events };
     },
   });
   return {
     codex: { startThread: () => thread("start"), resumeThread: (id: string) => thread("resume", id) } as unknown as Codex,
     spawns,
+    runStreamedCalls: () => calls,
   };
 }
 
@@ -100,8 +128,8 @@ function refusedResume(): Behaviour {
   });
 }
 
-function query(codex: Codex, resumeId: string | null): CodexAgentQuery {
-  return new CodexAgentQuery({ codex, resumeId, threadOptions: {}, prompt: "hi", models: async () => MODELS });
+function query(codex: Codex, resumeId: string | null, prompt = "hi"): CodexAgentQuery {
+  return new CodexAgentQuery({ codex, resumeId, threadOptions: {}, prompt, models: async () => MODELS });
 }
 
 /** Drain a query, collecting its events and whatever it threw. */
@@ -199,7 +227,7 @@ describe("CodexAgentQuery — one codex exec per thread", () => {
 
     exit.resolve();
     expect((await second).error).toBeNull();
-    expect(spawns).toEqual([
+    expect(spawns.map(({ kind, threadId }) => ({ kind, threadId }))).toEqual([
       { kind: "start", threadId: undefined },
       { kind: "resume", threadId: T },
     ]);
@@ -346,5 +374,60 @@ describe("CodexAgentQuery — one codex exec per thread", () => {
     expect(events).toEqual([]);
     expect(spawns).toHaveLength(1);
     expect(threadWriterCount()).toBe(0);
+  });
+
+  it("A/B/C: a run aborted while waiting still holds its place until the run it waited on exits", async () => {
+    const exitA = deferred();
+    const { codex, spawns } = fakeCodex([liveTurn(T, exitA.promise), quickTurn(T)]);
+    const a = await startLive(codex, spawns, T);
+
+    // B interrupts A and waits for it; C interrupts B before A has exited.
+    void a.q.close();
+    const qB = query(codex, T, "B");
+    const b = run(qB);
+    await tick(20);
+    await qB.close();
+    expect(await b).toEqual({ events: [], error: null });
+
+    const c = run(query(codex, T, "C"));
+    await tick(100);
+    expect(spawns).toHaveLength(1); // only A: C must not resume while A still holds the thread
+
+    exitA.resolve();
+    const { error } = await c;
+    expect(error).toBeNull();
+    expect(spawns.map((s) => s.prompt)).toEqual(["hi", "C"]);
+    await a.done;
+    await until(() => threadWriterCount() === 0);
+  });
+
+  it("an abort before the stream's first read spawns no process", async () => {
+    const gate = deferred();
+    const { codex, spawns, runStreamedCalls } = fakeCodex([quickTurn(T)], { gate: gate.promise });
+    const q = query(codex, T);
+    const pending = run(q);
+    await until(() => runStreamedCalls() === 1);
+
+    await q.close();
+    gate.resolve();
+    expect(await pending).toEqual({ events: [], error: null });
+    expect(spawns).toHaveLength(0);
+    expect(threadWriterCount()).toBe(0);
+  });
+
+  it("a refused run keeps the thread while it retries: a later run queues behind it", async () => {
+    CODEX_THREAD_WRITER_TIMING.retryDelaysMs = [150];
+    const { codex, spawns } = fakeCodex([refusedResume(), quickTurn(T), quickTurn(T)]);
+    const b = run(query(codex, T, "B"));
+    await until(() => spawns.length === 1);
+    await tick(20); // B is in its backoff now
+
+    const c = run(query(codex, T, "C"));
+    await tick(60);
+    expect(spawns.map((s) => s.prompt)).toEqual(["B"]);
+
+    expect((await b).error).toBeNull();
+    expect((await c).error).toBeNull();
+    expect(spawns.map((s) => s.prompt)).toEqual(["B", "B", "C"]);
   });
 });

@@ -23,6 +23,10 @@
  * or another Codex process, a TUI or the desktop app, holds it), a resume that
  * fails with the conflict before emitting any event is retried a few times,
  * then reported in words that say the message was not sent.
+ *
+ * The registry is in memory. A daemon restart forgets it, so a `codex exec`
+ * orphaned by the restart and still holding a thread is not waited for; the
+ * retries cover that case and then end in the not-sent message.
  */
 
 /** Waits and backoffs. Mutable only so tests can shorten them. */
