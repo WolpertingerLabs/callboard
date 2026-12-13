@@ -28,6 +28,7 @@ vi.mock("node-cron", async (importOriginal) => {
   return {
     default: {
       validate: actual.default.validate,
+      setLogger: () => {},
       // cronScheduleProblem's never-fires probe: a real, never-started task.
       createTask: actual.default.createTask,
       schedule: (expr: string, fire: () => unknown) => {

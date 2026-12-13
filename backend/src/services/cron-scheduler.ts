@@ -20,6 +20,21 @@ import type { CronJob } from "shared";
 
 const log = createLogger("cron-scheduler");
 
+/** node-cron's own log lines (missed runs, task failures) as one line each, with any error's message. */
+function nodeCronLine(message: string | Error, error?: Error): string {
+  const text = message instanceof Error ? message.message : message;
+  return error ? `${text}: ${error.message}` : text;
+}
+const nodeCronLog = createLogger("node-cron");
+// node-cron 4 logs through console with its own colours (e.g. "missed execution
+// at …" when the event loop stalls past a slot); send that through winston.
+cron.setLogger({
+  info: (message) => nodeCronLog.info(message),
+  warn: (message) => nodeCronLog.warn(message),
+  error: (message, error) => nodeCronLog.error(nodeCronLine(message, error)),
+  debug: (message, error) => nodeCronLog.debug(nodeCronLine(message, error)),
+});
+
 // Job ids are only unique within one agent: an imported or cloned agent, or a
 // hand-edited file, can repeat another agent's id. Every map here is therefore
 // keyed by (alias, jobId), never by the bare id, so one agent's jobs can never
