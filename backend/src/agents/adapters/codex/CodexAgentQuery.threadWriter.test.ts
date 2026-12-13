@@ -430,4 +430,25 @@ describe("CodexAgentQuery — one codex exec per thread", () => {
     expect((await c).error).toBeNull();
     expect(spawns.map((s) => s.prompt)).toEqual(["B", "B", "C"]);
   });
+
+  it("B/C/D: a stream that never ends costs only the run right after it one timeout", async () => {
+    CODEX_THREAD_WRITER_TIMING.releaseWaitMs = 150;
+    const never = new Promise<void>(() => {});
+    const { codex, spawns } = fakeCodex([liveTurn(T, never), quickTurn(T), quickTurn(T), quickTurn(T)]);
+    const a = await startLive(codex, spawns, T);
+    void a.q.close();
+
+    const timed = async (prompt: string) => {
+      const started = Date.now();
+      const { error } = await run(query(codex, T, prompt));
+      expect(error).toBeNull();
+      return Date.now() - started;
+    };
+    expect(await timed("B")).toBeGreaterThanOrEqual(140); // B waits A out
+    expect(await timed("C")).toBeLessThan(100); // C and D do not inherit A's hang
+    expect(await timed("D")).toBeLessThan(100);
+    expect(spawns.map((s) => s.prompt)).toEqual(["hi", "B", "C", "D"]);
+    // A never ends, yet nothing stays registered.
+    await until(() => threadWriterCount() === 0);
+  });
 });

@@ -46,6 +46,7 @@ import {
   currentThreadWriter,
   isThreadWriterConflict,
   registerThreadWriter,
+  settleWithin,
   waitBounded,
 } from "./threadWriter.js";
 import { createLogger } from "../../../utils/logger.js";
@@ -129,12 +130,16 @@ export class CodexAgentQuery implements AgentQuery {
     // The registered entry also waits for that previous run. Otherwise a run
     // aborted while waiting (A running, B interrupts it, C interrupts B before
     // A has exited) would release at once, and C would resume while A still
-    // holds the thread. C's own wait stays bounded, so a predecessor that
-    // never exits costs it the timeout, not a hang.
+    // holds the thread. The inheritance is bounded by the same timeout as the
+    // wait, from registration: a predecessor whose stream never ends costs the
+    // run right after it one timeout, and no later run anything.
     let releaseWriter!: () => void;
     const released = new Promise<void>((resolve) => (releaseWriter = resolve));
     const previousWriter = resumeId ? currentThreadWriter(resumeId) : undefined;
-    if (resumeId) registerThreadWriter(resumeId, previousWriter ? Promise.all([released, previousWriter]).then(() => undefined) : released);
+    if (resumeId) {
+      const inherited = previousWriter ? settleWithin(previousWriter, CODEX_THREAD_WRITER_TIMING.releaseWaitMs) : undefined;
+      registerThreadWriter(resumeId, inherited ? Promise.all([released, inherited]).then(() => undefined) : released);
+    }
 
     // The temp model_instructions_file must survive until the CLI subprocess has
     // spawned and read it; the safest moment to remove it is once the run ends,

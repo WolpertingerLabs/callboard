@@ -77,6 +77,26 @@ export function resetThreadWriters(): void {
   writers.clear();
 }
 
+/**
+ * `previous`, but settled after at most `ms` either way. What a run's entry
+ * inherits from the run it waited on: long enough to keep the A → B → C
+ * guarantee while A is merely slow, never so long that one stream that never
+ * ends keeps every later entry on the thread pending. A stuck run then costs
+ * one timeout per chain (paid by the run right after it), not one per turn.
+ * The timer is unref'd and cleared once `previous` settles.
+ */
+export function settleWithin(previous: Promise<void>, ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    previous.then(done, done);
+  });
+}
+
 export type WaitOutcome = "settled" | "timeout" | "aborted";
 
 /**
