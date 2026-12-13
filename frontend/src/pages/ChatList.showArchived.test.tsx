@@ -22,7 +22,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { CardSummary, Chat, ChatListResponse } from "../api";
 import { listChats, listCards, getDrafts, searchChatContents, bulkArchiveChats } from "../api";
 import ChatList from "./ChatList";

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { X, ChevronDown, ChevronRight, Bot } from "lucide-react";
 import { listAgents, getAgentIdentityPrompt, cachedSystemInfo, updateSpace, type DefaultPermissions, type AgentConfig } from "../api";
 import { useApiProfilesState } from "../hooks/useApiProfiles";

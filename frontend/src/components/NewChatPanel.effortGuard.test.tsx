@@ -10,7 +10,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import NewChatPanel from "./NewChatPanel";
 import { resetSystemInfoCache } from "../api";
 import { addRecentDirectory, saveDefaultOpenRouterEffort, saveDefaultProvider, type EffortLevel } from "../utils/localStorage";

@@ -17,7 +17,8 @@
 import { useSyncExternalStore } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useNavigate } from "react-router";
 import Chat from "./Chat";
 import { getActivity, stopChat } from "../api";
 import type { ChatActivityResponse } from "../api";

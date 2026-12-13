@@ -20,7 +20,8 @@
 import { useSyncExternalStore } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useNavigate } from "react-router";
 import Chat from "./Chat";
 import { getMessages } from "../api";
 

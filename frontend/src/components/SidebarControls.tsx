@@ -1,4 +1,4 @@
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router";
 import { Settings, Bot, PanelLeftClose, PanelLeftOpen, AlertTriangle, Plus, GitBranch, type LucideIcon } from "lucide-react";
 import type { CSSProperties } from "react";
 import { HEADER_BUTTON_STYLE, HEADER_ROW_GAP } from "./headerButtonStyle";

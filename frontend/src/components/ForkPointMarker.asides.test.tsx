@@ -13,7 +13,7 @@ import ForkPointMarker from "./ForkPointMarker";
 import { AsideContext, type AsideActions } from "../contexts/AsideContext";
 
 const navigate = vi.fn();
-vi.mock("react-router-dom", () => ({ useNavigate: () => navigate }));
+vi.mock("react-router", () => ({ useNavigate: () => navigate }));
 
 afterEach(() => {
   cleanup();

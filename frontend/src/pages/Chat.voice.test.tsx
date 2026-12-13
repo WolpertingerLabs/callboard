@@ -8,7 +8,8 @@
  */
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import { VOICE_NOT_CONFIGURED_MESSAGE } from "shared/types/voice.js";
 import Chat from "./Chat";
 

@@ -10,7 +10,7 @@
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { Chat, CardSummary, ChatTreeNode, ChatTreeResponse } from "../api";
 import { dismissSummon, getChatTree } from "../api";
 import { isChatDimmed } from "../utils/chatDimming";

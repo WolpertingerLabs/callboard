@@ -20,7 +20,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import Chat from "./Chat";
 import type { ResolvedFavorites } from "../hooks/useResolvedFavorites";
 import type { CustomSkillListItem } from "../api";

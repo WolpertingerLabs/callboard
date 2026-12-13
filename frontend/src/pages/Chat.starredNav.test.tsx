@@ -5,7 +5,8 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import Chat from "./Chat";
 import { starKeysByIndex } from "../utils/starredMessages";
 import type { ParsedMessage } from "../api";

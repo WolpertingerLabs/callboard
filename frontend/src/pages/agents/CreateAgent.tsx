@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { ArrowLeft } from "lucide-react";
 import { useIsMobile } from "../../hooks/useIsMobile";
 import { createAgent, listAgents } from "../../api";

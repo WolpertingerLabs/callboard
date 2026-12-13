@@ -5,7 +5,8 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useParams } from "react-router";
 import type { ChatTreeNode, ParsedMessage } from "../api";
 import MessageBubble from "./MessageBubble";
 

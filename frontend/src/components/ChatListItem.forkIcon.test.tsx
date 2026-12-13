@@ -11,7 +11,7 @@ import ChatListItem from "./ChatListItem";
 import { markerLabel, menuLabel } from "./ForkPointMarker";
 
 vi.mock("../api", () => ({ dismissSummon: vi.fn().mockResolvedValue(undefined) }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => () => {} }));
+vi.mock("react-router", () => ({ useNavigate: () => () => {} }));
 
 afterEach(cleanup);
 

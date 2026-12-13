@@ -7,7 +7,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes, useLocation } from "react-router";
 import { listChats, listCards, getDrafts } from "../api";
 import ChatList from "./ChatList";
 import SidebarHeader from "../components/SidebarHeader";

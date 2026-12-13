@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { CardSummary } from "shared/types/index.js";
 import { SpaceContext } from "../contexts/SpaceContext";
 import { makeSpaceContext, testSpace } from "../testing/spaceContext";
