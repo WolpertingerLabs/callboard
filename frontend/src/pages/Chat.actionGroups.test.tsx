@@ -92,7 +92,7 @@ it("folds the run between the messages into one collapsed summary row", async ()
   await screen.findByText("looked at it");
   expect(screen.getByText("please look")).toBeTruthy();
   expect(header().getAttribute("aria-expanded")).toBe("false");
-  expect(header().textContent).toContain("Bash 1 · Read 1");
+  expect(header().textContent?.replace(/\u00a0/g, " ")).toContain("Bash 1 · Read 1");
   expect(bashRow()).toBeNull();
   expect(screen.queryByText(/Thinking \(encrypted\)/)).toBeNull();
 });

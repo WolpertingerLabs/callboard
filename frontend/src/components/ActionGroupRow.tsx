@@ -6,7 +6,7 @@
  * Memoised: `Chat` re-renders on every stream event, and a long transcript has
  * many of these. A collapsed group mounts none of its children.
  */
-import { memo, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, RotateCw } from "lucide-react";
 import type { ActionGroup } from "../utils/actionGrouping";
 import type { DisplayItem } from "../utils/toolGrouping";
@@ -123,11 +123,13 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
               />
             )}
             <span data-testid="action-group-summary" style={{ fontWeight: 500, fontVariantNumeric: "tabular-nums", minWidth: 0 }}>
+              {/* Each part stays whole; the line breaks only after a separator. */}
               {parts.map((part, i) => (
-                <span key={i} style={{ whiteSpace: "nowrap" }}>
-                  {i > 0 && " · "}
-                  {part}
-                </span>
+                <Fragment key={i}>
+                  {i > 0 && <span style={{ whiteSpace: "nowrap" }}>{"\u00a0·"}</span>}
+                  {i > 0 && " "}
+                  <span style={{ whiteSpace: "nowrap" }}>{part}</span>
+                </Fragment>
               ))}
             </span>
           </span>
@@ -153,10 +155,13 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
               {chips.length > 0 && (
                 <span data-testid="action-group-tools" style={{ opacity: 0.8 }}>
                   {chips.map(([name, count], i) => (
-                    <span key={name} style={{ whiteSpace: "nowrap" }}>
-                      {i > 0 && " · "}
-                      {name} {count}
-                    </span>
+                    <Fragment key={name}>
+                      {i > 0 && <span style={{ whiteSpace: "nowrap" }}>{"\u00a0·"}</span>}
+                      {i > 0 && " "}
+                      <span style={{ whiteSpace: "nowrap" }}>
+                        {name} {count}
+                      </span>
+                    </Fragment>
                   ))}
                 </span>
               )}

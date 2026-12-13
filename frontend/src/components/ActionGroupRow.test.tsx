@@ -34,7 +34,9 @@ function show(group: ActionGroup, { open = false, live = false, onToggle = vi.fn
   return render(<ActionGroupRow group={group} open={open} live={live} onToggle={onToggle} renderItem={renderItem} />);
 }
 
-const summary = () => screen.getByTestId("action-group-summary").textContent;
+/** Text with the separators' non-breaking spaces read as spaces. */
+const textOf = (testId: string) => screen.getByTestId(testId).textContent?.replace(/\u00a0/g, " ");
+const summary = () => textOf("action-group-summary");
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date"] });
@@ -58,7 +60,7 @@ describe("ActionGroupRow", () => {
     ]);
     show(group);
     expect(summary()).toBe("5 actions · 2 thinking · 2m 13s");
-    expect(screen.getByTestId("action-group-tools").textContent).toBe("Bash 2 · Read 1 · Edit 1");
+    expect(textOf("action-group-tools")).toBe("Bash 2 · Read 1 · Edit 1");
     expect(screen.getByText("57 minutes ago")).toBeTruthy();
     expect(screen.queryByTestId("action-group-spinner")).toBeNull();
     expect(screen.queryByTestId("action-group-running")).toBeNull();
