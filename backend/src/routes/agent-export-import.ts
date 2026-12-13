@@ -511,15 +511,17 @@ agentExportImportRouter.post(
       return;
     }
 
-    let zip: AdmZip;
+    // adm-zip parses the central directory lazily, so getEntries() throws on
+    // a malformed archive too. Since 0.6.1 it also refuses duplicate names
+    // (GHSA-p634-w6r4-rjp2); the check below is kept as a second guard.
+    let entries: AdmZip.IZipEntry[];
     try {
-      zip = new AdmZip(req.file.buffer);
-    } catch {
-      res.status(400).json({ error: "Invalid zip file" });
+      entries = new AdmZip(req.file.buffer).getEntries();
+    } catch (error) {
+      const duplicate = /Duplicate entry name "(.*)"/.exec((error as Error).message);
+      res.status(400).json({ error: duplicate ? `Zip contains duplicate entry: ${duplicate[1]}` : "Invalid zip file" });
       return;
     }
-
-    const entries = zip.getEntries();
 
     // ── Zip bomb protection ────────────────────────────────────────
     const MAX_DECOMPRESSED_SIZE = 100 * 1024 * 1024; // 100MB

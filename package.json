@@ -112,7 +112,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@openai/codex-sdk": "^0.177.3",
     "@wolpertingerlabs/drawlatch": "1.0.75",
-    "adm-zip": "^0.5.16",
+    "adm-zip": "^0.6.1",
     "archiver": "^7.0.1",
     "cookie-parser": "^1.4.7",
     "cron-parser": "^5.0.0",
