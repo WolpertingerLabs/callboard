@@ -119,7 +119,7 @@ describe("normalizeCronSchedule", () => {
 
 describe("the load path over schedules node-cron 3 accepted", () => {
   const ALIAS = "legacy";
-  createAgent({ name: "Legacy", alias: ALIAS, description: "d", createdAt: 1 });
+  createAgent({ name: "Legacy", alias: ALIAS, description: "d", createdAt: 1, userTimezone: "UTC" });
   const all = [...V3_SCHEDULES_THAT_STILL_RUN, ...V3_SCHEDULES_V4_REFUSES];
   const stored = all.map((schedule, i) => ({
     id: `job-${i}`,
@@ -163,7 +163,7 @@ describe("the load path over schedules node-cron 3 accepted", () => {
 
 describe("every writer stores the normalised schedule", () => {
   const ALIAS = "writer";
-  createAgent({ name: "Writer", alias: ALIAS, description: "d", createdAt: 1 });
+  createAgent({ name: "Writer", alias: ALIAS, description: "d", createdAt: 1, userTimezone: "UTC" });
   const base = () =>
     createCronJob(ALIAS, {
       name: "n",
@@ -224,12 +224,12 @@ describe("every writer stores the normalised schedule", () => {
 
   it("import", () => {
     const entry = { id: "x", name: "n", description: "", schedule: "0/15 * * * *\n", type: "recurring", status: "active", action: { type: "start_session" } };
-    expect(validateImportedCronJobs([entry])).toEqual([]);
+    expect(validateImportedCronJobs([entry], "UTC")).toEqual([]);
     expect(normalizeImportedCronJob(entry, "new").schedule).toBe("0-59/15 * * * *");
   });
 
   it("prepareCronSchedule refuses what normalising can't rescue", () => {
-    expect(prepareCronSchedule("0 0 30 2 *")).toEqual({ ok: false, error: expect.stringMatching(/^schedule "0 0 30 2 \*" is not a valid/) });
-    expect(prepareCronSchedule("  \n")).toEqual({ ok: false, error: "schedule must be a non-empty string" });
+    expect(prepareCronSchedule("0 0 30 2 *", "UTC")).toEqual({ ok: false, error: expect.stringMatching(/^schedule "0 0 30 2 \*" is not a valid/) });
+    expect(prepareCronSchedule("  \n", "UTC")).toEqual({ ok: false, error: "schedule must be a non-empty string" });
   });
 });

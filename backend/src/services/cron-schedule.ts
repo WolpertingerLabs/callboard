@@ -16,6 +16,15 @@ import cron from "node-cron";
 /** Longest schedule any writer accepts. */
 export const MAX_CRON_SCHEDULE_LENGTH = 256;
 
+/**
+ * The time zone an agent's cron jobs run in: its `userTimezone`, or the
+ * server's when it has none. The scheduler and every writer's check resolve it
+ * here, so a schedule is checked in the zone it will run in.
+ */
+export function cronTimezone(agent: { userTimezone?: string } | null | undefined): string | undefined {
+  return agent?.userTimezone || undefined;
+}
+
 /** Each field's maximum, for 5-field (minute first) and 6-field (second first) schedules. */
 const FIELD_MAX: Record<number, readonly number[]> = {
   5: [59, 23, 31, 12, 7],
@@ -58,29 +67,49 @@ export function normalizeCronSchedule(schedule: string): string {
 
 /**
  * For writers: the schedule to store ({@link normalizeCronSchedule}), or why
- * it can't be (an error that starts with "schedule").
+ * it can't be (an error that starts with "schedule"). `timezone` is the
+ * agent's ({@link cronTimezone}): a schedule can fire in one zone and never in
+ * another (`30 2 * 3 0#2` lands only on New York's skipped hour).
  */
-export function prepareCronSchedule(raw: unknown): { ok: true; schedule: string } | { ok: false; error: string } {
+export function prepareCronSchedule(raw: unknown, timezone: string | undefined): { ok: true; schedule: string } | { ok: false; error: string } {
   const schedule = typeof raw === "string" ? normalizeCronSchedule(raw) : raw;
-  const problem = cronScheduleProblem(schedule);
+  const problem = cronScheduleProblem(schedule, timezone);
   return problem ? { ok: false, error: `schedule ${problem}` } : { ok: true, schedule: schedule as string };
 }
 
-/** Why node-cron can't run `schedule` as given (not normalised), as a phrase that follows the word "schedule", or null when it can. */
-export function cronScheduleProblem(schedule: unknown): string | null {
+/**
+ * Why `schedule` (as given, not normalised) can't run in `timezone`, as a
+ * phrase that follows the word "schedule", or null when it can: node-cron 4's
+ * validate(), then node-cron's own next-run search, on a task created in the
+ * zone but never started, and destroyed before returning. node-cron 4's
+ * validate() accepts `L-n` and `nW` without checking that they can ever
+ * match, and schedule() then throws; this is the same search schedule() runs.
+ */
+export function cronScheduleProblem(schedule: unknown, timezone: string | undefined): string | null {
   if (typeof schedule !== "string" || schedule === "") return "must be a non-empty string";
   if (schedule.length > MAX_CRON_SCHEDULE_LENGTH) return `must be at most ${MAX_CRON_SCHEDULE_LENGTH} characters`;
   const shown = JSON.stringify(schedule);
+  if (timezone !== undefined && !isTimeZone(timezone)) return `can't run in ${JSON.stringify(timezone)}, which isn't a time zone`;
+  const zone = timezone ? ` in ${timezone}` : "";
   if (!cron.validate(schedule)) return `${shown} is not a valid cron expression`;
   let task: ReturnType<typeof cron.createTask> | undefined;
   try {
     // createTask registers the task in node-cron's global registry (unstarted), so it must be destroyed.
-    task = cron.createTask(schedule, () => {});
-    if (task.getNextRuns(1).length === 0) return `${shown} never fires`;
+    task = cron.createTask(schedule, () => {}, timezone ? { timezone } : {});
+    if (task.getNextRuns(1).length === 0) return `${shown} never fires${zone}`;
   } catch {
-    return `${shown} never fires (no date matches it)`;
+    return `${shown} never fires${zone} (no date matches it)`;
   } finally {
     void task?.destroy();
   }
   return null;
+}
+
+function isTimeZone(timezone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+    return true;
+  } catch {
+    return false;
+  }
 }

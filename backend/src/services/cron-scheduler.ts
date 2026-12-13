@@ -14,7 +14,7 @@ import { appendActivity } from "./agent-activity.js";
 import { sessionRegistry } from "./session-registry.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
-import { cronScheduleProblem, normalizeCronSchedule } from "./cron-schedule.js";
+import { cronScheduleProblem, cronTimezone, normalizeCronSchedule } from "./cron-schedule.js";
 
 import type { CronJob } from "shared";
 
@@ -107,33 +107,44 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
 /**
  * Schedule a single cron job. If this agent already has a job with the same
  * ID scheduled, it is replaced once the new task is running; if the new one
- * can't be scheduled, the old one is left as it was. Another agent's job is
- * never touched.
+ * can't be scheduled, the old one is left as it was, and the caller decides
+ * (a writer that has already stored the new job cancels it: see
+ * {@link scheduleJobOrError}). Another agent's job is never touched.
  *
  * Returns true if the job was scheduled successfully; never throws for a bad
  * schedule or timezone (it logs and returns false).
  */
 export function scheduleJob(alias: string, job: CronJob): boolean {
+  return scheduleJobOrError(alias, job) === null;
+}
+
+/** {@link scheduleJob}, returning why it failed (a phrase after "schedule"), or null once scheduled. */
+export function scheduleJobOrError(alias: string, job: CronJob): string | null {
+  // Resolved once, the same way every writer's check resolves it, so the
+  // check and the task can't disagree about the zone.
+  const timezone = cronTimezone(getAgent(alias));
+
   // What is stored may predate node-cron 4 (and the normaliser every writer
   // now uses): node-cron 3 accepted surrounding whitespace and `0/15`, v4
   // rejects both. Normalised, they schedule as before, and `N/S` runs as
   // `N-max/S`, the meaning the UI's next run already showed.
   const schedule = normalizeCronSchedule(job.schedule);
-  const problem = cronScheduleProblem(schedule);
+  const problem = cronScheduleProblem(schedule, timezone);
   if (problem) {
     // e.g. `0 0 30 2 *` or a 7-field schedule, which node-cron 3 accepted (the first never fired).
     log.warn(
       `Cron job "${job.name}" (${job.id}) of agent ${alias} is not scheduled: its schedule ${problem}. ` +
         `node-cron 4 can't run it; edit the job's schedule to re-enable it.`,
     );
-    return false;
+    return problem;
   }
 
   const key = jobKey(alias, job.id);
-
-  // Resolve the agent's timezone (if configured) so cron fires in the user's local time
-  const agentConfig = getAgent(alias);
-  const timezone = agentConfig?.userTimezone;
+  // This task, once created below. A run that outlives it (the job was
+  // replaced, cancelled or completed meanwhile) must not touch whatever is
+  // scheduled under the key now: cancel it, or write this schedule's nextRun.
+  let task: ScheduledTask | undefined;
+  const isCurrent = () => task !== undefined && scheduledTasks.get(key)?.task === task;
 
   const fire = async (): Promise<void> => {
     // Agent-level enabled check — skip if agent is disabled
@@ -202,6 +213,11 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
       ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
     });
 
+    if (!isCurrent()) {
+      log.info(`Cron job ${job.name} (${job.id}) for agent ${alias} finished after it was replaced or cancelled; leaving the job as it is now`);
+      return;
+    }
+
     // Track running session for skipIfRunning
     if (result?.chatId) {
       runningChatIds.set(key, result.chatId);
@@ -222,11 +238,10 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     computeAndStoreNextRun(alias, job.id, schedule, timezone);
   };
 
-  // node-cron 4's validate() accepts some schedules that can never fire
-  // (`0 0 L-30 2 *`), and schedule() then throws; an unknown timezone throws
-  // too. Either way nothing is left in node-cron's registry, and the job's
-  // existing task, if any, keeps running: it is replaced only below.
-  let task: ScheduledTask;
+  // The check above runs node-cron's own next-run search in the same zone,
+  // so schedule() shouldn't throw; if it does, nothing is left in node-cron's
+  // registry, and the job's existing task, if any, keeps running: it is
+  // replaced only below.
   try {
     task = cron.schedule(
       schedule,
@@ -240,8 +255,9 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
       },
     );
   } catch (error) {
-    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${schedule}": ${(error as Error).message}`);
-    return false;
+    const message = (error as Error).message;
+    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${schedule}": ${message}`);
+    return `${JSON.stringify(schedule)} could not be scheduled: ${message}`;
   }
 
   // Replace this agent's existing task for the job, if present
@@ -252,7 +268,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
   computeAndStoreNextRun(alias, job.id, schedule, timezone);
 
   log.debug(`Scheduled job ${job.id} (${job.name}) for agent ${alias}: ${schedule}`);
-  return true;
+  return null;
 }
 
 /**

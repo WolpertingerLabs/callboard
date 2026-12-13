@@ -1,10 +1,10 @@
 import { apiProfileNamesById, prepareActionForSave } from "../services/api-profile-choice.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { getAgentWorkspacePath } from "../services/agent-file-service.js";
+import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "../services/agent-cron-jobs.js";
-import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
-import { prepareCronSchedule } from "../services/cron-schedule.js";
+import { scheduleJobOrError, cancelJob } from "../services/cron-scheduler.js";
+import { cronTimezone, prepareCronSchedule } from "../services/cron-schedule.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
@@ -65,7 +65,7 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const preparedSchedule = prepareCronSchedule(schedule);
+  const preparedSchedule = prepareCronSchedule(schedule, cronTimezone(getAgent(alias)));
   if (!preparedSchedule.ok) {
     res.status(400).json({ error: preparedSchedule.error });
     return;
@@ -95,9 +95,16 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     ...(skipIfRunning !== undefined && { skipIfRunning }),
   });
 
-  // Sync scheduler: schedule the job if it's active
+  // Sync scheduler: schedule the job if it's active. If it can't be (it was
+  // checked above, so this is a race with a timezone change), it isn't kept:
+  // a 201 must mean a job that will run.
   if (job.status === "active") {
-    scheduleJob(alias, job);
+    const scheduleError = scheduleJobOrError(alias, job);
+    if (scheduleError) {
+      deleteCronJob(alias, job.id);
+      res.status(400).json({ error: `schedule ${scheduleError}; the job was not created` });
+      return;
+    }
   }
 
   res.status(201).json({ job });
@@ -112,7 +119,7 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   const { id: _id, isDefault: _isDefault, ...safeUpdates } = req.body as Partial<CronJob>;
 
   if (safeUpdates.schedule !== undefined) {
-    const preparedSchedule = prepareCronSchedule(safeUpdates.schedule);
+    const preparedSchedule = prepareCronSchedule(safeUpdates.schedule, cronTimezone(getAgent(alias)));
     if (!preparedSchedule.ok) {
       res.status(400).json({ error: preparedSchedule.error });
       return;
@@ -142,9 +149,18 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
     return;
   }
 
-  // Sync scheduler: scheduleJob replaces the old task only once the new one is running.
-  if (job.status === "active") scheduleJob(alias, job);
-  else cancelJob(alias, jobId);
+  // Sync scheduler: scheduleJob replaces the old task only once the new one is
+  // running. If it can't schedule the stored job, the old task (old schedule,
+  // old prompt) must not keep running as if nothing changed: cancel it, so the
+  // scheduler matches the store, and say so.
+  if (job.status === "active") {
+    const scheduleError = scheduleJobOrError(alias, job);
+    if (scheduleError) {
+      cancelJob(alias, jobId);
+      res.status(422).json({ error: `schedule ${scheduleError}; the job was saved but is not scheduled`, job });
+      return;
+    }
+  } else cancelJob(alias, jobId);
 
   res.json({ job });
 });

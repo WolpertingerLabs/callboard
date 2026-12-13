@@ -245,14 +245,18 @@ function fileSize(path: string): number {
   }
 }
 
-/** Every problem with an imported `cron-jobs.json`, or `[]` when it is well formed. */
-export function validateImportedCronJobs(raw: unknown): string[] {
+/**
+ * Every problem with an imported `cron-jobs.json`, or `[]` when it is well
+ * formed. `timezone` is the imported agent's (`cronTimezone` of its
+ * agent.json): a schedule is checked in the zone it will run in.
+ */
+export function validateImportedCronJobs(raw: unknown, timezone: string | undefined): string[] {
   return checkEntries("cron-jobs.json", raw, (p, job) => {
     p.string(job, "name", { required: true, nonEmpty: true });
     p.string(job, "description", { required: true, max: MAX_LONG_STRING });
     p.oneOf(job, "type", CRON_TYPES);
     p.oneOf(job, "status", CRON_STATUSES);
-    const schedule = prepareCronSchedule(job.schedule);
+    const schedule = prepareCronSchedule(job.schedule, timezone);
     if (!schedule.ok) p.add(schedule.error);
     checkAction(p, job.action);
     p.boolean(job, "isDefault");

@@ -30,21 +30,24 @@ const trigger = {
 
 describe("validateImportedCronJobs", () => {
   it("accepts well-formed jobs, including optional fields and a disabled quiet-hours window", () => {
-    expect(validateImportedCronJobs([])).toEqual([]);
+    expect(validateImportedCronJobs([], "UTC")).toEqual([]);
     expect(
-      validateImportedCronJobs([
-        job,
-        {
-          ...job,
-          id: "k",
-          isDefault: true,
-          skipIfRunning: false,
-          lastRun: 1,
-          quietHours: { enabled: false, start: "", end: "" },
-          action: { ...job.action, provider: "codex", model: "m", effort: "high", maxTurns: 3, requireExplicitCompletion: true },
-        },
-        { ...job, id: "q", quietHours: { enabled: true, start: "22:00", end: "07:00" } },
-      ]),
+      validateImportedCronJobs(
+        [
+          job,
+          {
+            ...job,
+            id: "k",
+            isDefault: true,
+            skipIfRunning: false,
+            lastRun: 1,
+            quietHours: { enabled: false, start: "", end: "" },
+            action: { ...job.action, provider: "codex", model: "m", effort: "high", maxTurns: 3, requireExplicitCompletion: true },
+          },
+          { ...job, id: "q", quietHours: { enabled: true, start: "22:00", end: "07:00" } },
+        ],
+        "UTC",
+      ),
     ).toEqual([]);
   });
 
@@ -61,7 +64,7 @@ describe("validateImportedCronJobs", () => {
     ["a negative lastRun", [{ ...job, lastRun: -1 }]],
     ["a non-boolean skipIfRunning", [{ ...job, skipIfRunning: "yes" }]],
   ])("refuses %s", (_label, raw) => {
-    expect(validateImportedCronJobs(raw).length).toBeGreaterThan(0);
+    expect(validateImportedCronJobs(raw, "UTC").length).toBeGreaterThan(0);
   });
 });
 

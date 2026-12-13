@@ -46,6 +46,7 @@ import {
   validateImportedTriggers,
 } from "../services/automation-schema.js";
 import { createLogger } from "../utils/logger.js";
+import { cronTimezone } from "../services/cron-schedule.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
 import { removeCallerGrants } from "../services/caller-grants.js";
@@ -653,7 +654,7 @@ agentExportImportRouter.post(
       };
       const cronData = parse("cron-jobs.json");
       const triggersData = parse("triggers.json");
-      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData));
+      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData, cronTimezone(agentConfig)));
       if (triggersData !== undefined) problems.push(...validateImportedTriggers(triggersData));
       if (problems.length > 0) {
         log.warn(`Import rejected — ${alias}: ${problems.length} automation problem(s): ${problems.slice(0, 5).join("; ")}`);
