@@ -282,7 +282,7 @@ In **endpoint** mode, Callboard uses a container you run yourself instead:
 
 How it's built:
 
-- The base image is pinned by digest, and the package builds with `npm ci` from `docker/package-lock.json`. That lock is pinned to the versions Callboard runs; `npm ci` fails if it drifts from `package.json`.
+- The base image is pinned by digest, and the package builds with `npm ci` from `docker/package-lock.json`. That lock is pinned to the versions Callboard runs; `npm ci` fails if it drifts from `package.json`. After changing this package's dependencies, regenerate it from the repository root with `npm run deps:docker-lock` (a fresh `npm install --package-lock-only` of `package.json` alone). `npm run deps:check` (in CI) fails when its ranges differ from `package.json` or a runtime dependency's version differs from the root lockfile's.
 - No file has a setuid or setgid bit (they're stripped, and the Docker test checks), and the driver's temporary directory (`TMPDIR`, which holds its input lock) is created `0700` as `driver` before any desktop process starts. The desktop user therefore can't squat the lock.
 - npm, npx and corepack are removed. Packages the dependency closure drags in but a headless, GL-less desktop never loads are purged: mesa's DRI drivers with LLVM and z3, `cpp`, and Ghostscript with its fonts.
 

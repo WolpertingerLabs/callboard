@@ -93,6 +93,7 @@
     "deps:check": "node scripts/check-published-deps.mjs",
     "actions:check": "node scripts/check-action-pins.mjs",
     "deps:check:registry": "node scripts/check-published-deps.mjs --registry",
+    "deps:docker-lock": "node scripts/docker-lock.mjs",
     "version": "node scripts/versions.mjs",
     "version:sync": "node scripts/versions.mjs",
     "version:check": "node scripts/versions.mjs --check",

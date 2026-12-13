@@ -21,9 +21,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   blankComments,
+  dockerLockErrors,
   drawlatchRegistryErrors,
   importedPackages,
   lockstepErrors,
+  repoDockerLockErrors,
   repoLockstepErrors,
   publishedVersionFromManifest,
   registryCheckSkipped,
@@ -144,6 +146,61 @@ describe("lockstepErrors", () => {
     expect(lockstepErrors(state("1.0.0-alpha.70"))).toEqual([
       expect.stringMatching(/^version lockstep: packages\/drawlatch\/package.json "version" is "1.0.0-alpha.70".*npm run version:sync/),
     ]);
+  });
+});
+
+describe("dockerLockErrors", () => {
+  const CU = "packages/computer-use";
+  const deps = { "@modelcontextprotocol/sdk": "^1.32.2", zod: "^3.25.76 || ^4.4.3" };
+  const state = ({ manifestDeps = deps, lockDeps = deps, sdk = "1.32.2", rootSdk = "1.32.2", nestedZod } = {}) => ({
+    workspaces: [{ dir: CU, name: "@wolpertingerlabs/computer-use", private: false, version: "1.0.0" }],
+    manifests: { [`${CU}/package.json`]: { dependencies: manifestDeps, optionalDependencies: { playwright: "^1.55.0" } } },
+    lock: {
+      packages: {
+        "node_modules/@modelcontextprotocol/sdk": { version: rootSdk },
+        "node_modules/zod": { version: "4.6.7" },
+        ...(nestedZod ? { [`${CU}/node_modules/zod`]: { version: nestedZod } } : {}),
+      },
+    },
+    dockerLock: {
+      packages: {
+        "": { dependencies: lockDeps, optionalDependencies: { playwright: "^1.55.0" } },
+        "node_modules/@modelcontextprotocol/sdk": { version: sdk },
+        "node_modules/zod": { version: "4.6.7" },
+      },
+    },
+  });
+
+  it("passes a lockfile in step with the manifest and the root lockfile", () => {
+    expect(dockerLockErrors(state())).toEqual([]);
+  });
+
+  it("the committed docker lockfile is in step", () => {
+    expect(repoDockerLockErrors(join(import.meta.dirname, ".."))).toEqual([]);
+  });
+
+  it("fails when the lockfile records other ranges than package.json (the image's npm ci would fail)", () => {
+    const errors = dockerLockErrors(state({ lockDeps: { ...deps, "@modelcontextprotocol/sdk": "^1.25.2" }, sdk: "1.29.0" }));
+    expect(errors).toEqual([
+      expect.stringMatching(/^docker lockfile: .*packages\[""\]\.dependencies .*\^1\.25\.2.*npm ci.*deps:docker-lock/),
+      expect.stringMatching(/resolves @modelcontextprotocol\/sdk at 1\.29\.0, but callboard runs computer-use with 1\.32\.2/),
+    ]);
+  });
+
+  it("fails on a dependency missing from either side", () => {
+    expect(dockerLockErrors(state({ lockDeps: { zod: deps.zod } }))).toHaveLength(1);
+    const extra = { ...deps, ws: "^8.0.0" };
+    expect(dockerLockErrors(state({ manifestDeps: extra, lockDeps: extra }))).toEqual([expect.stringMatching(/doesn't resolve ws/)]);
+  });
+
+  it("compares against computer-use's own nested copy when the root lockfile has one", () => {
+    expect(dockerLockErrors(state({ nestedZod: "3.25.76" }))).toEqual([
+      expect.stringMatching(/resolves zod at 4\.6\.7, but callboard runs computer-use with 3\.25\.76/),
+    ]);
+  });
+
+  it("fails when only the resolved version drifts from the root lockfile", () => {
+    expect(dockerLockErrors(state({ rootSdk: "1.33.0" }))).toHaveLength(1);
   });
 });
 
