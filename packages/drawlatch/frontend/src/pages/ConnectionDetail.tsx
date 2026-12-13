@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 import { ExternalLink, Globe, SearchX } from "lucide-react";
 import type { AdminConnectionTemplate } from "drawlatch-admin-types";
 import { api, isDaemonDown } from "../api";

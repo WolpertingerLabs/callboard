@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { AlertTriangle, ArrowRight, ExternalLink, Loader2 } from "lucide-react";
 import type { AdminHealth, AdminIngestor, IngestorState } from "drawlatch-admin-types";
 import { useDaemon } from "../contexts/DaemonContext";

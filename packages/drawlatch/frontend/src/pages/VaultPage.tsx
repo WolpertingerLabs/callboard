@@ -4,7 +4,7 @@
  * Items is per caller (the selector); Requests and Grants span every caller.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router";
 import { Users } from "lucide-react";
 import type { AdminCaller, AdminVaultStatus } from "drawlatch-admin-types";
 import { api, isDaemonDown, VAULT_REQUESTS_CHANGED } from "../api";

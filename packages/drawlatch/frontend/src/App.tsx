@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Route, Routes, useNavigate } from "react-router-dom";
+import { Route, Routes, useNavigate } from "react-router";
 import DashboardLayout from "./components/DashboardLayout";
 import { DaemonProvider } from "./contexts/DaemonContext";
 import { ToastProvider } from "./components/Toast";
