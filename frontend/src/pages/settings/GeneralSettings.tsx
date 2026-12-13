@@ -884,26 +884,36 @@ export default function GeneralSettings() {
               { mode: "expanded", label: "Expanded" },
             ] as const
           ).map(({ mode, label }, idx) => (
-            <button
+            // Native radios sharing a name: arrow keys move the choice and
+            // there is one tab stop, as a radio group should have.
+            <label
               key={mode}
-              role="radio"
-              aria-checked={agentActions === mode}
-              onClick={() => handleAgentActionsChange(mode)}
               style={{
                 flex: 1,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
                 padding: "10px 12px",
                 fontSize: 13,
                 fontWeight: 500,
                 cursor: "pointer",
-                border: "none",
                 borderRight: idx === 0 ? "1px solid var(--border)" : "none",
                 background: agentActions === mode ? "var(--accent)" : "var(--surface)",
                 color: agentActions === mode ? "var(--text-on-accent)" : "var(--text)",
                 transition: "background 0.15s, color 0.15s",
               }}
             >
+              <input
+                type="radio"
+                name="agentActionsDisplay"
+                value={mode}
+                checked={agentActions === mode}
+                onChange={() => handleAgentActionsChange(mode)}
+                style={{ margin: 0, accentColor: "var(--text-on-accent)", cursor: "pointer" }}
+              />
               {label}
-            </button>
+            </label>
           ))}
         </div>
       </div>

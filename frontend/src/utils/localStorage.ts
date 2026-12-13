@@ -467,10 +467,15 @@ export function saveChatTreeCardExpanded(rootKey: string, expanded: boolean, now
  * blob.
  */
 export const ACTION_GROUPS_KEY = "callboard-action-groups";
-/** Most chats remembered; past it the least recently toggled go first. */
-export const ACTION_GROUPS_MAX_CHATS = 100;
+/**
+ * Most chats remembered; past it the least recently toggled go first. With
+ * {@link ACTION_GROUPS_MAX_KEYS} this keeps the record under ~200KB even with
+ * long keys, well clear of the origin quota the drafts and settings share
+ * (writes past it fail silently).
+ */
+export const ACTION_GROUPS_MAX_CHATS = 40;
 /** Most groups remembered per chat; past it the oldest toggles go first. */
-export const ACTION_GROUPS_MAX_KEYS = 500;
+export const ACTION_GROUPS_MAX_KEYS = 80;
 
 interface ActionGroupsEntry {
   /** Epoch ms of the chat's last toggle; what chat eviction orders by. */

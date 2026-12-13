@@ -40,14 +40,14 @@ const renderPage = () =>
       <GeneralSettings />
     </MemoryRouter>,
   );
-const option = (name: string) => screen.getByRole("radio", { name });
+const option = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
 
 describe("Settings → General — agent actions", () => {
   it("shows Collapsed when nothing has been chosen", () => {
     renderPage();
     expect(screen.getByRole("radiogroup", { name: "Agent actions" })).toBeTruthy();
-    expect(option("Collapsed into a summary").getAttribute("aria-checked")).toBe("true");
-    expect(option("Expanded").getAttribute("aria-checked")).toBe("false");
+    expect(option("Collapsed into a summary").checked).toBe(true);
+    expect(option("Expanded").checked).toBe(false);
   });
 
   it("saves a choice and tells mounted chats", () => {
@@ -56,8 +56,14 @@ describe("Settings → General — agent actions", () => {
     renderPage();
     fireEvent.click(option("Expanded"));
     window.removeEventListener(AGENT_ACTIONS_DISPLAY_CHANGE_EVENT, listener);
-    expect(option("Expanded").getAttribute("aria-checked")).toBe("true");
+    expect(option("Expanded").checked).toBe(true);
     expect(getAgentActionsDisplay()).toBe("expanded");
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("is a native radio group (one name), so arrow keys move the choice", () => {
+    renderPage();
+    const radios = [option("Collapsed into a summary"), option("Expanded")];
+    expect(radios.every((r) => r.type === "radio" && r.name === "agentActionsDisplay")).toBe(true);
   });
 });

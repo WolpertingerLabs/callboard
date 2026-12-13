@@ -57,6 +57,22 @@ describe("action group states", () => {
     expect(states.extra).toBe(true);
   });
 
+  it("stays well under 200KB when every chat and key is used, with long keys", () => {
+    // Real keys are ~30-40 chars ("t:toolu_…", "<ISO stamp>#thinking"); pad past that.
+    const key = (k: number) => `t:toolu_${"k".repeat(36)}${k}`;
+    const full = Object.fromEntries(
+      Array.from({ length: ACTION_GROUPS_MAX_CHATS + 5 }, (_, c) => [
+        `chat-${c}-${"x".repeat(30)}`,
+        { at: c, open: Object.fromEntries(Array.from({ length: ACTION_GROUPS_MAX_KEYS }, (_, k) => [key(k), k % 2 === 0])) },
+      ]),
+    );
+    localStorage.setItem(ACTION_GROUPS_KEY, JSON.stringify(full));
+    saveActionGroupState(`chat-0-${"x".repeat(30)}`, key(9999), true, 1e12);
+    const stored = JSON.parse(localStorage.getItem(ACTION_GROUPS_KEY)!);
+    expect(Object.keys(stored)).toHaveLength(ACTION_GROUPS_MAX_CHATS);
+    expect(localStorage.getItem(ACTION_GROUPS_KEY)!.length).toBeLessThan(200_000);
+  });
+
   it("drops malformed entries written by another bundle or a hand edit", () => {
     localStorage.setItem(
       ACTION_GROUPS_KEY,
