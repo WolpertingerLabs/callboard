@@ -19,6 +19,8 @@ export interface ActionGroupStats {
   /** Tool calls plus orphan tool results. */
   actions: number;
   thinking: number;
+  /** Native sub-agent reports (`system` rows with subtype `agent_message`, e.g. Codex collaboration). */
+  agentReports: number;
   /** Tool display names by count, most used first (ties: first used first). */
   byTool: [displayName: string, count: number][];
   /** Earliest parsable timestamp in the run, calls and results alike. */
@@ -69,10 +71,17 @@ export function isAlwaysVisible(item: DisplayItem): boolean {
   }
   const { message } = item;
   if (message.type === "thinking") return false;
+  // A sub-agent reporting back is part of the work, like the
+  // `collaboration.*` call that asked for it; every other system row stays.
+  if (isAgentReport(message)) return false;
   if (message.type === "tool_result") return !!message.imageIds?.length;
   // Text (user or assistant, including the Continue prompt and synthetic API
   // errors), system rows, and anything a newer daemon invents.
   return true;
+}
+
+function isAgentReport(message: { type: string; subtype?: string }): boolean {
+  return message.type === "system" && message.subtype === "agent_message";
 }
 
 function parseTimestamp(timestamp: string | undefined): number | null {
@@ -98,6 +107,7 @@ export function groupKeyOf(first: DisplayItem): string {
 function buildGroup(items: DisplayItem[], pendingBackgroundIds: ReadonlySet<string> | null | undefined): Omit<ActionGroup, "key"> {
   let actions = 0;
   let thinking = 0;
+  let agentReports = 0;
   let startMs: number | null = null;
   let lastMs: number | null = null;
   const stamps = new Set<number>();
@@ -135,6 +145,7 @@ function buildGroup(items: DisplayItem[], pendingBackgroundIds: ReadonlySet<stri
     indices.push(item.originalIndex);
     stamp(message.timestamp);
     if (message.type === "thinking") thinking++;
+    else if (isAgentReport(message)) agentReports++;
     else if (message.type === "tool_result") {
       actions++;
       count(message.toolName);
@@ -149,7 +160,7 @@ function buildGroup(items: DisplayItem[], pendingBackgroundIds: ReadonlySet<stri
     items,
     firstIndex: displayIndexOf(items[0]),
     indices,
-    stats: { actions, thinking, byTool, startMs, lastMs, timestamps: stamps.size, running, backgroundPending },
+    stats: { actions, thinking, agentReports, byTool, startMs, lastMs, timestamps: stamps.size, running, backgroundPending },
   };
 }
 

@@ -76,6 +76,7 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
   if (live) parts.push("Working");
   parts.push(plural(stats.actions, "action"));
   if (stats.thinking > 0) parts.push(`${stats.thinking} thinking`);
+  if (stats.agentReports > 0) parts.push(plural(stats.agentReports, "agent report"));
   if (live && stats.startMs !== null) parts.push(formatSpan(Math.max(0, now - stats.startMs)));
   else if (!live && stats.timestamps >= 2 && stats.startMs !== null && stats.lastMs !== null) parts.push(formatSpan(stats.lastMs - stats.startMs));
   if (live && stats.lastMs !== null) parts.push(`last action ${formatSpan(Math.max(0, now - stats.lastMs))} ago`);

@@ -66,6 +66,30 @@ describe("ActionGroupRow", () => {
     expect(screen.queryByTestId("action-group-running")).toBeNull();
   });
 
+  it("counts sub-agent reports", () => {
+    const report = (s: number): ParsedMessage => ({
+      type: "system",
+      role: "system",
+      subtype: "agent_message",
+      content: "done",
+      timestamp: at(s),
+      collaboration: { kind: "MESSAGE", author: "/root/a", recipient: "/root" },
+    });
+    vi.setSystemTime(T0 + 3_600_000);
+    show(
+      groupOf([
+        ...call("exec", { cmd: "ls" }, 0),
+        ...call("collaboration.followup_task", { task_name: "a" }, 2),
+        report(30),
+        ...call("exec", { cmd: "x" }, 31),
+      ]),
+    );
+    expect(summary()).toBe("3 actions · 1 agent report · 32s");
+    cleanup();
+    show(groupOf([report(0), report(5)]));
+    expect(summary()).toBe("0 actions · 2 agent reports · 5s");
+  });
+
   it("uses the singular and hides the duration with fewer than two stamps", () => {
     const messages = call("exec", { cmd: "ls" }, 0, null);
     vi.setSystemTime(T0 + 5_000);

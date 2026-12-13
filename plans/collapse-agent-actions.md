@@ -40,7 +40,7 @@ and renders as it does today, or **foldable**, in which case it joins the run.
 | --- | --- | --- |
 | User text (typed, slash command, compaction summary) | visible | user responses |
 | Assistant text, including team/subagent text (`teamName`) | visible | agent responses; fork/star/read-aloud anchors live here |
-| `system` rows (interrupted, compact/clear boundary, `session_error`, `background_task`, `callboard_notice`, `agent_message`) and the Continue divider | visible | state changes and errors the user must see |
+| `system` rows (interrupted, compact/clear boundary, `session_error`, `background_task`, `callboard_notice`) and the Continue divider | visible | state changes and errors the user must see |
 | Synthetic API error (`isSyntheticApiError`) | visible | it is an error |
 | `tool_group` whose `parseUiToolResult` is `render_file`, `render_canvas` or `render_artifact` | visible | artifacts, images, video (screenshot 4) |
 | `tool_group` matched by `parseAskedQuestions` (AskUserQuestion → `QuestionsCard`) | visible | agent questions and the answer |
@@ -48,6 +48,7 @@ and renders as it does today, or **foldable**, in which case it joins the run.
 | `tool_group` whose result carries `imageIds` (e.g. Read on a PNG) | visible | "always show images" |
 | Any other `tool_group` (Bash/exec, Read, Edit, Grep, MCP tools, …), still running or not | **foldable** | |
 | `thinking` (readable or encrypted) | **foldable** | thinking stays inside the chain |
+| `system` row with subtype `agent_message` (a native sub-agent's report, e.g. Codex collaboration: "Agent final result · /root/web_assets → /root") | **foldable** | part of the work, beside the `collaboration.*` call that asked for it (which folds as an ordinary tool) |
 | Orphan `tool_result` single | **foldable** (visible if it has `imageIds`) | |
 
 The visible-tool predicates must be the same functions `ToolCallBubble` uses
@@ -77,6 +78,7 @@ export interface ActionGroup {
 export interface ActionGroupStats {
   actions: number;                  // tool_group + orphan tool_result count
   thinking: number;
+  agentReports: number;             // system rows with subtype agent_message
   byTool: [displayName: string, count: number][]; // top tools, getToolDisplayName, sorted desc
   startMs: number | null;           // earliest parsable timestamp in the run (call and result)
   lastMs: number | null;            // latest parsable timestamp in the run
@@ -108,7 +110,7 @@ export function groupAgentActions(items: readonly DisplayItem[]): TimelineItem[]
 Header (always rendered, one line on mobile, wraps gracefully):
 
 - chevron, and a spinner while live
-- `N action(s)`, plus `· M thinking` when M > 0
+- `N action(s)`, plus `· M thinking` when M > 0 and `· K agent report(s)` when K > 0
 - **duration**:
   - live: `now − startMs`, ticking each second
   - settled: `lastMs − startMs`. This is a "took" figure measured from the first to
@@ -282,3 +284,10 @@ write every currently loaded group key for that chat.
   rebuilt when the messages change, so on those renders an open group re-runs
   `renderItem`; its children are the same memoised bubbles with the same props,
   so they skip. Collapsed groups mount no children.
+- **Sub-agent reports fold** (requirement change after the first review).
+  `agent_message` system rows (Codex native sub-agents reporting back) join
+  the run instead of ending it, and the header counts them as
+  `· N agent report(s)`. Nothing else treats them as top-level: stars, fork
+  markers and user-message navigation only target `text` rows; the card has no
+  `data-quote-content` (asides) and no read-aloud control; the debug panel
+  reads `messages`, not the DOM.

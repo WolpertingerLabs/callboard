@@ -36,6 +36,15 @@ const text = (content: string, role: "user" | "assistant" = "assistant", s = 0, 
 const thinking = (s = 0, content = ""): ParsedMessage => ({ type: "thinking", role: "assistant", content, timestamp: at(s) });
 const system = (subtype: string, content = subtype): ParsedMessage => ({ type: "system", role: "system", subtype, content, timestamp: at(0) });
 
+const agentReport = (kind: string, s = 0): ParsedMessage => ({
+  type: "system",
+  role: "system",
+  subtype: "agent_message",
+  content: "Done: assets built.",
+  timestamp: at(s),
+  collaboration: { kind, author: "/root/web_assets", recipient: "/root" },
+});
+
 const renderFile = {
   type: "render_file",
   file_path: "/tmp/out/shot.png",
@@ -67,7 +76,6 @@ describe("isAlwaysVisible", () => {
     ["session error", [system("session_error")]],
     ["background task", [system("background_task")]],
     ["callboard notice", [system("callboard_notice")]],
-    ["agent message", [system("agent_message")]],
     ["synthetic API error", [text("API Error: 500", "assistant", 0, { model: "<synthetic>" })]],
     ["render_file", call("mcp__callboard-tools__render_file", {}, renderFile)],
     ["render_file (codex name)", call("callboard-tools__render_file", {}, renderFile)],
@@ -87,6 +95,7 @@ describe("isAlwaysVisible", () => {
     ["MCP tool", call("mcp__github__list", {}, "[]")],
     ["render_file still running", call("render_file", {}, null)],
     ["render_file that failed", call("render_file", {}, { isError: true })],
+    ["sub-agent report (agent_message)", [agentReport("FINAL_ANSWER")]],
     ["encrypted thinking", [thinking()]],
     ["readable thinking", [thinking(0, "hmm")]],
     ["orphan tool result", [{ type: "tool_result", role: "user", content: "x", toolUseId: "zz" } as ParsedMessage]],
@@ -149,6 +158,21 @@ describe("groupAgentActions", () => {
     const [group] = groups(timeline(messages));
     expect(group.stats).toMatchObject({ actions: 9, thinking: 0, startMs: T0, lastMs: T0 + 161_000 });
     expect(group.stats.byTool).toEqual([["exec", 9]]);
+  });
+
+  it("keeps a Codex sub-agent's report inside the run, beside the collaboration call", () => {
+    const items = timeline([
+      text("build the site", "user", 0),
+      ...call("exec", { cmd: "ls" }, "out", 1),
+      ...call("collaboration.followup_task", { task_name: "web_assets" }, "queued", 3),
+      agentReport("FINAL_ANSWER", 40),
+      ...call("exec", { cmd: "npm run build" }, "built", 41),
+      text("built", "assistant", 50),
+    ]);
+    expect(shape(items)).toEqual(["text", "G4", "text"]);
+    const [group] = groups(items);
+    expect(group.stats).toMatchObject({ actions: 3, thinking: 0, agentReports: 1, startMs: T0 + 1000, lastMs: T0 + 42_000 });
+    expect(group.stats.byTool[0]).toEqual(["exec", 2]);
   });
 
   it("names the newest unanswered call as running", () => {
