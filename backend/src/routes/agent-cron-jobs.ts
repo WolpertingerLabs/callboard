@@ -4,7 +4,7 @@ import type { Request, Response } from "express";
 import { getAgent, getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "../services/agent-cron-jobs.js";
 import { scheduleJobOrError, cancelJob } from "../services/cron-scheduler.js";
-import { cronTimezone, prepareCronSchedule } from "../services/cron-schedule.js";
+import { cronTimezone, prepareCronSchedule, updatedJobScheduleProblem } from "../services/cron-schedule.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
@@ -142,27 +142,41 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
     safeUpdates.action = prepared.action;
   }
 
-  const job = updateCronJob(alias, jobId, safeUpdates);
+  // From here to the write nothing awaits, so the job checked is the job updated.
+  const stored = getCronJob(alias, jobId);
+  if (!stored) {
+    res.status(404).json({ error: "Cron job not found" });
+    return;
+  }
+  // Refused before anything is written if the job would end up active with a
+  // schedule that can't run, whichever field the edit touches.
+  const activeProblem = updatedJobScheduleProblem(stored, safeUpdates, cronTimezone(getAgent(alias)));
+  if (activeProblem) {
+    res.status(400).json({ error: activeProblem });
+    return;
+  }
 
+  let job = updateCronJob(alias, jobId, safeUpdates);
   if (!job) {
     res.status(404).json({ error: "Cron job not found" });
     return;
   }
 
   // Sync scheduler: scheduleJob replaces the old task only once the new one is
-  // running. If it can't schedule the stored job, the old task (old schedule,
-  // old prompt) must not keep running as if nothing changed: cancel it, so the
-  // scheduler matches the store, and say so.
+  // running. It was checked above in the same zone, so a failure here is a
+  // fault, not an input: the job is paused rather than left stored as active
+  // with nothing scheduled.
   if (job.status === "active") {
     const scheduleError = scheduleJobOrError(alias, job);
     if (scheduleError) {
       cancelJob(alias, jobId);
-      res.status(422).json({ error: `schedule ${scheduleError}; the job was saved but is not scheduled`, job });
+      job = updateCronJob(alias, jobId, { status: "paused" }) ?? job;
+      res.status(422).json({ error: `schedule ${scheduleError}; the job was saved but paused, because it can't be scheduled`, job });
       return;
     }
   } else cancelJob(alias, jobId);
 
-  res.json({ job });
+  res.json({ job: getCronJob(alias, jobId) ?? job });
 });
 
 /** POST /api/agents/:alias/cron-jobs/:jobId/run — manually trigger a cron job */

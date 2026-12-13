@@ -28,10 +28,10 @@ import {
 } from "./agent-file-service.js";
 import { scaffoldWorkspace, compileSystemPrompt } from "./claude-compiler.js";
 import { executeAgent } from "./agent-executor.js";
-import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
+import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { scheduleJobOrError, cancelJob } from "./cron-scheduler.js";
-import { cronTimezone, prepareCronSchedule } from "./cron-schedule.js";
+import { cronTimezone, prepareCronSchedule, updatedJobScheduleProblem } from "./cron-schedule.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
@@ -504,6 +504,13 @@ export function buildAgentToolsSpec(
               updates.action = stampAction({ type: "start_session", prompt: args.prompt });
             }
 
+            const stored = getCronJob(agentAlias, args.jobId);
+            if (!stored) return textResult(`Cron job "${args.jobId}" not found`);
+            // Refused before anything is written if the job would end up active
+            // with a schedule that can't run, whichever field the edit touches.
+            const activeProblem = updatedJobScheduleProblem(stored, updates, cronTimezone(getAgent(agentAlias)));
+            if (activeProblem) return textResult(`Error updating cron job: ${activeProblem}`);
+
             const updated = updateCronJob(agentAlias, args.jobId, updates);
             if (!updated) {
               return textResult(`Cron job "${args.jobId}" not found`);
@@ -515,13 +522,16 @@ export function buildAgentToolsSpec(
             if (updated.status === "active") {
               const scheduleError = scheduleJobOrError(agentAlias, updated);
               if (scheduleError) {
+                // Checked above in the same zone, so this is a fault: pause the job
+                // rather than leave it stored as active with nothing scheduled.
                 cancelJob(agentAlias, args.jobId);
-                return textResult(`Error updating cron job: schedule ${scheduleError}; the job was saved but is not scheduled`);
+                updateCronJob(agentAlias, args.jobId, { status: "paused" });
+                return textResult(`Error updating cron job: schedule ${scheduleError}; the job was saved but paused, because it can't be scheduled`);
               }
             } else cancelJob(agentAlias, args.jobId);
 
             log.info(`Agent ${agentAlias} updated cron job: ${args.jobId}`);
-            return textResult(JSON.stringify(updated, null, 2));
+            return textResult(JSON.stringify(getCronJob(agentAlias, args.jobId) ?? updated, null, 2));
           } catch (err: any) {
             return textResult(`Error updating cron job: ${err.message}`);
           }

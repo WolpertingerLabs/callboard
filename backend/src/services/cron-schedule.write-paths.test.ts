@@ -154,6 +154,25 @@ describe("scheduleJob", () => {
     expect(getTasks().size).toBe(before);
   });
 
+  it("schedules the task in the agent's zone (neither UTC nor the server's)", () => {
+    createAgent({ name: "Tokyo", alias: "tokyo", description: "d", createdAt: 1, userTimezone: "Asia/Tokyo" });
+    const job = createCronJob("tokyo", {
+      name: "Nine",
+      schedule: "0 9 * * *",
+      type: "recurring",
+      status: "active",
+      description: "d",
+      action: { type: "start_session" },
+    } as Omit<CronJob, "id">);
+    const before = new Set(getTasks().values());
+    expect(scheduler.scheduleJob("tokyo", job)).toBe(true);
+    const task = [...getTasks().values()].find((t) => !before.has(t))!;
+    const tokyoNine = CronExpressionParser.parse("0 9 * * *", { tz: "Asia/Tokyo" }).next().toDate().getTime();
+    expect(task.getNextRun()?.getTime()).toBe(tokyoNine);
+    expect(getCronJob("tokyo", job.id)!.nextRun).toBe(tokyoNine);
+    scheduler.cancelAllJobsForAgent("tokyo");
+  });
+
   it("a job loaded at startup that can't run is skipped, and the agent's other jobs still schedule", () => {
     const bad = storedJob(REFUSED[3]);
     const good = storedJob("0 9 * * *");
@@ -213,15 +232,88 @@ describe("every writer refuses, in the agent's time zone, before storing", () =>
   });
 });
 
-describe("when scheduling fails after the store was written, the store and the scheduler still agree", () => {
-  it("PUT: 422, the old task (old schedule, old prompt) is cancelled, the store holds the update", async () => {
+describe("an update whose result would be active is checked on its effective schedule before anything is written", () => {
+  /** A job as a v3-era callboard could have left it: a schedule node-cron 4 can't run, and a stale nextRun. */
+  function legacyJob(status: "active" | "paused") {
+    return storedJob("0 0 30 2 *", { status, nextRun: 1234 });
+  }
+
+  it("PUT re-activating a stored never-firing job → 400, the store untouched, nothing scheduled", async () => {
+    const job = legacyJob("paused");
+    const result = await route("put", { status: "active" }, job.id);
+    expect(result.status).toBe(400);
+    expect(result.body.error).toMatch(/^schedule "0 0 30 2 \*" .*; fix the schedule or pause the job$/);
+    expect(getCronJob(ALIAS, job.id)).toEqual(job);
+    expect(scheduler.isJobScheduled(ALIAS, job.id)).toBe(false);
+  });
+
+  it("PUT renaming such a job: allowed while it stays paused, refused while it would be active", async () => {
+    const paused = legacyJob("paused");
+    const ok = await route("put", { name: "Renamed" }, paused.id);
+    expect(ok.status).toBe(200);
+    expect(getCronJob(ALIAS, paused.id)).toMatchObject({ name: "Renamed", status: "paused" });
+    // Paused means no next run to show.
+    expect(getCronJob(ALIAS, paused.id)!.nextRun).toBeUndefined();
+
+    const active = legacyJob("active");
+    const refused = await route("put", { name: "Renamed" }, active.id);
+    expect(refused.status).toBe(400);
+    expect(getCronJob(ALIAS, active.id)).toEqual(active);
+
+    // Pausing it is always allowed, and fixing its schedule re-activates it.
+    expect((await route("put", { status: "paused" }, active.id)).status).toBe(200);
+    expect((await route("put", { status: "active", schedule: "0 9 * * *" }, active.id)).status).toBe(200);
+    expect(scheduler.isJobScheduled(ALIAS, active.id)).toBe(true);
+  });
+
+  it("update_cron_job: the same rules", async () => {
+    const paused = legacyJob("paused");
+    expect(await tool("update_cron_job", { jobId: paused.id, status: "active" })).toMatch(
+      /^Error updating cron job: schedule .*fix the schedule or pause the job/,
+    );
+    expect(getCronJob(ALIAS, paused.id)).toEqual(paused);
+    expect(await tool("update_cron_job", { jobId: paused.id, name: "Renamed" })).not.toMatch(/^Error/);
+
+    const active = legacyJob("active");
+    expect(await tool("update_cron_job", { jobId: active.id, name: "Renamed" })).toMatch(/^Error updating cron job: schedule/);
+    expect(getCronJob(ALIAS, active.id)).toEqual(active);
+  });
+});
+
+describe("nextRun is cleared whenever a job ends up not scheduled", () => {
+  it("when it is paused", async () => {
+    const job = storedJob();
+    expect(scheduler.scheduleJob(ALIAS, job)).toBe(true);
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeTypeOf("number");
+    expect((await route("put", { status: "paused" }, job.id)).status).toBe(200);
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeUndefined();
+  });
+
+  it("when it is skipped at load", () => {
+    const job = storedJob("0 0 30 2 *", { nextRun: 1234 });
+    scheduler.scheduleAgentJobs(ALIAS, true);
+    expect(scheduler.isJobScheduled(ALIAS, job.id)).toBe(false);
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeUndefined();
+  });
+
+  it("when its agent is disabled at load", () => {
+    const job = storedJob("0 9 * * *", { nextRun: 1234 });
+    scheduler.scheduleAgentJobs(ALIAS, false);
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeUndefined();
+  });
+});
+
+describe("when scheduling still fails after the store was written (a fault: the checks above make it unreachable from input)", () => {
+  it("PUT: 422, the old task (old schedule, old prompt) is cancelled, and the job is stored paused with no nextRun", async () => {
     const job = storedJob();
     expect(scheduler.scheduleJob(ALIAS, job)).toBe(true);
     failNextSchedule();
     const result = await route("put", { schedule: "15 * * * *", action: { type: "start_session", prompt: "NEW" } }, job.id);
     expect(result.status).toBe(422);
-    expect(result.body.error).toMatch(/saved but is not scheduled/);
-    expect(getCronJob(ALIAS, job.id)).toMatchObject({ schedule: "15 * * * *", action: { prompt: "NEW" } });
+    expect(result.body.error).toMatch(/saved but paused/);
+    expect(getCronJob(ALIAS, job.id)).toMatchObject({ schedule: "15 * * * *", status: "paused", action: { prompt: "NEW" } });
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeUndefined();
+    expect(result.body.job).toMatchObject({ status: "paused" });
     expect(scheduler.isJobScheduled(ALIAS, job.id)).toBe(false);
   });
 
@@ -238,8 +330,10 @@ describe("when scheduling fails after the store was written, the store and the s
     const job = storedJob();
     expect(scheduler.scheduleJob(ALIAS, job)).toBe(true);
     failNextSchedule();
-    expect(await tool("update_cron_job", { jobId: job.id, schedule: "15 * * * *" })).toMatch(/^Error updating cron job: .*not scheduled/);
+    expect(await tool("update_cron_job", { jobId: job.id, schedule: "15 * * * *" })).toMatch(/^Error updating cron job: .*saved but paused/);
     expect(scheduler.isJobScheduled(ALIAS, job.id)).toBe(false);
+    expect(getCronJob(ALIAS, job.id)).toMatchObject({ status: "paused" });
+    expect(getCronJob(ALIAS, job.id)!.nextRun).toBeUndefined();
 
     const count = listCronJobs(ALIAS).length;
     failNextSchedule();

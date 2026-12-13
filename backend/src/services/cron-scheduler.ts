@@ -8,7 +8,7 @@
 import cron, { type ScheduledTask } from "node-cron";
 import { CronExpressionParser } from "cron-parser";
 import { listAgents, getAgent } from "./agent-file-service.js";
-import { listCronJobs, updateCronJob, ensureDefaultCronJobs } from "./agent-cron-jobs.js";
+import { getCronJob, listCronJobs, updateCronJob, ensureDefaultCronJobs } from "./agent-cron-jobs.js";
 import { executeAgent } from "./agent-executor.js";
 import { appendActivity } from "./agent-activity.js";
 import { sessionRegistry } from "./session-registry.js";
@@ -89,6 +89,7 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
   // Skip scheduling for disabled agents
   if (!enabled) {
     log.info(`Agent ${alias} is disabled — skipping cron scheduling`);
+    for (const job of listCronJobs(alias)) if (job.status === "active") clearNextRun(alias, job.id);
     return 0;
   }
 
@@ -97,6 +98,8 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
     if (job.status !== "active") continue;
     try {
       if (scheduleJob(alias, job)) scheduled++;
+      // Skipped (logged by scheduleJob): no next run to show for a job that won't run.
+      else clearNextRun(alias, job.id);
     } catch (error) {
       log.error(`Could not schedule cron job ${job.id} for agent ${alias}: ${(error as Error).message}`);
     }
@@ -230,8 +233,10 @@ export function scheduleJobOrError(alias: string, job: CronJob): string | null {
         updateCronJob(alias, job.id, { status: "completed" });
       } finally {
         // Never fire a one-off twice, even if its status could not be saved.
+        // (cancelJob also clears its nextRun: there is no next run.)
         cancelJob(alias, job.id);
       }
+      return;
     }
 
     // Compute and store nextRun
@@ -260,8 +265,9 @@ export function scheduleJobOrError(alias: string, job: CronJob): string | null {
     return `${JSON.stringify(schedule)} could not be scheduled: ${message}`;
   }
 
-  // Replace this agent's existing task for the job, if present
-  cancelJob(alias, job.id);
+  // Replace this agent's existing task for the job, if present (its nextRun is
+  // replaced just below, so it isn't cleared first)
+  cancelJob(alias, job.id, { keepNextRun: true });
   scheduledTasks.set(key, { alias, jobId: job.id, task });
 
   // Set initial nextRun
@@ -275,7 +281,7 @@ export function scheduleJobOrError(alias: string, job: CronJob): string | null {
  * Cancel one agent's scheduled cron job. A job with the same ID belonging to
  * another agent is left alone.
  */
-export function cancelJob(alias: string, jobId: string): void {
+export function cancelJob(alias: string, jobId: string, { keepNextRun = false }: { keepNextRun?: boolean } = {}): void {
   const key = jobKey(alias, jobId);
   const entry = scheduledTasks.get(key);
   if (entry) {
@@ -285,6 +291,17 @@ export function cancelJob(alias: string, jobId: string): void {
     scheduledTasks.delete(key);
     runningChatIds.delete(key);
     log.debug(`Cancelled job ${jobId} for agent ${alias}`);
+  }
+  // Whatever it was scheduled to do next won't happen; the UI must not say it will.
+  if (!keepNextRun) clearNextRun(alias, jobId);
+}
+
+/** Drop a job's stored nextRun, if it has one. Informational: a failed write is logged, never thrown. */
+function clearNextRun(alias: string, jobId: string): void {
+  try {
+    if (getCronJob(alias, jobId)?.nextRun !== undefined) updateCronJob(alias, jobId, { nextRun: undefined });
+  } catch (error) {
+    log.error(`Could not clear nextRun for cron job ${jobId} of agent ${alias}: ${(error as Error).message}`);
   }
 }
 

@@ -133,3 +133,23 @@ function isTimeZone(timezone: string): boolean {
     return false;
   }
 }
+
+/**
+ * For an update (PUT, `update_cron_job`): why the job as it would be stored,
+ * `stored` with `patch` applied, can't be scheduled, or null. Checked only
+ * when the result is active, and on the effective schedule (the patch's,
+ * already prepared, or the stored one, normalised as the scheduler would), so
+ * a status-only or rename-only edit of a job whose stored schedule can't run
+ * (a v3-era `0 0 30 2 *`, say) is refused while it would be active, and
+ * allowed while it stays paused. Refusing before the write keeps the store
+ * and the scheduler in step: nothing is stored as active that isn't scheduled.
+ */
+export function updatedJobScheduleProblem(
+  stored: { schedule: string; status: string },
+  patch: { schedule?: string; status?: string },
+  timezone: string | undefined,
+): string | null {
+  if ((patch.status ?? stored.status) !== "active") return null;
+  const problem = cronScheduleProblem(patch.schedule ?? normalizeCronSchedule(stored.schedule), timezone);
+  return problem ? `schedule ${problem}; fix the schedule or pause the job` : null;
+}
