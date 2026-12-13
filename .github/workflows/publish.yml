@@ -106,7 +106,7 @@ jobs:
 
       # Full history and tags: the plan checks that the commit npm recorded is
       # an ancestor of HEAD (isPublishBase), and reads the release tag.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -194,7 +194,7 @@ jobs:
       # For two first-party scripts, deps:check:registry and
       # publish-tarball.sh, which need only Node and npm. Nothing is installed
       # or built, and nothing is pushed, so the token isn't persisted.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -278,7 +278,7 @@ jobs:
       # the run's ref moves. Full history: a recovered tag can point at an
       # older commit (tag_commit), which must be present to tag. The token is
       # persisted for the push. Only git and the first-party script run.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.build.outputs.head }}
           fetch-depth: 0
@@ -307,7 +307,7 @@ jobs:
       # main, not the released commit. The script fetches main's tip again
       # before bumping it, but the scripts/push-version-bump.mjs and
       # scripts/versions.mjs that run are main's as of this checkout.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 1
