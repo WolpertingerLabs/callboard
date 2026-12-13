@@ -80,6 +80,50 @@ describe("Codex rollout: endsTurn", () => {
     expect(messages.some((m) => m.endsTurn)).toBe(false);
   });
 
+  it("loads a native child whose inherited prefix closes a turn before any message of its own", () => {
+    // A native child copies the parent's history in ahead of its own and
+    // starts reading at `subagent_history_start_ordinal`. In real rollouts the
+    // slice can open on the parent turn's `task_complete`: a turn end with no
+    // message before it to mark. That must not throw (the chat would fail to
+    // load) or reach back into the skipped prefix.
+    const CHILD = "00000000-0000-7000-8000-0000000000c1";
+    const ROOT = "00000000-0000-7000-8000-0000000000a1";
+    const messages = parse([
+      {
+        type: "session_meta",
+        payload: {
+          id: CHILD,
+          cwd: "/tmp/repo",
+          cli_version: "0.177.3",
+          parent_thread_id: ROOT,
+          source: { subagent: { thread_spawn: { parent_thread_id: ROOT, depth: 1, agent_path: "/root/mill", agent_nickname: "Pasteur" } } },
+          thread_source: "subagent",
+          subagent_history_start_ordinal: 3,
+        },
+      },
+      { type: "session_meta", payload: { id: ROOT } },
+      reply("The parent's reply, before the child's history starts.", 0), // copied in, skipped
+      complete("t0", 0.002, "The parent's reply, before the child's history starts."), // ordinal 3: the slice opens here
+      started("t1", 5),
+      user("build the mill", 5),
+      ...exec("c1", 6),
+      reply("Completed the mill structure.", 30),
+      complete("t1", 30.01, "Completed the mill structure."),
+    ]);
+    expect(messages.map((m) => m.content)).toEqual(["build the mill", '{"cmd":"ls"}', "ok", "Completed the mill structure."]);
+    expect(messages.filter((m) => m.endsTurn).map((m) => m.content)).toEqual(["Completed the mill structure."]);
+  });
+
+  it("leaves an interrupted or replaced turn unflagged: only `task_complete` ends a turn here", () => {
+    const aborted = (s: number, reason: string) => ({ type: "event_msg", timestamp: ts(s), payload: { type: "turn_aborted", reason } });
+    const interrupted = parse([started("t1", 0), user("go", 0), reply("Looking.", 1), ...exec("c1", 2), aborted(4, "interrupted")]);
+    // The interruption shows as its own system row, which never bounds a run anyway.
+    expect(interrupted.at(-1)).toMatchObject({ type: "system", subtype: "interrupted" });
+    expect(interrupted.some((m) => m.endsTurn)).toBe(false);
+    const replaced = parse([started("t1", 0), user("go", 0), reply("Looking.", 1), aborted(2, "replaced"), user("actually, this", 3)]);
+    expect(replaced.some((m) => m.endsTurn)).toBe(false);
+  });
+
   it("does not touch the stop reason, which Codex never records", () => {
     const messages = parse([started("t1", 0), user("go", 0), reply("Done.", 1), complete("t1", 1.01, "Done.")]);
     expect(messages.at(-1)).toMatchObject({ content: "Done.", endsTurn: true });
