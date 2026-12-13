@@ -153,6 +153,31 @@ describe("ActionGroupRow", () => {
     expect(onToggle).toHaveBeenCalledWith(group, expect.any(Number));
   });
 
+  it("hands focus to the header when the focused Hide row closes the group", () => {
+    const group = groupOf([...call("Bash", {}, 0), ...call("Bash", {}, 2)]);
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    const onToggle = vi.fn();
+    const { rerender } = show(group, { onToggle, open: true });
+    const hide = screen.getByTestId("action-group-hide");
+    hide.focus(); // keyboard users reach it by Tab, then Enter/Space clicks it
+    focus.mockClear();
+    fireEvent.click(hide);
+    rerender(<ActionGroupRow group={group} open={false} live={false} onToggle={onToggle} renderItem={renderItem} />);
+    const header = screen.getByRole("button");
+    expect(document.activeElement).toBe(header);
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    focus.mockRestore();
+  });
+
+  it("leaves focus alone when the Hide row was clicked without having focus", () => {
+    const group = groupOf([...call("Bash", {}, 0), ...call("Bash", {}, 2)]);
+    const onToggle = vi.fn();
+    const { rerender } = show(group, { onToggle, open: true });
+    fireEvent.click(screen.getByTestId("action-group-hide"));
+    rerender(<ActionGroupRow group={group} open={false} live={false} onToggle={onToggle} renderItem={renderItem} />);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("has no Hide row while collapsed", () => {
     show(groupOf(call("Bash", {}, 0)));
     expect(screen.queryByTestId("action-group-hide")).toBeNull();

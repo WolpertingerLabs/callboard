@@ -6,7 +6,7 @@
  * Memoised: `Chat` re-renders on every stream event, and a long transcript has
  * many of these. A collapsed group mounts none of its children.
  */
-import { Fragment, memo, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, ChevronUp, RotateCw } from "lucide-react";
 import type { ActionGroup } from "../utils/actionGrouping";
 import type { DisplayItem } from "../utils/toolGrouping";
@@ -59,6 +59,16 @@ function useNow(active: boolean): number {
 function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroupRowProps) {
   const { stats } = group;
   const bodyId = useId();
+  const headerRef = useRef<HTMLButtonElement>(null);
+  // The Hide row unmounts as the group closes. If it had focus (a keyboard
+  // activation), hand focus to the header, or it falls to <body> and the next
+  // Tab starts from the top of the transcript. No scroll: the caller anchors.
+  const focusHeaderOnClose = useRef(false);
+  useLayoutEffect(() => {
+    if (open || !focusHeaderOnClose.current) return;
+    focusHeaderOnClose.current = false;
+    headerRef.current?.focus({ preventScroll: true });
+  }, [open]);
   const now = useNow(live);
 
   const lastIso = useMemo(() => (stats.lastMs === null ? undefined : new Date(stats.lastMs).toISOString()), [stats.lastMs]);
@@ -92,6 +102,7 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
   return (
     <div data-testid="action-group" data-action-group-key={group.key} style={{ margin: "4px 0" }}>
       <button
+        ref={headerRef}
         type="button"
         onClick={(e) => onToggle(group, e.currentTarget.getBoundingClientRect().top)}
         aria-expanded={open}
@@ -203,7 +214,10 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
           <button
             type="button"
             data-testid="action-group-hide"
-            onClick={(e) => onToggle(group, e.currentTarget.getBoundingClientRect().top)}
+            onClick={(e) => {
+              focusHeaderOnClose.current = document.activeElement === e.currentTarget;
+              onToggle(group, e.currentTarget.getBoundingClientRect().top);
+            }}
             style={{
               display: "flex",
               alignItems: "center",
