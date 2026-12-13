@@ -12,6 +12,7 @@
  * task that is created but never started and is destroyed before returning.
  */
 import cron from "node-cron";
+import { CronExpressionParser } from "cron-parser";
 
 /** Longest schedule any writer accepts. */
 export const MAX_CRON_SCHEDULE_LENGTH = 256;
@@ -25,10 +26,11 @@ export function cronTimezone(agent: { userTimezone?: string } | null | undefined
   return agent?.userTimezone || undefined;
 }
 
-/** Each field's maximum, for 5-field (minute first) and 6-field (second first) schedules. */
-const FIELD_MAX: Record<number, readonly number[]> = {
-  5: [59, 23, 31, 12, 7],
-  6: [59, 59, 23, 31, 12, 7],
+/** Each field's [min, max], for 5-field (minute first) and 6-field (second first) schedules. */
+const MINUTE = [0, 59];
+const FIELD_BOUNDS: Record<number, readonly (readonly number[])[]> = {
+  5: [MINUTE, [0, 23], [1, 31], [1, 12], [0, 7]],
+  6: [[0, 59], MINUTE, [0, 23], [1, 31], [1, 12], [0, 7]],
 };
 const STEP_FROM_START = /^(\d+)\/(\d+)$/;
 
@@ -38,27 +40,31 @@ const STEP_FROM_START = /^(\d+)\/(\d+)$/;
  * - **Trimmed.** v3 accepted surrounding whitespace (a trailing newline from
  *   a pasted or model-written schedule); v4 rejects it.
  * - **`N/S` → `N-max/S`** in any field or list item (`0/15 * * * *` →
- *   `0-59/15 * * * *`). v4 rejects the bare step-from-start form; cron-parser,
- *   which computes the next run the UI shows, reads it as `N-max/S`, the
- *   standard meaning, and so does this. (node-cron 3 accepted it only for
- *   N = 0 and in fact fired it only at 0, e.g. once an hour for `0/15`.)
+ *   `0-59/15 * * * *`), when N is within the field's bounds. v4 rejects the
+ *   bare step-from-start form; cron-parser, which computes the next run the UI
+ *   shows, reads it as `N-max/S`, the standard meaning, and so does this.
+ *   (node-cron 3 accepted it only for N = 0 and in fact fired it only at 0,
+ *   e.g. once an hour for `0/15`.) An out-of-range N (`13/1` for a month) is
+ *   left as it is, and refused: rewritten it would be a reversed range, which
+ *   node-cron 4 accepts and runs as something else.
  *
  * Anything else is returned trimmed and otherwise unchanged. Pure.
  */
 export function normalizeCronSchedule(schedule: string): string {
   const trimmed = schedule.trim();
   const fields = trimmed.split(/\s+/);
-  const max = FIELD_MAX[fields.length];
-  if (!max || !trimmed.includes("/")) return trimmed;
+  const bounds = FIELD_BOUNDS[fields.length];
+  if (!bounds || !trimmed.includes("/")) return trimmed;
   let changed = false;
   const out = fields.map((field, i) =>
     field
       .split(",")
       .map((part) => {
         const m = STEP_FROM_START.exec(part);
-        if (!m) return part;
+        const [min, max] = bounds[i];
+        if (!m || Number(m[1]) < min || Number(m[1]) > max) return part;
         changed = true;
-        return `${m[1]}-${max[i]}/${m[2]}`;
+        return `${m[1]}-${max}/${m[2]}`;
       })
       .join(","),
   );
@@ -79,11 +85,20 @@ export function prepareCronSchedule(raw: unknown, timezone: string | undefined):
 
 /**
  * Why `schedule` (as given, not normalised) can't run in `timezone`, as a
- * phrase that follows the word "schedule", or null when it can: node-cron 4's
- * validate(), then node-cron's own next-run search, on a task created in the
- * zone but never started, and destroyed before returning. node-cron 4's
- * validate() accepts `L-n` and `nW` without checking that they can ever
- * match, and schedule() then throws; this is the same search schedule() runs.
+ * phrase that follows the word "schedule", or null when it can. Three checks,
+ * all of which must pass:
+ *
+ * 1. node-cron 4's validate().
+ * 2. cron-parser, which computes the next run the UI shows, parses it and
+ *    finds a next run in the same zone. node-cron 4's validator accepts
+ *    reversed and out-of-range ranges (`0 0 * 13-12 *`, `5-2 * * * *`) and
+ *    runs them as something else; cron-parser refuses them. It also refuses
+ *    a few forms node-cron 4 added (`@midnight`, `LW`, `L-n`, `nW`), which the
+ *    UI could never show a next run for anyway.
+ * 3. node-cron's own next-run search, on a task created in the zone but never
+ *    started, and destroyed before returning. node-cron 4's validate() accepts
+ *    `L-n` and `nW` without checking that they can ever match, and schedule()
+ *    then throws; this is the same search schedule() runs.
  */
 export function cronScheduleProblem(schedule: unknown, timezone: string | undefined): string | null {
   if (typeof schedule !== "string" || schedule === "") return "must be a non-empty string";
@@ -92,6 +107,11 @@ export function cronScheduleProblem(schedule: unknown, timezone: string | undefi
   if (timezone !== undefined && !isTimeZone(timezone)) return `can't run in ${JSON.stringify(timezone)}, which isn't a time zone`;
   const zone = timezone ? ` in ${timezone}` : "";
   if (!cron.validate(schedule)) return `${shown} is not a valid cron expression`;
+  try {
+    CronExpressionParser.parse(schedule, timezone ? { tz: timezone } : {}).next();
+  } catch (error) {
+    return `${shown} is not a valid cron expression (${(error as Error).message})`;
+  }
   let task: ReturnType<typeof cron.createTask> | undefined;
   try {
     // createTask registers the task in node-cron's global registry (unstarted), so it must be destroyed.

@@ -76,8 +76,20 @@ const V3_SCHEDULES_THAT_STILL_RUN = [
   "0 9 * * *\t",
   " 0 9 * * * ",
 ];
-/** Accepted by node-cron 3.0.3, refused by 4 even normalised: impossible dates (they never fired) and 7 fields. */
-const V3_SCHEDULES_V4_REFUSES = ["0 0 30 2 *", "0 0 31 4 *", "0 0 31 6 *", "0 0 31 9,11 *", "0 0 9 * * * 2026", "* * * * * * *"];
+/**
+ * Accepted by node-cron 3.0.3, refused now even normalised: impossible dates
+ * (they never fired), 7 fields, and two that node-cron 4 would run as
+ * something else, which cron-parser (the UI's next run) refuses: a reversed
+ * range (v3 ran `5-2` as minutes 2-5) and `15W` (v3 ignored the W and ran on
+ * the 15th; v4 means the weekday nearest the 15th).
+ */
+const V3_SCHEDULES_V4_REFUSES = ["0 0 30 2 *", "0 0 31 4 *", "0 0 31 6 *", "0 0 31 9,11 *", "0 0 9 * * * 2026", "* * * * * * *", "5-2 * * * *", "0 0 15W * *"];
+/**
+ * Not valid under node-cron 3 either, but node-cron 4's validator accepts them
+ * (raw, or as the normaliser would have rewritten an out-of-range `N/S`) and
+ * runs them as something else: `13-12` as every month. Refused everywhere.
+ */
+const OUT_OF_RANGE = ["0 0 * 13/1 *", "0 0 32/1 * *", "70/5 * * * *", "0 0 * * 8/1", "0 0 * 13-12 *"];
 
 describe("normalizeCronSchedule", () => {
   it.each([
@@ -96,6 +108,14 @@ describe("normalizeCronSchedule", () => {
     ["0-30/10 * * * *", "0-30/10 * * * *"],
     ["@daily", "@daily"],
     ["0/15 * * *", "0/15 * * *"],
+    // An out-of-range start is left alone (and refused), never made a reversed range.
+    ["0 0 * 13/1 *", "0 0 * 13/1 *"],
+    ["0 0 32/1 * *", "0 0 32/1 * *"],
+    ["0 0 0/1 * *", "0 0 0/1 * *"],
+    ["70/5 * * * *", "70/5 * * * *"],
+    ["0 0 * * 8/1", "0 0 * * 8/1"],
+    ["0 0 * 12/1 *", "0 0 * 12-12/1 *"],
+    ["0 0 * * 7/1", "0 0 * * 7-7/1"],
   ])("%j → %j", (input, output) => {
     expect(normalizeCronSchedule(input)).toBe(output);
   });
@@ -120,7 +140,7 @@ describe("normalizeCronSchedule", () => {
 describe("the load path over schedules node-cron 3 accepted", () => {
   const ALIAS = "legacy";
   createAgent({ name: "Legacy", alias: ALIAS, description: "d", createdAt: 1, userTimezone: "UTC" });
-  const all = [...V3_SCHEDULES_THAT_STILL_RUN, ...V3_SCHEDULES_V4_REFUSES];
+  const all = [...V3_SCHEDULES_THAT_STILL_RUN, ...V3_SCHEDULES_V4_REFUSES, ...OUT_OF_RANGE];
   const stored = all.map((schedule, i) => ({
     id: `job-${i}`,
     name: `Job ${i}`,
@@ -143,12 +163,12 @@ describe("the load path over schedules node-cron 3 accepted", () => {
     }).not.toThrow();
 
     const notScheduled = stored.filter((job) => !scheduler.isJobScheduled(ALIAS, job.id)).map((job) => job.schedule);
-    expect(notScheduled).toEqual(V3_SCHEDULES_V4_REFUSES);
+    expect(notScheduled).toEqual([...V3_SCHEDULES_V4_REFUSES, ...OUT_OF_RANGE]);
     // Default jobs (heartbeat, consolidation) are added and scheduled too.
     expect(count).toBe(getTasks().size - before);
     expect(count).toBeGreaterThanOrEqual(V3_SCHEDULES_THAT_STILL_RUN.length);
 
-    for (const schedule of V3_SCHEDULES_V4_REFUSES) {
+    for (const schedule of [...V3_SCHEDULES_V4_REFUSES, ...OUT_OF_RANGE]) {
       const job = stored.find((j) => j.schedule === schedule)!;
       expect(warnings).toContainEqual(expect.stringContaining(`Cron job "${job.name}" (${job.id}) of agent ${ALIAS} is not scheduled`));
     }
@@ -231,5 +251,7 @@ describe("every writer stores the normalised schedule", () => {
   it("prepareCronSchedule refuses what normalising can't rescue", () => {
     expect(prepareCronSchedule("0 0 30 2 *", "UTC")).toEqual({ ok: false, error: expect.stringMatching(/^schedule "0 0 30 2 \*" is not a valid/) });
     expect(prepareCronSchedule("  \n", "UTC")).toEqual({ ok: false, error: "schedule must be a non-empty string" });
+    for (const schedule of OUT_OF_RANGE)
+      expect(prepareCronSchedule(schedule, "UTC")).toEqual({ ok: false, error: expect.stringMatching(/^schedule .* is not a valid cron expression/) });
   });
 });

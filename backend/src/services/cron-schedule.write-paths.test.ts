@@ -117,8 +117,11 @@ describe("cronScheduleProblem", () => {
       expect(cronScheduleProblem(schedule, TZ)).toBeNull();
   });
 
-  it("refuses what validate() refuses, and non-strings", () => {
+  it("refuses what validate() or cron-parser refuses, and non-strings", () => {
     expect(cronScheduleProblem("not cron", TZ)).toMatch(/not a valid cron expression/);
+    // validate() accepts these; cron-parser refuses them, and so does this.
+    for (const schedule of ["0 0 * 13-12 *", "5-2 * * * *", "@midnight", "0 0 LW * *", "0 0 15W * *"])
+      expect(cronScheduleProblem(schedule, TZ)).toMatch(/not a valid cron expression/);
     expect(cronScheduleProblem(5, TZ)).toMatch(/non-empty string/);
     expect(cronScheduleProblem("", TZ)).toMatch(/non-empty string/);
     expect(cronScheduleProblem(`${"0 ".repeat(200)}`, TZ)).toMatch(/at most 256/);
