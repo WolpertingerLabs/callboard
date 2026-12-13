@@ -17,10 +17,11 @@ function call(toolName: string, input: unknown, s: number, resultAt: number | nu
   return [use, { type: "tool_result", role: "user", toolUseId: id, content: "ok", timestamp: at(resultAt) }];
 }
 const thinking = (s: number): ParsedMessage => ({ type: "thinking", role: "assistant", content: "", timestamp: at(s) });
+const text = (role: "user" | "assistant", s: number): ParsedMessage => ({ type: "text", role, content: role === "user" ? "go" : "done", timestamp: at(s) });
 
 function groupOf(messages: ParsedMessage[], pending?: Set<string>): ActionGroup {
-  const [group] = groupAgentActions(groupToolMessages(messages), pending);
-  if (group.kind !== "action_group") throw new Error("not a group");
+  const group = groupAgentActions(groupToolMessages(messages), pending).find((item) => item.kind === "action_group");
+  if (!group) throw new Error("not a group");
   return group;
 }
 
@@ -212,5 +213,44 @@ describe("ActionGroupRow", () => {
     messages[1] = { ...messages[1], backgroundTaskId: "bg" };
     show(groupOf(messages, new Set(["bg"])));
     expect(screen.getByTestId("action-group-background").textContent).toBe("1 background task running");
+  });
+  describe("duration bounded by the prompt and the reply", () => {
+    it("counts a settled run from the prompt before it to the reply after it; 'ago' stays the run's own", () => {
+      vi.setSystemTime(T0 + 3_600_000);
+      show(groupOf([text("user", 0), thinking(20), ...call("Bash", {}, 21), text("assistant", 40)]));
+      // The run's own stamps span 2s (20s → 22s); its work ran from 0s to 40s.
+      expect(summary()).toBe("1 action · 1 thinking · 40s");
+      expect(screen.getByText("59 minutes ago")).toBeTruthy();
+    });
+
+    it("shows a duration for a one-stamp run once the prompt bounds it", () => {
+      vi.setSystemTime(T0 + 60_000);
+      show(groupOf([text("user", 0), ...call("exec", { cmd: "ls" }, 8, null)]));
+      expect(summary()).toBe("1 action · 8s");
+    });
+
+    it("falls back to the run's own stamps when neither neighbour bounds it", () => {
+      vi.setSystemTime(T0 + 3_600_000);
+      const interrupted: ParsedMessage = { type: "system", role: "system", subtype: "interrupted", content: "", timestamp: at(30) };
+      show(groupOf([{ ...text("assistant", 0), stopReason: "end_turn" }, ...call("Bash", {}, 20), interrupted]));
+      expect(summary()).toBe("1 action · 1s");
+    });
+
+    it("ticks a live run from the prompt, and the settled figure continues that clock", () => {
+      vi.setSystemTime(T0 + 30_000);
+      const head = [text("user", 0), thinking(10), ...call("Bash", { command: "npm test" }, 12, null)];
+      const { unmount } = show(groupOf(head), { live: true });
+      // Counted from the prompt (0s), not the first thinking block (10s); "last action" is the run's own.
+      expect(summary()).toBe("Working · 1 action · 1 thinking · 30s · last action 18s ago");
+      unmount();
+      const [use] = head.slice(-1);
+      const settled = [
+        ...head.slice(0, -1),
+        use,
+        { type: "tool_result", role: "user", toolUseId: use.toolUseId, content: "ok", timestamp: at(31) } as ParsedMessage,
+      ];
+      show(groupOf([...settled, text("assistant", 33)]));
+      expect(summary()).toBe("1 action · 1 thinking · 33s");
+    });
   });
 });

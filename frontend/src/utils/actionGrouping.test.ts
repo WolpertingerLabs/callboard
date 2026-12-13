@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { ParsedMessage } from "shared";
-import { groupAgentActions, groupKeysByIndex, isAlwaysVisible, liveGroupIndex, type ActionGroup, type TimelineItem } from "./actionGrouping";
+import { COMPRESSION_SUMMARY_HEADINGS } from "shared/types/rerun.js";
+import { SPAN_BOUND_MAX_MS, groupAgentActions, groupKeysByIndex, isAlwaysVisible, liveGroupIndex, type ActionGroup, type TimelineItem } from "./actionGrouping";
+import { CONTINUE_PROMPT } from "./continueAfterInterrupt";
 import { groupToolMessages, type DisplayItem } from "./toolGrouping";
 import { collectChatRenders } from "./chatRenders";
 import { findLatestTaskListIndex } from "./taskListNav";
@@ -268,6 +270,128 @@ describe("a pending image or render does not split the run when it lands", () =>
     expect(c.inheritsFrom).toBe(a.key);
     // Text ends the run: a new run starts fresh.
     expect(d.inheritsFrom).toBeUndefined();
+  });
+});
+
+describe("duration bounds: the rows either side of a run", () => {
+  // A run of one Bash call (stamps 10s and 11s) between `before` and `after`.
+  const span = (before: ParsedMessage[], after: ParsedMessage[]) => {
+    const [group] = groups(timeline([...before, ...call("Bash", {}, "x", 10), ...after]));
+    return { start: group.stats.spanStartMs === null ? null : (group.stats.spanStartMs - T0) / 1000, ms: group.stats.spanMs };
+  };
+  const reply = (s: number, extra: Partial<ParsedMessage> = {}) => text("done", "assistant", s, extra);
+  const CAP_S = SPAN_BOUND_MAX_MS / 1000;
+
+  it("keeps the run's own span with no neighbours", () => {
+    expect(span([], [])).toEqual({ start: 10, ms: 1000 });
+  });
+
+  describe("start", () => {
+    it.each([
+      ["a user prompt", text("go", "user", 4)],
+      ["a slash command", text("/review", "user", 4, { isBuiltInCommand: true })],
+      ["a user prompt with only images", text("", "user", 4, { imageIds: ["i"] })],
+      ["the agent's text before a tool call", reply(4, { stopReason: "tool_use" })],
+      ["the agent's text with no stop reason", reply(4)],
+    ])("counts from %s", (_label, prev) => {
+      expect(span([prev], [])).toEqual({ start: 4, ms: 7000 });
+    });
+
+    it.each([
+      ["a compaction summary", text("summary", "user", 4, { isCompactSummary: true })],
+      ["a compression summary", text(`${COMPRESSION_SUMMARY_HEADINGS.before}\n…`, "user", 4)],
+      ["a local command's output (flagged)", text("<local-command-stdout>ok</local-command-stdout>", "user", 4, { isCommandOutput: true })],
+      ["a local command's output (by text)", text("<local-command-stdout>ok</local-command-stdout>", "user", 4)],
+      ["a handoff preamble", text('<conversation_handoff from="claude">…</conversation_handoff>', "user", 4)],
+      ["the Continue prompt", text(CONTINUE_PROMPT, "user", 4)],
+      ["a reply that ended its turn (a hidden prompt follows)", reply(4, { stopReason: "end_turn" })],
+      ["a sub-agent's text", reply(4, { teamName: "red" })],
+      ["a synthetic API error", text("API Error: 500 overloaded", "assistant", 4, { model: "<synthetic>" })],
+      ["a system row", { ...system("interrupted"), timestamp: at(4) }],
+      ["a background task notice", { ...system("background_task"), timestamp: at(4) }],
+      ["a visible tool row", call("TodoWrite", todos, "ok", 4)[0]],
+    ])("ignores %s", (_label, prev) => {
+      const before = prev.type === "tool_use" ? call("TodoWrite", todos, "ok", 4) : [prev];
+      expect(span(before, [])).toEqual({ start: 10, ms: 1000 });
+    });
+
+    it("ignores a prompt stamped after the run began, or unparseably", () => {
+      expect(span([text("go", "user", 12)], [])).toEqual({ start: 10, ms: 1000 });
+      expect(span([{ ...text("go", "user"), timestamp: "nope" }], [])).toEqual({ start: 10, ms: 1000 });
+      expect(span([{ ...text("go", "user"), timestamp: undefined }], [])).toEqual({ start: 10, ms: 1000 });
+    });
+
+    it("takes a prompt up to the cap before the run, and ignores one further away", () => {
+      expect(span([text("go", "user", 10 - CAP_S)], [])).toEqual({ start: 10 - CAP_S, ms: (CAP_S + 1) * 1000 });
+      expect(span([text("go", "user", 10 - CAP_S - 1)], [])).toEqual({ start: 10, ms: 1000 });
+    });
+  });
+
+  describe("end", () => {
+    it("ends at the agent's next text", () => {
+      expect(span([], [reply(15)])).toEqual({ start: 10, ms: 5000 });
+    });
+
+    it("ends at a visible tool row's call, not its result", () => {
+      expect(span([], call("render_file", {}, renderFile, 14))).toEqual({ start: 10, ms: 4000 });
+      expect(span([], call("Read", { file_path: "/a.png" }, "img", 14, { imageIds: ["i"] }))).toEqual({ start: 10, ms: 4000 });
+      // A question's result is the user's answer, which can come much later.
+      const [ask, answer] = call("AskUserQuestion", questions, "A", 14);
+      expect(span([], [ask, { ...answer, timestamp: at(3000) }])).toEqual({ start: 10, ms: 4000 });
+    });
+
+    it.each([
+      ["a user message", text("stop", "user", 15)],
+      ["a system row", { ...system("interrupted"), timestamp: at(15) }],
+      ["a synthetic API error", text("API Error: 500 overloaded", "assistant", 15, { model: "<synthetic>" })],
+      ["a sub-agent's text", reply(15, { teamName: "red" })],
+    ])("ignores %s", (_label, next) => {
+      expect(span([], [next])).toEqual({ start: 10, ms: 1000 });
+    });
+
+    it("ignores a reply stamped before the run's last stamp, or unparseably", () => {
+      expect(span([], [reply(10.5)])).toEqual({ start: 10, ms: 1000 });
+      expect(span([], [{ ...reply(0), timestamp: "nope" }])).toEqual({ start: 10, ms: 1000 });
+    });
+
+    it("takes a reply up to the cap after the run, and ignores one further away", () => {
+      expect(span([], [reply(11 + CAP_S)])).toEqual({ start: 10, ms: (CAP_S + 1) * 1000 });
+      expect(span([], [reply(12 + CAP_S)])).toEqual({ start: 10, ms: 1000 });
+    });
+  });
+
+  it("widens both ends at once", () => {
+    expect(span([text("go", "user", 2)], [reply(20)])).toEqual({ start: 2, ms: 18_000 });
+  });
+
+  it("gives a one-stamp run a duration once a bound joins it", () => {
+    const one = (before: ParsedMessage[], after: ParsedMessage[]) => groups(timeline([...before, thinking(10), ...after]))[0].stats;
+    expect(one([], [])).toMatchObject({ spanStartMs: T0 + 10_000, spanMs: null });
+    expect(one([text("go", "user", 7)], [])).toMatchObject({ spanStartMs: T0 + 7000, spanMs: 3000 });
+    expect(one([], [reply(12)])).toMatchObject({ spanStartMs: T0 + 10_000, spanMs: 2000 });
+    // A bound on the run's own stamp adds no second point.
+    expect(one([text("go", "user", 10)], [])).toMatchObject({ spanMs: null });
+  });
+
+  it("has no span for a run with no stamps of its own, whatever surrounds it", () => {
+    const stats = groups(timeline([text("go", "user", 1), { type: "thinking", role: "assistant", content: "" }, reply(5)]))[0].stats;
+    expect(stats).toMatchObject({ startMs: null, spanStartMs: null, spanMs: null });
+  });
+
+  it("starts a live run's clock at the prompt; it has no end bound yet", () => {
+    const items = timeline([text("go", "user", 3), ...call("Bash", {}, "x", 10), ...call("Read", {}, null, 12)]);
+    expect(liveGroupIndex(items, true, 0)).toBe(1);
+    expect(groups(items)[0].stats).toMatchObject({ spanStartMs: T0 + 3000, spanMs: 9000, startMs: T0 + 10_000, lastMs: T0 + 12_000 });
+  });
+
+  it("bounds each run of a split turn by its own neighbours", () => {
+    const [a, b] = groups(
+      timeline([text("go", "user", 0), ...call("Bash", {}, "x", 2), ...call("render_file", {}, renderFile, 5), ...call("Bash", {}, "x", 8), reply(12)]),
+    );
+    // Before the render: the prompt to the render's call.
+    expect(a.stats).toMatchObject({ spanStartMs: T0, spanMs: 5000 });
+    // After it: a tool row gives no start, so from the run's own first stamp to the reply.
+    expect(b.stats).toMatchObject({ spanStartMs: T0 + 8000, spanMs: 4000 });
   });
 });
 

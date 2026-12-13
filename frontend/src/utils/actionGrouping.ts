@@ -14,6 +14,10 @@ import { parseAskedQuestions } from "../components/askUserQuestions";
 import { parseTodoItems } from "../components/MessageBubble";
 import { getToolDisplayName, parseToolName } from "../components/toolFormatting";
 import { callboardUiTool } from "shared/types/callboard-ui-tools.js";
+import { isHandoffPreambleText, isLocalCommandText, isSummaryTurn } from "shared/types/rerun.js";
+import { isSyntheticApiError } from "shared/types/providerError.js";
+import type { ParsedMessage } from "../api";
+import { isContinuePrompt } from "./continueAfterInterrupt";
 import type { DisplayItem, ToolGroup } from "./toolGrouping";
 
 export interface ActionGroupStats {
@@ -30,6 +34,18 @@ export interface ActionGroupStats {
   lastMs: number | null;
   /** How many distinct parsable timestamps went into start/last. */
   timestamps: number;
+  /**
+   * When the run's work began: `startMs`, or earlier when the prompt or reply
+   * just before the run bounds it — see {@link precedingBoundMs}. The live
+   * clock and the settled duration both count from here, so they agree.
+   */
+  spanStartMs: number | null;
+  /**
+   * The settled duration, `spanEnd − spanStartMs`, where the end is `lastMs`
+   * or later when the agent's next visible output bounds it — see
+   * {@link followingBoundMs}. Null with fewer than two distinct points.
+   */
+  spanMs: number | null;
   /** The newest tool call that has no result yet. */
   running: ToolGroup | null;
   /** Results that launched a background task still pending (per `pendingBackgroundIds`). */
@@ -126,6 +142,93 @@ function parseTimestamp(timestamp: string | undefined): number | null {
 }
 
 /**
+ * How far a neighbour may push a group's duration out, either side. Past
+ * this, the neighbour is taken to be unrelated to the run and ignored.
+ *
+ * Transcripts stamp a message when it was *written*, which for the model's
+ * output is when it finished: Claude Code writes each content block of a
+ * response as its own entry, stamped as the block completes (blocks of one
+ * response are 1.5s apart at the median, 27s at p99), and a prompt sent while
+ * a turn runs is stamped when it is dequeued, not when it was typed. So the
+ * gap between a run's neighbour and the run's own first or last stamp is the
+ * time the model spent producing the run's first block, or the reply after
+ * its last result. Over ~22k real groups (Claude and Codex, see the plan),
+ * checked against the raw logs for a turn starting in between, that gap was
+ * at most 268s within a turn (a long `Write` after "Writing X now."; p99 42s).
+ * Ten minutes clears all of it with room to spare and is Claude Code's default
+ * API request timeout, the most one response can take. It is the backstop for
+ * a turn boundary no row shows — a Codex turn, or a Claude reply without a
+ * stop reason (see {@link precedingBoundMs}) — where the gap is idle time, up
+ * to hours, that must not count as work.
+ */
+export const SPAN_BOUND_MAX_MS = 10 * 60_000;
+
+/** Text the agent (not a sub-agent, not an error stand-in) wrote: what a run's ends are measured against. */
+function isAgentText(message: ParsedMessage): boolean {
+  return message.role === "assistant" && message.type === "text" && !message.teamName && !isSyntheticApiError(message);
+}
+
+/**
+ * A prompt the user sent, slash commands included — not a row the CLI or
+ * callboard wrote in the user's seat (a compaction summary, a local command's
+ * output, a handoff preamble, the Continue prompt or a restart briefing),
+ * whose stamp says nothing about when the model started on the run.
+ */
+function isUserPrompt(message: ParsedMessage): boolean {
+  if (message.role !== "user" || message.type !== "text" || message.teamName) return false;
+  if (message.isCommandOutput || isSummaryTurn(message) || isContinuePrompt(message)) return false;
+  const content = message.content ?? "";
+  return !isLocalCommandText(content) && !isHandoffPreambleText(content);
+}
+
+/**
+ * The start of a run's work, from the row just before it: a user prompt or
+ * the agent's own text, written the moment before the model began producing
+ * the run's first block. Anything else (a Continue or restart divider, an
+ * error, a system row, a visible tool row, a compaction summary) gives
+ * nothing, and the run starts at its own first stamp: those rows mark waiting,
+ * not work. Ignored when unparseable, after the run's first stamp, or more
+ * than {@link SPAN_BOUND_MAX_MS} before it.
+ */
+function precedingBoundMs(prev: TimelineItem | undefined, startMs: number): number | null {
+  if (prev?.kind !== "single") return null;
+  const { message } = prev;
+  if (isAgentText(message)) {
+    // A reply that ended its turn: the run belongs to a later turn whose
+    // prompt the transcript doesn't show (Claude drops `isMeta` prompts, such
+    // as a scheduled wake-up), so the gap is idle time. Within a turn the text
+    // before a tool call stops for `tool_use`, in the same response.
+    if (message.stopReason === "end_turn") return null;
+  } else if (!isUserPrompt(message)) return null;
+  return withinBound(parseTimestamp(message.timestamp), startMs, true);
+}
+
+/**
+ * The end of a run's work, from the visible row just after it when that row
+ * is the agent's output: its text, or a tool row shown as content (a render,
+ * a question, a task list, an image). For a tool row that is its *call*'s
+ * stamp, when the model finished writing it: the result is the row's own work
+ * (a render's or a screenshot's, timed on that row) or, for a question, the
+ * user's answer — waiting, not the run's. A user message or system row gives
+ * nothing (the user interrupting, an error, a compaction), and the run ends
+ * at its own last stamp. Ignored when unparseable, before the run's last
+ * stamp, or more than {@link SPAN_BOUND_MAX_MS} after it.
+ */
+function followingBoundMs(next: DisplayItem | undefined, lastMs: number): number | null {
+  if (!next) return null;
+  if (next.kind === "tool_group") return withinBound(parseTimestamp(next.toolUse.timestamp), lastMs, false);
+  if (!isAgentText(next.message)) return null;
+  return withinBound(parseTimestamp(next.message.timestamp), lastMs, false);
+}
+
+/** `bound` when it extends the span outwards (`earlier` of `edge`, or later) by no more than the cap. */
+function withinBound(bound: number | null, edge: number, earlier: boolean): number | null {
+  if (bound === null) return null;
+  const extension = earlier ? edge - bound : bound - edge;
+  return extension >= 0 && extension <= SPAN_BOUND_MAX_MS ? bound : null;
+}
+
+/**
  * A group's identity: its first item's `toolUseId` where it has one, else its
  * timestamp and type, else (last resort) its index. Not the index alone —
  * older messages loading above, or a reparse, shift every index and would swap
@@ -141,7 +244,12 @@ export function groupKeyOf(first: DisplayItem): string {
   return `i${displayIndexOf(first)}`;
 }
 
-function buildGroup(items: DisplayItem[], pendingBackgroundIds: ReadonlySet<string> | null | undefined): Omit<ActionGroup, "key"> {
+function buildGroup(
+  items: DisplayItem[],
+  pendingBackgroundIds: ReadonlySet<string> | null | undefined,
+  prev: TimelineItem | undefined,
+  next: DisplayItem | undefined,
+): Omit<ActionGroup, "key"> {
   let actions = 0;
   let thinking = 0;
   let agentReports = 0;
@@ -192,12 +300,30 @@ function buildGroup(items: DisplayItem[], pendingBackgroundIds: ReadonlySet<stri
   // Map preserves insertion order and Array.prototype.sort is stable, so ties
   // keep the order their tools were first used in.
   const byTool = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+
+  // Bounds only ever widen a span the run's own stamps anchor: a run with no
+  // stamp of its own has no duration to widen.
+  // (Re-read through a cast: TS narrows the closure-assigned `let`s to `null`.)
+  const first = startMs as number | null;
+  const last = lastMs as number | null;
+  let spanStartMs = first;
+  let spanMs: number | null = null;
+  if (first !== null && last !== null) {
+    const before = precedingBoundMs(prev, first);
+    const after = followingBoundMs(next, last);
+    const points = new Set(stamps);
+    if (before !== null) points.add(before);
+    if (after !== null) points.add(after);
+    spanStartMs = before ?? first;
+    if (points.size >= 2) spanMs = (after ?? last) - spanStartMs;
+  }
+
   return {
     kind: "action_group",
     items,
     firstIndex: displayIndexOf(items[0]),
     indices,
-    stats: { actions, thinking, agentReports, byTool, startMs, lastMs, timestamps: stamps.size, running, backgroundPending },
+    stats: { actions, thinking, agentReports, byTool, startMs, lastMs, timestamps: stamps.size, spanStartMs, spanMs, running, backgroundPending },
   };
 }
 
@@ -216,7 +342,9 @@ export function groupAgentActions(items: readonly DisplayItem[], pendingBackgrou
   // The run the next group continues: the first group of a stretch that only
   // visible tool rows have interrupted. Text or a system row ends it.
   let runRoot: string | undefined;
-  const flush = () => {
+  // `next` is the visible row that ends the run, if any; the row before it is
+  // whatever the timeline holds last. Both bound the run's duration.
+  const flush = (next?: DisplayItem) => {
     if (run.length === 0) return;
     const base = groupKeyOf(run[0]);
     // Two runs led by items with the same id or stamp would otherwise share one
@@ -224,13 +352,14 @@ export function groupAgentActions(items: readonly DisplayItem[], pendingBackgrou
     const n = seen.get(base) ?? 0;
     seen.set(base, n + 1);
     const key = n === 0 ? base : `${base}~${n}`;
-    out.push({ key, ...buildGroup(run, pendingBackgroundIds), ...(runRoot !== undefined && { inheritsFrom: runRoot }) });
+    const group = buildGroup(run, pendingBackgroundIds, out[out.length - 1], next);
+    out.push({ key, ...group, ...(runRoot !== undefined && { inheritsFrom: runRoot }) });
     runRoot ??= key;
     run = [];
   };
   for (const item of items) {
     if (isAlwaysVisible(item)) {
-      flush();
+      flush(item);
       if (item.kind !== "tool_group") runRoot = undefined;
       out.push(item);
     } else {

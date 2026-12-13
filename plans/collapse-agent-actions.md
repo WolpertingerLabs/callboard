@@ -111,7 +111,7 @@ Header (always rendered, one line on mobile, wraps gracefully):
 
 - chevron, and a spinner while live
 - `N action(s)`, plus `· M thinking` when M > 0 and `· K agent report(s)` when K > 0
-- **duration**:
+- **duration** (superseded by "Duration bounds" under the changes below):
   - live: `now − startMs`, ticking each second
   - settled: `lastMs − startMs`. This is a "took" figure measured from the first to
     the last action timestamp. It is not turn wall-clock, so it leaves out the
@@ -313,3 +313,45 @@ write every currently loaded group key for that chat.
   - The open body is memoised on `[group.items, renderItem]`, so the header's
     own ticks don't rebuild it.
   - The setting uses native radio inputs (one name), for arrow keys and one tab stop.
+- **Duration bounds** (follow-up: users found the times short). Transcripts
+  stamp a message when it was written, which for model output is when it
+  *finished*: Claude Code writes each block of a response as its own entry as
+  the block completes, and stamps a prompt sent mid-turn when it is dequeued.
+  So `lastMs − startMs` left out the generation of the run's first block and
+  the reply after its last result. The group's stats now also carry
+  `spanStartMs` and `spanMs`, widened by the rows either side
+  (`precedingBoundMs` / `followingBoundMs` in `actionGrouping.ts`):
+  - **Start**: the row just before the run, if it is a user prompt (slash
+    commands included; not a compaction/compression summary, local-command
+    output, handoff preamble, Continue prompt or restart briefing) or the
+    agent's own text (not a sub-agent's, not a synthetic API error, and not a
+    reply with `stopReason: "end_turn"`: a run after that belongs to a turn
+    whose prompt the transcript hides, e.g. Claude's dropped `isMeta` wake-up
+    prompts). Anything else (dividers, errors, system rows, visible tool rows)
+    gives nothing: the run starts at its own first stamp.
+  - **End**: the row just after the run, if it is the agent's text or a
+    visible tool row (render, question, task list, image). For a tool row,
+    its *call*'s stamp: the result is the row's own work, or for a question
+    the user's answer. User messages and system rows give nothing.
+  - **Guards**: a bound is ignored when unparseable, on the wrong side of the
+    run's own first/last stamp, or more than `SPAN_BOUND_MAX_MS` (10 min) away.
+    A run with no stamp of its own gets no span; `spanMs` is null with fewer
+    than two distinct points (run stamps plus accepted bounds), so a one-call
+    run after a prompt now shows a duration.
+  - **Live**: the clock ticks from `spanStartMs`, so live and settled agree;
+    "last action Xs ago" and the trailing relative time stay on `lastMs`.
+  - **Data** (read-only scan of 2,946 local transcripts, 21,975 groups: 21,903
+    Claude, 72 Codex, through `parseMessages` / `parseCodexRollout`,
+    `splitRideAlongMessages` and `groupAgentActions`). Gap from neighbour to
+    run, checked against the raw JSONL for a turn starting in between:
+    prompt → run median 3.1s, p99 29s, max 126s; agent text → run median
+    1.8s, p99 42s, max 268s (a long `Write` after "Writing X now."); run →
+    reply median 0.0s, p99 16s, max 160s; run → visible tool call max 8s. The
+    one hidden-turn case (382s, a scheduled wake-up) is the only preceding text
+    with a longer gap, and its text says `end_turn`; 99.9% of preceding texts
+    say `tool_use` and share the run's request id. Ten minutes clears every
+    within-turn gap and is Claude Code's default API request timeout; it is the
+    backstop for turn boundaries no row shows (Codex has no stop reason).
+    Effect: settled durations median 15.3s → 22.0s, p90 1m30s → 1m34s (Claude
+    median 15.2s → 21.9s; Codex 1m10s → 1m23s); 99% of groups widen, by a
+    median 3.5s, p90 15.6s, max 4m27s; 1,082 one-stamp groups gain a duration.
