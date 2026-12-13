@@ -477,8 +477,10 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
         if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(workspacePath, entry.name), `workspace/${entry.name}`);
       }
 
+      // lstat, not existsSync: a `memory` symlink would export whatever
+      // directory it points at. Only a real directory is read.
       const memoryDir = join(workspacePath, "memory");
-      if (existsSync(memoryDir)) {
+      if (lstatOrNull(memoryDir)?.isDirectory()) {
         for (const entry of readdirSync(memoryDir, { withFileTypes: true })) {
           if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(memoryDir, entry.name), `workspace/memory/${entry.name}`);
         }

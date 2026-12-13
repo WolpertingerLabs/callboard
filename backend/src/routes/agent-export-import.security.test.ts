@@ -634,4 +634,21 @@ describe("agent export: archive contents", () => {
     expect(zip.readAsText("workspace/SOUL.md")).toBe("soul");
     expect(zip.readAsText("workspace/memory/2026-12-13.md")).toBe("today");
   });
+
+  it("does not follow a symlinked memory directory", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    const elsewhere = join(OUTSIDE, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, "private.md"), "outside");
+    symlinkSync(elsewhere, join(workspace, "memory"));
+
+    const res = await fetch(`${server.origin}/api/agents/probe/export`);
+    expect(res.status).toBe(200);
+    const names = new AdmZip(Buffer.from(await res.arrayBuffer())).getEntries().map((e) => e.entryName);
+    expect(names.sort()).toEqual(["agent.json", "workspace/SOUL.md"]);
+  });
 });
