@@ -4,7 +4,7 @@ import type { Request, Response } from "express";
 import { getAgentWorkspacePath } from "../services/agent-file-service.js";
 import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "../services/agent-cron-jobs.js";
 import { scheduleJob, cancelJob } from "../services/cron-scheduler.js";
-import { cronScheduleProblem } from "../services/cron-schedule.js";
+import { prepareCronSchedule } from "../services/cron-schedule.js";
 import { executeAgent } from "../services/agent-executor.js";
 import { createLogger } from "../utils/logger.js";
 import type { CronJob, CronAction, QuietHours } from "shared";
@@ -65,9 +65,9 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const scheduleProblem = cronScheduleProblem(schedule.trim());
-  if (scheduleProblem) {
-    res.status(400).json({ error: `schedule ${scheduleProblem}` });
+  const preparedSchedule = prepareCronSchedule(schedule);
+  if (!preparedSchedule.ok) {
+    res.status(400).json({ error: preparedSchedule.error });
     return;
   }
 
@@ -86,7 +86,7 @@ agentCronJobsRouter.post("/", async (req: Request, res: Response): Promise<void>
 
   const job = createCronJob(alias, {
     name: name.trim(),
-    schedule: schedule.trim(),
+    schedule: preparedSchedule.schedule,
     type,
     status: status || "active",
     description: description.trim(),
@@ -112,11 +112,12 @@ agentCronJobsRouter.put("/:jobId", async (req: Request, res: Response): Promise<
   const { id: _id, isDefault: _isDefault, ...safeUpdates } = req.body as Partial<CronJob>;
 
   if (safeUpdates.schedule !== undefined) {
-    const scheduleProblem = cronScheduleProblem(safeUpdates.schedule);
-    if (scheduleProblem) {
-      res.status(400).json({ error: `schedule ${scheduleProblem}` });
+    const preparedSchedule = prepareCronSchedule(safeUpdates.schedule);
+    if (!preparedSchedule.ok) {
+      res.status(400).json({ error: preparedSchedule.error });
       return;
     }
+    safeUpdates.schedule = preparedSchedule.schedule;
   }
 
   const qhError = validateQuietHours(safeUpdates.quietHours);

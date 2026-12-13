@@ -31,7 +31,7 @@ import { executeAgent } from "./agent-executor.js";
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
 import { scheduleJob, cancelJob } from "./cron-scheduler.js";
-import { cronScheduleProblem } from "./cron-schedule.js";
+import { prepareCronSchedule } from "./cron-schedule.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
@@ -436,11 +436,11 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
-            const scheduleProblem = cronScheduleProblem(args.schedule);
-            if (scheduleProblem) return textResult(`Error creating cron job: schedule ${scheduleProblem}`);
+            const schedule = prepareCronSchedule(args.schedule);
+            if (!schedule.ok) return textResult(`Error creating cron job: ${schedule.error}`);
             const job = createCronJob(agentAlias, {
               name: args.name,
-              schedule: args.schedule,
+              schedule: schedule.schedule,
               type: args.type || "recurring",
               status: "active",
               description: args.description || "",
@@ -459,7 +459,7 @@ export function buildAgentToolsSpec(
             log.info(`Agent ${agentAlias} created cron job: ${job.id} — ${args.name}`);
             appendActivity(agentAlias, {
               type: "cron",
-              message: `Created cron job: ${args.name} (${args.schedule})`,
+              message: `Created cron job: ${args.name} (${job.schedule})`,
               metadata: { jobId: job.id },
             });
 
@@ -484,13 +484,13 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
-            if (args.schedule !== undefined) {
-              const scheduleProblem = cronScheduleProblem(args.schedule);
-              if (scheduleProblem) return textResult(`Error updating cron job: schedule ${scheduleProblem}`);
-            }
             const updates: Partial<CronJob> = {};
+            if (args.schedule !== undefined) {
+              const schedule = prepareCronSchedule(args.schedule);
+              if (!schedule.ok) return textResult(`Error updating cron job: ${schedule.error}`);
+              updates.schedule = schedule.schedule;
+            }
             if (args.name !== undefined) updates.name = args.name;
-            if (args.schedule !== undefined) updates.schedule = args.schedule;
             if (args.status !== undefined) updates.status = args.status;
             if (args.type !== undefined) updates.type = args.type;
             if (args.skipIfRunning !== undefined) updates.skipIfRunning = args.skipIfRunning;

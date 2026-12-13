@@ -1,7 +1,8 @@
 /**
- * The one check every writer of a cron job's schedule uses (the POST and PUT
- * routes, the agent's create/update tools, import), so nothing is stored that
- * the scheduler can't run.
+ * The one normaliser and check every writer of a cron job's schedule uses
+ * (the POST and PUT routes, the agent's create/update tools, import), through
+ * {@link prepareCronSchedule}, so nothing is stored that the scheduler can't
+ * run. The scheduler applies the same normaliser to what is already stored.
  *
  * node-cron 4's `validate()` is not enough on its own: it accepts `L-n` and
  * `nW` day-of-month tokens without checking that they can ever match, so
@@ -15,7 +16,57 @@ import cron from "node-cron";
 /** Longest schedule any writer accepts. */
 export const MAX_CRON_SCHEDULE_LENGTH = 256;
 
-/** Why node-cron can't run `schedule`, as a phrase that follows the word "schedule", or null when it can. */
+/** Each field's maximum, for 5-field (minute first) and 6-field (second first) schedules. */
+const FIELD_MAX: Record<number, readonly number[]> = {
+  5: [59, 23, 31, 12, 7],
+  6: [59, 59, 23, 31, 12, 7],
+};
+const STEP_FROM_START = /^(\d+)\/(\d+)$/;
+
+/**
+ * `schedule` in the form node-cron 4 accepts, with the meaning the UI shows:
+ *
+ * - **Trimmed.** v3 accepted surrounding whitespace (a trailing newline from
+ *   a pasted or model-written schedule); v4 rejects it.
+ * - **`N/S` → `N-max/S`** in any field or list item (`0/15 * * * *` →
+ *   `0-59/15 * * * *`). v4 rejects the bare step-from-start form; cron-parser,
+ *   which computes the next run the UI shows, reads it as `N-max/S`, the
+ *   standard meaning, and so does this. (node-cron 3 accepted it only for
+ *   N = 0 and in fact fired it only at 0, e.g. once an hour for `0/15`.)
+ *
+ * Anything else is returned trimmed and otherwise unchanged. Pure.
+ */
+export function normalizeCronSchedule(schedule: string): string {
+  const trimmed = schedule.trim();
+  const fields = trimmed.split(/\s+/);
+  const max = FIELD_MAX[fields.length];
+  if (!max || !trimmed.includes("/")) return trimmed;
+  let changed = false;
+  const out = fields.map((field, i) =>
+    field
+      .split(",")
+      .map((part) => {
+        const m = STEP_FROM_START.exec(part);
+        if (!m) return part;
+        changed = true;
+        return `${m[1]}-${max[i]}/${m[2]}`;
+      })
+      .join(","),
+  );
+  return changed ? out.join(" ") : trimmed;
+}
+
+/**
+ * For writers: the schedule to store ({@link normalizeCronSchedule}), or why
+ * it can't be (an error that starts with "schedule").
+ */
+export function prepareCronSchedule(raw: unknown): { ok: true; schedule: string } | { ok: false; error: string } {
+  const schedule = typeof raw === "string" ? normalizeCronSchedule(raw) : raw;
+  const problem = cronScheduleProblem(schedule);
+  return problem ? { ok: false, error: `schedule ${problem}` } : { ok: true, schedule: schedule as string };
+}
+
+/** Why node-cron can't run `schedule` as given (not normalised), as a phrase that follows the word "schedule", or null when it can. */
 export function cronScheduleProblem(schedule: unknown): string | null {
   if (typeof schedule !== "string" || schedule === "") return "must be a non-empty string";
   if (schedule.length > MAX_CRON_SCHEDULE_LENGTH) return `must be at most ${MAX_CRON_SCHEDULE_LENGTH} characters`;

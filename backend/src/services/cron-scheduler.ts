@@ -14,6 +14,7 @@ import { appendActivity } from "./agent-activity.js";
 import { sessionRegistry } from "./session-registry.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
+import { cronScheduleProblem, normalizeCronSchedule } from "./cron-schedule.js";
 
 import type { CronJob } from "shared";
 
@@ -98,9 +99,18 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
  * schedule or timezone (it logs and returns false).
  */
 export function scheduleJob(alias: string, job: CronJob): boolean {
-  // Validate cron expression
-  if (!cron.validate(job.schedule)) {
-    log.warn(`Invalid cron expression for job ${job.id}: "${job.schedule}"`);
+  // What is stored may predate node-cron 4 (and the normaliser every writer
+  // now uses): node-cron 3 accepted surrounding whitespace and `0/15`, v4
+  // rejects both. Normalised, they schedule as before, and `N/S` runs as
+  // `N-max/S`, the meaning the UI's next run already showed.
+  const schedule = normalizeCronSchedule(job.schedule);
+  const problem = cronScheduleProblem(schedule);
+  if (problem) {
+    // e.g. `0 0 30 2 *` or a 7-field schedule, which node-cron 3 accepted (the first never fired).
+    log.warn(
+      `Cron job "${job.name}" (${job.id}) of agent ${alias} is not scheduled: its schedule ${problem}. ` +
+        `node-cron 4 can't run it; edit the job's schedule to re-enable it.`,
+    );
     return false;
   }
 
@@ -115,7 +125,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     const latestConfig = getAgent(alias);
     if (latestConfig?.enabled === false) {
       log.info(`Agent ${alias} is disabled — skipping cron job: ${job.name} (${job.id})`);
-      computeAndStoreNextRun(alias, job, timezone);
+      computeAndStoreNextRun(alias, job.id, schedule, timezone);
       return;
     }
 
@@ -131,7 +141,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
           message: `Cron job "${job.name}" skipped (previous run still active)`,
           metadata: { jobId: job.id, jobName: job.name, reason: "skip_if_running", activeChatId },
         });
-        computeAndStoreNextRun(alias, job, timezone);
+        computeAndStoreNextRun(alias, job.id, schedule, timezone);
         return;
       }
     }
@@ -144,7 +154,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
         message: `Cron job "${job.name}" skipped (quiet hours active)`,
         metadata: { jobId: job.id, jobName: job.name, reason: "quiet_hours" },
       });
-      computeAndStoreNextRun(alias, job, timezone);
+      computeAndStoreNextRun(alias, job.id, schedule, timezone);
       return;
     }
 
@@ -194,7 +204,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
     }
 
     // Compute and store nextRun
-    computeAndStoreNextRun(alias, job, timezone);
+    computeAndStoreNextRun(alias, job.id, schedule, timezone);
   };
 
   // node-cron 4's validate() accepts some schedules that can never fire
@@ -204,7 +214,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
   let task: ScheduledTask;
   try {
     task = cron.schedule(
-      job.schedule,
+      schedule,
       () =>
         fire().catch((error: Error) => {
           // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
@@ -215,7 +225,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
       },
     );
   } catch (error) {
-    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${job.schedule}": ${(error as Error).message}`);
+    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${schedule}": ${(error as Error).message}`);
     return false;
   }
 
@@ -224,9 +234,9 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
   scheduledTasks.set(key, { alias, jobId: job.id, task });
 
   // Set initial nextRun
-  computeAndStoreNextRun(alias, job, timezone);
+  computeAndStoreNextRun(alias, job.id, schedule, timezone);
 
-  log.debug(`Scheduled job ${job.id} (${job.name}) for agent ${alias}: ${job.schedule}`);
+  log.debug(`Scheduled job ${job.id} (${job.name}) for agent ${alias}: ${schedule}`);
   return true;
 }
 
@@ -265,13 +275,13 @@ export function isJobScheduled(alias: string, jobId: string): boolean {
 /**
  * Compute the next run time for a cron job and persist it.
  */
-function computeAndStoreNextRun(alias: string, job: CronJob, timezone?: string): void {
+function computeAndStoreNextRun(alias: string, jobId: string, schedule: string, timezone?: string): void {
   try {
-    const interval = CronExpressionParser.parse(job.schedule, {
+    const interval = CronExpressionParser.parse(schedule, {
       ...(timezone ? { tz: timezone } : {}),
     });
     const nextRun = interval.next().toDate().getTime();
-    updateCronJob(alias, job.id, { nextRun });
+    updateCronJob(alias, jobId, { nextRun });
   } catch {
     // Non-critical — nextRun is informational only
   }
