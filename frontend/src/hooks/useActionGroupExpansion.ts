@@ -32,9 +32,14 @@ export function useAgentActionsDisplay(): AgentActionsDisplay {
 }
 
 export interface ActionGroupExpansion {
-  isOpen: (key: string) => boolean;
+  /**
+   * Whether a group is open: a jump's reveal, else its own remembered state,
+   * else that of the group its run started in (`inheritsFrom`, see
+   * `ActionGroup.inheritsFrom`), else the default.
+   */
+  isOpen: (key: string, inheritsFrom?: string) => boolean;
   /** An explicit user toggle: remembered for this chat in this browser. */
-  toggle: (key: string) => void;
+  toggle: (key: string, inheritsFrom?: string) => void;
   /**
    * Open a group for navigation (a jump to a row inside it). Not remembered:
    * only the user's own clicks are, so a jump does not rewrite their choices.
@@ -52,6 +57,9 @@ export function useActionGroupExpansion(chatId: string | undefined, defaultOpen:
     chatId,
     open: chatId ? getActionGroupStates(chatId) : {},
   }));
+  // Groups a jump opened. Kept apart from `stored` and ranked above it, so a
+  // re-read of the store (another tab's toggle) can't close one under the
+  // flash; the user's own toggle of that group clears it.
   const [revealed, setRevealed] = useState<{ chatId: string | undefined; keys: ReadonlySet<string> }>(() => ({ chatId, keys: new Set() }));
 
   // Re-read on a chat switch during render, so the first paint of the new chat
@@ -73,7 +81,11 @@ export function useActionGroupExpansion(chatId: string | undefined, defaultOpen:
     return () => window.removeEventListener("storage", onStorage);
   }, [chatId]);
 
-  const isOpen = useCallback((key: string) => states[key] ?? (revealedKeys?.has(key) || defaultOpen), [states, revealedKeys, defaultOpen]);
+  const isOpen = useCallback(
+    (key: string, inheritsFrom?: string) =>
+      !!revealedKeys?.has(key) || (states[key] ?? (inheritsFrom !== undefined ? states[inheritsFrom] : undefined) ?? defaultOpen),
+    [states, revealedKeys, defaultOpen],
+  );
 
   // Through a ref, so `toggle` keeps one identity per chat and the memoised
   // summary rows it is handed don't all re-render on every toggle.
@@ -82,10 +94,16 @@ export function useActionGroupExpansion(chatId: string | undefined, defaultOpen:
     isOpenRef.current = isOpen;
   }, [isOpen]);
   const toggle = useCallback(
-    (key: string) => {
-      const next = !isOpenRef.current(key);
+    (key: string, inheritsFrom?: string) => {
+      const next = !isOpenRef.current(key, inheritsFrom);
       if (chatId) saveActionGroupState(chatId, key, next);
       setStored((prev) => ({ chatId, open: { ...(prev.chatId === chatId ? prev.open : {}), [key]: next } }));
+      setRevealed((prev) => {
+        if (prev.chatId !== chatId || !prev.keys.has(key)) return prev;
+        const keys = new Set(prev.keys);
+        keys.delete(key);
+        return { chatId, keys };
+      });
     },
     [chatId],
   );
@@ -96,13 +114,6 @@ export function useActionGroupExpansion(chatId: string | undefined, defaultOpen:
         const keys = prev.chatId === chatId ? prev.keys : new Set<string>();
         if (keys.has(key)) return prev;
         return { chatId, keys: new Set(keys).add(key) };
-      });
-      // An explicit close beats a reveal in `isOpen`; a jump must still land.
-      setStored((prev) => {
-        if (prev.chatId !== chatId || prev.open[key] !== false) return prev;
-        const open = { ...prev.open };
-        delete open[key];
-        return { chatId, open };
       });
     },
     [chatId],

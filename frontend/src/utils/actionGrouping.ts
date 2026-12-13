@@ -12,7 +12,8 @@
 import { parseUiToolResult } from "../components/uiToolResult";
 import { parseAskedQuestions } from "../components/askUserQuestions";
 import { parseTodoItems } from "../components/MessageBubble";
-import { getToolDisplayName } from "../components/toolFormatting";
+import { getToolDisplayName, parseToolName } from "../components/toolFormatting";
+import { callboardUiTool } from "shared/types/callboard-ui-tools.js";
 import type { DisplayItem, ToolGroup } from "./toolGrouping";
 
 export interface ActionGroupStats {
@@ -45,6 +46,14 @@ export interface ActionGroup {
   firstIndex: number;
   /** Every transcript index the group covers (calls and their results). */
   indices: number[];
+  /**
+   * Set when this group continues a run that a visible *tool* row (an image,
+   * a render, a question, a task list) split: the key of the group the run
+   * started in. A tail without a remembered state of its own takes that
+   * group's, so a group the user opened doesn't look as if it snapped shut
+   * after every screenshot. Absent after text, a system row, or at the start.
+   */
+  inheritsFrom?: string;
   stats: ActionGroupStats;
 }
 
@@ -66,8 +75,13 @@ export function isAlwaysVisible(item: DisplayItem): boolean {
     const { toolUse, toolResult } = item;
     if (parseTodoItems(toolUse)) return true;
     if (parseAskedQuestions(toolUse)) return true;
+    // Still running: decided from the call alone, by what it will most likely
+    // produce, so the row doesn't sit in the fold and then jump out of it (and
+    // split the run) when its image or render lands. A call that then fails to
+    // produce one folds afterwards — rarer, and less disruptive.
+    if (toolResult === null) return willRender(toolUse);
     if (parseUiToolResult(toolUse, toolResult)) return true;
-    return !!toolResult?.imageIds?.length;
+    return !!toolResult.imageIds?.length;
   }
   const { message } = item;
   if (message.type === "thinking") return false;
@@ -78,6 +92,27 @@ export function isAlwaysVisible(item: DisplayItem): boolean {
   // Text (user or assistant, including the Continue prompt and synthetic API
   // errors), system rows, and anything a newer daemon invents.
   return true;
+}
+
+/**
+ * File types Claude Code's Read returns as image blocks, which the session
+ * parser stores as a result's `imageIds`. Only that parser sets `imageIds`.
+ */
+const IMAGE_READ_EXTENSIONS = /\.(png|jpe?g|gif|webp)$/i;
+
+/** A pending call that will (most likely) render as content: a callboard UI render, or a Read of an image. */
+function willRender(use: { toolName?: string; toolNamespace?: string; content: string }): boolean {
+  const raw = use.toolName ?? "";
+  if (callboardUiTool(raw, use.toolNamespace)) return true;
+  const { server, tool } = parseToolName(raw);
+  if (server !== undefined || tool !== "Read") return false;
+  try {
+    const input: unknown = JSON.parse(use.content);
+    const path = input && typeof input === "object" ? (input as { file_path?: unknown }).file_path : undefined;
+    return typeof path === "string" && IMAGE_READ_EXTENSIONS.test(path);
+  } catch {
+    return false;
+  }
 }
 
 function isAgentReport(message: { type: string; subtype?: string }): boolean {
@@ -95,7 +130,9 @@ function parseTimestamp(timestamp: string | undefined): number | null {
  * timestamp and type, else (last resort) its index. Not the index alone —
  * older messages loading above, or a reparse, shift every index and would swap
  * the states remembered for different groups. A run only ever grows at its
- * tail, so its first item, and with it the key, never changes.
+ * tail, so its first item, and with it the key, never changes — unless a
+ * visible row lands in the middle of it and splits it, in which case the tail
+ * is a new group with a new key and carries {@link ActionGroup.inheritsFrom}.
  */
 export function groupKeyOf(first: DisplayItem): string {
   const message = first.kind === "tool_group" ? first.toolUse : first.message;
@@ -176,6 +213,9 @@ export function groupAgentActions(items: readonly DisplayItem[], pendingBackgrou
   const out: TimelineItem[] = [];
   const seen = new Map<string, number>();
   let run: DisplayItem[] = [];
+  // The run the next group continues: the first group of a stretch that only
+  // visible tool rows have interrupted. Text or a system row ends it.
+  let runRoot: string | undefined;
   const flush = () => {
     if (run.length === 0) return;
     const base = groupKeyOf(run[0]);
@@ -183,12 +223,15 @@ export function groupAgentActions(items: readonly DisplayItem[], pendingBackgrou
     // remembered state. Rare, and numbered in transcript order.
     const n = seen.get(base) ?? 0;
     seen.set(base, n + 1);
-    out.push({ key: n === 0 ? base : `${base}~${n}`, ...buildGroup(run, pendingBackgroundIds) });
+    const key = n === 0 ? base : `${base}~${n}`;
+    out.push({ key, ...buildGroup(run, pendingBackgroundIds), ...(runRoot !== undefined && { inheritsFrom: runRoot }) });
+    runRoot ??= key;
     run = [];
   };
   for (const item of items) {
     if (isAlwaysVisible(item)) {
       flush();
+      if (item.kind !== "tool_group") runRoot = undefined;
       out.push(item);
     } else {
       run.push(item);
@@ -206,4 +249,16 @@ export function groupKeysByIndex(timeline: readonly TimelineItem[]): Map<number,
     for (const index of item.indices) map.set(index, item.key);
   }
   return map;
+}
+
+/**
+ * The index of the live group, or -1: only the newest thing in a streaming
+ * chat is live, and not while the user's just-sent message is still an
+ * in-flight bubble below the timeline — until the refetch brings it in, the
+ * previous turn's last group would otherwise read "Working" with hours on the
+ * clock.
+ */
+export function liveGroupIndex(timeline: readonly TimelineItem[], streaming: boolean, inFlightCount: number): number {
+  const last = timeline.length - 1;
+  return streaming && inFlightCount === 0 && timeline[last]?.kind === "action_group" ? last : -1;
 }

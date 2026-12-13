@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ParsedMessage } from "shared";
-import { groupAgentActions, groupKeysByIndex, isAlwaysVisible, type ActionGroup, type TimelineItem } from "./actionGrouping";
+import { groupAgentActions, groupKeysByIndex, isAlwaysVisible, liveGroupIndex, type ActionGroup, type TimelineItem } from "./actionGrouping";
 import { groupToolMessages, type DisplayItem } from "./toolGrouping";
 import { collectChatRenders } from "./chatRenders";
 import { findLatestTaskListIndex } from "./taskListNav";
@@ -84,6 +84,12 @@ describe("isAlwaysVisible", () => {
     ["update_plan", call("update_plan", { plan: [{ step: "A", status: "pending" }] }, "ok")],
     ["AskUserQuestion, unanswered", call("AskUserQuestion", questions, null)],
     ["Read on a PNG", call("Read", { file_path: "/a.png" }, "image", 0, { imageIds: ["img1"] })],
+    ["Read on a screenshot, still pending", call("Read", { file_path: "/tmp/shot.PNG" }, null)],
+    ["Read on a JPEG, still pending", call("Read", { file_path: "/tmp/a.jpeg" }, null)],
+    ["render_file, still pending", call("render_file", {}, null)],
+    ["render_artifact (Claude MCP name), still pending", call("mcp__callboard-tools__render_artifact", {}, null)],
+    ["create_canvas (Codex name), still pending", call("callboard-tools__create_canvas", {}, null)],
+    ["update_canvas (native namespace), still pending", [{ ...call("update_canvas", {}, null)[0], toolNamespace: "mcp__callboard_ui" }]],
   ])("%s is visible", (_label, messages) => {
     expect(isAlwaysVisible(one(messages))).toBe(true);
   });
@@ -93,7 +99,10 @@ describe("isAlwaysVisible", () => {
     ["running Bash", call("Bash", { command: "ls" }, null)],
     ["Codex exec", call("exec", { cmd: "ls" }, "out")],
     ["MCP tool", call("mcp__github__list", {}, "[]")],
-    ["render_file still running", call("render_file", {}, null)],
+    ["Read of a source file, still pending", call("Read", { file_path: "/a.ts" }, null)],
+    ["MCP tool named Read, still pending", call("mcp__other__Read", { file_path: "/a.png" }, null)],
+    ["Read of a PNG that returned no image", call("Read", { file_path: "/a.png" }, "missing")],
+    ["render_file from a foreign MCP server, still pending", call("mcp__other__render_file", {}, null)],
     ["render_file that failed", call("render_file", {}, { isError: true })],
     ["sub-agent report (agent_message)", [agentReport("FINAL_ANSWER")]],
     ["encrypted thinking", [thinking()]],
@@ -227,6 +236,50 @@ describe("groupAgentActions", () => {
       [2, group.key],
       [3, group.key],
     ]);
+  });
+});
+
+describe("a pending image or render does not split the run when it lands", () => {
+  it("keeps the row visible before and after its result, and every key in place", () => {
+    const head = [text("go", "user", 0), ...call("Bash", {}, "x", 1)];
+    const [use, result] = call("Read", { file_path: "/tmp/screenshot.png" }, "image", 3, { imageIds: ["img"] });
+    const tail = call("Bash", {}, "x", 5);
+    const pending = timeline([...head, use]);
+    const landed = timeline([...head, use, result, ...tail]);
+    expect(shape(pending)).toEqual(["text", "G1", "tool:Read"]);
+    expect(shape(landed)).toEqual(["text", "G1", "tool:Read", "G1"]);
+    expect(groups(landed)[0].key).toBe(groups(pending)[0].key);
+  });
+
+  it("marks the tail of a run split by visible tool rows as continuing the run's first group", () => {
+    const items = timeline([
+      text("go", "user", 0),
+      ...call("Bash", {}, "x", 1),
+      ...call("Read", { file_path: "/a.png" }, "img", 2, { imageIds: ["i1"] }),
+      ...call("Bash", {}, "x", 3),
+      ...call("render_file", {}, renderFile, 4),
+      ...call("Bash", {}, "x", 5),
+      text("look", "assistant", 6),
+      ...call("Bash", {}, "x", 7),
+    ]);
+    const [a, b, c, d] = groups(items);
+    expect(a.inheritsFrom).toBeUndefined();
+    expect(b.inheritsFrom).toBe(a.key);
+    expect(c.inheritsFrom).toBe(a.key);
+    // Text ends the run: a new run starts fresh.
+    expect(d.inheritsFrom).toBeUndefined();
+  });
+});
+
+describe("liveGroupIndex", () => {
+  const items = timeline([text("go", "user", 0), ...call("Bash", {}, null, 1)]);
+  it("is the trailing group while streaming", () => {
+    expect(liveGroupIndex(items, true, 0)).toBe(1);
+  });
+  it("is none when not streaming, when text is last, or while the user's new message is in flight", () => {
+    expect(liveGroupIndex(items, false, 0)).toBe(-1);
+    expect(liveGroupIndex(timeline([...call("Bash", {}, "x", 0), text("done", "assistant", 1)]), true, 0)).toBe(-1);
+    expect(liveGroupIndex(items, true, 1)).toBe(-1);
   });
 });
 
