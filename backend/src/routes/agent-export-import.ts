@@ -6,6 +6,7 @@ import {
   constants as fsConstants,
   existsSync,
   fchmodSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -172,6 +173,58 @@ export function zipErrorLabel(error: unknown): string {
 
 /** The fixed 400 for an archive with two entries of one name (no name: see {@link zipErrorLabel}). */
 export const DUPLICATE_ENTRY_ERROR = "Zip contains duplicate entry names";
+
+/**
+ * The bytes of the regular file at `path`, or null when it is absent, a
+ * symlink (O_NOFOLLOW), or anything but a regular file (checked on the open
+ * fd, so it is the file that was read; O_NONBLOCK so a FIFO can't hang the
+ * open).
+ */
+export function readRegularFileNoFollow(path: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * `*.md` files directly in `dir`, by name, or none when `dir` isn't a real
+ * directory. A `memory` symlink would otherwise export whatever it points at.
+ * The directory is opened O_NOFOLLOW|O_DIRECTORY and its identity (device and
+ * inode) taken from that fd; each file is read O_NOFOLLOW; and if `dir` is no
+ * longer that directory once the files are read, nothing is returned. Node has
+ * no openat(), so a swap and swap-back between the two checks isn't seen; the
+ * import writer has the same limit (applyWorkspacePlan).
+ */
+export function readMemoryMarkdown(dir: string): Array<[string, Buffer]> {
+  let identity: Stats;
+  try {
+    const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    try {
+      identity = fstatSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+  const files: Array<[string, Buffer]> = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const data = readRegularFileNoFollow(join(dir, entry.name));
+    if (data) files.push([entry.name, data]);
+  }
+  const after = lstatOrNull(dir);
+  if (!after?.isDirectory() || after.dev !== identity.dev || after.ino !== identity.ino) return [];
+  return files;
+}
 
 export function readEntryData(entry: AdmZip.IZipEntry): Buffer {
   if (entry.header.size === 0) return Buffer.alloc(0);
@@ -452,7 +505,12 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
   // Built in memory: an export is agent.json plus a few small JSON and
   // markdown files, and import caps an archive at 50MB anyway.
   const zip = new AdmZip();
-  const addFile = (path: string, name: string) => zip.addFile(name, readFileSync(path));
+  // Every workspace file is opened O_NOFOLLOW and checked to be a regular file
+  // on the open fd, so one swapped for a symlink after the listing isn't followed.
+  const addFile = (path: string, name: string) => {
+    const data = readRegularFileNoFollow(path);
+    if (data) zip.addFile(name, data);
+  };
 
   try {
     // Always include agent.json — without the caller binding, which names a
@@ -469,7 +527,7 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
       } catch {
         continue; // Skip if invalid JSON
       }
-      if (Array.isArray(items) && items.length > 0) addFile(path, name);
+      if (Array.isArray(items) && items.length > 0) zip.addFile(name, readFileSync(path));
     }
 
     // Include workspace .md files, and workspace/memory/*.md
@@ -478,14 +536,7 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
         if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(workspacePath, entry.name), `workspace/${entry.name}`);
       }
 
-      // lstat, not existsSync: a `memory` symlink would export whatever
-      // directory it points at. Only a real directory is read.
-      const memoryDir = join(workspacePath, "memory");
-      if (lstatOrNull(memoryDir)?.isDirectory()) {
-        for (const entry of readdirSync(memoryDir, { withFileTypes: true })) {
-          if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(memoryDir, entry.name), `workspace/memory/${entry.name}`);
-        }
-      }
+      for (const [name, data] of readMemoryMarkdown(join(workspacePath, "memory"))) zip.addFile(`workspace/memory/${name}`, data);
     }
 
     const body = zip.toBuffer();

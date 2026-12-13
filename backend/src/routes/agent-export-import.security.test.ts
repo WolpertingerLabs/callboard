@@ -48,7 +48,8 @@ vi.mock("../services/agent-file-service.js", async (importOriginal) => {
   };
 });
 
-const { agentExportImportRouter, readEntryData, workspaceFs, zipErrorLabel } = await import("./agent-export-import.js");
+const { agentExportImportRouter, readEntryData, readMemoryMarkdown, readRegularFileNoFollow, workspaceFs, zipErrorLabel } =
+  await import("./agent-export-import.js");
 const { WORKSPACES_DIR } = await import("../utils/paths.js");
 
 let server: RawServer;
@@ -633,6 +634,31 @@ describe("agent export: archive contents", () => {
     ).toEqual(["agent.json", "workspace/SOUL.md", "workspace/memory/2026-12-13.md"]);
     expect(zip.readAsText("workspace/SOUL.md")).toBe("soul");
     expect(zip.readAsText("workspace/memory/2026-12-13.md")).toBe("today");
+  });
+
+  it("reads workspace files O_NOFOLLOW: a symlink, a FIFO or a directory yields nothing", () => {
+    const dir = join(OUTSIDE, "nofollow");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "real.md"), "real");
+    symlinkSync(join(dir, "real.md"), join(dir, "link.md"));
+    spawnSync("mkfifo", [join(dir, "fifo.md")]);
+    expect(readRegularFileNoFollow(join(dir, "real.md"))?.toString()).toBe("real");
+    expect(readRegularFileNoFollow(join(dir, "link.md"))).toBeNull();
+    expect(readRegularFileNoFollow(join(dir, "fifo.md"))).toBeNull();
+    expect(readRegularFileNoFollow(dir)).toBeNull();
+    expect(readRegularFileNoFollow(join(dir, "absent.md"))).toBeNull();
+  });
+
+  it("readMemoryMarkdown reads a real directory's markdown, and nothing through a symlinked one", () => {
+    const real = join(OUTSIDE, "memory-real");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "a.md"), "a");
+    writeFileSync(join(real, "b.txt"), "b");
+    symlinkSync(join(real, "a.md"), join(real, "c.md"));
+    expect(readMemoryMarkdown(real).map(([name, data]) => [name, data.toString()])).toEqual([["a.md", "a"]]);
+    symlinkSync(real, join(OUTSIDE, "memory-link"));
+    expect(readMemoryMarkdown(join(OUTSIDE, "memory-link"))).toEqual([]);
+    expect(readMemoryMarkdown(join(OUTSIDE, "memory-absent"))).toEqual([]);
   });
 
   it("does not follow a symlinked memory directory", async () => {

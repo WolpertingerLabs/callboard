@@ -21,9 +21,9 @@ import type { CronJob } from "shared";
 const log = createLogger("cron-scheduler");
 
 /** node-cron's own log lines (missed runs, task failures) as one line each, with any error's message. */
-function nodeCronLine(message: string | Error, error?: Error): string {
-  const text = message instanceof Error ? message.message : message;
-  return error ? `${text}: ${error.message}` : text;
+export function nodeCronLine(message: unknown, error?: unknown): string {
+  const describe = (value: unknown) => (value instanceof Error ? value.message : String(value));
+  return error === undefined ? describe(message) : `${describe(message)}: ${describe(error)}`;
 }
 const nodeCronLog = createLogger("node-cron");
 // node-cron 4 logs through console with its own colours (e.g. "missed execution

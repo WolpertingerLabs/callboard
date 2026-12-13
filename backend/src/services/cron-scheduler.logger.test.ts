@@ -14,7 +14,7 @@ vi.mock("../utils/logger.js", () => {
 });
 vi.mock("./agent-executor.js", () => ({ executeAgent: vi.fn() }));
 
-await import("./cron-scheduler.js");
+const { nodeCronLine } = await import("./cron-scheduler.js");
 
 const consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
 afterAll(() => consoleSpies.forEach((spy) => spy.mockRestore()));
@@ -31,5 +31,12 @@ describe("node-cron's own log lines", () => {
     }
     expect(lines).toContainEqual({ module: "node-cron", level: "error", message: expect.stringContaining("boom") });
     for (const spy of consoleSpies) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("format a thrown non-Error too", () => {
+    expect(nodeCronLine("Task failed with error!", "a string" as unknown as Error)).toBe("Task failed with error!: a string");
+    expect(nodeCronLine("Task failed with error!", new Error("boom"))).toBe("Task failed with error!: boom");
+    expect(nodeCronLine(new Error("bare"))).toBe("bare");
+    expect(nodeCronLine("plain")).toBe("plain");
   });
 });
