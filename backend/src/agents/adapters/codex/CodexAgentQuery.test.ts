@@ -19,6 +19,7 @@ import type { Codex } from "@openai/codex-sdk";
 import { CodexAgentQuery, resolveCodexInput } from "./CodexAgentQuery.js";
 import type { CodexToolServerHandle } from "./toolAdapter.js";
 import { ROLLOUT_POLL_MS } from "./rolloutTail.js";
+import { resetThreadWriters } from "./threadWriter.js";
 
 vi.mock("../../../services/agent-settings.js", () => ({ getAgentSettings: () => ({}) }));
 
@@ -216,17 +217,14 @@ describe("CodexAgentQuery — rollout compaction merge", () => {
   let prevHome: string | undefined;
 
   beforeEach(() => {
+    // A test that leaves its fake stream parked leaves its thread "held"
+    // (threadWriter.ts); the next test resuming that thread would wait on it.
+    resetThreadWriters();
     home = mkdtempSync(join(tmpdir(), "codex-query-tail-"));
     prevHome = process.env.CODEX_HOME;
     process.env.CODEX_HOME = home;
     const now = new Date();
-    const dayDir = join(
-      home,
-      "sessions",
-      String(now.getFullYear()),
-      String(now.getMonth() + 1).padStart(2, "0"),
-      String(now.getDate()).padStart(2, "0"),
-    );
+    const dayDir = join(home, "sessions", String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0"));
     mkdirSync(dayDir, { recursive: true });
     rolloutPath = join(dayDir, `rollout-2026-09-07T06-40-01-${THREAD_ID}.jsonl`);
   });
