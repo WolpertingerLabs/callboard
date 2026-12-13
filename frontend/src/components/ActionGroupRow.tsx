@@ -7,7 +7,7 @@
  * many of these. A collapsed group mounts none of its children.
  */
 import { Fragment, memo, useEffect, useId, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, RotateCw } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, RotateCw } from "lucide-react";
 import type { ActionGroup } from "../utils/actionGrouping";
 import type { DisplayItem } from "../utils/toolGrouping";
 import { useRelativeTime } from "../hooks/useRelativeTime";
@@ -23,7 +23,11 @@ interface ActionGroupRowProps {
   /** The chat is streaming and this is the newest thing in it. */
   live: boolean;
   /** Stable: called with the group's key. */
-  onToggle: (key: string) => void;
+  /**
+   * Stable. Called with the group and the viewport top (px) of the control
+   * that was clicked, so the caller can keep that spot where it was.
+   */
+  onToggle: (group: ActionGroup, anchorTop: number) => void;
   /** Builds one folded item's row, exactly as the transcript would without folding. */
   renderItem: (item: DisplayItem) => ReactNode;
 }
@@ -82,12 +86,14 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
   if (live && stats.lastMs !== null) parts.push(`last action ${formatSpan(Math.max(0, now - stats.lastMs))} ago`);
 
   const chips = live ? [] : stats.byTool.slice(0, TOP_TOOLS);
+  // Not rebuilt by the header's own ticks (live clock, relative time).
+  const body = useMemo(() => (open ? group.items.map(renderItem) : null), [open, group.items, renderItem]);
 
   return (
     <div data-testid="action-group" data-action-group-key={group.key} style={{ margin: "4px 0" }}>
       <button
         type="button"
-        onClick={() => onToggle(group.key)}
+        onClick={(e) => onToggle(group, e.currentTarget.getBoundingClientRect().top)}
         aria-expanded={open}
         aria-controls={open ? bodyId : undefined}
         // While folded the header *is* the run's row: jumps and selection that
@@ -189,7 +195,37 @@ function ActionGroupRow({ group, open, live, onToggle, renderItem }: ActionGroup
           </span>
         )}
       </button>
-      {open && <div id={bodyId}>{group.items.map(renderItem)}</div>}
+      {open && (
+        <div id={bodyId}>
+          {body}
+          {/* A long open group can be closed from its end too, not only from a
+              header thousands of pixels up. */}
+          <button
+            type="button"
+            data-testid="action-group-hide"
+            onClick={(e) => onToggle(group, e.currentTarget.getBoundingClientRect().top)}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              width: "100%",
+              textAlign: "left",
+              background: "transparent",
+              border: "none",
+              borderLeft: "2px solid var(--accent)",
+              borderRadius: 0,
+              padding: "4px 12px",
+              margin: "4px 0 0",
+              fontSize: 12,
+              color: "var(--text-muted)",
+              cursor: "pointer",
+            }}
+          >
+            <ChevronUp size={12} style={{ opacity: 0.5 }} />
+            {stats.actions > 0 ? `Hide ${plural(stats.actions, "action")}` : "Hide"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

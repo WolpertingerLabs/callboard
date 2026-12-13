@@ -106,12 +106,13 @@ describe("ActionGroupRow", () => {
     expect(screen.queryAllByTestId("child")).toHaveLength(0);
     expect(button.getAttribute("data-message-index")).toBe("0");
     fireEvent.click(button);
-    expect(onToggle).toHaveBeenCalledWith(group.key);
+    expect(onToggle).toHaveBeenCalledWith(group, expect.any(Number));
     rerender(<ActionGroupRow group={group} open live={false} onToggle={onToggle} renderItem={renderItem} />);
-    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByRole("button")[0].getAttribute("aria-expanded")).toBe("true");
     expect(screen.queryAllByTestId("child")).toHaveLength(2);
     // Open, the children carry the indices; the header steps aside.
-    expect(screen.getByRole("button").hasAttribute("data-message-index")).toBe(false);
+    const [openHeader] = screen.getAllByRole("button");
+    expect(openHeader.hasAttribute("data-message-index")).toBe(false);
   });
 
   it("ticks while live: elapsed, last action age, and the running action", () => {
@@ -137,6 +138,34 @@ describe("ActionGroupRow", () => {
     vi.setSystemTime(T0 + 10_000);
     show(groupOf(call("Bash", { command: "cargo build" }, 0, null)), { live: true });
     expect(screen.getByTestId("action-group-running").textContent).toBe("Bash – cargo build10s");
+  });
+
+  it("closes from a Hide row at the end of an open group", () => {
+    const onToggle = vi.fn();
+    const group = groupOf([...call("Bash", {}, 0), thinking(1), ...call("Bash", {}, 2)]);
+    show(group, { onToggle, open: true });
+    const hide = screen.getByTestId("action-group-hide");
+    expect(hide.textContent).toBe("Hide 2 actions");
+    // After the rows, not before them.
+    const children = screen.getAllByTestId("child");
+    expect(children[children.length - 1].compareDocumentPosition(hide) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(hide);
+    expect(onToggle).toHaveBeenCalledWith(group, expect.any(Number));
+  });
+
+  it("has no Hide row while collapsed", () => {
+    show(groupOf(call("Bash", {}, 0)));
+    expect(screen.queryByTestId("action-group-hide")).toBeNull();
+  });
+
+  it("does not rebuild an open body on the header's own ticks", () => {
+    vi.setSystemTime(T0 + 10_000);
+    const spy = vi.fn(renderItem);
+    const group = groupOf(call("Bash", { command: "x" }, 0, null));
+    render(<ActionGroupRow group={group} open live onToggle={vi.fn()} renderItem={spy} />);
+    const calls = spy.mock.calls.length;
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(spy.mock.calls.length).toBe(calls);
   });
 
   it("runs no ticking timer once settled", () => {

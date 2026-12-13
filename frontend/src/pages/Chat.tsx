@@ -191,7 +191,7 @@ import {
 } from "../utils/localStorage";
 import ProviderConfigPicker from "../components/ProviderConfigPicker";
 import { groupToolMessages, type DisplayItem } from "../utils/toolGrouping";
-import { groupAgentActions, groupKeysByIndex } from "../utils/actionGrouping";
+import { groupAgentActions, groupKeysByIndex, liveGroupIndex, type ActionGroup } from "../utils/actionGrouping";
 import { abandonedTaskMarker, backgroundTailChatId, pendingBackgroundTaskIds } from "../utils/backgroundTasks";
 import { sameActivityPayload } from "../utils/activitySnapshot";
 import { errorMessage } from "../utils/errorMessage";
@@ -4745,6 +4745,33 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   const timeline = useMemo(() => groupAgentActions(displayItems, pendingBackgroundIds), [displayItems, pendingBackgroundIds]);
   const agentActionsDisplay = useAgentActionsDisplay();
   const actionGroups = useActionGroupExpansion(id, agentActionsDisplay === "expanded");
+  const liveGroupIndexValue = liveGroupIndex(timeline, streaming, visibleInFlightMessages.length);
+
+  // A user toggle releases the bottom pin (otherwise the rows it adds or
+  // removes go above the viewport and throw the header off screen) and keeps
+  // the clicked spot where it was: the header for a header click; for the
+  // "Hide" row at a group's end, the header lands where that row was.
+  const { toggle: toggleActionGroup } = actionGroups;
+  const toggleAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const handleActionGroupToggle = useCallback(
+    (group: ActionGroup, anchorTop: number) => {
+      unlatch();
+      suppressRelatchRef.current = true;
+      toggleAnchorRef.current = { key: group.key, top: anchorTop };
+      toggleActionGroup(group.key, group.inheritsFrom);
+    },
+    [toggleActionGroup, unlatch],
+  );
+  useLayoutEffect(() => {
+    const anchor = toggleAnchorRef.current;
+    const container = chatContainerRef.current;
+    if (!anchor || !container) return;
+    toggleAnchorRef.current = null;
+    const header = container.querySelector<HTMLElement>(`[data-action-group-key="${anchor.key.replace(/["\\]/g, "\\$&")}"] > button`);
+    if (!header) return;
+    const delta = header.getBoundingClientRect().top - anchor.top;
+    if (delta !== 0) container.scrollTop += delta;
+  });
   // A jump (user message, star, render, task list) to a row inside a closed
   // group opens it first. No current target is folded — the grouping test
   // asserts that — so this is the safety net for one that is.
@@ -5781,9 +5808,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                       <ActionGroupRow
                         key={`group-${item.key}`}
                         group={item}
-                        open={actionGroups.isOpen(item.key)}
-                        live={streaming && i === timeline.length - 1}
-                        onToggle={actionGroups.toggle}
+                        open={actionGroups.isOpen(item.key, item.inheritsFrom)}
+                        live={liveGroupIndexValue === i}
+                        onToggle={handleActionGroupToggle}
                         renderItem={renderItem}
                       />
                     ) : (

@@ -142,3 +142,73 @@ it("opens a closed group when a jump targets a row inside it", async () => {
   // A jump is not a choice the user made: nothing is remembered.
   expect(getActionGroupStates("c1")).toEqual({});
 });
+
+/**
+ * Layout is faked: jsdom has none. The header reports `headerTops` in turn
+ * (before the toggle, then after it), the Hide row a fixed spot, and the
+ * transcript's scrollTop is a plain number the test can read.
+ */
+function fakeLayout(container: HTMLElement, headerTops: number[], hideTop = 0) {
+  let scrollTop = 1000;
+  Object.defineProperty(container, "scrollTop", {
+    configurable: true,
+    get: () => scrollTop,
+    set: (v: number) => {
+      scrollTop = v;
+    },
+  });
+  const original = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const top = this.hasAttribute("aria-expanded")
+      ? headerTops.length > 1
+        ? headerTops.shift()!
+        : headerTops[0]
+      : this.dataset.testid === "action-group-hide"
+        ? hideTop
+        : null;
+    return top === null ? original.call(this) : ({ top, bottom: top + 30, left: 0, right: 390, width: 390, height: 30, x: 0, y: top } as DOMRect);
+  });
+  return {
+    get scrollTop() {
+      return scrollTop;
+    },
+    reset() {
+      scrollTop = 1000;
+    },
+  };
+}
+
+const transcriptOf = (container: HTMLElement) =>
+  container.querySelector<HTMLElement>("[data-message-index='0']")!.parentElement!.closest<HTMLElement>("div[style*='overflow']")!;
+const jumpToBottom = () => screen.queryByTitle("Scroll to bottom and resume auto-scroll");
+
+it("releases the bottom pin on a toggle and keeps the tapped header where it was", async () => {
+  const { container } = render(tree());
+  await screen.findByText("looked at it");
+  expect(jumpToBottom()).toBeNull(); // latched to the bottom
+  // Opening adds rows above the bottom: the header would move from 78 to 600.
+  const layout = fakeLayout(transcriptOf(container), [78, 600]);
+  act(() => {
+    layout.reset();
+  });
+  fireEvent.click(header());
+  expect(header().getAttribute("aria-expanded")).toBe("true");
+  expect(layout.scrollTop).toBe(1000 + (600 - 78));
+  expect(jumpToBottom()).toBeTruthy(); // unlatched
+});
+
+it("closes an open group from its end, bringing the header to where the Hide row was", async () => {
+  saveAgentActionsDisplay("expanded");
+  const { container } = render(tree());
+  await screen.findByText("looked at it");
+  // After collapsing, the header (far above) would sit at -900; the Hide row was at 500.
+  const layout = fakeLayout(transcriptOf(container), [-900], 500);
+  act(() => {
+    layout.reset();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Hide 2 actions" }));
+  expect(header().getAttribute("aria-expanded")).toBe("false");
+  expect(bashRow()).toBeNull();
+  expect(layout.scrollTop).toBe(1000 + (-900 - 500));
+  expect(getActionGroupStates("c1")).toEqual({ [header().closest("[data-action-group-key]")!.getAttribute("data-action-group-key")!]: false });
+});
