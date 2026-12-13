@@ -23,6 +23,10 @@
  * bug only appears through the *SDK's* `tool()` path, on a real `tools/list`
  * round trip. So that round trip is what this asserts.
  *
+ * zod was pinned below 4.5.3 for this. By Claude Agent SDK 0.3.346 the SDK side
+ * was fixed (this test passes on 4.5.4 too), and the pin was lifted to take
+ * zod 4.6.6's fix for GHSA-mrhx-c7xc-m3w5. This test is what guards the range.
+ *
  * If this fails after a dependency bump, do not weaken the assertion — find
  * the schema construct the new version cannot serialise, or pin the dependency
  * back. See the `zod` range in package.json.
