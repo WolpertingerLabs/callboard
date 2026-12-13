@@ -88,6 +88,7 @@ import HeldMessageList, { heldProfileBlock } from "../components/HeldMessageList
 import { readChatRouteState, type ChatRouteState } from "../types/chatRouteState";
 import { assignForkMarkers, forksByTimestamp } from "../utils/forkMarkers";
 import { buildQuotedPrompt, quoteFromAsideReply, type MessageQuote } from "../utils/messageQuotes";
+import { collapseLeadingSlashes } from "../utils/leadingSlashes";
 import { addQuote, clearQuotes, getQuotes, removeQuote, restoreQuotes, useQuoteTray } from "../hooks/useQuoteTray";
 import { asidesOf } from "../utils/asideHighlights";
 import { asideAtPoint, useAsideHighlights } from "../hooks/useAsideHighlights";
@@ -2555,7 +2556,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
     if (transitionInFlightMessages.length > 0) {
       transitionInFlightMessagesRef.current = []; // Consume once
       const { inFlightMessage: _, ...rest } = (location.state ?? {}) as Record<string, unknown>;
-      navigate(location.pathname + location.search, { replace: true, state: Object.keys(rest).length > 0 ? rest : undefined });
+      navigate(collapseLeadingSlashes(location.pathname) + location.search, { replace: true, state: Object.keys(rest).length > 0 ? rest : undefined });
     }
 
     getChat(id!)
@@ -2920,7 +2921,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
       routerDraftRef.current = undefined;
       // Clean draft from router state so back/forward doesn't re-apply
       const { draft: _, ...rest } = (location.state ?? {}) as Record<string, unknown>;
-      navigate(location.pathname + location.search, { replace: true, state: Object.keys(rest).length > 0 ? rest : undefined });
+      navigate(collapseLeadingSlashes(location.pathname) + location.search, { replace: true, state: Object.keys(rest).length > 0 ? rest : undefined });
     }
   }, [promptInputSetValue, promptInputAddImages, navigate, location.state, location.pathname, location.search]);
 
@@ -3558,7 +3559,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   const panelNavigate = useCallback((search: string, options: { replace?: boolean; state?: unknown }) => {
     const loc = locationRef.current;
     panelNavTargetRef.current = search;
-    navigateRef.current({ pathname: loc.pathname, search }, options);
+    navigateRef.current({ pathname: collapseLeadingSlashes(loc.pathname), search }, options);
   }, []);
   /** An aside this page just started: its embedded chat reads the transcript once its stream attaches. */
   const [freshAsideId, setFreshAsideId] = useState<string | null>(null);

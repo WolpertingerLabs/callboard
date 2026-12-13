@@ -3,6 +3,7 @@ import { matchPath, useLocation, useNavigate, useNavigationType } from "react-ro
 import type { SpaceListItem } from "shared/types/space.js";
 import { ALL_SPACES, DEFAULT_SPACE_ID } from "shared/types/space.js";
 import { getChatSpace, listSpaces } from "../api";
+import { collapseLeadingSlashes } from "../utils/leadingSlashes";
 import { getLastSpace, saveLastSpace } from "../utils/localStorage";
 import { useSessionContext } from "./SessionContext";
 
@@ -140,7 +141,8 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
       const params = new URLSearchParams(location.search);
       if (params.get(SPACE_PARAM) === id) return;
       params.set(SPACE_PARAM, id);
-      navigate({ pathname: location.pathname, search: `?${params}` }, { replace: true, state: location.state });
+      // Collapsed in case a `//` path got past main.tsx: v7 throws on one (utils/leadingSlashes.ts).
+      navigate({ pathname: collapseLeadingSlashes(location.pathname), search: `?${params}` }, { replace: true, state: location.state });
     },
     [location.pathname, location.search, location.state, navigate],
   );

@@ -62,6 +62,19 @@ describe("the root backstop", () => {
   });
 });
 
+describe("the startup URL normalizer is actually wired", () => {
+  it("collapses a `//`-led path before the app mounts", async () => {
+    // A plain `//chat/abc` would be another host; the dot segment leaves the path as `//chat/abc`.
+    window.history.replaceState(null, "", "/.//chat/abc?space=stale");
+    try {
+      await bootstrap();
+      expect(window.location.pathname + window.location.search).toBe("/chat/abc?space=stale");
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+});
+
 describe("global error logging is actually installed", () => {
   it("logs an unhandled rejection once main has run", async () => {
     await bootstrap();
