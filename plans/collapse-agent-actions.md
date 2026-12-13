@@ -1,6 +1,6 @@
 # Collapse agent actions behind a summary row
 
-Status: plan. Frontend only: no backend, wire or `shared/types` change.
+Status: implemented (see "Changes made while implementing" at the end). Frontend only: no backend, wire or `shared/types` change.
 
 ## Problem
 
@@ -256,3 +256,29 @@ write every currently loaded group key for that chat.
   showing its command in the header. That is worth a separate small change: the
   screenshots show `exec` with no summary, which is a `getToolSummary` gap for
   Codex.
+
+## Changes made while implementing
+
+- **No `durationMs` start adjustment.** No parser sets `durationMs` on a
+  thinking message, and the field means "end-to-end duration of the assistant
+  turn", not thinking time. The settled figure is `lastMs − startMs` only.
+- **`data-message-index` sits on the collapsed header, not on a wrapper.** A
+  wrapper around open children would nest one `[data-message-index]` inside
+  another (the first child has the same index), which `asideHighlights` and the
+  selection code don't expect. Collapsed, the header carries `firstIndex`; open,
+  the children carry their own and the header carries none.
+- **Signature.** `groupAgentActions(items, pendingBackgroundIds?)` takes the
+  pending set for the badge. Stats also carry `timestamps` (distinct parsable
+  stamps, for the "fewer than two" rule) and the group carries `indices` (every
+  folded transcript index), which `groupKeysByIndex` uses for the jump fallback.
+- **A pending render call folds.** `parseUiToolResult` needs the result, so a
+  `render_file`/canvas/artifact call folds while it runs and leaves the fold
+  when its result lands. A failed render renders as a plain tool row, and folds.
+- **Jump fallback.** `flashMessage` asks a per-container revealer (registered
+  by `Chat`) to open the group holding the index, then retries for a few frames.
+  The reveal is not remembered: only the user's own clicks are stored.
+- **Memoisation.** `onToggle` is stable per chat. `renderItem` changes when the
+  inputs of a row change (streaming, stars, fork markers, …), and the groups are
+  rebuilt when the messages change, so on those renders an open group re-runs
+  `renderItem`; its children are the same memoised bubbles with the same props,
+  so they skip. Collapsed groups mount no children.
