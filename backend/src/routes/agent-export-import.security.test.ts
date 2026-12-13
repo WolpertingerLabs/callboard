@@ -585,3 +585,30 @@ describe("agent import/export: caller binding", () => {
     expect(exported).toEqual({ name: "Probe", alias: "probe", description: "d", createdAt: 5, role: "r" });
   });
 });
+
+describe("agent export: archive contents", () => {
+  it("carries the workspace and memory markdown, and nothing else from the workspace", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(join(workspace, "memory"), { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    writeFileSync(join(workspace, "notes.txt"), "not markdown");
+    writeFileSync(join(workspace, "memory", "2026-12-13.md"), "today");
+    writeFileSync(join(OUTSIDE, "secret.md"), "outside");
+    symlinkSync(join(OUTSIDE, "secret.md"), join(workspace, "LINK.md"));
+
+    const res = await fetch(`${server.origin}/api/agents/probe/export`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toBe('attachment; filename="probe-export.zip"');
+    const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
+    expect(
+      zip
+        .getEntries()
+        .map((e) => e.entryName)
+        .sort(),
+    ).toEqual(["agent.json", "workspace/SOUL.md", "workspace/memory/2026-12-13.md"]);
+    expect(zip.readAsText("workspace/SOUL.md")).toBe("soul");
+    expect(zip.readAsText("workspace/memory/2026-12-13.md")).toBe("today");
+  });
+});

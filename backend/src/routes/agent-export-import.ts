@@ -21,7 +21,6 @@ import {
   writeFileSync,
 } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
-import archiver from "archiver";
 import AdmZip from "adm-zip";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
@@ -432,73 +431,51 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
   const dataDir = getAgentDataDir(alias);
   const workspacePath = getAgentWorkspacePath(alias);
 
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", `attachment; filename="${alias}-export.zip"`);
+  // Built in memory: an export is agent.json plus a few small JSON and
+  // markdown files, and import caps an archive at 50MB anyway.
+  const zip = new AdmZip();
+  const addFile = (path: string, name: string) => zip.addFile(name, readFileSync(path));
 
-  const archive = archiver("zip", { zlib: { level: 6 } });
+  try {
+    // Always include agent.json — without the caller binding, which names a
+    // caller enrolled on this host and is operator-only (import drops it too).
+    zip.addFile("agent.json", Buffer.from(JSON.stringify(stripCallerBinding(agent), null, 2)));
 
-  archive.on("error", (err: Error) => {
-    log.error(`Export archive error for ${alias}: ${err.message}`);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Failed to create export archive" });
-    }
-  });
-
-  archive.pipe(res);
-
-  // Always include agent.json — without the caller binding, which names a
-  // caller enrolled on this host and is operator-only (import drops it too).
-  archive.append(JSON.stringify(stripCallerBinding(agent), null, 2), { name: "agent.json" });
-
-  // Include cron-jobs.json if it exists and has content
-  const cronJobsPath = join(dataDir, "cron-jobs.json");
-  if (existsSync(cronJobsPath)) {
-    try {
-      const cronJobs = JSON.parse(readFileSync(cronJobsPath, "utf8"));
-      if (Array.isArray(cronJobs) && cronJobs.length > 0) {
-        archive.file(cronJobsPath, { name: "cron-jobs.json" });
+    // Include cron-jobs.json and triggers.json if they exist and have content
+    for (const name of ["cron-jobs.json", "triggers.json"]) {
+      const path = join(dataDir, name);
+      if (!existsSync(path)) continue;
+      let items: unknown;
+      try {
+        items = JSON.parse(readFileSync(path, "utf8"));
+      } catch {
+        continue; // Skip if invalid JSON
       }
-    } catch {
-      // Skip if invalid JSON
+      if (Array.isArray(items) && items.length > 0) addFile(path, name);
     }
-  }
 
-  // Include triggers.json if it exists and has content
-  const triggersPath = join(dataDir, "triggers.json");
-  if (existsSync(triggersPath)) {
-    try {
-      const triggers = JSON.parse(readFileSync(triggersPath, "utf8"));
-      if (Array.isArray(triggers) && triggers.length > 0) {
-        archive.file(triggersPath, { name: "triggers.json" });
+    // Include workspace .md files, and workspace/memory/*.md
+    if (existsSync(workspacePath)) {
+      for (const entry of readdirSync(workspacePath, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(workspacePath, entry.name), `workspace/${entry.name}`);
       }
-    } catch {
-      // Skip if invalid JSON
-    }
-  }
 
-  // Include workspace .md files
-  if (existsSync(workspacePath)) {
-    const entries = readdirSync(workspacePath, { withFileTypes: true });
-
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".md")) {
-        archive.file(join(workspacePath, entry.name), { name: `workspace/${entry.name}` });
-      }
-    }
-
-    // Include workspace/memory/*.md files
-    const memoryDir = join(workspacePath, "memory");
-    if (existsSync(memoryDir)) {
-      const memoryEntries = readdirSync(memoryDir, { withFileTypes: true });
-      for (const entry of memoryEntries) {
-        if (entry.isFile() && entry.name.endsWith(".md")) {
-          archive.file(join(memoryDir, entry.name), { name: `workspace/memory/${entry.name}` });
+      const memoryDir = join(workspacePath, "memory");
+      if (existsSync(memoryDir)) {
+        for (const entry of readdirSync(memoryDir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(memoryDir, entry.name), `workspace/memory/${entry.name}`);
         }
       }
     }
-  }
 
-  archive.finalize();
+    const body = zip.toBuffer();
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${alias}-export.zip"`);
+    res.send(body);
+  } catch (error) {
+    log.error(`Export archive error for ${alias}: ${(error as Error).message}`);
+    res.status(500).json({ error: "Failed to create export archive" });
+  }
 });
 
 // ── Import: POST /api/agents/import ──────────────────────────────
