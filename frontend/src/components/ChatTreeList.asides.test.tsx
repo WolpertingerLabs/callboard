@@ -8,7 +8,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import { resetChatTreeCollapse } from "../hooks/useChatTreeCollapse";
 import type { Chat, ChatTreeNode } from "../api";
 import { getChatTree } from "../api";

@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { InterruptedChatItem, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
 
 const h = vi.hoisted(() => ({

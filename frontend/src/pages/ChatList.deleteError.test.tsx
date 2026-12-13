@@ -12,7 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { Chat, ChatListResponse } from "../api";
 import { deleteChat, listChats, listCards, getDrafts } from "../api";
 import ChatList from "./ChatList";

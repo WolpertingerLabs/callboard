@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router";
 import { getArtifact, listStorageKeys } from "../api";
 import type { Artifact, ArtifactStorageAccess, RenderArtifactToolResult, StorageKeySummary } from "../api";
 import ArtifactRenderer, { ArtifactErrorBox } from "../components/ArtifactRenderer";

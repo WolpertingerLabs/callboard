@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { Sparkles, Workflow, Play, Star, ChevronLeft, AlertCircle } from "lucide-react";
 import { spawnJob, type JobDefinition } from "../api";
 import type { ResolvedFavorites } from "../hooks/useResolvedFavorites";

@@ -22,7 +22,8 @@
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Routes, Route, useNavigate } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Routes, Route, useNavigate } from "react-router";
 import Chat from "./Chat";
 
 /**

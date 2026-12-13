@@ -8,7 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
 import type { Chat, ChatTreeNode } from "../api";
 import { getChatTree } from "../api";
 import { resetChatSectionExpansion } from "../hooks/useChatSectionExpansion";
@@ -16,8 +16,8 @@ import { resetChatTreeCollapse } from "../hooks/useChatTreeCollapse";
 import ChatTreeList from "./ChatTreeList";
 
 const mockNavigate = vi.fn();
-vi.mock("react-router-dom", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("react-router-dom")>()),
+vi.mock("react-router", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-router")>()),
   useNavigate: () => mockNavigate,
 }));
 

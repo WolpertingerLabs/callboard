@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, act } from "@testing-library/react";
-import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Routes, Route, useLocation } from "react-router";
 import ArtifactPage from "./ArtifactPage";
 import { ARTIFACT_STANDALONE_ROUTE } from "../components/artifactStandalone";
 import { getArtifactWriteGrant, saveArtifactWriteGrant } from "../utils/localStorage";

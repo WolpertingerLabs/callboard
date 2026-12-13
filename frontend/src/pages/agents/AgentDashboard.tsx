@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useParams, useNavigate, useLocation } from "react-router-dom";
+import { useParams, useNavigate, useLocation } from "react-router";
 import { ChevronLeft, LayoutDashboard, Clock, Zap, Plug, Radio, Activity, Brain, Bot, ArrowLeft } from "lucide-react";
 import { useIsMobile } from "../../hooks/useIsMobile";
 import { getAgent as fetchAgent, getAgentIdentityPrompt } from "../../api";

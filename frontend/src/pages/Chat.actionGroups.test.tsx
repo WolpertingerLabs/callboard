@@ -5,7 +5,8 @@
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "../testing/router";
+import { Route, Routes } from "react-router";
 import Chat from "./Chat";
 import type { ParsedMessage } from "../api";
 import { getActionGroupStates, saveAgentActionsDisplay } from "../utils/localStorage";

@@ -30,7 +30,7 @@ vi.mock("./contexts/SessionContext", async (importOriginal) => ({
   useMetadataVersion: () => 0,
 }));
 
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "./testing/router";
 import type { CardSummary, GitOverviewResponse } from "./api";
 import App from "./App";
 import Git from "./pages/Git";
