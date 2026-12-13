@@ -636,18 +636,45 @@ describe("agent export: archive contents", () => {
     expect(zip.readAsText("workspace/memory/2026-12-13.md")).toBe("today");
   });
 
-  it("reads workspace files O_NOFOLLOW: a symlink, a FIFO or a directory yields nothing", () => {
+  it("reads workspace files O_NOFOLLOW: a symlink, a directory or an absent path yields nothing", () => {
     const dir = join(OUTSIDE, "nofollow");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "real.md"), "real");
     symlinkSync(join(dir, "real.md"), join(dir, "link.md"));
-    spawnSync("mkfifo", [join(dir, "fifo.md")]);
     expect(readRegularFileNoFollow(join(dir, "real.md"))?.toString()).toBe("real");
     expect(readRegularFileNoFollow(join(dir, "link.md"))).toBeNull();
-    expect(readRegularFileNoFollow(join(dir, "fifo.md"))).toBeNull();
     expect(readRegularFileNoFollow(dir)).toBeNull();
     expect(readRegularFileNoFollow(join(dir, "absent.md"))).toBeNull();
+    expect(readRegularFileNoFollow(join(dir, "real.md", "under-a-file.md"))).toBeNull();
   });
+
+  // Without O_NONBLOCK, opening a FIFO blocks the thread until a writer
+  // appears, which no vitest timeout can interrupt; so it runs in a child
+  // with a hard timeout, and a hang fails the test instead of the worker.
+  it("a FIFO yields nothing, promptly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "callboard-export-fifo-"));
+    try {
+      const fifo = join(dir, "fifo.md");
+      expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+      const module = fileURLToPath(new URL("./agent-export-import.ts", import.meta.url));
+      const script = `
+        process.env.CALLBOARD_DATA_DIR = ${JSON.stringify(join(dir, "data"))};
+        const { readRegularFileNoFollow } = await import(${JSON.stringify(module)});
+        console.log(JSON.stringify(readRegularFileNoFollow(${JSON.stringify(fifo)})));
+      `;
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+        cwd: fileURLToPath(new URL("../..", import.meta.url)),
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { ...process.env, NODE_ENV: "test" },
+      });
+      expect(child.signal, `the FIFO open blocked\n${child.stderr}`).toBeNull();
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout.trim().split("\n").pop()).toBe("null");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("readMemoryMarkdown reads a real directory's markdown, and nothing through a symlinked one", () => {
     const real = join(OUTSIDE, "memory-real");
@@ -659,6 +686,70 @@ describe("agent export: archive contents", () => {
     symlinkSync(real, join(OUTSIDE, "memory-link"));
     expect(readMemoryMarkdown(join(OUTSIDE, "memory-link"))).toEqual([]);
     expect(readMemoryMarkdown(join(OUTSIDE, "memory-absent"))).toEqual([]);
+  });
+
+  // The two guards below cover each other for a static symlink, so each is
+  // tested alone by making workspaceFs.lstatSync (the after-read check) see
+  // one half of a swap.
+  it("refuses a directory that is a symlink when opened, even if it looks real by the time its files are read", () => {
+    const real = join(OUTSIDE, "memory-target");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "secret.md"), "outside");
+    const link = join(OUTSIDE, "memory-swapped-in");
+    symlinkSync(real, link);
+    const realStat = lstatSync(real);
+    const lstat = workspaceFs.lstatSync;
+    workspaceFs.lstatSync = ((path: string, ...rest: unknown[]) => (path === link ? realStat : (lstat as any)(path, ...rest))) as typeof lstat;
+    try {
+      expect(readMemoryMarkdown(link)).toEqual([]);
+    } finally {
+      workspaceFs.lstatSync = lstat;
+    }
+  });
+
+  it("drops what it read if the directory was swapped for another while its files were read", () => {
+    const real = join(OUTSIDE, "memory-original");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "a.md"), "a");
+    const other = join(OUTSIDE, "memory-other");
+    mkdirSync(other, { recursive: true });
+    const otherStat = lstatSync(other);
+    const lstat = workspaceFs.lstatSync;
+    workspaceFs.lstatSync = ((path: string, ...rest: unknown[]) => (path === real ? otherStat : (lstat as any)(path, ...rest))) as typeof lstat;
+    try {
+      expect(readMemoryMarkdown(real)).toEqual([]);
+    } finally {
+      workspaceFs.lstatSync = lstat;
+    }
+    expect(readMemoryMarkdown(real).map(([name]) => name)).toEqual(["a.md"]);
+  });
+
+  // An export is a backup: a file it can't read fails it, rather than being left out.
+  const asRoot = process.getuid?.() === 0;
+  it.skipIf(asRoot)("an unreadable workspace file or memory directory fails the export (500), and isn't skipped", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(join(workspace, "memory"), { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    writeFileSync(join(workspace, "memory", "a.md"), "a");
+
+    chmodSync(join(workspace, "SOUL.md"), 0o000);
+    try {
+      const res = await fetch(`${server.origin}/api/agents/probe/export`);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "Failed to create export archive" });
+    } finally {
+      chmodSync(join(workspace, "SOUL.md"), 0o644);
+    }
+
+    chmodSync(join(workspace, "memory"), 0o300);
+    try {
+      expect((await fetch(`${server.origin}/api/agents/probe/export`)).status).toBe(500);
+    } finally {
+      chmodSync(join(workspace, "memory"), 0o755);
+    }
+    expect((await fetch(`${server.origin}/api/agents/probe/export`)).status).toBe(200);
   });
 
   it("does not follow a symlinked memory directory", async () => {

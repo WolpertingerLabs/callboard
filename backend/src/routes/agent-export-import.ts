@@ -175,17 +175,31 @@ export function zipErrorLabel(error: unknown): string {
 export const DUPLICATE_ENTRY_ERROR = "Zip contains duplicate entry names";
 
 /**
+ * Open errors that mean "not a file to export", which the export skips: a
+ * symlink (ELOOP, from O_NOFOLLOW), a path that is gone (ENOENT) or whose
+ * parent isn't a directory (ENOTDIR), and a socket (ENXIO). Anything else
+ * (EACCES, EMFILE, EIO, …) is a real failure: an export is a backup, so it
+ * fails rather than silently leaving the file out.
+ */
+const SKIPPED_OPEN_ERRORS = new Set(["ELOOP", "ENOENT", "ENOTDIR", "ENXIO"]);
+
+function skippedOpenError(error: unknown): boolean {
+  return SKIPPED_OPEN_ERRORS.has((error as NodeJS.ErrnoException)?.code ?? "");
+}
+
+/**
  * The bytes of the regular file at `path`, or null when it is absent, a
  * symlink (O_NOFOLLOW), or anything but a regular file (checked on the open
  * fd, so it is the file that was read; O_NONBLOCK so a FIFO can't hang the
- * open).
+ * open). Any other error is thrown.
  */
 export function readRegularFileNoFollow(path: string): Buffer | null {
   let fd: number;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-  } catch {
-    return null;
+  } catch (error) {
+    if (skippedOpenError(error)) return null;
+    throw error;
   }
   try {
     return fstatSync(fd).isFile() ? readFileSync(fd) : null;
@@ -201,7 +215,8 @@ export function readRegularFileNoFollow(path: string): Buffer | null {
  * inode) taken from that fd; each file is read O_NOFOLLOW; and if `dir` is no
  * longer that directory once the files are read, nothing is returned. Node has
  * no openat(), so a swap and swap-back between the two checks isn't seen; the
- * import writer has the same limit (applyWorkspacePlan).
+ * import writer has the same limit (applyWorkspacePlan). An error other than
+ * "not a directory here" (EACCES, EIO, …) is thrown, so the export fails.
  */
 export function readMemoryMarkdown(dir: string): Array<[string, Buffer]> {
   let identity: Stats;
@@ -212,8 +227,9 @@ export function readMemoryMarkdown(dir: string): Array<[string, Buffer]> {
     } finally {
       closeSync(fd);
     }
-  } catch {
-    return [];
+  } catch (error) {
+    if (skippedOpenError(error)) return [];
+    throw error;
   }
   const files: Array<[string, Buffer]> = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
