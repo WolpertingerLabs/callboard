@@ -1,6 +1,6 @@
 {
   "name": "@wolpertingerlabs/callboard",
-  "version": "1.0.75",
+  "version": "1.0.76",
   "description": "A web-based control panel for managing Claude Code sessions, autonomous agents, and multi-agent workflows",
   "license": "MIT",
   "type": "module",
@@ -112,7 +112,7 @@
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@openai/codex-sdk": "^0.177.3",
-    "@wolpertingerlabs/drawlatch": "1.0.75",
+    "@wolpertingerlabs/drawlatch": "1.0.76",
     "adm-zip": "^0.6.1",
     "cookie-parser": "^1.4.7",
     "cron-parser": "^5.0.0",
