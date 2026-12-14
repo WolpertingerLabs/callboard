@@ -37,8 +37,9 @@ interface SessionsFile {
  * before it is used as a key. Without this, a cookie such as `constructor`, `toString` or
  * `__proto__` reads an inherited member off the sessions object: its `expires_at` is `undefined`,
  * `Date.now() > undefined` is false, and the request is treated as authenticated. Extending such
- * a "session" would then write `expires_at` onto `Object.prototype`. cookie-parser also turns
- * `j:`-prefixed cookie values into JSON objects, so callers must not assume the token is a string.
+ * a "session" would then write `expires_at` onto `Object.prototype`. `req.cookies` holds only
+ * strings today (`auth/cookies.ts` does no `j:` JSON decoding), but the token is still typed
+ * `unknown` and checked here as defence in depth against any future parser or caller.
  */
 //
 // Three safeguards stand between a request value and the map: this format check, the

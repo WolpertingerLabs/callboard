@@ -89,7 +89,7 @@ describe("same-origin writes", () => {
   it("mounts nothing ahead of requireAuth but known middleware, login and logout", () => {
     const before = calls(index.slice(0, gate)).map(({ method, first }) => `${method} ${first}`);
     expect(before).toEqual([
-      "use cookieParser(",
+      "use parseCookies",
       "use closeUnreadBodies",
       'use "/api"',
       'use "/api/auth/login"',

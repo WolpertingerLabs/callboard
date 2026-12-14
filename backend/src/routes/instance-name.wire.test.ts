@@ -14,7 +14,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "../utils/cookies.js";
 import dotenv from "dotenv";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-instance-name-wire-"));
@@ -81,7 +81,7 @@ beforeAll(async () => {
   process.env.AUTH_PASSWORD_HASH = await hashPassword(PASSWORD, salt);
 
   const app = express();
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.use(express.json());
   app.post("/api/auth/login", loginHandler);
   app.use("/api", requireAuth);

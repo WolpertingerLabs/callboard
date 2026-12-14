@@ -9,6 +9,7 @@ import {
   deleteAllSessionsExcept,
 } from './sessions.js';
 import { verifyPassword, hashPassword, generateSalt } from './password.js';
+import { cookieValue } from './cookies.js';
 import { updateEnvFile } from './env-writer.js';
 
 export const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME ?? 'drawlatch_session';
@@ -87,7 +88,7 @@ export async function loginHandler(req: Request, res: Response): Promise<void> {
 }
 
 export function logoutHandler(req: Request, res: Response): void {
-  const token = req.cookies[SESSION_COOKIE_NAME];
+  const token = cookieValue(req, SESSION_COOKIE_NAME);
   if (token) deleteSession(token);
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
   res.json({ ok: true });
@@ -101,7 +102,7 @@ export function checkAuthHandler(req: Request, res: Response): void {
     });
     return;
   }
-  const token = req.cookies[SESSION_COOKIE_NAME];
+  const token = cookieValue(req, SESSION_COOKIE_NAME);
   if (!token) {
     res.status(401).json({ authenticated: false });
     return;
@@ -142,7 +143,7 @@ export async function changePasswordHandler(req: Request, res: Response): Promis
 
   // Invalidate every session except the caller's, so other browsers/devices
   // are forced to re-authenticate with the new password.
-  const currentToken = req.cookies[SESSION_COOKIE_NAME];
+  const currentToken = cookieValue(req, SESSION_COOKIE_NAME);
   deleteAllSessionsExcept(currentToken);
 
   res.json({ ok: true });
@@ -156,7 +157,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  const token = req.cookies[SESSION_COOKIE_NAME];
+  const token = cookieValue(req, SESSION_COOKIE_NAME);
   if (!token) {
     res.status(401).json({ error: 'Not authenticated' });
     return;

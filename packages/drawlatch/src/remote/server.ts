@@ -14,7 +14,6 @@
  */
 
 import { connectorEgressWarnings } from './egress-guard.js';
-import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
@@ -109,6 +108,7 @@ import {
   changePasswordHandler,
   requireAuth,
 } from '../auth/auth.js';
+import { parseCookies } from '../auth/cookies.js';
 
 // ── Environment loading ─────────────────────────────────────────────────────
 
@@ -637,7 +637,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api/admin', limitByIp('admin', 300));
 
   // Dashboard auth reads only the session cookie before the body.
-  app.use('/api', cookieParser());
+  app.use('/api', parseCookies);
 
   const config = options.config ?? loadRemoteConfig();
   noteRemoteConfig(config);
@@ -1130,7 +1130,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return `http://${reachable}:${port}`;
   };
 
-  // JSON body parsing for the mutating admin endpoints (cookie-parser for /api
+  // JSON body parsing for the mutating admin endpoints (cookie parsing for /api
   // is already installed above; the daemon keeps its per-route parser pattern).
   // requireAuth runs first: an unauthenticated request never has its body read.
   app.use(

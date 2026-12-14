@@ -23,7 +23,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express } from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 import { apiBody, closeUnreadBodies, loginJsonBody } from "./utils/body-admission.js";
 import { serveSpa } from "./utils/spa.js";
 
@@ -67,7 +67,7 @@ interface Listening {
 function buildApp(): Express {
   const app = express();
   applyHttpHardening(app);
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.use(closeUnreadBodies);
   app.post("/api/auth/login", loginJsonBody(), loginHandler);
   app.post("/api/auth/logout", logoutHandler);

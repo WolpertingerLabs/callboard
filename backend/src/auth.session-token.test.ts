@@ -6,7 +6,7 @@
  * Object.prototype member: a truthy entry whose `expires_at` is undefined, and
  * `Date.now() > undefined` is false. That logged an unauthenticated client in
  * as a full password session, able to mint API keys. These tests drive the
- * daemon's auth wiring (cookie-parser → checkAuthHandler / requireAuth →
+ * daemon's auth wiring (parseCookies → checkAuthHandler / requireAuth →
  * session-only router) through real HTTP so the cookie takes the same path.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -16,7 +16,7 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-auth-session-token-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
@@ -44,7 +44,7 @@ beforeAll(async () => {
   // The same order index.ts mounts them in.
   const app = express();
   app.use(express.json());
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.post("/api/auth/login", loginHandler);
   app.get("/api/auth/check", checkAuthHandler);
   app.use("/api", requireAuth);
@@ -85,8 +85,10 @@ describe("prototype-property session cookies", () => {
     await login();
   });
 
-  // cookie-parser JSON-decodes a `j:`-prefixed value, so `j:["constructor"]`
-  // arrives as an array that coerces to "constructor" when used as a key.
+  // Under cookie-parser a `j:`-prefixed value was JSON-decoded, so
+  // `j:["constructor"]` arrived as an array that coerced to "constructor" when
+  // used as a key. parseCookies keeps it a literal string; these stay as
+  // regressions and must still be refused by the token format check.
   it.each([
     "constructor",
     "__proto__",
@@ -126,6 +128,18 @@ describe("a real session", () => {
 
     const list = await fetch(`${base}/api/api-keys`, withCookie(token));
     expect(list.status).toBe(200);
+  });
+
+  it("authenticates among other cookies, quoted, and with the first duplicate winning", async () => {
+    const token = createSession(Date.now() + 3_600_000);
+    const check = async (cookie: string) => {
+      const res = await fetch(`${base}/api/auth/check`, { headers: { cookie } });
+      return (await res.json()) as { authenticated: boolean };
+    };
+    const noisy = `__proto__=x; constructor=y; j=j:{}; callboard_session="${token}"; toString=z`;
+    expect(await check(noisy)).toEqual({ authenticated: true });
+    expect(await check(`callboard_session=${token}; callboard_session=bogus`)).toEqual({ authenticated: true });
+    expect(await check(`callboard_session=bogus; callboard_session=${token}`)).toEqual({ authenticated: false });
   });
 });
 

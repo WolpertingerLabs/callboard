@@ -296,6 +296,22 @@ describe('session cookies that are not minted tokens', () => {
     const cookie = extractSessionCookie(login) ?? '';
     expect((await fetch(`${url}/api/admin/sessions`, { headers: { cookie } })).status).toBe(200);
     expect((await fetch(`${url}/api/auth/check`, { headers: { cookie } })).status).toBe(200);
+
+    // The same real cookie among prototype-named and `j:` neighbours, quoted, and duplicated: the
+    // first occurrence of a name wins.
+    const token = cookie.slice(SESSION_COOKIE_NAME.length + 1);
+    const status = async (header: string) =>
+      (await fetch(`${url}/api/auth/check`, { headers: { cookie: header } })).status;
+    expect(
+      await status(
+        `__proto__=x; constructor=y; j=j:{}; ${SESSION_COOKIE_NAME}="${token}"; toString=z`,
+      ),
+    ).toBe(200);
+    expect(await status(`${cookie}; ${SESSION_COOKIE_NAME}=bogus`)).toBe(200);
+    expect(await status(`${SESSION_COOKIE_NAME}=bogus; ${cookie}`)).toBe(401);
+    expect(
+      (await fetch(`${url}/api/admin/sessions`, { headers: { cookie: `a=1; ${cookie}` } })).status,
+    ).toBe(200);
   });
 });
 

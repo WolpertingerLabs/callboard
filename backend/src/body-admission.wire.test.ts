@@ -17,7 +17,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express, type Request, type Response } from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 import rateLimit from "express-rate-limit";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-body-admission-"));
@@ -68,7 +68,7 @@ function record(name: string) {
 function buildApp(): Express {
   const app = express();
   applyHttpHardening(app);
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.use(closeUnreadBodies);
   app.use("/api", requireAllowedIp);
   const publicLimiter = rateLimit({ windowMs: 60_000, max: 20, keyGenerator: getClientKey, validate: CLIENT_KEY_LIMITER_VALIDATE });
