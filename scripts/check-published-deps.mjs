@@ -8,12 +8,19 @@
 // dies at import time with ERR_MODULE_NOT_FOUND — which is exactly how
 // @agentclientprotocol/sdk shipped broken in 1.0.0-alpha.43.
 //
-// Three checks:
+// Four checks:
 //   1. Every bare import in shipped runtime code is in root dependencies.
 //   2. Ranges shared with backend/package.json don't drift apart.
 //   3. Version lockstep: every versioned package, both exact drawlatch pins
 //      and both lockfiles carry the root version (scripts/versions.mjs), so a
 //      callboard release names the drawlatch it was built and tested against.
+//   4. computer-use's docker/package-lock.json (the sandbox image's `npm ci`)
+//      records exactly computer-use's dependency ranges, and resolves each
+//      runtime dependency at the version the root lockfile gives
+//      computer-use, with no stray entries nothing depends on. Otherwise
+//      every user's image rebuild fails, or ships versions callboard was
+//      never tested with. Indirect dependencies are not compared: they
+//      resolve on their own (hoisting differs, and a fresh resolve is newer).
 //
 // `--registry` runs a separate, network-dependent check instead (never in
 // CI): the pinned drawlatch (= this release's version) must already be on npm. The workspace links
@@ -38,7 +45,7 @@ import { readdirSync, statSync, readFileSync } from "node:fs";
 import { join, relative, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { builtinModules } from "node:module";
-import { readVersionState, versionDriftErrors } from "./versions.mjs";
+import { DEP_BLOCKS, DOCKER_LOCK, readVersionState, versionDriftErrors } from "./versions.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -229,6 +236,83 @@ export function repoLockstepErrors(root) {
   return lockstepErrors(state);
 }
 
+const DOCKER_LOCK_FIX =
+  "Run `npm run deps:docker-lock` (if the root lockfile then holds an older version than a fresh resolve, `npm update <name>` at the root first).";
+const sameRanges = (a = {}, b = {}) => {
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
+};
+
+/**
+ * Check 4: computer-use's standalone lockfile against its manifest and the
+ * root lockfile. `state` is `readVersionState()`'s shape. A missing docker
+ * lockfile is check 3's to report.
+ */
+export function dockerLockErrors(state) {
+  const { manifests, lock, dockerLock } = state;
+  const ws = state.workspaces.find((w) => w.dir === "packages/computer-use");
+  if (!ws || !dockerLock) return [];
+  const manifest = manifests[`${ws.dir}/package.json`] ?? {};
+  const lockRoot = dockerLock.packages?.[""] ?? {};
+  const errors = [];
+  for (const block of DEP_BLOCKS)
+    if (!sameRanges(manifest[block], lockRoot[block]))
+      errors.push(
+        `${DOCKER_LOCK} packages[""].${block} is ${JSON.stringify(lockRoot[block] ?? {})}, but ${ws.dir}/package.json has ${JSON.stringify(manifest[block] ?? {})}, so the image's \`npm ci\` fails. ${DOCKER_LOCK_FIX}`,
+      );
+  for (const name of Object.keys(manifest.dependencies ?? {})) {
+    const inDocker = dockerLock.packages?.[`node_modules/${name}`]?.version;
+    const inRoot = (lock?.packages?.[`${ws.dir}/node_modules/${name}`] ?? lock?.packages?.[`node_modules/${name}`])?.version;
+    if (!inDocker) errors.push(`${DOCKER_LOCK} doesn't resolve ${name}. ${DOCKER_LOCK_FIX}`);
+    else if (inRoot && inDocker !== inRoot)
+      errors.push(`${DOCKER_LOCK} resolves ${name} at ${inDocker}, but callboard runs computer-use with ${inRoot} (package-lock.json). ${DOCKER_LOCK_FIX}`);
+  }
+  for (const key of unreachableLockEntries(dockerLock))
+    errors.push(`${DOCKER_LOCK} has a stray entry "${key}" that nothing depends on, which \`npm ci\` would install. ${DOCKER_LOCK_FIX}`);
+  return errors.map((error) => `docker lockfile: ${error}`);
+}
+
+/**
+ * The `node_modules/...` entries of a v3 lockfile that no dependency reaches
+ * from the root (every dependency block, optional and peer ones included),
+ * resolving each name as Node does: the dependent's own node_modules first,
+ * then each enclosing one up to the top.
+ */
+export function unreachableLockEntries(lockfile) {
+  const packages = lockfile?.packages ?? {};
+  const reached = new Set([""]);
+  const queue = [""];
+  const resolve = (from, name) => {
+    for (let dir = from; ; dir = dir.includes("/node_modules/") ? dir.slice(0, dir.lastIndexOf("/node_modules/")) : "") {
+      const key = dir ? `${dir}/node_modules/${name}` : `node_modules/${name}`;
+      if (key in packages) return key;
+      if (!dir) return undefined;
+    }
+  };
+  while (queue.length) {
+    const from = queue.shift();
+    for (const block of DEP_BLOCKS)
+      for (const name of Object.keys(packages[from]?.[block] ?? {})) {
+        const key = resolve(from, name);
+        if (key && !reached.has(key)) {
+          reached.add(key);
+          queue.push(key);
+        }
+      }
+  }
+  return Object.keys(packages).filter((key) => key !== "" && !reached.has(key));
+}
+
+/** {@link dockerLockErrors} for the repo at `root`; an unreadable file is check 3's to report. */
+export function repoDockerLockErrors(root) {
+  try {
+    return dockerLockErrors(readVersionState(root));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Errors for a callboard publish whose drawlatch pin is not on npm. `published`
  * is the `version` of the pin's registry manifest ({@link publishedVersionFromManifest}),
@@ -374,6 +458,9 @@ function main() {
   // ── 3. Version lockstep ──────────────────────────────────────────────
   const dependencyErrors = errors.length;
   errors.push(...repoLockstepErrors(ROOT));
+
+  // ── 4. The sandbox image's lockfile ──────────────────────────────────
+  errors.push(...repoDockerLockErrors(ROOT));
 
   if (errors.length > 0) {
     console.error(`\nPublished dependency check failed (${errors.length} problem${errors.length === 1 ? "" : "s"}):\n`);

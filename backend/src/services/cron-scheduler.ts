@@ -5,19 +5,35 @@
  * Provides functions to sync the scheduler when jobs are created/updated/deleted
  * via the API.
  */
-import cron from "node-cron";
+import cron, { type ScheduledTask } from "node-cron";
 import { CronExpressionParser } from "cron-parser";
 import { listAgents, getAgent } from "./agent-file-service.js";
-import { listCronJobs, updateCronJob, ensureDefaultCronJobs } from "./agent-cron-jobs.js";
+import { getCronJob, listCronJobs, updateCronJob, ensureDefaultCronJobs } from "./agent-cron-jobs.js";
 import { executeAgent } from "./agent-executor.js";
 import { appendActivity } from "./agent-activity.js";
 import { sessionRegistry } from "./session-registry.js";
 import { isInQuietHours } from "../utils/quiet-hours.js";
 import { createLogger } from "../utils/logger.js";
+import { cronScheduleProblem, cronTimezone, normalizeCronSchedule } from "./cron-schedule.js";
 
 import type { CronJob } from "shared";
 
 const log = createLogger("cron-scheduler");
+
+/** node-cron's own log lines (missed runs, task failures) as one line each, with any error's message. */
+export function nodeCronLine(message: unknown, error?: unknown): string {
+  const describe = (value: unknown) => (value instanceof Error ? value.message : String(value));
+  return error === undefined ? describe(message) : `${describe(message)}: ${describe(error)}`;
+}
+const nodeCronLog = createLogger("node-cron");
+// node-cron 4 logs through console with its own colours (e.g. "missed execution
+// at …" when the event loop stalls past a slot); send that through winston.
+cron.setLogger({
+  info: (message) => nodeCronLog.info(message),
+  warn: (message) => nodeCronLog.warn(message),
+  error: (message, error) => nodeCronLog.error(nodeCronLine(message, error)),
+  debug: (message, error) => nodeCronLog.debug(nodeCronLine(message, error)),
+});
 
 // Job ids are only unique within one agent: an imported or cloned agent, or a
 // hand-edited file, can repeat another agent's id. Every map here is therefore
@@ -26,7 +42,7 @@ const log = createLogger("cron-scheduler");
 interface ScheduledEntry {
   alias: string;
   jobId: string;
-  task: cron.ScheduledTask;
+  task: ScheduledTask;
 }
 
 /** The scheduler's key for one agent's job. Aliases cannot contain ":", so the pair is unambiguous. */
@@ -73,6 +89,7 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
   // Skip scheduling for disabled agents
   if (!enabled) {
     log.info(`Agent ${alias} is disabled — skipping cron scheduling`);
+    for (const job of listCronJobs(alias)) if (job.status === "active") clearNextRun(alias, job.id);
     return 0;
   }
 
@@ -81,6 +98,8 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
     if (job.status !== "active") continue;
     try {
       if (scheduleJob(alias, job)) scheduled++;
+      // Skipped (logged by scheduleJob): no next run to show for a job that won't run.
+      else clearNextRun(alias, job.id);
     } catch (error) {
       log.error(`Could not schedule cron job ${job.id} for agent ${alias}: ${(error as Error).message}`);
     }
@@ -90,31 +109,52 @@ export function scheduleAgentJobs(alias: string, enabled: boolean): number {
 
 /**
  * Schedule a single cron job. If this agent already has a job with the same
- * ID scheduled, it is cancelled first. Another agent's job is never touched.
+ * ID scheduled, it is replaced once the new task is running; if the new one
+ * can't be scheduled, the old one is left as it was, and the caller decides
+ * (a writer that has already stored the new job cancels it: see
+ * {@link scheduleJobOrError}). Another agent's job is never touched.
  *
- * Returns true if the job was scheduled successfully.
+ * Returns true if the job was scheduled successfully; never throws for a bad
+ * schedule or timezone (it logs and returns false).
  */
 export function scheduleJob(alias: string, job: CronJob): boolean {
-  // Validate cron expression
-  if (!cron.validate(job.schedule)) {
-    log.warn(`Invalid cron expression for job ${job.id}: "${job.schedule}"`);
-    return false;
+  return scheduleJobOrError(alias, job) === null;
+}
+
+/** {@link scheduleJob}, returning why it failed (a phrase after "schedule"), or null once scheduled. */
+export function scheduleJobOrError(alias: string, job: CronJob): string | null {
+  // Resolved once, the same way every writer's check resolves it, so the
+  // check and the task can't disagree about the zone.
+  const timezone = cronTimezone(getAgent(alias));
+
+  // What is stored may predate node-cron 4 (and the normaliser every writer
+  // now uses): node-cron 3 accepted surrounding whitespace and `0/15`, v4
+  // rejects both. Normalised, they schedule as before, and `N/S` runs as
+  // `N-max/S`, the meaning the UI's next run already showed.
+  const schedule = normalizeCronSchedule(job.schedule);
+  const problem = cronScheduleProblem(schedule, timezone);
+  if (problem) {
+    // e.g. `0 0 30 2 *` or a 7-field schedule, which node-cron 3 accepted (the first never fired).
+    log.warn(
+      `Cron job "${job.name}" (${job.id}) of agent ${alias} is not scheduled: its schedule ${problem}. ` +
+        `node-cron 4 can't run it; edit the job's schedule to re-enable it.`,
+    );
+    return problem;
   }
 
-  // Cancel this agent's existing task for the job, if present
-  cancelJob(alias, job.id);
   const key = jobKey(alias, job.id);
-
-  // Resolve the agent's timezone (if configured) so cron fires in the user's local time
-  const agentConfig = getAgent(alias);
-  const timezone = agentConfig?.userTimezone;
+  // This task, once created below. A run that outlives it (the job was
+  // replaced, cancelled or completed meanwhile) must not touch whatever is
+  // scheduled under the key now: cancel it, or write this schedule's nextRun.
+  let task: ScheduledTask | undefined;
+  const isCurrent = () => task !== undefined && scheduledTasks.get(key)?.task === task;
 
   const fire = async (): Promise<void> => {
     // Agent-level enabled check — skip if agent is disabled
     const latestConfig = getAgent(alias);
     if (latestConfig?.enabled === false) {
       log.info(`Agent ${alias} is disabled — skipping cron job: ${job.name} (${job.id})`);
-      computeAndStoreNextRun(alias, job, timezone);
+      computeAndStoreNextRun(alias, job.id, schedule, timezone);
       return;
     }
 
@@ -130,7 +170,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
           message: `Cron job "${job.name}" skipped (previous run still active)`,
           metadata: { jobId: job.id, jobName: job.name, reason: "skip_if_running", activeChatId },
         });
-        computeAndStoreNextRun(alias, job, timezone);
+        computeAndStoreNextRun(alias, job.id, schedule, timezone);
         return;
       }
     }
@@ -143,7 +183,7 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
         message: `Cron job "${job.name}" skipped (quiet hours active)`,
         metadata: { jobId: job.id, jobName: job.name, reason: "quiet_hours" },
       });
-      computeAndStoreNextRun(alias, job, timezone);
+      computeAndStoreNextRun(alias, job.id, schedule, timezone);
       return;
     }
 
@@ -176,6 +216,11 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
       ...(job.action?.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
     });
 
+    if (!isCurrent()) {
+      log.info(`Cron job ${job.name} (${job.id}) for agent ${alias} finished after it was replaced or cancelled; leaving the job as it is now`);
+      return;
+    }
+
     // Track running session for skipIfRunning
     if (result?.chatId) {
       runningChatIds.set(key, result.chatId);
@@ -188,47 +233,75 @@ export function scheduleJob(alias: string, job: CronJob): boolean {
         updateCronJob(alias, job.id, { status: "completed" });
       } finally {
         // Never fire a one-off twice, even if its status could not be saved.
+        // (cancelJob also clears its nextRun: there is no next run.)
         cancelJob(alias, job.id);
       }
+      return;
     }
 
     // Compute and store nextRun
-    computeAndStoreNextRun(alias, job, timezone);
+    computeAndStoreNextRun(alias, job.id, schedule, timezone);
   };
 
-  const task = cron.schedule(
-    job.schedule,
-    () =>
-      fire().catch((error: Error) => {
-        // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
-        log.error(`Cron job ${job.id} for agent ${alias} failed: ${error.message}`);
-      }),
-    {
-      ...(timezone ? { timezone } : {}),
-    },
-  );
+  // The check above runs node-cron's own next-run search in the same zone,
+  // so schedule() shouldn't throw; if it does, nothing is left in node-cron's
+  // registry, and the job's existing task, if any, keeps running: it is
+  // replaced only below.
+  try {
+    task = cron.schedule(
+      schedule,
+      () =>
+        fire().catch((error: Error) => {
+          // e.g. the agent's cron-jobs.json was corrupted since it was scheduled
+          log.error(`Cron job ${job.id} for agent ${alias} failed: ${error.message}`);
+        }),
+      {
+        ...(timezone ? { timezone } : {}),
+      },
+    );
+  } catch (error) {
+    const message = (error as Error).message;
+    log.warn(`Could not schedule cron job "${job.name}" (${job.id}) for agent ${alias} with schedule "${schedule}": ${message}`);
+    return `${JSON.stringify(schedule)} could not be scheduled: ${message}`;
+  }
 
+  // Replace this agent's existing task for the job, if present (its nextRun is
+  // replaced just below, so it isn't cleared first)
+  cancelJob(alias, job.id, { keepNextRun: true });
   scheduledTasks.set(key, { alias, jobId: job.id, task });
 
   // Set initial nextRun
-  computeAndStoreNextRun(alias, job, timezone);
+  computeAndStoreNextRun(alias, job.id, schedule, timezone);
 
-  log.debug(`Scheduled job ${job.id} (${job.name}) for agent ${alias}: ${job.schedule}`);
-  return true;
+  log.debug(`Scheduled job ${job.id} (${job.name}) for agent ${alias}: ${schedule}`);
+  return null;
 }
 
 /**
  * Cancel one agent's scheduled cron job. A job with the same ID belonging to
  * another agent is left alone.
  */
-export function cancelJob(alias: string, jobId: string): void {
+export function cancelJob(alias: string, jobId: string, { keepNextRun = false }: { keepNextRun?: boolean } = {}): void {
   const key = jobKey(alias, jobId);
   const entry = scheduledTasks.get(key);
   if (entry) {
-    entry.task.stop();
+    // destroy(), not stop(): node-cron 4 keeps every task in a global registry
+    // until it is destroyed, so a stopped task would leak on each reschedule.
+    void entry.task.destroy();
     scheduledTasks.delete(key);
     runningChatIds.delete(key);
     log.debug(`Cancelled job ${jobId} for agent ${alias}`);
+  }
+  // Whatever it was scheduled to do next won't happen; the UI must not say it will.
+  if (!keepNextRun) clearNextRun(alias, jobId);
+}
+
+/** Drop a job's stored nextRun, if it has one. Informational: a failed write is logged, never thrown. */
+function clearNextRun(alias: string, jobId: string): void {
+  try {
+    if (getCronJob(alias, jobId)?.nextRun !== undefined) updateCronJob(alias, jobId, { nextRun: undefined });
+  } catch (error) {
+    log.error(`Could not clear nextRun for cron job ${jobId} of agent ${alias}: ${(error as Error).message}`);
   }
 }
 
@@ -250,13 +323,13 @@ export function isJobScheduled(alias: string, jobId: string): boolean {
 /**
  * Compute the next run time for a cron job and persist it.
  */
-function computeAndStoreNextRun(alias: string, job: CronJob, timezone?: string): void {
+function computeAndStoreNextRun(alias: string, jobId: string, schedule: string, timezone?: string): void {
   try {
-    const interval = CronExpressionParser.parse(job.schedule, {
+    const interval = CronExpressionParser.parse(schedule, {
       ...(timezone ? { tz: timezone } : {}),
     });
     const nextRun = interval.next().toDate().getTime();
-    updateCronJob(alias, job.id, { nextRun });
+    updateCronJob(alias, jobId, { nextRun });
   } catch {
     // Non-critical — nextRun is informational only
   }
@@ -267,7 +340,7 @@ function computeAndStoreNextRun(alias: string, job: CronJob, timezone?: string):
  */
 export function shutdownScheduler(): void {
   for (const { alias, jobId, task } of scheduledTasks.values()) {
-    task.stop();
+    void task.destroy();
     log.debug(`Shutdown: stopped job ${jobId} for agent ${alias}`);
   }
   scheduledTasks.clear();

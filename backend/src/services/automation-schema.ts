@@ -17,10 +17,10 @@
  *   agent's other entries, or any other agent's, down with it.
  */
 import { existsSync, readFileSync, statSync } from "fs";
-import cron from "node-cron";
 import type { CronAction, CronJob, FilterCondition, QuietHours, Trigger, TriggerDebounce } from "shared";
 import { createLogger } from "../utils/logger.js";
 import { regexConditionProblem } from "../utils/safe-regex.js";
+import { normalizeCronSchedule, prepareCronSchedule } from "./cron-schedule.js";
 
 const log = createLogger("automation-schema");
 
@@ -245,16 +245,19 @@ function fileSize(path: string): number {
   }
 }
 
-/** Every problem with an imported `cron-jobs.json`, or `[]` when it is well formed. */
-export function validateImportedCronJobs(raw: unknown): string[] {
+/**
+ * Every problem with an imported `cron-jobs.json`, or `[]` when it is well
+ * formed. `timezone` is the imported agent's (`cronTimezone` of its
+ * agent.json): a schedule is checked in the zone it will run in.
+ */
+export function validateImportedCronJobs(raw: unknown, timezone: string | undefined): string[] {
   return checkEntries("cron-jobs.json", raw, (p, job) => {
     p.string(job, "name", { required: true, nonEmpty: true });
     p.string(job, "description", { required: true, max: MAX_LONG_STRING });
     p.oneOf(job, "type", CRON_TYPES);
     p.oneOf(job, "status", CRON_STATUSES);
-    if (typeof job.schedule !== "string" || job.schedule.length > 256 || !cron.validate(job.schedule)) {
-      p.add("schedule must be a valid cron expression");
-    }
+    const schedule = prepareCronSchedule(job.schedule, timezone);
+    if (!schedule.ok) p.add(schedule.error);
     checkAction(p, job.action);
     p.boolean(job, "isDefault");
     p.boolean(job, "skipIfRunning");
@@ -407,6 +410,8 @@ export function normalizeImportedCronJob(entry: unknown, id: string): CronJob {
   return {
     ...pick<Omit<CronJob, "id" | "action" | "quietHours">>(job, ["name", "schedule", "type", "status", "description", "isDefault", "skipIfRunning"]),
     id,
+    // Validated as a string by validateImportedCronJobs; stored the way every writer stores it.
+    schedule: normalizeCronSchedule(job.schedule as string),
     action: pick<CronAction>(job.action as Obj, ACTION_KEYS),
     ...(job.quietHours !== undefined && { quietHours: pick<QuietHours>(job.quietHours as Obj, QUIET_HOURS_KEYS) }),
   };

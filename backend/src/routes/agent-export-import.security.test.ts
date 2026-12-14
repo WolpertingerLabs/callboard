@@ -48,7 +48,8 @@ vi.mock("../services/agent-file-service.js", async (importOriginal) => {
   };
 });
 
-const { agentExportImportRouter, readEntryData, workspaceFs } = await import("./agent-export-import.js");
+const { agentExportImportRouter, readEntryData, readMemoryMarkdown, readRegularFileNoFollow, workspaceFs, zipErrorLabel } =
+  await import("./agent-export-import.js");
 const { WORKSPACES_DIR } = await import("../utils/paths.js");
 
 let server: RawServer;
@@ -226,6 +227,29 @@ describe("agent import: hostile archives", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/duplicate/);
     expect(agentCreated("probe") || agentCreated("other")).toBe(false);
+  });
+
+  it("never echoes adm-zip's duplicate-entry name, which goes stale after the first one in a process", async () => {
+    // adm-zip 0.6.1 overwrites its message template on first use, so a later
+    // archive's error would name this one's entry.
+    const first = baseZip();
+    first.addFile("workspace/SECRET-FIRST.mX", Buffer.from("a"));
+    first.addFile("workspace/SECRET-FIRST.md", Buffer.from("b"));
+    const second = baseZip();
+    second.addFile("workspace/OTHER.mX", Buffer.from("a"));
+    second.addFile("workspace/OTHER.md", Buffer.from("b"));
+    const a = await upload(rename(first.toBuffer(), "workspace/SECRET-FIRST.mX", "workspace/SECRET-FIRST.md"));
+    const b = await upload(rename(second.toBuffer(), "workspace/OTHER.mX", "workspace/OTHER.md"));
+    for (const res of [a, b]) {
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Zip contains duplicate entry names");
+    }
+  });
+
+  it("zipErrorLabel gives a code or name, never adm-zip's message", () => {
+    expect(zipErrorLabel(new Error('ADM-ZIP: CRC32 checksum failed "someone-else.md"'))).toBe("Error");
+    expect(zipErrorLabel(Object.assign(new Error("incorrect header check"), { code: "Z_DATA_ERROR" }))).toBe("Z_DATA_ERROR");
+    expect(zipErrorLabel("x")).toBe("unknown error");
   });
 
   it("refuses an entry declaring a huge size from a few bytes (GHSA-7q85 PoC)", async () => {
@@ -583,5 +607,165 @@ describe("agent import/export: caller binding", () => {
     const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
     const exported = JSON.parse(zip.readAsText("agent.json"));
     expect(exported).toEqual({ name: "Probe", alias: "probe", description: "d", createdAt: 5, role: "r" });
+  });
+});
+
+describe("agent export: archive contents", () => {
+  it("carries the workspace and memory markdown, and nothing else from the workspace", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(join(workspace, "memory"), { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    writeFileSync(join(workspace, "notes.txt"), "not markdown");
+    writeFileSync(join(workspace, "memory", "2026-12-13.md"), "today");
+    writeFileSync(join(OUTSIDE, "secret.md"), "outside");
+    symlinkSync(join(OUTSIDE, "secret.md"), join(workspace, "LINK.md"));
+
+    const res = await fetch(`${server.origin}/api/agents/probe/export`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toBe('attachment; filename="probe-export.zip"');
+    const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
+    expect(
+      zip
+        .getEntries()
+        .map((e) => e.entryName)
+        .sort(),
+    ).toEqual(["agent.json", "workspace/SOUL.md", "workspace/memory/2026-12-13.md"]);
+    expect(zip.readAsText("workspace/SOUL.md")).toBe("soul");
+    expect(zip.readAsText("workspace/memory/2026-12-13.md")).toBe("today");
+  });
+
+  it("reads workspace files O_NOFOLLOW: a symlink, a directory or an absent path yields nothing", () => {
+    const dir = join(OUTSIDE, "nofollow");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "real.md"), "real");
+    symlinkSync(join(dir, "real.md"), join(dir, "link.md"));
+    expect(readRegularFileNoFollow(join(dir, "real.md"))?.toString()).toBe("real");
+    expect(readRegularFileNoFollow(join(dir, "link.md"))).toBeNull();
+    expect(readRegularFileNoFollow(dir)).toBeNull();
+    expect(readRegularFileNoFollow(join(dir, "absent.md"))).toBeNull();
+    expect(readRegularFileNoFollow(join(dir, "real.md", "under-a-file.md"))).toBeNull();
+  });
+
+  // Without O_NONBLOCK, opening a FIFO blocks the thread until a writer
+  // appears, which no vitest timeout can interrupt; so it runs in a child
+  // with a hard timeout, and a hang fails the test instead of the worker.
+  it("a FIFO yields nothing, promptly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "callboard-export-fifo-"));
+    try {
+      const fifo = join(dir, "fifo.md");
+      expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+      const module = fileURLToPath(new URL("./agent-export-import.ts", import.meta.url));
+      const script = `
+        process.env.CALLBOARD_DATA_DIR = ${JSON.stringify(join(dir, "data"))};
+        const { readRegularFileNoFollow } = await import(${JSON.stringify(module)});
+        console.log(JSON.stringify(readRegularFileNoFollow(${JSON.stringify(fifo)})));
+      `;
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+        cwd: fileURLToPath(new URL("../..", import.meta.url)),
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { ...process.env, NODE_ENV: "test" },
+      });
+      expect(child.signal, `the FIFO open blocked\n${child.stderr}`).toBeNull();
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout.trim().split("\n").pop()).toBe("null");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("readMemoryMarkdown reads a real directory's markdown, and nothing through a symlinked one", () => {
+    const real = join(OUTSIDE, "memory-real");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "a.md"), "a");
+    writeFileSync(join(real, "b.txt"), "b");
+    symlinkSync(join(real, "a.md"), join(real, "c.md"));
+    expect(readMemoryMarkdown(real).map(([name, data]) => [name, data.toString()])).toEqual([["a.md", "a"]]);
+    symlinkSync(real, join(OUTSIDE, "memory-link"));
+    expect(readMemoryMarkdown(join(OUTSIDE, "memory-link"))).toEqual([]);
+    expect(readMemoryMarkdown(join(OUTSIDE, "memory-absent"))).toEqual([]);
+  });
+
+  // The two guards below cover each other for a static symlink, so each is
+  // tested alone by making workspaceFs.lstatSync (the after-read check) see
+  // one half of a swap.
+  it("refuses a directory that is a symlink when opened, even if it looks real by the time its files are read", () => {
+    const real = join(OUTSIDE, "memory-target");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "secret.md"), "outside");
+    const link = join(OUTSIDE, "memory-swapped-in");
+    symlinkSync(real, link);
+    const realStat = lstatSync(real);
+    const lstat = workspaceFs.lstatSync;
+    workspaceFs.lstatSync = ((path: string, ...rest: unknown[]) => (path === link ? realStat : (lstat as any)(path, ...rest))) as typeof lstat;
+    try {
+      expect(readMemoryMarkdown(link)).toEqual([]);
+    } finally {
+      workspaceFs.lstatSync = lstat;
+    }
+  });
+
+  it("drops what it read if the directory was swapped for another while its files were read", () => {
+    const real = join(OUTSIDE, "memory-original");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "a.md"), "a");
+    const other = join(OUTSIDE, "memory-other");
+    mkdirSync(other, { recursive: true });
+    const otherStat = lstatSync(other);
+    const lstat = workspaceFs.lstatSync;
+    workspaceFs.lstatSync = ((path: string, ...rest: unknown[]) => (path === real ? otherStat : (lstat as any)(path, ...rest))) as typeof lstat;
+    try {
+      expect(readMemoryMarkdown(real)).toEqual([]);
+    } finally {
+      workspaceFs.lstatSync = lstat;
+    }
+    expect(readMemoryMarkdown(real).map(([name]) => name)).toEqual(["a.md"]);
+  });
+
+  // An export is a backup: a file it can't read fails it, rather than being left out.
+  const asRoot = process.getuid?.() === 0;
+  it.skipIf(asRoot)("an unreadable workspace file or memory directory fails the export (500), and isn't skipped", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(join(workspace, "memory"), { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    writeFileSync(join(workspace, "memory", "a.md"), "a");
+
+    chmodSync(join(workspace, "SOUL.md"), 0o000);
+    try {
+      const res = await fetch(`${server.origin}/api/agents/probe/export`);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "Failed to create export archive" });
+    } finally {
+      chmodSync(join(workspace, "SOUL.md"), 0o644);
+    }
+
+    chmodSync(join(workspace, "memory"), 0o300);
+    try {
+      expect((await fetch(`${server.origin}/api/agents/probe/export`)).status).toBe(500);
+    } finally {
+      chmodSync(join(workspace, "memory"), 0o755);
+    }
+    expect((await fetch(`${server.origin}/api/agents/probe/export`)).status).toBe(200);
+  });
+
+  it("does not follow a symlinked memory directory", async () => {
+    mkdirSync(join(DATA, "agents", "probe"), { recursive: true });
+    writeFileSync(join(DATA, "agents", "probe", "agent.json"), JSON.stringify({ name: "Probe", alias: "probe", description: "d" }));
+    const workspace = join(WORKSPACES_DIR, "probe");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "SOUL.md"), "soul");
+    const elsewhere = join(OUTSIDE, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, "private.md"), "outside");
+    symlinkSync(elsewhere, join(workspace, "memory"));
+
+    const res = await fetch(`${server.origin}/api/agents/probe/export`);
+    expect(res.status).toBe(200);
+    const names = new AdmZip(Buffer.from(await res.arrayBuffer())).getEntries().map((e) => e.entryName);
+    expect(names.sort()).toEqual(["agent.json", "workspace/SOUL.md"]);
   });
 });

@@ -28,9 +28,10 @@ import {
 } from "./agent-file-service.js";
 import { scaffoldWorkspace, compileSystemPrompt } from "./claude-compiler.js";
 import { executeAgent } from "./agent-executor.js";
-import { listCronJobs, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
+import { listCronJobs, getCronJob, createCronJob, updateCronJob, deleteCronJob } from "./agent-cron-jobs.js";
 import { buildJobManagementTools } from "./job-management-tools.js";
-import { scheduleJob, cancelJob } from "./cron-scheduler.js";
+import { scheduleJobOrError, cancelJob } from "./cron-scheduler.js";
+import { cronTimezone, prepareCronSchedule, updatedJobScheduleProblem } from "./cron-schedule.js";
 import { listTriggers, getTrigger, createTrigger, updateTrigger, deleteTrigger } from "./agent-triggers.js";
 import { validateTriggerFilter } from "./automation-schema.js";
 import { resetTriggerRegexTimeouts } from "./trigger-regex-timeouts.js";
@@ -435,9 +436,11 @@ export function buildAgentToolsSpec(
         },
         async (args) => {
           try {
+            const schedule = prepareCronSchedule(args.schedule, cronTimezone(getAgent(agentAlias)));
+            if (!schedule.ok) return textResult(`Error creating cron job: ${schedule.error}`);
             const job = createCronJob(agentAlias, {
               name: args.name,
-              schedule: args.schedule,
+              schedule: schedule.schedule,
               type: args.type || "recurring",
               status: "active",
               description: args.description || "",
@@ -448,15 +451,21 @@ export function buildAgentToolsSpec(
               ...(args.skipIfRunning !== undefined && { skipIfRunning: args.skipIfRunning }),
             } as Omit<CronJob, "id">);
 
-            // Sync scheduler: register with node-cron so it actually fires
+            // Sync scheduler: register with node-cron so it actually fires. A job
+            // that can't be scheduled isn't kept (it was checked above, so this
+            // is a race with a timezone change).
             if (job.status === "active") {
-              scheduleJob(agentAlias, job);
+              const scheduleError = scheduleJobOrError(agentAlias, job);
+              if (scheduleError) {
+                deleteCronJob(agentAlias, job.id);
+                return textResult(`Error creating cron job: schedule ${scheduleError}; the job was not created`);
+              }
             }
 
             log.info(`Agent ${agentAlias} created cron job: ${job.id} — ${args.name}`);
             appendActivity(agentAlias, {
               type: "cron",
-              message: `Created cron job: ${args.name} (${args.schedule})`,
+              message: `Created cron job: ${args.name} (${job.schedule})`,
               metadata: { jobId: job.id },
             });
 
@@ -482,8 +491,12 @@ export function buildAgentToolsSpec(
         async (args) => {
           try {
             const updates: Partial<CronJob> = {};
+            if (args.schedule !== undefined) {
+              const schedule = prepareCronSchedule(args.schedule, cronTimezone(getAgent(agentAlias)));
+              if (!schedule.ok) return textResult(`Error updating cron job: ${schedule.error}`);
+              updates.schedule = schedule.schedule;
+            }
             if (args.name !== undefined) updates.name = args.name;
-            if (args.schedule !== undefined) updates.schedule = args.schedule;
             if (args.status !== undefined) updates.status = args.status;
             if (args.type !== undefined) updates.type = args.type;
             if (args.skipIfRunning !== undefined) updates.skipIfRunning = args.skipIfRunning;
@@ -491,19 +504,34 @@ export function buildAgentToolsSpec(
               updates.action = stampAction({ type: "start_session", prompt: args.prompt });
             }
 
+            const stored = getCronJob(agentAlias, args.jobId);
+            if (!stored) return textResult(`Cron job "${args.jobId}" not found`);
+            // Refused before anything is written if the job would end up active
+            // with a schedule that can't run, whichever field the edit touches.
+            const activeProblem = updatedJobScheduleProblem(stored, updates, cronTimezone(getAgent(agentAlias)));
+            if (activeProblem) return textResult(`Error updating cron job: ${activeProblem}`);
+
             const updated = updateCronJob(agentAlias, args.jobId, updates);
             if (!updated) {
               return textResult(`Cron job "${args.jobId}" not found`);
             }
 
-            // Sync scheduler: cancel old schedule, re-schedule if active
-            cancelJob(agentAlias, args.jobId);
+            // Sync scheduler: scheduleJob replaces the old task only once the new
+            // one is running. If it can't schedule the stored job, cancel the old
+            // task so it doesn't keep running the old schedule and prompt.
             if (updated.status === "active") {
-              scheduleJob(agentAlias, updated);
-            }
+              const scheduleError = scheduleJobOrError(agentAlias, updated);
+              if (scheduleError) {
+                // Checked above in the same zone, so this is a fault: pause the job
+                // rather than leave it stored as active with nothing scheduled.
+                cancelJob(agentAlias, args.jobId);
+                updateCronJob(agentAlias, args.jobId, { status: "paused" });
+                return textResult(`Error updating cron job: schedule ${scheduleError}; the job was saved but paused, because it can't be scheduled`);
+              }
+            } else cancelJob(agentAlias, args.jobId);
 
             log.info(`Agent ${agentAlias} updated cron job: ${args.jobId}`);
-            return textResult(JSON.stringify(updated, null, 2));
+            return textResult(JSON.stringify(getCronJob(agentAlias, args.jobId) ?? updated, null, 2));
           } catch (err: any) {
             return textResult(`Error updating cron job: ${err.message}`);
           }

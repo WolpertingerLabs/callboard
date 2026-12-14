@@ -6,6 +6,7 @@ import {
   constants as fsConstants,
   existsSync,
   fchmodSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -21,7 +22,6 @@ import {
   writeFileSync,
 } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
-import archiver from "archiver";
 import AdmZip from "adm-zip";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
@@ -47,6 +47,7 @@ import {
   validateImportedTriggers,
 } from "../services/automation-schema.js";
 import { createLogger } from "../utils/logger.js";
+import { cronTimezone } from "../services/cron-schedule.js";
 import { assertStoredReasoningEffort } from "../services/reasoning-capabilities.js";
 import { stripCallerBinding } from "../services/agent-settings.js";
 import { removeCallerGrants } from "../services/caller-grants.js";
@@ -156,6 +157,91 @@ export function rejectEntryReason(entry: AdmZip.IZipEntry): string | null {
  * allocation and the inflate, and the caller has already bounded it by the
  * ratio and total-size checks. Throws on CRC or format errors.
  */
+/**
+ * What may be said about an error from adm-zip, to a client or in a log: its
+ * code (zlib and fs errors have one) or its name, never its message. adm-zip
+ * 0.6.1 builds templated messages ("Duplicate entry name {0}", "CRC32
+ * checksum failed {0}") by overwriting the template in a closure, so after
+ * the first one in a process every later one names the first entry ever seen,
+ * which may be from another user's upload.
+ */
+export function zipErrorLabel(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === "string" && code !== "") return code;
+  return error instanceof Error ? error.name : "unknown error";
+}
+
+/** The fixed 400 for an archive with two entries of one name (no name: see {@link zipErrorLabel}). */
+export const DUPLICATE_ENTRY_ERROR = "Zip contains duplicate entry names";
+
+/**
+ * Open errors that mean "not a file to export", which the export skips: a
+ * symlink (ELOOP, from O_NOFOLLOW), a path that is gone (ENOENT) or whose
+ * parent isn't a directory (ENOTDIR), and a socket (ENXIO). Anything else
+ * (EACCES, EMFILE, EIO, …) is a real failure: an export is a backup, so it
+ * fails rather than silently leaving the file out.
+ */
+const SKIPPED_OPEN_ERRORS = new Set(["ELOOP", "ENOENT", "ENOTDIR", "ENXIO"]);
+
+function skippedOpenError(error: unknown): boolean {
+  return SKIPPED_OPEN_ERRORS.has((error as NodeJS.ErrnoException)?.code ?? "");
+}
+
+/**
+ * The bytes of the regular file at `path`, or null when it is absent, a
+ * symlink (O_NOFOLLOW), or anything but a regular file (checked on the open
+ * fd, so it is the file that was read; O_NONBLOCK so a FIFO can't hang the
+ * open). Any other error is thrown.
+ */
+export function readRegularFileNoFollow(path: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    if (skippedOpenError(error)) return null;
+    throw error;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * `*.md` files directly in `dir`, by name, or none when `dir` isn't a real
+ * directory. A `memory` symlink would otherwise export whatever it points at.
+ * The directory is opened O_NOFOLLOW|O_DIRECTORY and its identity (device and
+ * inode) taken from that fd; each file is read O_NOFOLLOW; and if `dir` is no
+ * longer that directory once the files are read, nothing is returned. Node has
+ * no openat(), so a swap and swap-back between the two checks isn't seen; the
+ * import writer has the same limit (applyWorkspacePlan). An error other than
+ * "not a directory here" (EACCES, EIO, …) is thrown, so the export fails.
+ */
+export function readMemoryMarkdown(dir: string): Array<[string, Buffer]> {
+  let identity: Stats;
+  try {
+    const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    try {
+      identity = fstatSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (skippedOpenError(error)) return [];
+    throw error;
+  }
+  const files: Array<[string, Buffer]> = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const data = readRegularFileNoFollow(join(dir, entry.name));
+    if (data) files.push([entry.name, data]);
+  }
+  const after = lstatOrNull(dir);
+  if (!after?.isDirectory() || after.dev !== identity.dev || after.ino !== identity.ino) return [];
+  return files;
+}
+
 export function readEntryData(entry: AdmZip.IZipEntry): Buffer {
   if (entry.header.size === 0) return Buffer.alloc(0);
   return entry.getData();
@@ -432,73 +518,51 @@ agentExportImportRouter.get("/:alias/export", (req: Request, res: Response): voi
   const dataDir = getAgentDataDir(alias);
   const workspacePath = getAgentWorkspacePath(alias);
 
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", `attachment; filename="${alias}-export.zip"`);
+  // Built in memory: an export is agent.json plus a few small JSON and
+  // markdown files, and import caps an archive at 50MB anyway.
+  const zip = new AdmZip();
+  // Every workspace file is opened O_NOFOLLOW and checked to be a regular file
+  // on the open fd, so one swapped for a symlink after the listing isn't followed.
+  const addFile = (path: string, name: string) => {
+    const data = readRegularFileNoFollow(path);
+    if (data) zip.addFile(name, data);
+  };
 
-  const archive = archiver("zip", { zlib: { level: 6 } });
+  try {
+    // Always include agent.json — without the caller binding, which names a
+    // caller enrolled on this host and is operator-only (import drops it too).
+    zip.addFile("agent.json", Buffer.from(JSON.stringify(stripCallerBinding(agent), null, 2)));
 
-  archive.on("error", (err: Error) => {
-    log.error(`Export archive error for ${alias}: ${err.message}`);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Failed to create export archive" });
-    }
-  });
-
-  archive.pipe(res);
-
-  // Always include agent.json — without the caller binding, which names a
-  // caller enrolled on this host and is operator-only (import drops it too).
-  archive.append(JSON.stringify(stripCallerBinding(agent), null, 2), { name: "agent.json" });
-
-  // Include cron-jobs.json if it exists and has content
-  const cronJobsPath = join(dataDir, "cron-jobs.json");
-  if (existsSync(cronJobsPath)) {
-    try {
-      const cronJobs = JSON.parse(readFileSync(cronJobsPath, "utf8"));
-      if (Array.isArray(cronJobs) && cronJobs.length > 0) {
-        archive.file(cronJobsPath, { name: "cron-jobs.json" });
+    // Include cron-jobs.json and triggers.json if they exist and have content
+    for (const name of ["cron-jobs.json", "triggers.json"]) {
+      const path = join(dataDir, name);
+      if (!existsSync(path)) continue;
+      let items: unknown;
+      try {
+        items = JSON.parse(readFileSync(path, "utf8"));
+      } catch {
+        continue; // Skip if invalid JSON
       }
-    } catch {
-      // Skip if invalid JSON
+      if (Array.isArray(items) && items.length > 0) zip.addFile(name, readFileSync(path));
     }
+
+    // Include workspace .md files, and workspace/memory/*.md
+    if (existsSync(workspacePath)) {
+      for (const entry of readdirSync(workspacePath, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".md")) addFile(join(workspacePath, entry.name), `workspace/${entry.name}`);
+      }
+
+      for (const [name, data] of readMemoryMarkdown(join(workspacePath, "memory"))) zip.addFile(`workspace/memory/${name}`, data);
+    }
+
+    const body = zip.toBuffer();
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${alias}-export.zip"`);
+    res.send(body);
+  } catch (error) {
+    log.error(`Export archive error for ${alias}: ${zipErrorLabel(error)}`);
+    res.status(500).json({ error: "Failed to create export archive" });
   }
-
-  // Include triggers.json if it exists and has content
-  const triggersPath = join(dataDir, "triggers.json");
-  if (existsSync(triggersPath)) {
-    try {
-      const triggers = JSON.parse(readFileSync(triggersPath, "utf8"));
-      if (Array.isArray(triggers) && triggers.length > 0) {
-        archive.file(triggersPath, { name: "triggers.json" });
-      }
-    } catch {
-      // Skip if invalid JSON
-    }
-  }
-
-  // Include workspace .md files
-  if (existsSync(workspacePath)) {
-    const entries = readdirSync(workspacePath, { withFileTypes: true });
-
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".md")) {
-        archive.file(join(workspacePath, entry.name), { name: `workspace/${entry.name}` });
-      }
-    }
-
-    // Include workspace/memory/*.md files
-    const memoryDir = join(workspacePath, "memory");
-    if (existsSync(memoryDir)) {
-      const memoryEntries = readdirSync(memoryDir, { withFileTypes: true });
-      for (const entry of memoryEntries) {
-        if (entry.isFile() && entry.name.endsWith(".md")) {
-          archive.file(join(memoryDir, entry.name), { name: `workspace/memory/${entry.name}` });
-        }
-      }
-    }
-  }
-
-  archive.finalize();
 });
 
 // ── Import: POST /api/agents/import ──────────────────────────────
@@ -511,15 +575,18 @@ agentExportImportRouter.post(
       return;
     }
 
-    let zip: AdmZip;
+    // adm-zip parses the central directory lazily, so getEntries() throws on
+    // a malformed archive too. Since 0.6.1 it also refuses duplicate names
+    // (GHSA-p634-w6r4-rjp2); the check below is kept as a second guard.
+    let entries: AdmZip.IZipEntry[];
     try {
-      zip = new AdmZip(req.file.buffer);
-    } catch {
-      res.status(400).json({ error: "Invalid zip file" });
+      entries = new AdmZip(req.file.buffer).getEntries();
+    } catch (error) {
+      // Matched on adm-zip's fixed prefix only; the name after it can be stale (zipErrorLabel).
+      const duplicate = (error as Error)?.message?.startsWith("ADM-ZIP: Duplicate entry name");
+      res.status(400).json({ error: duplicate ? DUPLICATE_ENTRY_ERROR : "Invalid zip file" });
       return;
     }
-
-    const entries = zip.getEntries();
 
     // ── Zip bomb protection ────────────────────────────────────────
     const MAX_DECOMPRESSED_SIZE = 100 * 1024 * 1024; // 100MB
@@ -558,7 +625,7 @@ agentExportImportRouter.post(
     // does (GHSA-p634-w6r4-rjp2), so one archive could carry two agent.json.
     const duplicate = entryNames.find((name, i) => entryNames.indexOf(name) !== i);
     if (duplicate) {
-      res.status(400).json({ error: `Zip contains duplicate entry: ${duplicate}` });
+      res.status(400).json({ error: DUPLICATE_ENTRY_ERROR });
       return;
     }
 
@@ -594,7 +661,7 @@ agentExportImportRouter.post(
       try {
         contents.set(entry.entryName, readEntryData(entry));
       } catch (error) {
-        log.warn(`Import rejected — could not read ${entry.entryName}: ${(error as Error).message}`);
+        log.warn(`Import rejected — could not read ${entry.entryName}: ${zipErrorLabel(error)}`);
         res.status(400).json({ error: `Could not read ${entry.entryName} from zip` });
         return;
       }
@@ -654,7 +721,7 @@ agentExportImportRouter.post(
       };
       const cronData = parse("cron-jobs.json");
       const triggersData = parse("triggers.json");
-      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData));
+      if (cronData !== undefined) problems.push(...validateImportedCronJobs(cronData, cronTimezone(agentConfig)));
       if (triggersData !== undefined) problems.push(...validateImportedTriggers(triggersData));
       if (problems.length > 0) {
         log.warn(`Import rejected — ${alias}: ${problems.length} automation problem(s): ${problems.slice(0, 5).join("; ")}`);

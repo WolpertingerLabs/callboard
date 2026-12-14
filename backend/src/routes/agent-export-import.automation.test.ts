@@ -20,21 +20,24 @@ interface FakeTask {
   expr: string;
   fire: () => unknown;
   stopped: boolean;
-  stop(): void;
+  destroy(): void;
 }
 const cronStub = vi.hoisted(() => ({ tasks: [] as FakeTask[], failAfter: Infinity }));
 vi.mock("node-cron", async (importOriginal) => {
-  const actual = await importOriginal<{ default: { validate: (expr: string) => boolean } }>();
+  const actual = await importOriginal<{ default: { validate: (expr: string) => boolean; createTask: unknown } }>();
   return {
     default: {
       validate: actual.default.validate,
+      setLogger: () => {},
+      // cronScheduleProblem's never-fires probe: a real, never-started task.
+      createTask: actual.default.createTask,
       schedule: (expr: string, fire: () => unknown) => {
         if (cronStub.failAfter-- <= 0) throw new Error("timer refused");
         const task: FakeTask = {
           expr,
           fire,
           stopped: false,
-          stop() {
+          destroy() {
             task.stopped = true;
           },
         };

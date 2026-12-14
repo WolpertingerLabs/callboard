@@ -17,7 +17,7 @@ vi.mock("../services/agent-triggers.js", () => ({
   updateTrigger: stubs.update,
   deleteTrigger: vi.fn(),
 }));
-vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn(), cancelJob: vi.fn() }));
+vi.mock("../services/cron-scheduler.js", () => ({ scheduleJob: vi.fn(), scheduleJobOrError: vi.fn(() => null), cancelJob: vi.fn() }));
 vi.mock("../services/agent-executor.js", () => ({ executeAgent: vi.fn() }));
 vi.mock("../services/trigger-dispatcher.js", () => ({ backtestFilter: vi.fn() }));
 vi.mock("../services/agent-activity.js", () => ({ appendActivity: vi.fn() }));
