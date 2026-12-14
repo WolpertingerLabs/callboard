@@ -13,13 +13,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import express from "express";
-import winston from "winston";
 import type { JobRun } from "shared";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-job-approval-"));
@@ -30,20 +28,13 @@ const runner = await import("../services/job-runner.js");
 const tokens = await import("../services/job-approval-token.js");
 const { jobsRouter } = await import("./jobs.js");
 const { buildJobManagementTools } = await import("../services/job-management-tools.js");
-const getLogger = (await import("../utils/logger.js")).default;
+const { addLogSinkForTests } = await import("../utils/logger.js");
 
 /** Everything any module logs during the run. */
 let logged = "";
-getLogger().add(
-  new winston.transports.Stream({
-    stream: new Writable({
-      write(chunk, _enc, cb) {
-        logged += chunk.toString();
-        cb();
-      },
-    }),
-  }),
-);
+addLogSinkForTests((line) => {
+  logged += line;
+});
 
 let sent: Array<Record<string, unknown>> = [];
 let chatCounter = 0;

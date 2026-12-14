@@ -1,7 +1,7 @@
 /**
  * node-cron 4 logs missed runs and task failures itself, by default with
  * coloured console output. The scheduler hands it a logger that writes
- * through winston (the "node-cron" module logger) instead.
+ * through ours (the "node-cron" module logger) instead.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import cron from "node-cron";
@@ -20,7 +20,7 @@ const consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map((m
 afterAll(() => consoleSpies.forEach((spy) => spy.mockRestore()));
 
 describe("node-cron's own log lines", () => {
-  it("go through winston, not the console", async () => {
+  it("go through our logger, not the console", async () => {
     const task = cron.createTask("* * * * *", () => {
       throw new Error("boom");
     });

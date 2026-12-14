@@ -1,5 +1,4 @@
-import type winston from "winston";
-import { createLogger } from "./logger.js";
+import { createLogger, type Logger } from "./logger.js";
 
 /**
  * Process-level guards against errors that escape all local handling.
@@ -23,8 +22,8 @@ import { createLogger } from "./logger.js";
 const FLUSH_GRACE_MS = 1000;
 
 interface ProcessGuardOptions {
-  /** Injected in tests — defaults to the shared winston logger tagged [process]. */
-  logger?: Pick<winston.Logger, "error">;
+  /** Injected in tests — defaults to the shared logger tagged [process]. */
+  logger?: Pick<Logger, "error">;
   /** Injected in tests — defaults to process.exit. */
   exit?: (code: number) => void;
 }

@@ -27,7 +27,7 @@ export function nodeCronLine(message: unknown, error?: unknown): string {
 }
 const nodeCronLog = createLogger("node-cron");
 // node-cron 4 logs through console with its own colours (e.g. "missed execution
-// at …" when the event loop stalls past a slot); send that through winston.
+// at …" when the event loop stalls past a slot); send that through our logger.
 cron.setLogger({
   info: (message) => nodeCronLog.info(message),
   warn: (message) => nodeCronLog.warn(message),
