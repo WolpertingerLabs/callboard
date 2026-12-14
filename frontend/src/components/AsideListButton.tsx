@@ -1,8 +1,8 @@
 /**
- * The chat header's list of this chat's asides: a "N asides" button opening a
- * menu, one row per aside, each opening it in the side panel. Hovering or
- * focusing a row emphasises that aside's highlighted passages. The button
- * and each row carry a dot for what an aside needs — a summon, a prompt
+ * The chat header's list of this chat's asides: a button showing the count
+ * (the words are in its accessible name and title) opening a menu, one row
+ * per aside, each opening it in the side panel. Hovering or focusing a row
+ * emphasises that aside's highlighted passages. The button and each row carry a dot for what an aside needs — a summon, a prompt
  * waiting, an unread reply, a live run (utils/asideAttention.ts); the chat's
  * own status in the header stays the chat's.
  *
@@ -91,7 +91,7 @@ export default function AsideListButton({
         style={HEADER_LIST_BUTTON_STYLE}
       >
         <MessageSquareQuote size={16} aria-hidden />
-        <span>{label}</span>
+        <span>{asides.length}</span>
         <AsideAttentionDot attention={attention} />
       </button>
       {asides.map((aside) => (

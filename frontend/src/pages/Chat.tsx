@@ -5180,8 +5180,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   // and only in the chat view, where the transcript they point into is mounted.
   // GalleryHeaderButton renders nothing while the gallery is empty.
   const showRenderButtons = !embedded && !!id && viewMode === "chat";
-  const renderListButton =
-    showRenderButtons && chatRenders.length > 0 ? <RenderListButton renders={chatRenders} onSelect={handleRenderSelect} compact={isMobile} /> : null;
+  const renderListButton = showRenderButtons && chatRenders.length > 0 ? <RenderListButton renders={chatRenders} onSelect={handleRenderSelect} /> : null;
   const galleryButton = showRenderButtons ? <GalleryHeaderButton /> : null;
 
   const page = (
