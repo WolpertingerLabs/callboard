@@ -8,7 +8,7 @@
  * of `?caller=`). Unmounting drops them too.
  */
 import { useEffect, useRef, useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation } from "react-router";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import type { AdminVaultItem } from "drawlatch-admin-types";
 import { api } from "../../api";
