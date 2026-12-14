@@ -41,6 +41,9 @@ function renderButton(active: string[], onOpen = vi.fn(), onEmphasize = vi.fn(),
 it("lists the asides, opens the one picked and emphasises the one hovered", () => {
   const { onOpen, onEmphasize } = renderButton([]);
   const button = screen.getByRole("button", { name: "2 asides in this chat" });
+  // The count alone, like the gallery button; the words stay in the name and title.
+  expect(button.textContent).toBe("2");
+  expect(button.getAttribute("title")).toBe("This chat's asides: 2 asides");
   expect(within(button).queryByTestId("running-dot")).toBeNull();
   fireEvent.click(button);
   const menu = screen.getByRole("menu", { name: "Asides of this chat" });

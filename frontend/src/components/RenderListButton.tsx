@@ -1,8 +1,9 @@
 /**
  * The chat header's list of this chat's artifacts and renders (see
- * utils/chatRenders.ts for what counts): an "N artifacts" button opening a
- * menu, newest first. Choosing a row scrolls the transcript to that render
- * and flashes it; it opens from there with its own fullscreen button.
+ * utils/chatRenders.ts for what counts): a button showing the count (the
+ * words are in its accessible name and title) opening a menu, newest first.
+ * Choosing a row scrolls the transcript to that render and flashes it; it
+ * opens from there with its own fullscreen button.
  *
  * It scrolls rather than opening the render from here because an HTML
  * artifact's fullscreen is its one live frame restyled (a second mount would
@@ -23,16 +24,7 @@ function KindIcon({ kind }: { kind: ChatRender["kind"] }) {
   return <Icon size={14} aria-hidden style={{ flexShrink: 0, color: "var(--text-muted)" }} />;
 }
 
-export default function RenderListButton({
-  renders,
-  onSelect,
-  compact = false,
-}: {
-  renders: readonly ChatRender[];
-  onSelect: (index: number) => void;
-  /** The mobile action bar: icon and count only (the bar is tight at phone widths); the accessible name keeps the words. */
-  compact?: boolean;
-}) {
+export default function RenderListButton({ renders, onSelect }: { renders: readonly ChatRender[]; onSelect: (index: number) => void }) {
   const { open, menuPos, wrapRef, menuRef, triggerRef, close, toggle, onMenuKeyDown, onTriggerKeyDown } = useHeaderMenu();
   const label = renderCountLabel(renders.length);
   const newestFirst = [...renders].reverse();
@@ -51,7 +43,7 @@ export default function RenderListButton({
         style={HEADER_LIST_BUTTON_STYLE}
       >
         <Shapes size={16} aria-hidden />
-        <span>{compact ? renders.length : label}</span>
+        <span>{renders.length}</span>
       </button>
       {open &&
         createPortal(
