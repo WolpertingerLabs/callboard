@@ -154,6 +154,20 @@ describe("LOG_LEVEL", () => {
     expect(stdout).toBe(line("warn", 33, '[logger] Unknown LOG_LEVEL "x\\n[2026-01-01 22:04:05] [error] forged"; using info'));
   });
 
+  it.each([
+    ["U+2028", "\u2028", "\\u2028"],
+    ["U+2029", "\u2029", "\\u2029"],
+    ["U+0085 (NEL)", "\u0085", "\\u0085"],
+    ["U+202A", "\u202a", "\\u202a"],
+    ["U+202E (RTL override)", "\u202e", "\\u202e"],
+    ["U+2066", "\u2066", "\\u2066"],
+    ["U+2069", "\u2069", "\\u2069"],
+  ])("escapes %s in the warning, which JSON.stringify leaves raw", async (_name, char, escaped) => {
+    (await load(`a${char}[2026-01-01 22:04:05] [error] forged`)).createLogger("m");
+    expect(stdout).toBe(line("warn", 33, `[logger] Unknown LOG_LEVEL "a${escaped}[2026-01-01 22:04:05] [error] forged"; using info`));
+    expect(stdout).not.toContain(char);
+  });
+
   it("is read once, on the first createLogger, not at import and not later", async () => {
     const mod = await load("error");
     process.env.LOG_LEVEL = "debug";
@@ -172,11 +186,13 @@ describe("describeLogLevel (the startup banner)", () => {
     ["  ", "info"],
     ["debug", "debug"],
     ["verbose", "verbose"],
-    ["WARN", 'warn (LOG_LEVEL "WARN")'],
-    [" error\n", 'error (LOG_LEVEL " error\\n")'],
+    ["DEBUG", 'debug (LOG_LEVEL "DEBUG")'],
+    [" verbose\n", 'verbose (LOG_LEVEL " verbose\\n")'],
     ["bogus", 'info (LOG_LEVEL "bogus" is unknown)'],
     ["x\n[error] forged", 'info (LOG_LEVEL "x\\n[error] forged" is unknown)'],
-  ])("%j → %s", async (level, expected) => {
+    ["a\u2028b\u2029c\u0085d", 'info (LOG_LEVEL "a\\u2028b\\u2029c\\u0085d" is unknown)'],
+    ["\u202eofni\u202c\u2066x\u2069", 'info (LOG_LEVEL "\\u202eofni\\u202c\\u2066x\\u2069" is unknown)'],
+  ])("%j → %s (every case here is at least info, so the banner is shown)", async (level, expected) => {
     expect((await load(level)).describeLogLevel()).toBe(expected);
   });
 
@@ -198,6 +214,24 @@ describe("addLogSinkForTests", () => {
     remove();
     createLogger("m").info("after");
     expect(seen).toEqual([line("info", 32, "[m] x")]);
+  });
+
+  it("a sink that logs doesn't recurse: the nested line goes to stdout only", async () => {
+    const { createLogger, addLogSinkForTests } = await load();
+    const log = createLogger("m");
+    const seen: string[] = [];
+    let calls = 0;
+    addLogSinkForTests((l) => {
+      calls++;
+      seen.push(l);
+      log.warn("from the sink");
+    });
+    log.info("x");
+    expect(calls).toBe(1);
+    expect(seen).toEqual([line("info", 32, "[m] x")]);
+    expect(stdout).toBe(line("info", 32, "[m] x") + line("warn", 33, "[m] from the sink"));
+    log.info("y");
+    expect(calls).toBe(2);
   });
 
   it("a throwing sink can't stop logging or other sinks", async () => {

@@ -39,17 +39,35 @@ function formatLine(level: Method, module: string, message: unknown): string {
   return `[${timestamp(new Date())}] [\u001b[${COLOURS[level]}m${level}\u001b[39m]${mod} ${text}`;
 }
 
+/**
+ * `JSON.stringify`, plus `\uXXXX` escapes for what it leaves raw but a log
+ * viewer may treat as a line break (U+0085, U+2028, U+2029) or that reorders
+ * the text on screen (bidi embeddings, overrides and isolates). For quoting an
+ * environment value in a log line.
+ */
+function quoteForLog(value: string | undefined): string {
+  return String(JSON.stringify(value)).replace(/[\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 const testSinks = new Set<(line: string) => void>();
+/** Set while sinks run, so a sink that logs doesn't recurse into the sinks. */
+let inSinks = false;
 
 function write(level: Method, module: string, message: unknown): void {
   const line = formatLine(level, module, message) + EOL;
   process.stdout.write(line);
-  for (const sink of testSinks) {
-    try {
-      sink(line);
-    } catch {
-      // A test's sink must never stop the daemon logging.
+  if (inSinks || testSinks.size === 0) return;
+  inSinks = true;
+  try {
+    for (const sink of testSinks) {
+      try {
+        sink(line);
+      } catch {
+        // A test's sink must never stop the daemon logging.
+      }
     }
+  } finally {
+    inSinks = false;
   }
 }
 
@@ -74,8 +92,8 @@ function ensureInitialized(): number {
   }
   effectiveLevel = DEFAULT_LEVEL;
   threshold = LEVELS[DEFAULT_LEVEL];
-  // JSON.stringify so a control character in the value can't forge a log line.
-  write("warn", "logger", `Unknown LOG_LEVEL ${JSON.stringify(rawLevel)}; using ${DEFAULT_LEVEL}`);
+  // Quoted so a control or line-breaking character in the value can't forge a log line.
+  write("warn", "logger", `Unknown LOG_LEVEL ${quoteForLog(rawLevel)}; using ${DEFAULT_LEVEL}`);
   return threshold;
 }
 
@@ -89,7 +107,7 @@ export function describeLogLevel(): string {
   ensureInitialized();
   if (rawLevel === undefined || rawLevel.trim() === "" || rawLevel === effectiveLevel) return effectiveLevel;
   const known = Object.hasOwn(LEVELS, rawLevel.trim().toLowerCase());
-  return `${effectiveLevel} (LOG_LEVEL ${JSON.stringify(rawLevel)}${known ? "" : " is unknown"})`;
+  return `${effectiveLevel} (LOG_LEVEL ${quoteForLog(rawLevel)}${known ? "" : " is unknown"})`;
 }
 
 function makeLogger(module: string): Logger {

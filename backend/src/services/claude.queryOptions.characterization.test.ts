@@ -80,7 +80,7 @@ vi.mock("../utils/logger.js", () => {
       (message: unknown): void => {
         logs.push({ module, level, message: String(message) });
       };
-    return { info: rec("info"), warn: rec("warn"), error: rec("error"), debug: rec("debug"), verbose: rec("verbose") };
+    return { info: rec("info"), warn: rec("warn"), error: rec("error"), debug: rec("debug") };
   };
   return { createLogger: make, default: () => make("root") };
 });

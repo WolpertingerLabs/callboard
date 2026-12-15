@@ -6,7 +6,6 @@ vi.mock("../utils/logger.js", () => ({
   createLogger: () => ({
     info: () => {},
     debug: () => {},
-    verbose: () => {},
     warn: (m: unknown) => logged.warn.push(String(m)),
     error: (m: unknown) => logged.error.push(String(m)),
   }),

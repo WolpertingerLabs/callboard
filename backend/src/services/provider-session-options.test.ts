@@ -20,7 +20,7 @@ vi.mock("./codex-execution-route.js", async (importOriginal) => ({
 const logged = vi.hoisted(() => [] as string[]);
 vi.mock("../utils/logger.js", () => {
   const record = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
-  const logger = { info: record, warn: record, error: record, debug: record, verbose: record };
+  const logger = { info: record, warn: record, error: record, debug: record };
   return { createLogger: () => logger, default: () => logger };
 });
 const { buildCodexExtras, CodexConfigUnreadableError, dropProtectedWritableRoots } = await import("./provider-session-options.js");
