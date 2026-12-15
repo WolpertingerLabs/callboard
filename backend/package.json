@@ -13,9 +13,8 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@openai/codex-sdk": "^0.177.3",
     "@wolpertingerlabs/computer-use": "*",
-    "@wolpertingerlabs/drawlatch": "1.0.75",
+    "@wolpertingerlabs/drawlatch": "1.0.76",
     "adm-zip": "^0.6.1",
-    "cookie-parser": "^1.4.7",
     "cron-parser": "^5.0.0",
     "dotenv": "^17.2.3",
     "express": "^5.2.1",
@@ -29,7 +28,6 @@
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",
-    "@types/cookie-parser": "^1.4.10",
     "@types/express": "^5.0.6",
     "@types/multer": "^2.0.0",
     "swagger-autogen": "^2.23.7"

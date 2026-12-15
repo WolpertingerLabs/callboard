@@ -84,8 +84,9 @@ it("says one artifact in the singular", () => {
   expect(screen.getByRole("button", { name: "1 artifact in this chat" })).toBeTruthy();
 });
 
-it("compact (mobile) shows the count alone but keeps the full accessible name", () => {
-  render(<RenderListButton renders={renders} onSelect={vi.fn()} compact />);
+it("shows the count alone, like the gallery button, but keeps the words in its accessible name and title", () => {
+  render(<RenderListButton renders={renders} onSelect={vi.fn()} />);
   const button = screen.getByRole("button", { name: "3 artifacts in this chat" });
   expect(button.textContent).toBe("3");
+  expect(button.getAttribute("title")).toBe("This chat's artifacts and renders: 3 artifacts");
 });

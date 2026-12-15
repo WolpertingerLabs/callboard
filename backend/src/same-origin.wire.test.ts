@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express } from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 import { apiBody, closeUnreadBodies, loginJsonBody } from "./utils/body-admission.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-same-origin-"));
@@ -56,7 +56,7 @@ const hit = (name: string) => (_req: express.Request, res: express.Response) => 
 function buildApp(): Express {
   const app = express();
   applyHttpHardening(app);
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.use(closeUnreadBodies);
   app.use("/api", requireAllowedIp);
   app.post("/api/auth/login", loginJsonBody(), loginHandler);

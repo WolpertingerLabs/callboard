@@ -56,7 +56,7 @@ ensureInstanceName();
 import { warnIfControlPathsUnprotected } from "./services/protected-paths.js";
 import { reportTrustedOrigins } from "./utils/same-origin.js";
 import { recordProtectedRoots } from "./services/protected-root-identity.js";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 import rateLimit from "express-rate-limit";
 import { CLIENT_KEY_LIMITER_VALIDATE, getClientKey } from "./utils/client-ip.js";
 import { applyHttpHardening } from "./utils/security-headers.js";
@@ -138,7 +138,7 @@ const PORT = (!isProduction && process.env.DEV_PORT_SERVER) || process.env.PORT 
 // Hardening headers, no X-Powered-By, and deliberately no CORS: every browser
 // client is same-origin. See applyHttpHardening.
 applyHttpHardening(app);
-app.use(cookieParser());
+app.use(parseCookies);
 
 // No body is read before a request is admitted: the allowlist, the rate
 // limiters and authentication all come first, and then each route gets a

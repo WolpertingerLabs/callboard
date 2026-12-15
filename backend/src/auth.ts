@@ -8,6 +8,7 @@ import { isIpAllowed } from "./utils/ip-allowlist.js";
 import { readAgentSettings } from "./services/agent-settings.js";
 import { createLogger } from "./utils/logger.js";
 import { isUnsafeMethod, sameOriginError } from "./utils/same-origin.js";
+import { cookieValue } from "./utils/cookies.js";
 import { AttemptStore } from "./utils/attempt-store.js";
 
 const log = createLogger("auth");
@@ -85,7 +86,7 @@ export function loginAttemptEntryCount(): number {
 /** A session cookie the request carried: which of the two names, and its raw value. */
 interface SessionCookie {
   name: string;
-  /** Raw cookie-parser value — usually a string, but a `j:` cookie parses to JSON. */
+  /** The raw cookie string; typed `unknown` because getSession, not the parser, validates it. */
   token: unknown;
   /** True for the `__Secure-` cookie: it is always written back Secure, the plain one never is. */
   secure: boolean;
@@ -103,7 +104,7 @@ function presentedSessionCookies(req: Request): SessionCookie[] {
     [SECURE_SESSION_COOKIE_NAME, true],
     [SESSION_COOKIE_NAME, false],
   ] as const) {
-    const token: unknown = req.cookies?.[name];
+    const token: unknown = cookieValue(req, name);
     if (token !== undefined && token !== "") presented.push({ name, token, secure });
   }
   return presented;

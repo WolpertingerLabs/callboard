@@ -23,7 +23,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import cookieParser from "cookie-parser";
+import { parseCookies } from "./utils/cookies.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-bearer-scope-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
@@ -133,7 +133,7 @@ beforeAll(async () => {
   // Assembled in index.ts order: cookies, JSON, login ahead of auth, then
   // requireAuth in front of every other /api route.
   const app = express();
-  app.use(cookieParser());
+  app.use(parseCookies);
   app.use(express.json());
   app.post("/api/auth/login", loginHandler);
   app.use("/api", requireAuth);
