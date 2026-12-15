@@ -16,9 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Request, Response } from "express";
-import { Writable } from "node:stream";
-import winston from "winston";
-import getLogger from "../utils/logger.js";
+import { addLogSinkForTests } from "../utils/logger.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "callboard-agent-settings-unreadable-"));
 process.env.CALLBOARD_DATA_DIR = tmpRoot;
@@ -192,14 +190,7 @@ describe("the read error never carries file contents", () => {
   ])("%s: GET, every 503, the MCP tool and the log stay clean", async (_label, contents) => {
     writeFileSync(SETTINGS_FILE, contents);
     const logged: string[] = [];
-    const sink = new Writable({
-      write(chunk, _enc, done) {
-        logged.push(String(chunk));
-        done();
-      },
-    });
-    const transport = new winston.transports.Stream({ stream: sink });
-    getLogger().add(transport);
+    const removeSink = addLogSinkForTests((line) => logged.push(line));
     try {
       const outputs: string[] = [];
       const get = await call("get", "/", undefined);
@@ -222,7 +213,7 @@ describe("the read error never carries file contents", () => {
       expect(leaks(outputs.join("\n"))).toEqual([]);
       expect(leaks(logged.join(""))).toEqual([]);
     } finally {
-      getLogger().remove(transport);
+      removeSink();
     }
   });
 });

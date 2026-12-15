@@ -23,10 +23,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type winston from "winston";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { AnyToolDefinition, ToolServerSpec } from "../ports/tools.js";
+import type { Logger } from "../../utils/logger.js";
 
 export interface SocketToolServerOptions {
   /**
@@ -34,7 +34,7 @@ export interface SocketToolServerOptions {
    * server …"`) and the socket's temp dir (`cb-<label>-mcp-`).
    */
   label: string;
-  log: winston.Logger;
+  log: Logger;
   /** MCP server `instructions`, sent once per session in `initialize`. */
   instructions?: string;
   /**

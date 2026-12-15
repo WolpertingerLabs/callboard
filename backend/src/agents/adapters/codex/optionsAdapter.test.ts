@@ -19,7 +19,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // Captures the adapter's warn lines; the rest of the logger is inert.
 const logWarn = vi.hoisted(() => vi.fn());
 vi.mock("../../../utils/logger.js", () => {
-  const logger = { info: () => {}, warn: logWarn, error: () => {}, debug: () => {}, verbose: () => {} };
+  const logger = { info: () => {}, warn: logWarn, error: () => {}, debug: () => {} };
   return { createLogger: () => logger, default: () => logger };
 });
 import type { DefaultPermissions } from "shared/types/index.js";

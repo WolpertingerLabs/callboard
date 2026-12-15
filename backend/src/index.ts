@@ -101,7 +101,7 @@ import { cardsRouter } from "./routes/cards.js";
 import { spacesRouter } from "./routes/spaces.js";
 import { apiKeysRouter } from "./routes/api-keys.js";
 import { loginHandler, logoutHandler, checkAuthHandler, requireAllowedIp, requireAuth, requireSessionAuth, changePasswordHandler } from "./auth.js";
-import { createLogger } from "./utils/logger.js";
+import { createLogger, describeLogLevel } from "./utils/logger.js";
 import { installProcessGuards } from "./utils/process-guards.js";
 import { sweepTrash } from "./utils/worktree-trash.js";
 import { startUploadRetention } from "./services/upload-retention.js";
@@ -553,7 +553,7 @@ server.once("listening", () => {
   // directory's own: see sandbox-containers.ts.
   // The drain hook (outbox copy, keep-for-recovery) is installed before the first pass drains a crashed run's sandboxes.
   startSandboxReaper({ drainBeforeDestroy: sandboxDrainHook, afterPass: sandboxAfterReaperPass });
-  log.info(`Log level: ${process.env.LOG_LEVEL || "info"}`);
+  log.info(`Log level: ${describeLogLevel()}`);
   log.info(`Config: ${ENV_FILE}`);
   warnIfControlPathsUnprotected();
   reportTrustedOrigins(log);
