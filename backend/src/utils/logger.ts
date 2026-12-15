@@ -60,16 +60,36 @@ function write(level: Method, module: string, message: unknown): void {
  * `LOG_LEVEL` is process environment only.
  */
 let threshold: number | null = null;
+/** The level name in effect, and the `LOG_LEVEL` value it came from (set with `threshold`). */
+let effectiveLevel = DEFAULT_LEVEL;
+let rawLevel: string | undefined;
 
 function ensureInitialized(): number {
   if (threshold !== null) return threshold;
-  const raw = process.env.LOG_LEVEL;
-  const name = (raw ?? "").trim().toLowerCase() || DEFAULT_LEVEL;
-  if (Object.hasOwn(LEVELS, name)) return (threshold = LEVELS[name]);
+  rawLevel = process.env.LOG_LEVEL;
+  const name = (rawLevel ?? "").trim().toLowerCase() || DEFAULT_LEVEL;
+  if (Object.hasOwn(LEVELS, name)) {
+    effectiveLevel = name;
+    return (threshold = LEVELS[name]);
+  }
+  effectiveLevel = DEFAULT_LEVEL;
   threshold = LEVELS[DEFAULT_LEVEL];
   // JSON.stringify so a control character in the value can't forge a log line.
-  write("warn", "logger", `Unknown LOG_LEVEL ${JSON.stringify(raw)}; using ${DEFAULT_LEVEL}`);
+  write("warn", "logger", `Unknown LOG_LEVEL ${JSON.stringify(rawLevel)}; using ${DEFAULT_LEVEL}`);
   return threshold;
+}
+
+/**
+ * The level in effect, for the startup banner: `debug`, or with the raw
+ * `LOG_LEVEL` (JSON-quoted) when it isn't written exactly that way, e.g.
+ * `warn (LOG_LEVEL " WARN")` or `info (LOG_LEVEL "bogus" is unknown)`.
+ * An unset or blank `LOG_LEVEL` is just the default.
+ */
+export function describeLogLevel(): string {
+  ensureInitialized();
+  if (rawLevel === undefined || rawLevel.trim() === "" || rawLevel === effectiveLevel) return effectiveLevel;
+  const known = Object.hasOwn(LEVELS, rawLevel.trim().toLowerCase());
+  return `${effectiveLevel} (LOG_LEVEL ${JSON.stringify(rawLevel)}${known ? "" : " is unknown"})`;
 }
 
 function makeLogger(module: string): Logger {

@@ -165,6 +165,29 @@ describe("LOG_LEVEL", () => {
   });
 });
 
+describe("describeLogLevel (the startup banner)", () => {
+  it.each([
+    [undefined, "info"],
+    ["", "info"],
+    ["  ", "info"],
+    ["debug", "debug"],
+    ["verbose", "verbose"],
+    ["WARN", 'warn (LOG_LEVEL "WARN")'],
+    [" error\n", 'error (LOG_LEVEL " error\\n")'],
+    ["bogus", 'info (LOG_LEVEL "bogus" is unknown)'],
+    ["x\n[error] forged", 'info (LOG_LEVEL "x\\n[error] forged" is unknown)'],
+  ])("%j → %s", async (level, expected) => {
+    expect((await load(level)).describeLogLevel()).toBe(expected);
+  });
+
+  it("reports the level read at init, not the environment now", async () => {
+    const mod = await load("error");
+    mod.createLogger("m");
+    process.env.LOG_LEVEL = "debug";
+    expect(mod.describeLogLevel()).toBe("error");
+  });
+});
+
 describe("addLogSinkForTests", () => {
   it("gets exactly what is written to stdout, only for lines that pass the level", async () => {
     const { createLogger, addLogSinkForTests } = await load();
