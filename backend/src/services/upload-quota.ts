@@ -187,8 +187,13 @@ export function activeUploadRequests(): number {
 function removeTemp(budget: UploadBudget | undefined, name: string): void {
   budget?.temps.delete(name);
   liveTemps.delete(name);
+  // A temp that cannot be removed is only logged: it is out of `liveTemps`
+  // now, so the periodic sweep tries again. Nothing relies on it being gone
+  // (commitUpload refuses a closed request's files whether or not they are).
   try {
-    unlinkKnownFile(DATA_DIR, [UPLOAD_TMP_DIR_NAME], name);
+    if (unlinkKnownFile(DATA_DIR, [UPLOAD_TMP_DIR_NAME], name) === "refused") {
+      log.warn(`Refused to remove temporary upload ${name}: not a regular file in ${UPLOAD_TMP_DIR_NAME}/, or that directory is not where it should be`);
+    }
   } catch (err) {
     log.warn(`Could not remove temporary upload ${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -313,9 +318,21 @@ export const uploadStorage: multer.StorageEngine = new BoundedDiskStorage();
 /**
  * Move an uploaded temporary file into `images/` as `storedAs`, turning its
  * reservation into stored bytes. Throws if it cannot.
+ *
+ * A request whose response has already closed is refused: `settle` has
+ * released its reservation, so committing would store bytes nobody holds
+ * reserved (and releasing them again would eat another request's). Its
+ * temporary file is removed (again: settle's unlink may have failed). The
+ * response can close first: multer calls `next()` only once the last file's
+ * write has finished, and a client that drops the connection after sending
+ * the whole body closes the response before that.
  */
 export function commitUpload(req: Request, file: UploadedFile, storedAs: string): string {
   const budget = budgets.get(req);
+  if (budget?.closed) {
+    removeTemp(budget, file.tempName);
+    throw new UploadRefusal(400, "upload_closed", "The upload was closed before it was stored.");
+  }
   const dest = join(IMAGES_DIR, storedAs);
   mkdirSync(IMAGES_DIR, { recursive: true });
   try {
