@@ -249,6 +249,10 @@ describe("refreshEngineStatuses — overlapping runs", () => {
     held[0].resolve(marked("1.0.0"));
     await recheck;
 
+    // Nothing is held from here on. Should the cache be empty, the throttled
+    // call's fallback assembly answers at once with its own marker, so a
+    // regression fails on the assertion below rather than on a timeout.
+    mocks.getLatestVersions.mockResolvedValue(marked("9.9.9"));
     const throttled = await refreshEngineStatuses();
     expect(throttled.probed).toBe(false);
     expect(markerOf(throttled.engines)).toBe("1.0.0");
