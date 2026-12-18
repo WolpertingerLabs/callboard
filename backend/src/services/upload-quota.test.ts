@@ -13,7 +13,8 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -165,6 +166,43 @@ describe("commit after the response closed", () => {
     expect(ImageStorageService.storeUpload(a.req, fileA).success).toBe(false);
     expect(usage().reserved).toBe(KB);
     expect(usage().used).toBe(usedBefore);
+    b.res.emit("close");
+    expect(usage().reserved).toBe(0);
+  });
+});
+
+describe("commit for a request that was never admitted", () => {
+  it("is refused, its temporary file removed, and another request's reservation untouched", async () => {
+    const b = admit();
+    await receive(b, Buffer.alloc(KB, 2));
+    const usedBefore = usage().used;
+    expect(usage().reserved).toBe(KB);
+
+    // A temporary file handed to commitUpload with a request admitUpload never saw.
+    mkdirSync(TMP, { recursive: true });
+    const tempName = `${randomUUID()}.part`;
+    const path = join(TMP, tempName);
+    writeFileSync(path, Buffer.alloc(KB, 3));
+    const stray = {
+      fieldname: "images",
+      originalname: "stray.txt",
+      encoding: "7bit",
+      mimetype: "text/plain",
+      path,
+      size: KB,
+      sha256: "0".repeat(64),
+      tempName,
+    } as unknown as UploadedFile;
+
+    const result = ImageStorageService.storeUpload({ headers: {} } as unknown as Request, stray);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not admitted/);
+    expect(result.error).not.toContain(DATA);
+    expect(usage().reserved).toBe(KB); // b's reservation is still whole
+    expect(usage().used).toBe(usedBefore);
+    expect(list(IMAGES)).toEqual([]);
+    expect(existsSync(path)).toBe(false);
+
     b.res.emit("close");
     expect(usage().reserved).toBe(0);
   });

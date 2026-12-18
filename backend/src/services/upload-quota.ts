@@ -329,7 +329,14 @@ export const uploadStorage: multer.StorageEngine = new BoundedDiskStorage();
  */
 export function commitUpload(req: Request, file: UploadedFile, storedAs: string): string {
   const budget = budgets.get(req);
-  if (budget?.closed) {
+  // A request admitUpload never saw holds no reservation for this file, so
+  // releasing `file.size` would eat another request's. The storage engine
+  // already refuses such files; this does not rely on the routes using it.
+  if (!budget) {
+    removeTemp(undefined, file.tempName);
+    throw new UploadRefusal(400, "upload_not_admitted", "The upload was not admitted.");
+  }
+  if (budget.closed) {
     removeTemp(budget, file.tempName);
     throw new UploadRefusal(400, "upload_closed", "The upload was closed before it was stored.");
   }
@@ -342,10 +349,8 @@ export function commitUpload(req: Request, file: UploadedFile, storedAs: string)
     copyFileSync(file.path, dest);
     removeTemp(budget, file.tempName);
   }
-  if (budget) {
-    budget.temps.delete(file.tempName);
-    budget.reserved = Math.max(0, budget.reserved - file.size);
-  }
+  budget.temps.delete(file.tempName);
+  budget.reserved = Math.max(0, budget.reserved - file.size);
   liveTemps.delete(file.tempName);
   releaseReservation(file.size);
   noteUploadStored(file.size);
