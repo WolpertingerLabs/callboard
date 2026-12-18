@@ -165,3 +165,121 @@ describe("refreshEngineStatuses — single flight", () => {
     expect(mocks.forceRefreshSdkInfo).toHaveBeenCalledTimes(2);
   });
 });
+
+/**
+ * Overlapping runs, settled in a chosen order.
+ *
+ * Each run's assembly awaits `getLatestVersions` before anything else, so
+ * holding that promise open holds the run, and resolving the held promises in a
+ * chosen order decides which run settles first. The registry answer doubles as
+ * a marker: the Claude Code row's `latestVersion` says which run produced a list.
+ */
+describe("refreshEngineStatuses — overlapping runs", () => {
+  type Answer = Record<string, { version?: string; stale: boolean }>;
+  interface Held {
+    resolve: (answer: Answer) => void;
+    reject: (err: Error) => void;
+  }
+  let held: Held[];
+
+  const marked = (version: string): Answer => ({ "@anthropic-ai/claude-code": { version, stale: false } });
+  const markerOf = (engines: { id: string; latestVersion?: string }[]) => engines.find((e) => e.id === "claude-code")?.latestVersion;
+
+  /** Let microtasks run until `n` assemblies are parked on the registry call. */
+  async function untilHeld(n: number): Promise<void> {
+    for (let i = 0; i < 1_000 && held.length < n; i++) await Promise.resolve();
+    expect(held).toHaveLength(n);
+  }
+
+  beforeEach(() => {
+    held = [];
+    mocks.getLatestVersions.mockImplementation(() => new Promise<Answer>((resolve, reject) => held.push({ resolve, reject })));
+  });
+
+  it("keeps the newer run's result when an older Recheck settles after it", async () => {
+    // The model-checked trace: Recheck probes before an install has finished,
+    // the install's forced refresh probes after, and the forced one settles first.
+    const recheck = refreshEngineStatuses();
+    await untilHeld(1);
+    const forced = refreshEngineStatuses({ force: true });
+    await untilHeld(2);
+
+    held[1].resolve(marked("2.0.0")); // forced: after the install
+    const forcedResult = await forced;
+    held[0].resolve(marked("1.0.0")); // Recheck: before it
+    const recheckResult = await recheck;
+
+    // Each caller gets what its own run probed …
+    expect(markerOf(forcedResult.engines)).toBe("2.0.0");
+    expect(markerOf(recheckResult.engines)).toBe("1.0.0");
+    expect(recheckResult.probed).toBe(true);
+
+    // … but the throttle replays the newer one.
+    const throttled = await refreshEngineStatuses();
+    expect(throttled.probed).toBe(false);
+    expect(markerOf(throttled.engines)).toBe("2.0.0");
+    expect(throttled.engines).toBe(forcedResult.engines);
+  });
+
+  it("publishes the newer run's result when it also settles last", async () => {
+    const recheck = refreshEngineStatuses();
+    await untilHeld(1);
+    const forced = refreshEngineStatuses({ force: true });
+    await untilHeld(2);
+
+    held[0].resolve(marked("1.0.0"));
+    await recheck;
+    held[1].resolve(marked("2.0.0"));
+    await forced;
+
+    const throttled = await refreshEngineStatuses();
+    expect(markerOf(throttled.engines)).toBe("2.0.0");
+  });
+
+  it("still publishes an older run's result if the newer run threw", async () => {
+    // Its answer is then the freshest there is; refusing it would leave the
+    // cache holding something older than both.
+    const recheck = refreshEngineStatuses();
+    await untilHeld(1);
+    const forced = refreshEngineStatuses({ force: true });
+    await untilHeld(2);
+
+    held[1].reject(new Error("registry down"));
+    await expect(forced).rejects.toThrow("registry down");
+    held[0].resolve(marked("1.0.0"));
+    await recheck;
+
+    // Nothing is held from here on. Should the cache be empty, the throttled
+    // call's fallback assembly answers at once with its own marker, so a
+    // regression fails on the assertion below rather than on a timeout.
+    mocks.getLatestVersions.mockResolvedValue(marked("9.9.9"));
+    const throttled = await refreshEngineStatuses();
+    expect(throttled.probed).toBe(false);
+    expect(markerOf(throttled.engines)).toBe("1.0.0");
+  });
+
+  it("does not let a run from before a throttle reset repopulate the cache", async () => {
+    // The run settles into the cache the reset just emptied, with nothing newer
+    // published to outrank it. The next run throws, so the throttled call has
+    // only the cache to replay — and must fall back to a fresh assembly rather
+    // than serve the pre-reset answer.
+    const stale = refreshEngineStatuses();
+    await untilHeld(1);
+    resetEngineRefreshThrottle();
+    held[0].resolve(marked("1.0.0"));
+    const staleResult = await stale;
+    expect(markerOf(staleResult.engines)).toBe("1.0.0");
+
+    const failed = refreshEngineStatuses();
+    await untilHeld(2);
+    held[1].reject(new Error("registry down"));
+    await expect(failed).rejects.toThrow("registry down");
+
+    const throttled = refreshEngineStatuses();
+    await untilHeld(3);
+    held[2].resolve(marked("3.0.0"));
+    const result = await throttled;
+    expect(result.probed).toBe(false);
+    expect(markerOf(result.engines)).toBe("3.0.0");
+  });
+});
