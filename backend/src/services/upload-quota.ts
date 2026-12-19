@@ -202,8 +202,13 @@ export function activeUploadRequests(): number {
 function removeTemp(budget: UploadBudget | undefined, name: string): void {
   budget?.temps.delete(name);
   liveTemps.delete(name);
+  // A temp that cannot be removed is only logged: it is out of `liveTemps`
+  // now, so the periodic sweep tries again. Nothing relies on it being gone
+  // (commitUpload refuses a closed request's files whether or not they are).
   try {
-    unlinkKnownFile(DATA_DIR, [UPLOAD_TMP_DIR_NAME], name);
+    if (unlinkKnownFile(DATA_DIR, [UPLOAD_TMP_DIR_NAME], name) === "refused") {
+      log.warn(`Refused to remove temporary upload ${name}: not a regular file in ${UPLOAD_TMP_DIR_NAME}/, or that directory is not where it should be`);
+    }
   } catch (err) {
     log.warn(`Could not remove temporary upload ${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -354,9 +359,28 @@ export const uploadStorage: multer.StorageEngine = new BoundedDiskStorage();
  * reservation into stored bytes. Throws if it cannot, leaving nothing in
  * `images/`: the temporary file and its reservation stay the request's, and go
  * when its response closes.
+ *
+ * A request whose response has already closed is refused: `settle` has
+ * released its reservation, so committing would store bytes nobody holds
+ * reserved (and releasing them again would eat another request's). Its
+ * temporary file is removed (again: settle's unlink may have failed). The
+ * response can close first: multer calls `next()` only once the last file's
+ * write has finished, and a client that drops the connection after sending
+ * the whole body closes the response before that.
  */
 export function commitUpload(req: Request, file: UploadedFile, storedAs: string): string {
   const budget = budgets.get(req);
+  // A request admitUpload never saw holds no reservation for this file, so
+  // releasing `file.size` would eat another request's. The storage engine
+  // already refuses such files; this does not rely on the routes using it.
+  if (!budget) {
+    removeTemp(undefined, file.tempName);
+    throw new UploadRefusal(400, "upload_not_admitted", "The upload was not admitted.");
+  }
+  if (budget.closed) {
+    removeTemp(budget, file.tempName);
+    throw new UploadRefusal(400, "upload_closed", "The upload was closed before it was stored.");
+  }
   const dest = join(IMAGES_DIR, storedAs);
   mkdirSync(IMAGES_DIR, { recursive: true });
   try {
@@ -375,10 +399,8 @@ export function commitUpload(req: Request, file: UploadedFile, storedAs: string)
     // sweep takes it (it is no longer live).
     removeTemp(budget, file.tempName);
   }
-  if (budget) {
-    budget.temps.delete(file.tempName);
-    budget.reserved = Math.max(0, budget.reserved - file.size);
-  }
+  budget.temps.delete(file.tempName);
+  budget.reserved = Math.max(0, budget.reserved - file.size);
   liveTemps.delete(file.tempName);
   releaseReservation(file.size);
   noteUploadStored(file.size);
