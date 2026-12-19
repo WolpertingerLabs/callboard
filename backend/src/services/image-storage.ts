@@ -7,19 +7,38 @@ import type { StoredImage, ImageUploadResult } from "shared/types/index.js";
 import { isImageAttachmentType, maxAttachmentBytes, safeFileName } from "shared/types/index.js";
 import { DATA_DIR } from "../utils/paths.js";
 import { unlinkKnownFile } from "../utils/safe-unlink.js";
+import { createLogger } from "../utils/logger.js";
 import {
   commitUpload,
+  describeError,
+  fsErrorCode,
   IMAGES_DIR,
   IMAGES_DIR_NAME,
   noteUploadRemoved,
   noteUploadStored,
   storeFullMessage,
+  UploadRefusal,
   uploadStoreHasRoom,
   type UploadedFile,
 } from "./upload-quota.js";
 import { markUploadsReferenced } from "./upload-retention.js";
 
 export type { StoredImage, ImageUploadResult };
+
+const log = createLogger("image-storage");
+
+/**
+ * What the client is told when storing `originalName` failed: a refusal of
+ * ours as it is (its message is ours, and names no path), anything else as a
+ * fixed sentence with its errno code. Never an fs error's message, which
+ * carries absolute paths in the data directory; that goes to the log.
+ */
+function storeFailure(error: unknown, originalName: string): string {
+  if (error instanceof UploadRefusal) return error.message;
+  log.error(`Could not store upload ${JSON.stringify(originalName)}: ${describeError(error)}`);
+  const code = fsErrorCode(error);
+  return `Could not store ${originalName}${code ? ` (${code})` : ""}.`;
+}
 
 // Ensure images directory exists
 mkdirSync(IMAGES_DIR, { recursive: true });
@@ -144,10 +163,7 @@ export class ImageStorageService {
         image,
       };
     } catch (error) {
-      return {
-        success: false,
-        error: `Failed to store image: ${error instanceof Error ? error.message : "Unknown error"}`,
-      };
+      return { success: false, error: storeFailure(error, originalName) };
     }
   }
 
@@ -180,7 +196,7 @@ export class ImageStorageService {
         },
       };
     } catch (error) {
-      return { success: false, error: `Failed to store ${file.originalname}: ${error instanceof Error ? error.message : "Unknown error"}` };
+      return { success: false, error: storeFailure(error, file.originalname) };
     }
   }
 
