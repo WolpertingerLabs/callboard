@@ -108,9 +108,10 @@ const startedTurnUnderGuard = new Set<string>();
 const scheduledReplay = new Map<string, boolean>();
 
 /**
- * Per chat, how many replays in a row were scheduled by a replay that started
- * no turn. Every miss comes from a real event, so a chain like that ends on
- * its own after a few links; this is the backstop for one that doesn't.
+ * Per chat, how many guard holds by replays in a row started no turn (a full
+ * replay holds the guard twice: its hook, then `tryDeliver`). Every miss
+ * comes from a real event, so a chain like that ends on its own after a few
+ * links; this is the backstop for one that doesn't.
  */
 const replayChain = new Map<string, number>();
 const MAX_REPLAY_CHAIN = 8;
@@ -179,22 +180,27 @@ function takeGuard(chatId: string, origin: IdleOrigin, replay: "full" | "hook" =
  *    during it (a child finishing) would otherwise leave its ready callback
  *    on an idle chat until some session anywhere stopped.
  *
- * What is still dropped, with a warning: a stop missed during a replay that
- * ran `tryDeliver` and started no turn. That replay's own pass found nothing
- * to start, or every start it tried was refused or failed before
- * registering; replaying it again is the loop that dropping it prevents (a
- * failing callback send retried forever). What that stop was for — a callback
- * or notice that became due during the replay — stays queued and is retried
- * the next time idle handling runs for the chat (its next stop, any session's
- * stop for a ready callback, Resume, a newly queued notice), as after any
- * failed callback send.
+ * What is still dropped, with a warning: a full wakeup — a stop, Resume, a
+ * notice's wakeup, Dismiss of an interrupted run, or a replay finding the
+ * guard held — missed while a full replay's `tryDeliver` held the guard and
+ * started no turn. (Missed during its hook half, it is harmless: the
+ * `tryDeliver` half follows at once.) That replay's own pass found nothing to
+ * start, or every start it tried was refused or failed; replaying it again is
+ * the loop that dropping it prevents (a failing callback send retried
+ * forever). What stays queued is a callback or notice that became due during
+ * the replay; it is retried the next time idle handling runs for the chat
+ * (its next stop, any session's stop for a ready callback, Resume, a newly
+ * queued notice), as after any failed callback send. A held message is not
+ * stranded this way: the failing send's own abandoned start is a
+ * held-messages-only miss, which gets its hook-only replay.
  *
  * Bounded: a link that starts no turn either used up a held item (a start
  * that fails marks it failed) or needs a fresh miss from outside the chain
  * (another session stopping, a user's abandoned start), so such chains end
  * within a few links. {@link MAX_REPLAY_CHAIN} is the hard backstop: past
- * that many replays in a row that started no turn, a miss is dropped as
- * above. Each link is a separate `setImmediate`, so even then nothing spins.
+ * that many replay guard holds in a row that started no turn, a miss is
+ * dropped as above. Each link is a separate `setImmediate`, so even then
+ * nothing spins.
  */
 function releaseGuard(chatId: string): void {
   delivering.delete(chatId);
@@ -203,9 +209,12 @@ function releaseGuard(chatId: string): void {
   const startedTurn = startedTurnUnderGuard.delete(chatId);
   const full = missedWhileGuarded.delete(chatId);
   const heldOnly = heldOnlyMissWhileGuarded.delete(chatId);
-  // Replays in a row that started no turn, ending with this guard holder.
+  // Replay guard holds in a row that started no turn, ending with this one.
+  // Carried through a hold that missed nothing: a full replay holds the guard
+  // twice (hook, then tryDeliver), and its quiet hook half must not reset it.
   const links = replayKind && !startedTurn ? (replayChain.get(chatId) ?? 0) + 1 : 0;
-  replayChain.delete(chatId);
+  if (links) replayChain.set(chatId, links);
+  else replayChain.delete(chatId);
   if (!full && !heldOnly) return;
   const replayFull = full && (replayKind !== "full" || startedTurn);
   if (!replayFull && !heldOnly) {
@@ -213,10 +222,9 @@ function releaseGuard(chatId: string): void {
     return;
   }
   if (links > MAX_REPLAY_CHAIN) {
-    log.warn(`Idle wakeup for ${chatId} missed after ${links} replays in a row that started no turn — not replaying again; it retries on the next stop`);
+    log.warn(`Idle wakeup for ${chatId} missed after ${links} replay passes in a row that started no turn — not replaying again; it retries on the next stop`);
     return;
   }
-  if (links) replayChain.set(chatId, links);
   const pending = scheduledReplay.get(chatId);
   if (pending !== undefined) {
     if (replayFull) scheduledReplay.set(chatId, true);
@@ -227,9 +235,13 @@ function releaseGuard(chatId: string): void {
     const asFull = scheduledReplay.get(chatId);
     scheduledReplay.delete(chatId);
     const replay = asFull ? handleChatIdle(chatId, "replay") : runIdleHook(chatId, "replay", "hook");
-    void replay.catch((err) => {
-      log.error(`Replayed idle handling for ${chatId} failed: ${err?.message ?? err}`);
-    });
+    void replay
+      .catch((err) => {
+        log.error(`Replayed idle handling for ${chatId} failed: ${err?.message ?? err}`);
+      })
+      // Nothing pending and nobody holding the guard: the chain ended here
+      // (this replay scheduled no other, or took no guard at all).
+      .finally(() => scheduledReplay.has(chatId) || delivering.has(chatId) || replayChain.delete(chatId));
   });
 }
 

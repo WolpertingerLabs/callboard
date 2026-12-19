@@ -779,6 +779,47 @@ describe("wakeups missed during a replay", () => {
     }
   });
 
+  it("a chain alternating full and hook-only replays is capped too", async () => {
+    // Realistic (microtask) sends. A callback whose send always fails: each
+    // failure's own abandoned start gets a hook-only replay, and a
+    // pathological hook records a full miss in every hook-only pass, so a full
+    // replay follows — whose hook half records nothing, and whose send fails
+    // again. The chain count must carry across that quiet hook half.
+    ioPreflight = false;
+    const id = chat();
+    ready.set(id, [{ id: "cb-alt", childChatId: "child-alt", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    let sentSinceHook = false;
+    duringPreflight = (chatId) => {
+      if (chatId === id) sentSinceHook = true;
+    };
+    let hookCalls = 0;
+    setIdleDeliveryHook(async (chatId) => {
+      if (chatId !== id) return false;
+      hookCalls++;
+      // Right after a failed send, this pass is the hook-only replay of its abandoned start.
+      const hookOnlyPass = sentSinceHook;
+      sentSinceHook = false;
+      if (hookOnlyPass) void handleChatIdle(chatId);
+      return false;
+    });
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      await settleIo();
+      const after = { hookCalls, sendAttempts };
+      await settleIo();
+      expect({ hookCalls, sendAttempts }).toEqual(after); // quiescent
+      // Uncapped, it runs until the stub stops emitting abandoned starts
+      // (SEND_ATTEMPT_LIMIT, 26 sends). Capped: the first pass, then replays
+      // until MAX_REPLAY_CHAIN (8) guard holds in a row have started no turn.
+      expect(sendAttempts).toBe(4);
+      expect(hookCalls).toBe(7);
+      expect(ready.get(id)).toHaveLength(1); // still ready: it retries on the next stop
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
+  });
+
   it("misses from two guard holders before the replay runs share one replay", async () => {
     // Realistic (microtask) sends, so both holders release before the
     // setImmediate replay fires: one pending replay per chat.
