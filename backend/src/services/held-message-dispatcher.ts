@@ -37,7 +37,7 @@ import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { API_PROFILE_CHANGED, storedApiProfile } from "./expected-api-profile.js";
 import { HELD_PROFILE_CHANGED_REASON } from "./held-message-service.js";
 import type { EventEmitter } from "events";
-import { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } from "./held-message-service.js";
+import { heldMessageService, PAUSE_REASON_BLOCKED, PAUSE_REASON_STOPPED, PAUSE_REASON_STOPPED_MID_SEND } from "./held-message-service.js";
 import { sessionRegistry, StartPreemptedError, type StartYield } from "./session-registry.js";
 import { setIdleDeliveryHook, storedChatRecord } from "./session-completion-handler.js";
 import { startChatTurn, type ChatTurnRequest, type ChatTurnResult } from "./chat-turn.js";
@@ -248,6 +248,10 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
       // never silently consumed by a turn that is cut off before it begins.
       abortStartedRun(chatId, result.emitter);
       heldMessageService.update(chatId, item.id, { state: "paused", reason: PAUSE_REASON_STOPPED_MID_SEND });
+      // And whatever is queued behind it waits with it, as behind a failure:
+      // claimNext skips paused items, so the next one would otherwise go out
+      // ahead of this one. (After a Stop the route has paused them already.)
+      heldMessageService.pause(chatId, PAUSE_REASON_BLOCKED);
       log.info(`Held message ${item.id} on ${chatId} ${flight.cancelled ? "stopped by the user" : "overtaken by another start"} as it started — paused`);
       return false;
     }
@@ -265,8 +269,16 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
     return true;
   } catch (err: unknown) {
     if (err instanceof StartPreemptedError) {
-      // Gave way before stopping anything or writing the chat's settings:
-      // back in its place, sent when the other start's turn ends.
+      // Gave way before stopping anything or writing the chat's settings.
+      // The user pressed Stop while it was starting: it stays stopped, as
+      // when the Stop is the only thing that happened (the route paused the
+      // rest of the queue). Otherwise back in its place, sent when the other
+      // start's turn ends.
+      if (flight.cancelled) {
+        heldMessageService.update(chatId, item.id, { state: "paused", reason: PAUSE_REASON_STOPPED });
+        log.info(`Held message ${item.id} on ${chatId} stopped by the user, then overtaken by another start — paused`);
+        return false;
+      }
       heldMessageService.unclaim(chatId, item.id);
       log.info(`Held message ${item.id} on ${chatId} gave way to another start — queued again`);
       return false;

@@ -1063,6 +1063,14 @@ export interface SendMessageOptions {
    * chat's yielding starts.
    */
   yieldTo?: StartYield;
+  /**
+   * With `yieldTo`: chat-metadata fields this turn runs on (a held message's
+   * model / effort, `lastBranch`) that are persisted only at the commit
+   * point, once the start can no longer give way. Written any earlier, a
+   * start that then yields would leave them on the chat, and the turn it
+   * yielded to would run on another message's settings.
+   */
+  commitMetadata?: Record<string, unknown>;
   /** For new chats: the working directory (used as cwd for the SDK, also stored with chat) */
   folder?: string;
   /** For new chats: initial permission settings */
@@ -1459,6 +1467,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
     const resolvedChat = needsProvenance ? findChat(opts.chatId, false) : null;
     if (resolvedChat?._provider_resolution_error) throw new Error(resolvedChat._provider_resolution_error);
     initialMetadata = needsProvenance ? parseChatMetadata(resolvedChat?.metadata || chat.metadata) : storedMetadata;
+    // What this turn runs on, before it is written (see `commitMetadata`).
+    if (opts.commitMetadata) initialMetadata = { ...initialMetadata, ...opts.commitMetadata };
     const ownershipExpectation = { sessionId: chat.session_id, provider: initialMetadata.provider };
     // Stored settings are revalidated on the execution path: refused only when
     // the catalog knows the model and rules the effort out, never because a
@@ -1466,6 +1476,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
     agentSettings = resolveEffectiveSettings({ kind: "chat", provider: initialMetadata.provider, meta: initialMetadata });
     if (initialMetadata.provider === "codex" && initialMetadata.effort) codexRoute = await resolveCodexExecutionRoute(agentSettings, folder);
     await assertStoredReasoningEffort({ ...initialMetadata, cwd: folder, codexRoute, settings: agentSettings });
+    // A yielding start preempted during those awaits gives way before the
+    // freshness check: the start that preempted it may have written the
+    // chat's settings, which is not this start's failure.
+    if (opts.yieldTo?.preempted) throw new StartPreemptedError(opts.chatId);
     assertChatContextUnchanged(expectedContext, chatFileService.getChat(chat.id));
     assertNativeAgentControllable(opts.chatId, ownershipExpectation);
     if (!storedChat) {
@@ -1497,6 +1511,8 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
     // with nothing in between. A held delivery another start has preempted
     // backs off instead of stopping that start's run.
     if (opts.yieldTo?.preempted) throw new StartPreemptedError(opts.chatId);
+    // Committed: this turn's own settings become the chat's now, not before.
+    if (opts.commitMetadata) chatFileService.updateChatMetadata(chat.id, opts.commitMetadata);
     stopSession(opts.chatId);
   } else if (opts.folder) {
     // New chat flow — store the actual working directory (may be a worktree).
@@ -3430,7 +3446,7 @@ setExecutorMessageSender(sendMessage);
 // Wire up the "phone home" completion handler: re-invokes parent chats when the
 // child sessions they spawned (via start_chat_session onComplete) finish.
 import { initSessionCompletionHandler } from "./session-completion-handler.js";
-initSessionCompletionHandler({ sendMessage, getActiveSession });
+initSessionCompletionHandler({ sendMessage, getActiveSession, stopSession });
 
 // Record each chat's git trail (the branches its folder was on) at every turn's
 // start and end — on the same registry seam, so every engine and send path.

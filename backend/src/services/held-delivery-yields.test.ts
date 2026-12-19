@@ -79,8 +79,10 @@ const { setAgentProviderForTesting } = await import("../agents/factory.js");
 const { chatFileService } = await import("./chat-file-service.js");
 const { sessionRegistry } = await import("./session-registry.js");
 const { startChatTurn } = await import("./chat-turn.js");
-const { initHeldMessageDispatcher } = await import("./held-message-dispatcher.js");
-const { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND, HELD_PROFILE_CHANGED_REASON } = await import("./held-message-service.js");
+const { initHeldMessageDispatcher, cancelHeldDelivery } = await import("./held-message-dispatcher.js");
+const { heldMessageService, PAUSE_REASON_STOPPED, PAUSE_REASON_STOPPED_MID_SEND, PAUSE_REASON_BLOCKED, HELD_PROFILE_CHANGED_REASON } =
+  await import("./held-message-service.js");
+const callbacks = await import("./session-callbacks.js");
 const { parseChatMetadata } = await import("../utils/chat-metadata.js");
 
 initHeldMessageDispatcher();
@@ -138,7 +140,29 @@ function terminal(emitter: { on: (e: string, cb: (v: StreamEvent) => void) => vo
 }
 
 /** The engine runs, by the text they were sent. */
-const sent = (runs: Run[]) => runs.map((r) => (r.text.includes("USER") ? "USER" : r.text.includes("HELD") ? "HELD" : "R") + (r.closed ? "(closed)" : ""));
+const sent = (runs: Run[]) =>
+  runs.map(
+    (r) =>
+      (r.text.includes("USER")
+        ? "USER"
+        : r.text.includes("HELD")
+          ? "HELD"
+          : r.text.includes("BEHIND")
+            ? "BEHIND"
+            : r.text.includes("has completed")
+              ? "CALLBACK"
+              : r.text.includes("CHILD")
+                ? "CHILD"
+                : "R") + (r.closed ? "(closed)" : ""),
+  );
+/** The chat's stored effort override. */
+const storedEffort = (chatId: string) => parseChatMetadata(chatFileService.getChat(chatId)?.metadata).effort;
+/** What the stop route does (POST /:id/stop), minus the HTTP. */
+function pressStop(chatId: string): void {
+  cancelHeldDelivery(chatId);
+  heldMessageService.pause(chatId, PAUSE_REASON_STOPPED);
+  if (stopSession(chatId)) chatFileService.markStoppedByUser(chatId);
+}
 
 let seq = 0;
 /** A chat with turn R running and a message held behind it. */
@@ -235,26 +259,63 @@ describe("a held delivery whose preflight is slower than the user's send", () =>
 });
 
 describe("a held delivery preempted inside sendMessage's preflight", () => {
-  it("backs off at the stop-and-register step, after writing its settings but before stopping anything", async () => {
-    const { chat, runs } = await chatWithHeldMessage({ effort: "high" });
-    // Past startChatTurn (settings written), waiting in sendMessage's stored-effort check.
+  /** The held start past startChatTurn, waiting in sendMessage's stored-effort check. */
+  async function heldInSendMessagePreflight(items: string[] = []) {
+    const ctx = await chatWithHeldMessage({ effort: "high" });
+    for (const text of items) heldMessageService.add(ctx.chat.id, { text });
     let openStored!: () => void;
     probe.storedGates.set("high", new Promise<void>((resolve) => (openStored = resolve)));
-
-    runs[0].finish();
+    ctx.runs[0].finish();
     await settle();
-    expect(parseChatMetadata(chatFileService.getChat(chat.id)?.metadata).effort).toBe("high");
+    expect(heldMessageService.list(ctx.chat.id)[0]?.state).toBe("delivering");
+    return { ...ctx, openStored };
+  }
+
+  it("has written none of its settings: a user send without its own runs on the chat's, not the held message's", async () => {
+    const { chat, runs, openStored } = await heldInSendMessagePreflight();
+    // Not written yet: the held start can still give way.
+    expect(storedEffort(chat.id)).toBeUndefined();
+    let effortAtUserStart: unknown = "unread";
+    const onStart = (e: { event: string; chatId: string }) => {
+      if (e.event === "session_started" && e.chatId === chat.id && effortAtUserStart === "unread") effortAtUserStart = storedEffort(chat.id);
+    };
+    sessionRegistry.on("change", onStart);
     const userEmitter = await sendMessage({ chatId: chat.id, prompt: "USER message" });
+    sessionRegistry.off("change", onStart);
     const userEnd = terminal(userEmitter);
     await settle();
 
     openStored();
     await settle();
+    expect(effortAtUserStart).toBeUndefined();
+    expect(storedEffort(chat.id)).toBeUndefined();
     expect(userEnd.event).toBeNull();
     expect(sessionRegistry.get(chat.id)?.emitter).toBe(userEmitter);
     expect(sent(runs)).toEqual(["R", "USER"]);
     expect(heldMessageService.list(chat.id).map((m) => m.state)).toEqual(["queued"]);
+
+    // Delivered after the user's turn, its settings written as it commits.
+    runs[1].finish();
+    await settle(600);
+    expect(sent(runs)).toEqual(["R", "USER", "HELD"]);
+    expect(storedEffort(chat.id)).toBe("high");
   });
+
+  for (const userSettings of [{ effort: "medium" }, { apiProfile: "cc_alt" }] as const) {
+    it(`gives way, not fails, when the user's send writes the chat's settings — ${JSON.stringify(userSettings)}`, async () => {
+      const { chat, runs, openStored } = await heldInSendMessagePreflight(["BEHIND message"]);
+      const turn = await startChatTurn({ chatId: chat.id, prompt: "USER message", ...userSettings });
+      expect(turn.ok).toBe(true);
+      openStored();
+      await settle();
+      // Back in line, and nothing behind it paused as behind a failure.
+      expect(heldMessageService.list(chat.id).map((m) => [m.state, m.reason])).toEqual([
+        ["queued", undefined],
+        ["queued", undefined],
+      ]);
+      expect(sent(runs)).toEqual(["R", "USER"]);
+    });
+  }
 });
 
 describe("a user send whose own preflight is slow too", () => {
@@ -378,5 +439,119 @@ describe("a user send that switches the chat's API profile while a held delivery
     await settle(600);
     expect(sent(runs)).toEqual(["R", "USER"]);
     expect(heldMessageService.list(chat.id).map((m) => [m.state, m.reason])).toEqual([["failed", HELD_PROFILE_CHANGED_REASON]]);
+  });
+});
+
+describe("a held delivery the user stopped, then sent over", () => {
+  it("stays stopped: paused, not re-queued behind the user's turn", async () => {
+    const { chat, runs } = await chatWithHeldMessage({ effort: "high" });
+    const openProbe = gate("high");
+    runs[0].finish();
+    await settle();
+    expect(heldMessageService.list(chat.id)[0]?.state).toBe("delivering");
+
+    pressStop(chat.id);
+    const turn = await startChatTurn({ chatId: chat.id, prompt: "USER message" });
+    expect(turn.ok).toBe(true);
+    openProbe();
+    await settle();
+    expect(heldMessageService.list(chat.id).map((m) => [m.state, m.reason])).toEqual([["paused", PAUSE_REASON_STOPPED]]);
+
+    runs[1].finish();
+    await settle(600);
+    expect(sent(runs)).toEqual(["R", "USER"]);
+    expect(heldMessageService.list(chat.id).map((m) => m.state)).toEqual(["paused"]);
+  });
+});
+
+describe("a held delivery cut off after it registered, with more held behind it", () => {
+  it("pauses what is behind it too, so nothing overtakes it", async () => {
+    const { chat, runs } = await chatWithHeldMessage();
+    heldMessageService.add(chat.id, { text: "BEHIND message" });
+    let openBinary!: () => void;
+    binary.gate = new Promise<void>((resolve) => (openBinary = resolve));
+    const reached = new Promise<void>((resolve) => (binary.reached = resolve));
+    runs[0].finish();
+    await reached;
+
+    const turn = await startChatTurn({ chatId: chat.id, prompt: "USER message" });
+    expect(turn.ok).toBe(true);
+    openBinary();
+    await settle(600);
+    expect(heldMessageService.list(chat.id).map((m) => [m.text, m.state, m.reason])).toEqual([
+      ["HELD message", "paused", PAUSE_REASON_STOPPED_MID_SEND],
+      ["BEHIND message", "paused", PAUSE_REASON_BLOCKED],
+    ]);
+
+    runs[1].finish();
+    await settle(600);
+    expect(sent(runs)).toEqual(["R", "USER"]);
+  });
+});
+
+describe("a completion callback delivered as the user sends", () => {
+  /** Parent P idle with a callback waiting on child C's running turn. */
+  async function parentWaitingOnChild() {
+    const parent = chatFileService.createChat(workDir, `hy-${++seq}`, "{}");
+    const child = chatFileService.createChat(workDir, `hy-${++seq}`, "{}");
+    const runs: Run[] = [];
+    setAgentProviderForTesting(parkedProvider(runs));
+    const childRun = await sendMessage({ prompt: "CHILD work", chatId: child.id });
+    terminal(childRun);
+    await settle();
+    expect(
+      callbacks.registerCompletionCallback({ childChatId: child.id, parentChatId: parent.id, ceiling: { permissions: null }, kind: "spawned" }).registered,
+    ).toBe(true);
+    return { parent, child, runs };
+  }
+
+  it("gives way while in its preflight: the user's run survives, and the callback is delivered after it", async () => {
+    const { parent, runs } = await parentWaitingOnChild();
+    // The delivery to the parent will wait in sendMessage's stored-effort check.
+    chatFileService.updateChatMetadata(parent.id, { effort: "slowcb" });
+    let openStored!: () => void;
+    probe.storedGates.set("slowcb", new Promise<void>((resolve) => (openStored = resolve)));
+
+    runs[0].finish(); // the child's turn ends → delivery to the parent starts
+    await settle();
+    expect(sessionRegistry.isStarting(parent.id)).toBe(true);
+    const turn = await startChatTurn({ chatId: parent.id, prompt: "USER message" });
+    expect(turn.ok).toBe(true);
+    const userEnd = terminal((turn as { emitter: any }).emitter);
+    await settle();
+
+    openStored();
+    await settle();
+    expect(userEnd.event).toBeNull();
+    expect(sessionRegistry.get(parent.id)?.emitter).toBe((turn as { emitter: unknown }).emitter);
+    expect(sent(runs)).toEqual(["CHILD", "USER"]);
+    expect(callbacks.getReadyForParent(parent.id)).toHaveLength(1);
+
+    runs[1].finish();
+    await settle(600);
+    expect(sent(runs)).toEqual(["CHILD", "USER", "CALLBACK"]);
+    expect(callbacks.listPendingForParent(parent.id)).toEqual([]);
+  });
+
+  it("cut off after it registered: kept, and delivered after the user's turn", async () => {
+    const { parent, runs } = await parentWaitingOnChild();
+    let openBinary!: () => void;
+    binary.gate = new Promise<void>((resolve) => (openBinary = resolve));
+    const reached = new Promise<void>((resolve) => (binary.reached = resolve));
+
+    runs[0].finish();
+    await reached;
+    expect(sessionRegistry.has(parent.id)).toBe(true);
+    const turn = await startChatTurn({ chatId: parent.id, prompt: "USER message" });
+    const userEmitter = (turn as { emitter: unknown }).emitter;
+    openBinary();
+    await settle(600);
+    expect(sessionRegistry.get(parent.id)?.emitter).toBe(userEmitter);
+    expect(callbacks.getReadyForParent(parent.id)).toHaveLength(1);
+
+    runs.at(-1)!.finish();
+    await settle(600);
+    expect(sent(runs).filter((r) => r === "CALLBACK")).toEqual(["CALLBACK"]);
+    expect(callbacks.listPendingForParent(parent.id)).toEqual([]);
   });
 });

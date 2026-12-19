@@ -209,7 +209,7 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
   // An empty model/effort clears the override so the chat falls back to the
   // provider's global default: the key is set to undefined, and
   // JSON.stringify drops undefined keys.
-  const fields: Record<string, unknown> = {};
+  let fields: Record<string, unknown> = {};
   if (currentBranch) fields.lastBranch = currentBranch;
   if (typeof model === "string") {
     const trimmed = model.trim();
@@ -218,6 +218,13 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
   if (typeof effort === "string") fields.effort = effort.trim() || undefined;
   // Default is stored as no stamp at all, like a chat that never had one.
   if (switchedProfileId !== undefined) fields.apiProfileId = switchedProfileId === DEFAULT_API_PROFILE_ID ? undefined : switchedProfileId;
+
+  // A held delivery (yieldTo) doesn't write its settings here: it may still
+  // give way to another start, which must not then run on them. They go to
+  // sendMessage, which runs this turn on them and writes them only once it
+  // can no longer yield (`commitMetadata`).
+  const deferred = yieldTo ? fields : undefined;
+  if (yieldTo) fields = {};
 
   // One write, not up to four read-modify-writes of the same file. Adopt /
   // repair only after preflight succeeds. In particular, malformed legacy
@@ -246,6 +253,7 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
     activePlugins,
     maxTurns,
     ...(yieldTo && { yieldTo }),
+    ...(deferred && Object.keys(deferred).length > 0 && { commitMetadata: deferred }),
     // Per-message override; omitted (undefined) inherits the chat's
     // persisted requireExplicitCompletion setting.
     ...(typeof requireExplicitCompletion === "boolean" && { requireExplicitCompletion }),
