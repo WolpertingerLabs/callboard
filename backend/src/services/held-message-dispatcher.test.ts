@@ -820,6 +820,39 @@ describe("wakeups missed during a replay", () => {
     }
   });
 
+  it("a replay settling while another replay of its chain holds the guard does not reset the cap", async () => {
+    // I/O-delayed sends: the full replay's hook half schedules a hook-only
+    // replay, which fires during the tryDeliver half's send, meets the held
+    // guard and settles. Clearing the chain count then would restart it on
+    // every cycle; a callback send that always fails keeps the chain going.
+    ioPreflight = true;
+    const id = chat();
+    ready.set(id, [{ id: "cb-r2", childChatId: "child-r2", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    let hookCalls = 0;
+    setIdleDeliveryHook(async (chatId) => {
+      if (chatId !== id) return false;
+      hookCalls++;
+      if (hookCalls <= 200) {
+        sessionRegistry.emit("change", { event: "session_stopped", chatId, type: "web" });
+        sessionRegistry.notifyStartAbandoned(chatId);
+      }
+      return false;
+    });
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      for (let i = 0; i < 6; i++) await settleIo();
+      const after = { hookCalls, sendAttempts };
+      await settleIo();
+      expect({ hookCalls, sendAttempts }).toEqual(after); // quiescent
+      // Uncapped, it runs to the stub's SEND_ATTEMPT_LIMIT (50 hook calls, 26 sends).
+      expect(hookCalls).toBe(7);
+      expect(sendAttempts).toBe(4);
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
+  });
+
   it("misses from two guard holders before the replay runs share one replay", async () => {
     // Realistic (microtask) sends, so both holders release before the
     // setImmediate replay fires: one pending replay per chat.

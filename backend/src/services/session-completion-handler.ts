@@ -240,7 +240,14 @@ function releaseGuard(chatId: string): void {
         log.error(`Replayed idle handling for ${chatId} failed: ${err?.message ?? err}`);
       })
       // Nothing pending and nobody holding the guard: the chain ended here
-      // (this replay scheduled no other, or took no guard at all).
+      // (this replay scheduled no other, or took no guard at all). This only
+      // keeps the map bounded — the cap does not depend on it, since every
+      // chain's first link is scheduled by a non-replay holder, whose release
+      // resets the count. The guard check is load-bearing, though: a replay
+      // can settle while another replay of the same chain holds the guard
+      // (one scheduled by a full replay's hook half, firing during its
+      // tryDeliver send). Clearing then would restart the count mid-chain on
+      // every cycle and the cap would never fire.
       .finally(() => scheduledReplay.has(chatId) || delivering.has(chatId) || replayChain.delete(chatId));
   });
 }
