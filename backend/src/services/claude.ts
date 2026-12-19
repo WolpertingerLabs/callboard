@@ -1286,16 +1286,27 @@ function topLevelRunCreatedAt(runId: string): string | undefined {
  * and emits a "chat_created" event so the frontend can navigate.
  */
 export async function sendMessage(opts: SendMessageOptions): Promise<EventEmitter> {
+  const setup: StartSetup = { teardown: [], launched: false };
   // An existing chat's turn is "starting" from here until its session
   // registers: the run it supersedes is stopped (`stopSession`, which emits
   // `session_stopped`) long before that — after several awaits — and nothing
   // idle-triggered may mistake that stop for the chat going idle. See
   // `SessionRegistry.markStarting`.
-  if (!opts.chatId) return runSendMessage(opts);
+  if (!opts.chatId) {
+    try {
+      return await runSendMessage(opts, undefined, setup);
+    } catch (err) {
+      abandonRegisteredStart(setup);
+      throw err;
+    }
+  }
   const chatId = opts.chatId;
   const startToken = sessionRegistry.markStarting(chatId);
   try {
-    return await runSendMessage(opts, startToken);
+    return await runSendMessage(opts, startToken, setup);
+  } catch (err) {
+    abandonRegisteredStart(setup, chatId);
+    throw err;
   } finally {
     // Still held here means the start never reached `register` — it threw on
     // the way. The supersede stop (if any) already fired with the start
@@ -1304,7 +1315,65 @@ export async function sendMessage(opts: SendMessageOptions): Promise<EventEmitte
   }
 }
 
-async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Promise<EventEmitter> {
+/**
+ * What a start has set up once it registers its session, so that a start
+ * which throws after `register` but before its run launches can be undone.
+ *
+ * Between the two, `runSendMessage` still awaits things that can throw (the
+ * Claude binary lookup, the spawner's folder preflight, the Codex / pi option
+ * builders). Without this, a throw there left the session registered with no
+ * run behind it: the chat read busy, held messages and completion callbacks
+ * waited on a `session_stopped` that never came, and only a Stop cleared it.
+ */
+interface StartSetup {
+  /** The registry id and emitter of the session this start registered; unset until it registers. */
+  trackingId?: string;
+  emitter?: EventEmitter;
+  /** Undoes what the setup began (computer-use turn, spawner settings file, ride-along claim). */
+  teardown: (() => void)[];
+  /** The run has launched: from then on its own `finally` owns every cleanup. */
+  launched: boolean;
+}
+
+/**
+ * Undo a start that registered its session and then threw before launching
+ * its run. A no-op when it never registered (the `finally` in `sendMessage`
+ * handles that as a plain abandoned start) or already launched.
+ *
+ * The events, in order: `session_stopped` (pairing the `session_started`
+ * that browsers, run markers and the git trail already saw) emitted while the
+ * chat reads as starting again, so idle-triggered work defers exactly as it
+ * does for a supersede stop; then `start_abandoned`, which is when that work
+ * runs — the same signal a start that fails before registering sends. A new
+ * chat (temp tracking id, no starting mark) gets the `session_stopped` only.
+ *
+ * When the entry is no longer this start's (the user pressed Stop during the
+ * setup, which unregistered it and already emitted its own stop), nothing is
+ * emitted.
+ */
+function abandonRegisteredStart(setup: StartSetup, chatId?: string): void {
+  if (setup.launched || setup.trackingId === undefined) return;
+  for (const undo of setup.teardown.reverse()) {
+    try {
+      undo();
+    } catch (err: any) {
+      log.warn(`Undoing a failed start's setup threw: ${err?.message ?? err}`);
+    }
+  }
+  const trackingId = setup.trackingId;
+  if (sessionRegistry.get(trackingId)?.emitter !== setup.emitter) return;
+  log.warn(`Session ${trackingId} failed to start after registering — unregistering it`);
+  const token = chatId ? sessionRegistry.markStarting(chatId) : undefined;
+  try {
+    sessionRegistry.unregister(trackingId, { startFailed: true });
+    pendingRequests.delete(trackingId);
+    clearActivitiesForChat(trackingId);
+  } finally {
+    if (chatId && token && sessionRegistry.clearStarting(chatId, token)) sessionRegistry.notifyStartAbandoned(chatId);
+  }
+}
+
+async function runSendMessage(opts: SendMessageOptions, startToken: symbol | undefined, setup: StartSetup): Promise<EventEmitter> {
   if (opts.chatId) assertNativeAgentControllable(opts.chatId);
   const { prompt, imageMetadata, activePlugins, defaultPermissions } = opts;
   const isNewChat = !opts.chatId;
@@ -1750,6 +1819,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     endActivity(holdActivityRef.current);
     holdActivityRef.current = null;
   };
+  // Recorded before `register` (whose listeners run inside it): from here
+  // until the run launches, a throw unregisters this session again
+  // (`abandonRegisteredStart`, which checks the entry is still this one).
+  setup.trackingId = trackingId;
+  setup.emitter = emitter;
   sessionRegistry.register(trackingId, {
     type: "web",
     abortController,
@@ -1761,13 +1835,6 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // Registered: the chat now reads as busy through the registry itself. Same
   // tick as `register`, so there is no moment it reads as neither.
   if (startToken && opts.chatId) sessionRegistry.clearStarting(opts.chatId, startToken);
-  // A new run supersedes whatever the human stopped: the chat no longer ends
-  // in a Stop, so the transcript stops offering Continue. Only once the run is
-  // registered — every await before this (provider, tool and option setup)
-  // can throw, and a start that fails must leave the Stop, and Continue, in
-  // place. Still before the emitter goes back to the route, so a client that
-  // refetches the chat as soon as its send is answered already sees it gone.
-  if (opts.chatId) chatFileService.clearStoppedByUser(opts.chatId);
 
   const formattedPrompt = buildFormattedPrompt(prompt, imageMetadata, providerKind);
 
@@ -1963,6 +2030,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   // entry (buildMcpServerOptions).
   const allowedTools: string[] = [];
   const endComputerUseTurn = beginComputerUseTurn(() => trackingId, abortController.signal);
+  setup.teardown.push(endComputerUseTurn);
   // All harnesses proxy these tools through the same package MCP service.
   // Importing/registering the surface does not start a browser or desktop.
   //
@@ -2440,6 +2508,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
     ],
     (level, text) => log[level](text),
   );
+  setup.teardown.push(() => spawner.dispose());
   // Preflight: a folder we must refuse rejects sendMessage itself, before any
   // run starts. Each spawn checks again.
   await spawner.check();
@@ -2483,10 +2552,29 @@ async function runSendMessage(opts: SendMessageOptions, startToken?: symbol): Pr
   const isCommand = sourceText === undefined || sourceText.trimStart().startsWith("/");
   const rideAlong = isCommand ? null : claimRideAlongNotices(trackingId);
   if (rideAlong) {
+    setup.teardown.push(() => rideAlong.release());
     effectivePrompt = prependToPrompt(effectivePrompt, rideAlong.text);
     queryOpts.prompt = effectivePrompt;
   }
 
+  // A new run supersedes whatever the human stopped: the chat no longer ends
+  // in a Stop, so the transcript stops offering Continue. Only once nothing
+  // before the launch can throw — a start that fails, before or after it
+  // registered, must leave the Stop, and Continue, in place. Still before the
+  // emitter goes back to the route, so a client that refetches the chat as
+  // soon as its send is answered already sees it gone.
+  //
+  // Only for a start that still owns its session. One stopped during the
+  // setup above (the user's Stop, which records the stop, or a superseding
+  // send) is launching an aborted run: clearing here would wipe a Stop the
+  // user pressed after sending, and a superseding send clears for itself
+  // when it launches.
+  if (opts.chatId && !abortController.signal.aborted) chatFileService.clearStoppedByUser(opts.chatId);
+
+  // Launched: from here the run's own `finally` owns every cleanup, and
+  // nothing between this and `return emitter` may throw or await
+  // (claude.registeredStartAbandoned.test.ts pins that).
+  setup.launched = true;
   (async () => {
     try {
       // Inject proxy connections listing into system prompt before starting the
