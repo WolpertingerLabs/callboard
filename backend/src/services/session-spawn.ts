@@ -66,6 +66,15 @@ export interface AwaitChatCreatedOptions {
    * ignored and only the timeout ends the wait.
    */
   doneMessage?: string;
+  /**
+   * Called with the chat id should `chat_created` still arrive after the
+   * timeout — so a caller can stop the session it gave up on. The listener is
+   * attached in the timeout callback itself, before the rejection is
+   * delivered: however long the caller takes to handle the rejection (any
+   * await in between, I/O included), a late `chat_created` is never missed.
+   * Detaches on `chat_created`, `done` or `error`.
+   */
+  onLateChatCreated?: (chatId: string) => void;
 }
 
 /** The rejection when no `chat_created` arrives in time — distinguishable, so a caller can stop the run it gave up on. */
@@ -81,7 +90,10 @@ export class ChatCreatedTimeoutError extends Error {}
  * caller stopped caring about the moment it had the id — and one spawner that
  * starts many children accumulates one dead listener per child.
  */
-export function awaitChatCreated(emitter: EventEmitter, { timeoutMs, timeoutMessage, failMessage, doneMessage }: AwaitChatCreatedOptions): Promise<string> {
+export function awaitChatCreated(
+  emitter: EventEmitter,
+  { timeoutMs, timeoutMessage, failMessage, doneMessage, onLateChatCreated }: AwaitChatCreatedOptions,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const onEvent = (event: { type?: string; chatId?: string; content?: string }) => {
       if (event.type === "chat_created" && event.chatId) {
@@ -100,6 +112,15 @@ export function awaitChatCreated(emitter: EventEmitter, { timeoutMs, timeoutMess
     };
     const timeout = setTimeout(() => {
       emitter.off("event", onEvent);
+      if (onLateChatCreated) {
+        const onLate = (event: { type?: string; chatId?: string }) => {
+          if (event.type !== "chat_created" && event.type !== "done" && event.type !== "error") return;
+          // Detach before the hook runs, so a hook that throws still leaves nothing attached.
+          emitter.off("event", onLate);
+          if (event.type === "chat_created" && event.chatId) onLateChatCreated(event.chatId);
+        };
+        emitter.on("event", onLate);
+      }
       reject(new ChatCreatedTimeoutError(timeoutMessage));
     }, timeoutMs);
     emitter.on("event", onEvent);

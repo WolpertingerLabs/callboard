@@ -40,6 +40,11 @@ export const JOB_TARGET_FAIL = "fail";
 
 export const TERMINAL_JOB_RUN_STATUSES: ReadonlySet<JobRunStatus> = new Set(["succeeded", "failed", "cancelled"]);
 
+/** A parallel branch whose outcome is decided: its session's result is no longer wanted. */
+export function isBranchTerminal(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export const DEFAULT_MAX_TOTAL_SESSIONS = 50;
 export const DEFAULT_MAX_DURATION_HOURS = 168;
 /** Max sub-job nesting depth ("job" steps). The runtime guard behind the static cycle check, since definitions drift after validation. */
@@ -693,23 +698,71 @@ export function setRunTitle(runId: string, title: string): boolean {
   return true;
 }
 
-export function recordStepResult(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+/** Which attempt a step result comes from — the reporting session's `jobContext`. */
+export interface StepResultSource {
+  branchId?: string;
+  /**
+   * The execution key the reporting session was spawned under. Required (even
+   * when undefined) so every caller says which attempt it is reporting for.
+   */
+  executionKey: string | undefined;
+}
+
+/**
+ * Persist a step session's `complete_job_step` report onto the run's active
+ * step (or branch), for the runner to harvest when the session ends.
+ *
+ * Step id is not attempt identity: a retry, a poll's next check or a step that
+ * re-entered itself has the same step and branch ids, so a session that
+ * outlived its attempt (one whose start the runner gave up waiting for, say)
+ * would otherwise write into a later attempt's record. The reporting session's
+ * execution key must equal the record's, absent counting as a value: a keyed
+ * report against a record without a key (the gap before a new attempt stamps
+ * its key) is refused, and so is a keyless report against a keyed record.
+ * Only a keyless spawn under a keyless record — a run written before execution
+ * keys — keeps the old step-id check.
+ */
+export function recordStepResult(runId: string, stepId: string, result: JobStepResult, source: StepResultSource): boolean {
+  const { branchId, executionKey } = source;
   const run = getRun(runId);
   if (!run) return false;
   if (!run.activeStep || run.activeStep.stepId !== stepId) {
     log.warn(`recordStepResult: run ${runId} active step is ${run.activeStep?.stepId ?? "none"}, not ${stepId} — ignoring`);
     return false;
   }
+  let record: { executionKey?: string; pendingResult?: JobStepResult } = run.activeStep;
+  let branchStatus: string | undefined;
   if (branchId) {
     const branch = run.activeStep.parallel?.branches[branchId];
     if (!branch) {
       log.warn(`recordStepResult: run ${runId} step ${stepId} has no active branch ${branchId} — ignoring`);
       return false;
     }
-    branch.pendingResult = result;
-  } else {
-    run.activeStep.pendingResult = result;
+    record = branch;
+    branchStatus = branch.status;
   }
+  // An attempt that is already decided takes no more results, even from its
+  // own session — the rule the runner applies to a late spawn: failRun leaves
+  // activeStep (and its keys) in place, and a branch that failed or lost its
+  // race keeps its key. Refusing writes nothing, so it cannot hold up a live
+  // step: steps advance when a session ends, never on its report.
+  const decided = TERMINAL_JOB_RUN_STATUSES.has(run.status)
+    ? `the run ${run.status}`
+    : branchStatus && isBranchTerminal(branchStatus)
+      ? `the branch ${branchStatus}`
+      : undefined;
+  if (decided) {
+    log.warn(`recordStepResult: run ${runId} step ${stepId}${branchId ? ` branch ${branchId}` : ""} is already decided (${decided}) — ignoring`);
+    return false;
+  }
+  if (record.executionKey !== executionKey) {
+    log.warn(
+      `recordStepResult: run ${runId} step ${stepId}${branchId ? ` branch ${branchId}` : ""} is attempt ${record.executionKey ?? "(no key)"}, ` +
+        `not the reporting session's ${executionKey ?? "(no key)"} — ignoring`,
+    );
+    return false;
+  }
+  record.pendingResult = result;
   saveRun(run);
   return true;
 }

@@ -60,6 +60,7 @@ import {
   JOB_TARGET_END,
   JOB_TARGET_FAIL,
   TERMINAL_JOB_RUN_STATUSES,
+  isBranchTerminal,
   DEFAULT_MAX_TOTAL_SESSIONS,
   DEFAULT_MAX_DURATION_HOURS,
   MAX_JOB_DEPTH,
@@ -75,7 +76,7 @@ import { compileSystemPrompt } from "./claude-compiler.js";
 import { readChatSessionMessages, findChat, findChatIdByJobExecutionKey } from "../utils/chat-lookup.js";
 import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
-import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
+import { awaitChatCreated, ChatCreatedTimeoutError, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { waitForOrphanKill } from "./interrupted-runs-state.js";
 
 const log = createLogger("job-runner");
@@ -1196,6 +1197,14 @@ function handleAttemptSpawnFailure(runId: string, stepId: string, attempt: numbe
   }
 }
 
+/** How long a step spawn waits for its session's `chat_created` before giving up on it. */
+const STEP_SESSION_START_TIMEOUT_MS = 30_000;
+
+/** Label for a step spawn in log lines. */
+function spawnLabel(runId: string, stepId: string, branchId: string | undefined): string {
+  return `Run ${runId}: step "${stepId}"${branchId ? ` branch "${branchId}"` : ""}`;
+}
+
 interface SpawnStepOptions {
   /** Session-config-bearing step (agent/poll/notify/parallel branch). Omitted for advisory notifiers. */
   step?: AgentJobStep | PollJobStep | NotifyJobStep | ParallelAgentBranch;
@@ -1275,8 +1284,13 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   const stepDisplay = (step && "name" in step && step.name) || stepId;
   const chatTitle = `${run.title || run.jobName} — ${stepDisplay}${opts.branchId ? ` (${opts.branchId})` : ""}`;
 
+  // The id the session is registered under until it has a chat record, so a
+  // spawn this runner gives up on can still be stopped.
+  const trackingId = `new-job-${randomUUID()}`;
+
   const emitter = await deps().sendMessage({
     prompt: promptIterable,
+    clientTrackingId: trackingId,
     folder,
     ...(systemPrompt && { systemPrompt }),
     ...(agentAlias && { agentAlias }),
@@ -1315,11 +1329,32 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   // Advisory sessions never advance the run, so their errors have no reader.
   if (!opts.advisory) captureSessionError(emitter);
 
-  const chatId = await awaitChatCreated(emitter, {
-    timeoutMs: 30_000,
-    timeoutMessage: "Timed out waiting for step session to start",
-    failMessage: "Step session failed to start",
-  });
+  let chatId: string;
+  try {
+    chatId = await awaitChatCreated(emitter, {
+      timeoutMs: STEP_SESSION_START_TIMEOUT_MS,
+      timeoutMessage: "Timed out waiting for step session to start",
+      failMessage: "Step session failed to start",
+      // A timeout gives up on a session that is still starting: sendMessage
+      // runs it detached, and nothing else would ever stop it. Left alone it
+      // would run unattended, and report through complete_job_step as if it
+      // were the retry. Should it get its chat after all, stop it by its chat
+      // id. Hooked into the timeout itself, so it is listening from the moment
+      // the wait gives up, not from whenever the catch below gets to run.
+      onLateChatCreated: (lateChatId) => {
+        log.warn(`${spawnLabel(runId, stepId, opts.branchId)}: session ${lateChatId} started after the spawn gave up on it — stopping it`);
+        deps().stopSession(lateChatId);
+      },
+    });
+  } catch (err) {
+    // And until it has a chat it is registered under the tracking id: stop it
+    // by that now. If it got its chat in the meantime this finds nothing, and
+    // the hook above has stopped it by its chat id instead.
+    if (err instanceof ChatCreatedTimeoutError && deps().stopSession(trackingId)) {
+      log.warn(`${spawnLabel(runId, stepId, opts.branchId)}: stopped the session it gave up waiting for (${trackingId})`);
+    }
+    throw err;
+  }
 
   chatToStep.set(chatId, { runId, stepId, ...(opts.branchId && { branchId: opts.branchId }), ...(opts.advisory && { advisory: true }) });
 
@@ -1341,11 +1376,22 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
     const currentKey = opts.branchId ? branchRecord?.executionKey : fresh.activeStep?.executionKey;
     // Pre-execution-key runs have no key to compare, so they keep the old
     // (weaker) step-id check.
-    const belongsToThisAttempt = stepExecutionKey ? currentKey === stepExecutionKey : fresh.activeStep?.stepId === stepId;
+    const sameAttempt = stepExecutionKey ? currentKey === stepExecutionKey : fresh.activeStep?.stepId === stepId;
+    // A key match is not enough on its own. failRun leaves activeStep (and its
+    // keys) in place, and a race decided while this spawn was in flight has
+    // already cancelled this branch: neither may take a session on, or it
+    // would run unwatched on a run, or a branch, that is already over.
+    const attemptDecided = TERMINAL_JOB_RUN_STATUSES.has(fresh.status) || (branchRecord !== undefined && isBranchTerminal(branchRecord.status));
+    const belongsToThisAttempt = sameAttempt && !attemptDecided;
 
     if (!belongsToThisAttempt) {
+      const why = !sameAttempt
+        ? "belongs to a superseded attempt"
+        : TERMINAL_JOB_RUN_STATUSES.has(fresh.status)
+          ? `arrived after the run ${fresh.status}`
+          : `arrived after its branch was ${branchRecord?.status}`;
       log.info(
-        `Run ${runId}: session ${chatId} for step "${stepId}"${opts.branchId ? ` branch "${opts.branchId}"` : ""} belongs to a superseded attempt (${stepExecutionKey ?? stepId}) — stopping it`,
+        `Run ${runId}: session ${chatId} for step "${stepId}"${opts.branchId ? ` branch "${opts.branchId}"` : ""} ${why} (${stepExecutionKey ?? stepId}) — stopping it`,
       );
       chatToStep.delete(chatId);
       deps().stopSession(chatId);
@@ -1417,11 +1463,15 @@ async function startParallelStep(runId: string, stepId: string): Promise<void> {
  * execution keys never produced a session.
  */
 async function spawnParallelBranch(runId: string, stepId: string, branch: ParallelAgentBranch): Promise<void> {
+  // The attempt this spawn is for, read before anything awaits: a failure
+  // that settles after the step moved on (or re-entered itself, with the
+  // same step and branch ids) must not land on a later attempt's branch.
+  const executionKey = mustGetRun(runId).activeStep?.parallel?.branches[branch.id]?.executionKey;
   let prompt: string;
   try {
     prompt = interpolate(branch.prompt, buildRunContext(mustGetRun(runId)));
   } catch (err: any) {
-    markParallelBranchSpawnFailure(runId, stepId, branch.id, `template failed: ${err.message}`);
+    markParallelBranchSpawnFailure(runId, stepId, branch.id, executionKey, `template failed: ${err.message}`);
     return;
   }
   const instructions =
@@ -1433,15 +1483,24 @@ async function spawnParallelBranch(runId: string, stepId: string, branch: Parall
   try {
     await spawnStepSession(runId, stepId, prompt + instructions, { step: branch, branchId: branch.id });
   } catch (err: any) {
-    markParallelBranchSpawnFailure(runId, stepId, branch.id, `spawn failed: ${err.message}`);
+    markParallelBranchSpawnFailure(runId, stepId, branch.id, executionKey, `spawn failed: ${err.message}`);
   }
 }
 
-function markParallelBranchSpawnFailure(runId: string, stepId: string, branchId: string, detail: string): void {
+/**
+ * Mark a branch failed because its spawn did. `executionKey` is the key the
+ * spawn was made under; the failure is dropped unless the branch record still
+ * carries it (a pre-execution-key branch, with none, keeps the step-id check).
+ */
+function markParallelBranchSpawnFailure(runId: string, stepId: string, branchId: string, executionKey: string | undefined, detail: string): void {
   const run = getRun(runId);
   if (!run || run.activeStep?.stepId !== stepId) return;
   const branch = run.activeStep.parallel?.branches[branchId];
   if (!branch || isBranchTerminal(branch.status)) return;
+  if (branch.executionKey !== executionKey) {
+    log.info(`Run ${runId}: dropping a spawn failure of step "${stepId}" branch "${branchId}" from superseded attempt ${executionKey ?? "(no key)"}`);
+    return;
+  }
   branch.status = "failed";
   branch.endedAt = new Date().toISOString();
   branch.detail = detail;
@@ -1779,10 +1838,6 @@ function routeStepFailure(run: JobRun, onFailure: string | undefined, message: s
 
 function routeParallelFailure(run: JobRun, step: ParallelJobStep, message: string): void {
   routeStepFailure(run, step.onFailure, message);
-}
-
-function isBranchTerminal(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 /**

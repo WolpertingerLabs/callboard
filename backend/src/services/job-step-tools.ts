@@ -53,7 +53,9 @@ export function buildJobStepToolsSpec(getJobContext: () => JobContext | undefine
               ...(args.verdict && { verdict: args.verdict }),
               ...(args.summary && { summary: args.summary }),
             },
-            ctx.branchId,
+            // The key names the attempt this session was spawned for, so a
+            // session that outlived it cannot report into a later attempt.
+            { ...(ctx.branchId && { branchId: ctx.branchId }), executionKey: ctx.executionKey },
           );
           if (!ok) {
             return {

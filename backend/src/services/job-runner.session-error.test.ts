@@ -13,6 +13,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { JobStepResult } from "shared";
 
 import type * as JobStoreModule from "./job-store.js";
 import type * as JobRunnerModule from "./job-runner.js";
@@ -30,6 +31,17 @@ let chatCounter: number;
 const PAYLOAD =
   '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \'gpt-5.5\' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}';
 const ACTIONABLE = codexModelNotFoundMessage(PAYLOAD, { codexVersion: "0.153.4" })!;
+
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
 
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
@@ -130,7 +142,7 @@ describe("step session that ends on a provider error", () => {
   it("still honours a result the session reported before it errored", async () => {
     const { runId, chatId } = await startRun([{ id: "s", type: "agent", prompt: "p", outputs: ["answer"] }]);
 
-    store.recordStepResult(runId, "s", { outputs: { answer: "42" } });
+    reportAsLiveSession(runId, "s", { outputs: { answer: "42" } });
     failSession(chatId, "stream disconnected");
     await flush(() => store.getRun(runId)!.status === "succeeded");
 

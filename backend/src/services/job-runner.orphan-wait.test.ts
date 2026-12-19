@@ -12,6 +12,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { JobStepResult } from "shared";
 
 import type * as JobStoreModule from "./job-store.js";
 import type * as JobRunnerModule from "./job-runner.js";
@@ -22,6 +23,17 @@ let runner: typeof JobRunnerModule;
 let state: typeof StateModule;
 let activeSessions: Set<string>;
 let chatCounter = 0;
+
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
 
 async function load(dir: string, beforeInit?: () => void): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
@@ -66,7 +78,7 @@ describe("restart harvest of a step session", () => {
     await flush(() => !!store.getRun(runId)?.activeStep?.chatId);
     const chatId = store.getRun(runId)!.activeStep!.chatId!;
     // Its result is on disk; the daemon dies before seeing the session end.
-    store.recordStepResult(runId, "work", { status: "success", outputs: { result: "done" } } as never);
+    reportAsLiveSession(runId, "work", { status: "success", outputs: { result: "done" } } as never);
     runner.shutdownJobRunner?.();
 
     let release!: () => void;
