@@ -475,7 +475,11 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
   } catch (err: any) {
     if (err instanceof StartPreemptedError) {
       // Gave way to another start before stopping anything: not a failure.
-      // Everything stays ready and goes out when that start's turn ends.
+      // Everything stays ready and goes out when that start's turn ends —
+      // or, if that start is refused, on the guard's replay: its
+      // `start_abandoned` reaches us under this guard as a held-only miss
+      // (it isn't our own failing send), so record a full one here.
+      missedWhileGuarded.add(parentChatId);
       log.info(`Delivery to parent ${parentChatId} gave way to another start — kept for that turn's end`);
       return;
     }

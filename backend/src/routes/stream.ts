@@ -960,8 +960,8 @@ streamRouter.post("/:id/stop", (req, res) => {
   // Stop means stop, not "stop and run the next thing": pause held messages
   // before the stop's `session_stopped` would hand the chat to the dispatcher,
   // and cancel one that is being started right now — it has no session for
-  // stopSession to reach yet, so the dispatcher aborts it as it registers and
-  // keeps it as paused.
+  // stopSession to reach yet, so it backs off before it starts (or, past that
+  // point, the dispatcher aborts it as it registers) and is kept as paused.
   const cancelledDelivery = cancelHeldDelivery(chatId);
   try {
     heldMessageService.pause(chatId, PAUSE_REASON_STOPPED);

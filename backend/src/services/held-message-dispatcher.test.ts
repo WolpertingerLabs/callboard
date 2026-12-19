@@ -47,7 +47,7 @@ vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) =>
 );
 const { initSessionCompletionHandler, handleChatIdle, setIdleDeliveryHook } = await import("./session-completion-handler.js");
 const { initHeldMessageDispatcher, deliverHeld, cancelHeldDelivery, dispatcherDeps, hasTimedOutStart } = await import("./held-message-dispatcher.js");
-const { heldMessageService, PAUSE_REASON_STOPPED_MID_SEND } = await import("./held-message-service.js");
+const { heldMessageService, PAUSE_REASON_STOPPED, PAUSE_REASON_STOPPED_MID_SEND } = await import("./held-message-service.js");
 const { EventEmitter } = await import("events");
 
 /** Chats whose sends throw before registering ("Chat not found", a refused stored effort…). */
@@ -435,6 +435,30 @@ describe("reviewer follow-ups", () => {
     // Nothing else goes out on the abort's stop.
     await settle();
     expect(startChatTurn).toHaveBeenCalledOnce();
+  });
+
+  it("Stop while an item is still short of committing makes its start back off: paused as stopped, nothing aborted", async () => {
+    const id = chat();
+    const item = heldMessageService.add(id, { text: "not now" });
+    let reject!: (err: unknown) => void;
+    startChatTurn.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, r) => {
+          reject = r;
+        }),
+    );
+    const delivery = deliverHeld(id);
+    const yieldTo = startChatTurn.mock.calls.at(-1)![0].yieldTo!;
+    expect(yieldTo.preempted).toBe(false);
+
+    expect(cancelHeldDelivery(id)).toBe(true);
+    // The start sees the flag at its next check and gives way.
+    expect(yieldTo.preempted).toBe(true);
+    reject(new StartPreemptedError(id));
+    expect(await delivery).toBe(false);
+
+    expect(stopSession).not.toHaveBeenCalled();
+    expect(heldMessageService.list(id)).toEqual([expect.objectContaining({ id: item.id, state: "paused", reason: PAUSE_REASON_STOPPED })]);
   });
 
   it("cancel is a no-op when nothing is being started", () => {

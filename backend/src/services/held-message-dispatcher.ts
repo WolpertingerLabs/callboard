@@ -23,8 +23,9 @@
  *    `delivering` synchronously, and `take` refuses a delivering item.
  *  - The user's Stop while an item is being started: there is no session for
  *    `stopSession` to reach yet, so the stop route flags the delivery
- *    ({@link cancelHeldDelivery}) and the run is aborted as soon as the start
- *    resolves; the item is kept as `paused`.
+ *    ({@link cancelHeldDelivery}): a start still short of committing backs
+ *    off without writing anything, and one past it has its run aborted as
+ *    soon as the start resolves. Either way the item is kept as `paused`.
  *  - A start that never settles: raced against a timeout, after which the
  *    item is `failed` (takeable again) and a late start is aborted.
  *  - Another start on the chat while this one is starting (the user sends
@@ -80,6 +81,8 @@ interface InFlight {
   cancelled: boolean;
   /** The timeout gave the item back; a late start is aborted, not kept. */
   timedOut: boolean;
+  /** The start's yield flag: set, it backs off if still short of committing. */
+  yieldTo: StartYield;
 }
 const inFlight = new Map<string, InFlight>();
 
@@ -112,6 +115,10 @@ export function cancelHeldDelivery(chatId: string): boolean {
   const flight = inFlight.get(chatId);
   if (!flight || flight.timedOut) return false;
   flight.cancelled = true;
+  // A start still in its preflight backs off before it writes the item's
+  // settings or registers: the engine never sees it, and it is paused as
+  // stopped rather than "may already appear in the chat".
+  flight.yieldTo.preempted = true;
   return true;
 }
 
@@ -178,7 +185,7 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
   // Any other start on the chat from here on (the user's send) wins over this one.
   const yieldTo: StartYield = { preempted: false };
   sessionRegistry.addYieldingStart(chatId, yieldTo);
-  const flight: InFlight = { itemId: item.id, cancelled: false, timedOut: false };
+  const flight: InFlight = { itemId: item.id, cancelled: false, timedOut: false, yieldTo };
   inFlight.set(chatId, flight);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -270,13 +277,13 @@ export async function deliverHeld(chatId: string): Promise<boolean> {
   } catch (err: unknown) {
     if (err instanceof StartPreemptedError) {
       // Gave way before stopping anything or writing the chat's settings.
-      // The user pressed Stop while it was starting: it stays stopped, as
-      // when the Stop is the only thing that happened (the route paused the
-      // rest of the queue). Otherwise back in its place, sent when the other
-      // start's turn ends.
+      // The user pressed Stop while it was starting (with or without a send
+      // of their own since): it stays stopped, and the engine never saw it
+      // (the route paused the rest of the queue). Otherwise back in its
+      // place, sent when the other start's turn ends.
       if (flight.cancelled) {
         heldMessageService.update(chatId, item.id, { state: "paused", reason: PAUSE_REASON_STOPPED });
-        log.info(`Held message ${item.id} on ${chatId} stopped by the user, then overtaken by another start — paused`);
+        log.info(`Held message ${item.id} on ${chatId} stopped by the user before it started — paused`);
         return false;
       }
       heldMessageService.unclaim(chatId, item.id);
