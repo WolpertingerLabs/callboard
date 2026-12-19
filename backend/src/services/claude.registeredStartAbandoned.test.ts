@@ -27,7 +27,8 @@ const workDir = mkdtempSync(join(tmpdir(), "callboard-registered-start-work-"));
 
 /** Throw sites after `register`, armed per test. */
 const fail = vi.hoisted(() => ({
-  binary: null as null | (() => Promise<never>),
+  /** Awaited before the real lookup: rejecting fails the start there, resolving lets it go on. */
+  binary: null as null | (() => Promise<void>),
   codexExtras: false,
   piExtras: false,
 }));
@@ -35,7 +36,10 @@ vi.mock("./claude-binary.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./claude-binary.js")>();
   return {
     ...actual,
-    getClaudeCodeExecutablePath: async () => (fail.binary ? fail.binary() : actual.getClaudeCodeExecutablePath()),
+    getClaudeCodeExecutablePath: async () => {
+      if (fail.binary) await fail.binary();
+      return actual.getClaudeCodeExecutablePath();
+    },
   };
 });
 vi.mock("./provider-session-options.js", async (importOriginal) => {
@@ -239,6 +243,34 @@ describe("a Stop pressed during the setup", () => {
     expect(sessionRegistry.has(chat.id)).toBe(false);
     expect(sessionRegistry.isStarting(chat.id)).toBe(false);
   });
+
+  it("keeps the Stop on record when the setup then succeeds", async () => {
+    // The user sends, then presses Stop while the start is still in its setup
+    // (here the binary lookup; ensureCallerEnrolled can wait far longer).
+    // The setup finishing must not wipe the Stop the user just pressed.
+    const chat = makeChat();
+    useProvider(SITES[0]);
+    let resume!: () => void;
+    let reached!: () => void;
+    const atBinary = new Promise<void>((resolve) => (reached = resolve));
+    fail.binary = () =>
+      new Promise<void>((resolve) => {
+        resume = resolve;
+        reached();
+      });
+
+    const sending = sendMessage({ prompt: "hello", chatId: chat.id });
+    await atBinary;
+    // What POST /:id/stop does.
+    expect(stopSession(chat.id)).toBe(true);
+    expect(chatFileService.markStoppedByUser(chat.id)).toBe(true);
+    resume();
+    await sending;
+    await settle();
+
+    expect(chatFileService.getChat(chat.id)?.stoppedByUserAt).toBeDefined();
+    expect(sessionRegistry.has(chat.id)).toBe(false);
+  });
 });
 
 describe("a deterministic failure with a held message waiting", () => {
@@ -303,7 +335,13 @@ describe("runSendMessage's shape", () => {
 
   it("never returns between registering and launching", () => {
     // An early return would hand back an emitter with no run and no cleanup.
-    const between = src.slice(registerAt, launchedAt).filter((l) => /^ {2}return\b/.test(l));
+    // `runSendMessage` can only return its emitter, in any form (`return
+    // emitter;`, `if (x) return emitter;`, inside a block); and no top-level
+    // statement of the span may return anything.
+    const between = src
+      .slice(registerAt, launchedAt)
+      .filter((l) => !l.trim().startsWith("//"))
+      .filter((l) => /\breturn emitter\b/.test(l) || /^ {2}\S.*\breturn\b/.test(l));
     expect(between).toEqual([]);
   });
 });

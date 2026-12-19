@@ -2563,7 +2563,13 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
   // registered, must leave the Stop, and Continue, in place. Still before the
   // emitter goes back to the route, so a client that refetches the chat as
   // soon as its send is answered already sees it gone.
-  if (opts.chatId) chatFileService.clearStoppedByUser(opts.chatId);
+  //
+  // Only for a start that still owns its session. One stopped during the
+  // setup above (the user's Stop, which records the stop, or a superseding
+  // send) is launching an aborted run: clearing here would wipe a Stop the
+  // user pressed after sending, and a superseding send clears for itself
+  // when it launches.
+  if (opts.chatId && !abortController.signal.aborted) chatFileService.clearStoppedByUser(opts.chatId);
 
   // Launched: from here the run's own `finally` owns every cleanup, and
   // nothing between this and `return emitter` may throw or await
