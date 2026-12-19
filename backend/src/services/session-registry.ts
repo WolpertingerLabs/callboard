@@ -31,6 +31,13 @@ export interface SessionEvent {
   type?: SessionType;
   /** Optional payload for metadata/summon events */
   data?: Record<string, unknown>;
+  /**
+   * On `session_stopped`: the session never ran — its start threw after
+   * registering, before the run launched (claude.ts `abandonRegisteredStart`).
+   * Daemon-internal; tells the completion handler not to report the stop to
+   * a waiting parent as the chat having completed.
+   */
+  startFailed?: boolean;
 }
 
 export interface SummonInfo {
@@ -136,7 +143,7 @@ class SessionRegistry extends EventEmitter {
    * Emits a "change" event with { event: "session_stopped", chatId, type }.
    * Returns true if a session was actually removed, false if it didn't exist.
    */
-  unregister(chatId: string): boolean {
+  unregister(chatId: string, opts: { startFailed?: boolean } = {}): boolean {
     const session = this.sessions.get(chatId);
     if (!session) return false;
 
@@ -144,7 +151,7 @@ class SessionRegistry extends EventEmitter {
     this._version++;
     log.debug(`Session unregistered: chatId=${chatId}, type=${session.type}`);
 
-    const event: SessionEvent = { event: "session_stopped", chatId, type: session.type };
+    const event: SessionEvent = { event: "session_stopped", chatId, type: session.type, ...(opts.startFailed && { startFailed: true }) };
     this.emit("change", event);
     return true;
   }

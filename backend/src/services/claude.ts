@@ -1375,7 +1375,7 @@ function abandonRegisteredStart(setup: StartSetup, chatId?: string): void {
   log.warn(`Session ${trackingId} failed to start after registering — unregistering it`);
   const token = chatId ? sessionRegistry.markStarting(chatId) : undefined;
   try {
-    sessionRegistry.unregister(trackingId);
+    sessionRegistry.unregister(trackingId, { startFailed: true });
     pendingRequests.delete(trackingId);
     clearActivitiesForChat(trackingId);
   } finally {

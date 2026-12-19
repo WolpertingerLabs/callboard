@@ -89,10 +89,44 @@ async function realisticSendMessage(chatId: string): Promise<InstanceType<typeof
   }
 }
 
+/**
+ * When set, sends take a macrotask of preflight (as runSendMessage's I/O
+ * does) instead of a microtask — room for a hold, a child's stop or another
+ * chat's stop to land while the chat reads as "starting".
+ */
+let ioPreflight = false;
+/** The next N runs that register end within microtasks of registering. */
+let endRunInstantly = 0;
+
+/** {@link realisticSendMessage} with an I/O preflight and optionally instant-ending runs. */
+async function ioSendMessage(chatId: string): Promise<InstanceType<typeof EventEmitter>> {
+  sendAttempts++;
+  const token = sessionRegistry.markStarting(chatId);
+  try {
+    await new Promise((r) => setTimeout(r, 5));
+    duringPreflight?.(chatId);
+    const failNext = failNextSends.get(chatId) ?? 0;
+    if (failNext > 0) failNextSends.set(chatId, failNext - 1);
+    if (failingSends.has(chatId) || failNext > 0) throw new Error("Chat not found");
+    active.add(chatId);
+    sessionRegistry.clearStarting(chatId, token);
+    if (endRunInstantly > 0) {
+      endRunInstantly--;
+      queueMicrotask(() => {
+        active.delete(chatId);
+        sessionRegistry.emit("change", { event: "session_stopped", chatId, type: "web" });
+      });
+    }
+    return new EventEmitter();
+  } finally {
+    if (sessionRegistry.clearStarting(chatId, token) && sendAttempts <= SEND_ATTEMPT_LIMIT) sessionRegistry.notifyStartAbandoned(chatId);
+  }
+}
+
 initSessionCompletionHandler({
   sendMessage: async (opts) => {
     sendMessage(opts);
-    return realisticSendMessage(opts.chatId!);
+    return ioPreflight ? ioSendMessage(opts.chatId!) : realisticSendMessage(opts.chatId!);
   },
   getActiveSession: (id) => (active.has(id) ? {} : undefined),
 });
@@ -130,6 +164,8 @@ beforeEach(() => {
   failNextSends.clear();
   duringPreflight = null;
   sendAttempts = 0;
+  ioPreflight = false;
+  endRunInstantly = 0;
   // startChatTurn's preflight passes and it calls sendMessage — realistic
   // starting marks and start_abandoned included.
   startChatTurn.mockImplementation(async (req: { chatId: string }) => ({ ok: true, emitter: await realisticSendMessage(req.chatId) }));
@@ -627,5 +663,298 @@ describe("yielding to another start on the chat", () => {
     expect((startChatTurn.mock.calls[0]![0].yieldTo as { preempted: boolean }).preempted).toBe(true);
     start.refuse("late");
     await settle();
+  });
+});
+
+/** Settle long enough for I/O preflights (5 ms each) and their replays to finish. */
+async function settleIo(): Promise<void> {
+  for (let i = 0; i < 60; i++) await new Promise((r) => setTimeout(r, 2));
+}
+
+const prompts = () => startChatTurn.mock.calls.map((c) => c[0].prompt);
+
+/**
+ * Wakeups missed while a *replay* held the guard. Each of G, F1, F2 and H
+ * (the classes a TLA model of idle delivery found) used to leave a held
+ * message or a ready callback on an idle chat until its next stop or Resume.
+ */
+describe("wakeups missed during a replay", () => {
+  beforeEach(() => {
+    ioPreflight = true;
+    startChatTurn.mockImplementation(async (req: { chatId: string }) => ({ ok: true, emitter: await ioSendMessage(req.chatId) }));
+  });
+
+  it("control: held turns that run normally are delivered one per stop", async () => {
+    const id = chat();
+    for (const t of ["one", "two", "three"]) heldMessageService.add(id, { text: t });
+    await stop(id);
+    await settleIo();
+    expect(prompts()).toEqual(["one"]);
+    await stop(id);
+    await settleIo();
+    expect(prompts()).toEqual(["one", "two"]);
+    expect(heldMessageService.list(id).map((m) => m.state)).toEqual(["queued"]);
+  });
+
+  it("two held turns in a row that end within microtasks do not strand the third (G)", async () => {
+    const id = chat();
+    for (const t of ["one", "two", "three"]) heldMessageService.add(id, { text: t });
+    endRunInstantly = 2; // "one" ends before the hook releases; so does "two", delivered by the replay
+    await stop(id);
+    await settleIo();
+    expect(endRunInstantly).toBe(0); // both instant endings happened
+    expect(prompts()).toEqual(["one", "two", "three"]);
+    expect(heldMessageService.list(id)).toEqual([]);
+    expect(active.has(id)).toBe(true); // "three" is running
+  });
+
+  it("a message held while a replayed callback send was failing is delivered (F1)", async () => {
+    const id = chat();
+    ready.set(id, [{ id: "cb-f1", childChatId: "child-f1", depth: 1, kind: "spawned" }]);
+    failNextSends.set(id, 2); // the stop's callback send and the replay's both throw before registering
+    let preflights = 0;
+    let heldWhileStarting = false;
+    duringPreflight = (chatId) => {
+      if (chatId !== id) return;
+      preflights++;
+      // 1st send: another session stops meanwhile — a real wakeup, missed under the guard, so replayed.
+      if (preflights === 1) sessionRegistry.emit("change", { event: "session_stopped", chatId: "some-other-chat", type: "web" });
+      // 2nd send (the replay's): the hold route accepts a message because the chat reads "starting".
+      if (preflights === 2) {
+        heldWhileStarting = sessionRegistry.isStarting(id);
+        heldMessageService.add(id, { text: "held during the replay" });
+      }
+    };
+    await stop(id);
+    await settleIo();
+    expect(heldWhileStarting).toBe(true);
+    expect(sendMessage).toHaveBeenCalledTimes(2); // the stop's send and the replay's, no more
+    expect(prompts()).toEqual(["held during the replay"]);
+    expect(heldMessageService.list(id)).toEqual([]);
+    expect(ready.get(id)).toHaveLength(1); // the failing callback waits for the held turn's stop
+  });
+
+  it("a message held while a replayed callback turn was starting is delivered when that turn ends at once (F2)", async () => {
+    const id = chat();
+    heldMessageService.add(id, { text: "one" });
+    ready.set(id, [{ id: "cb-f2", childChatId: "child-f2", depth: 1, kind: "spawned" }]);
+    endRunInstantly = 2; // the held turn "one", then the replay's callback turn
+    duringPreflight = (chatId) => {
+      // The callback send's preflight: the user holds a message meanwhile.
+      if (chatId === id && sendMessage.mock.calls.length === 1 && heldMessageService.list(id).length === 0) heldMessageService.add(id, { text: "held during" });
+    };
+    await stop(id);
+    await settleIo();
+    expect(endRunInstantly).toBe(0);
+    expect(sendMessage).toHaveBeenCalledOnce();
+    expect(ready.get(id)).toEqual([]);
+    expect(prompts()).toEqual(["one", "held during"]);
+    expect(heldMessageService.list(id)).toEqual([]);
+    expect(active.has(id)).toBe(true);
+  });
+
+  it("a child finishing during a hook-only replay still has its callback delivered (H)", async () => {
+    const id = chat();
+    heldMessageService.add(id, { text: "A" });
+    heldMessageService.add(id, { text: "B" });
+    let userToken: symbol | null = null;
+    let childStoppedDuringB = false;
+    startChatTurn.mockImplementation(async (req: { chatId: string; prompt: string }) => {
+      await new Promise((r) => setTimeout(r, 5)); // preflight I/O
+      if (req.prompt === "A") {
+        // The user presses interrupt-and-send while A is starting: their start marks the chat.
+        userToken = sessionRegistry.markStarting(id);
+        active.add(id);
+        return { ok: true, emitter: new EventEmitter() };
+      }
+      // B, delivered by a hook-only replay: the child finishes during its preflight, then B is refused.
+      ready.set(id, [{ id: "cb-h", childChatId: "child-h", depth: 1, kind: "spawned" }]);
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: "child-h", type: "web" });
+      childStoppedDuringB = true;
+      await new Promise((r) => setTimeout(r, 5));
+      return { ok: false, status: 409, body: { error: "branch_drift" } };
+    });
+    // Between A being sent and the hook releasing the guard, the user's send stops A
+    // (a superseding stop, the user's start still pending) and then fails before
+    // registering: a stop and an abandoned start, both missed under the guard.
+    const orig = heldMessageService.removeDelivered.bind(heldMessageService);
+    const spy = vi.spyOn(heldMessageService, "removeDelivered").mockImplementation((chatId: string, itemId: string) => {
+      orig(chatId, itemId);
+      queueMicrotask(() => {
+        active.delete(id);
+        sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+        if (userToken && sessionRegistry.clearStarting(id, userToken)) sessionRegistry.notifyStartAbandoned(id);
+      });
+    });
+    try {
+      await stop(id);
+      await settleIo();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(childStoppedDuringB).toBe(true);
+    expect(prompts()).toEqual(["A", "B"]);
+    expect(heldMessageService.list(id).map((m) => `${m.text}:${m.state}`)).toEqual(["B:failed"]);
+    expect(sendMessage).toHaveBeenCalledOnce(); // the callback went out
+    expect(ready.get(id)).toEqual([]);
+  });
+
+  it("control: a stop missed during a replay that started no turn is still dropped", async () => {
+    // The accepted gap: the replay's own callback send fails, so replaying the
+    // miss again would only retry it. The callback waits for the next stop.
+    const id = chat();
+    ready.set(id, [{ id: "cb-gap", childChatId: "child-gap", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    let preflights = 0;
+    duringPreflight = (chatId) => {
+      if (chatId !== id) return;
+      preflights++;
+      // Every send: another session stops meanwhile.
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: `other-${preflights}`, type: "web" });
+    };
+    await stop(id);
+    await settleIo();
+    // The stop's send, and one replay of the miss it recorded; the replay's own miss is dropped.
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(ready.get(id)).toHaveLength(1);
+    failingSends.delete(id);
+    duringPreflight = null;
+    await stop(id);
+    await settleIo();
+    expect(ready.get(id)).toEqual([]);
+  });
+
+  it("a storm of misses on every pass ends: replays that start no turn are capped", async () => {
+    const id = chat();
+    let calls = 0;
+    // A pathological hook: every pass records both kinds of miss (a stop and
+    // an abandoned start) and starts nothing — far beyond what real events
+    // produce. Bounded by its own counter so a regression fails on the count.
+    setIdleDeliveryHook(async (chatId) => {
+      calls++;
+      if (calls <= 100) {
+        sessionRegistry.emit("change", { event: "session_stopped", chatId, type: "web" });
+        sessionRegistry.notifyStartAbandoned(chatId);
+      }
+      return false;
+    });
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      await settleIo();
+      const after = calls;
+      await settleIo();
+      expect(calls).toBe(after); // quiescent
+      // The original pass, the replay of its miss, then MAX_REPLAY_CHAIN (8) more.
+      expect(calls).toBe(10);
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
+  });
+
+  it("a chain alternating full and hook-only replays is capped too", async () => {
+    // Realistic (microtask) sends. A callback whose send always fails: each
+    // failure's own abandoned start gets a hook-only replay, and a
+    // pathological hook records a full miss in every hook-only pass, so a full
+    // replay follows — whose hook half records nothing, and whose send fails
+    // again. The chain count must carry across that quiet hook half.
+    ioPreflight = false;
+    const id = chat();
+    ready.set(id, [{ id: "cb-alt", childChatId: "child-alt", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    let sentSinceHook = false;
+    duringPreflight = (chatId) => {
+      if (chatId === id) sentSinceHook = true;
+    };
+    let hookCalls = 0;
+    setIdleDeliveryHook(async (chatId) => {
+      if (chatId !== id) return false;
+      hookCalls++;
+      // Right after a failed send, this pass is the hook-only replay of its abandoned start.
+      const hookOnlyPass = sentSinceHook;
+      sentSinceHook = false;
+      if (hookOnlyPass) void handleChatIdle(chatId);
+      return false;
+    });
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      await settleIo();
+      const after = { hookCalls, sendAttempts };
+      await settleIo();
+      expect({ hookCalls, sendAttempts }).toEqual(after); // quiescent
+      // Uncapped, it runs until the stub stops emitting abandoned starts
+      // (SEND_ATTEMPT_LIMIT, 26 sends). Capped: the first pass, then replays
+      // until MAX_REPLAY_CHAIN (8) guard holds in a row have started no turn.
+      expect(sendAttempts).toBe(4);
+      expect(hookCalls).toBe(7);
+      expect(ready.get(id)).toHaveLength(1); // still ready: it retries on the next stop
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
+  });
+
+  it("a replay settling while another replay of its chain holds the guard does not reset the cap", async () => {
+    // I/O-delayed sends: the full replay's hook half schedules a hook-only
+    // replay, which fires during the tryDeliver half's send, meets the held
+    // guard and settles. Clearing the chain count then would restart it on
+    // every cycle; a callback send that always fails keeps the chain going.
+    ioPreflight = true;
+    const id = chat();
+    ready.set(id, [{ id: "cb-r2", childChatId: "child-r2", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    let hookCalls = 0;
+    setIdleDeliveryHook(async (chatId) => {
+      if (chatId !== id) return false;
+      hookCalls++;
+      if (hookCalls <= 200) {
+        sessionRegistry.emit("change", { event: "session_stopped", chatId, type: "web" });
+        sessionRegistry.notifyStartAbandoned(chatId);
+      }
+      return false;
+    });
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      for (let i = 0; i < 6; i++) await settleIo();
+      const after = { hookCalls, sendAttempts };
+      await settleIo();
+      expect({ hookCalls, sendAttempts }).toEqual(after); // quiescent
+      // Uncapped, it runs to the stub's SEND_ATTEMPT_LIMIT (50 hook calls, 26 sends).
+      expect(hookCalls).toBe(7);
+      expect(sendAttempts).toBe(4);
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
+  });
+
+  it("misses from two guard holders before the replay runs share one replay", async () => {
+    // Realistic (microtask) sends, so both holders release before the
+    // setImmediate replay fires: one pending replay per chat.
+    ioPreflight = false;
+    const id = chat();
+    let hookCalls = 0;
+    setIdleDeliveryHook(async (chatId) => {
+      if (chatId !== id) return false;
+      hookCalls++;
+      // The first pass: the chat's own stop lands while it holds the guard.
+      if (hookCalls === 1) sessionRegistry.emit("change", { event: "session_stopped", chatId, type: "web" });
+      return false;
+    });
+    ready.set(id, [{ id: "cb-co", childChatId: "child-co", depth: 1, kind: "spawned" }]);
+    failingSends.add(id);
+    // The callback send (a second guard holder) misses another session's stop.
+    duringPreflight = (chatId) => {
+      if (chatId === id && sendAttempts === 1) sessionRegistry.emit("change", { event: "session_stopped", chatId: "other-co", type: "web" });
+    };
+    try {
+      sessionRegistry.emit("change", { event: "session_stopped", chatId: id, type: "web" });
+      await settle();
+      // Both holders' misses (the first pass's, and the callback send's) go
+      // to one full replay (hook + callback send), then the hook-only replay
+      // of that send's abandoned start. Without coalescing, the second
+      // holder's miss gets a replay of its own.
+      expect(sendAttempts).toBe(2);
+      expect(hookCalls).toBe(3);
+    } finally {
+      setIdleDeliveryHook(deliverHeld);
+    }
   });
 });
