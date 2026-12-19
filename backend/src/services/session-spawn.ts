@@ -114,8 +114,10 @@ export function awaitChatCreated(
       emitter.off("event", onEvent);
       if (onLateChatCreated) {
         const onLate = (event: { type?: string; chatId?: string }) => {
+          if (event.type !== "chat_created" && event.type !== "done" && event.type !== "error") return;
+          // Detach before the hook runs, so a hook that throws still leaves nothing attached.
+          emitter.off("event", onLate);
           if (event.type === "chat_created" && event.chatId) onLateChatCreated(event.chatId);
-          if (event.type === "chat_created" || event.type === "done" || event.type === "error") emitter.off("event", onLate);
         };
         emitter.on("event", onLate);
       }
