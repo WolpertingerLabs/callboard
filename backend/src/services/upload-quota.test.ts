@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import type { Request, Response } from "express";
 import type { UploadedFile } from "./upload-quota.js";
 
@@ -33,13 +33,17 @@ process.env.CALLBOARD_DATA_DIR = DATA;
 const fault = vi.hoisted(() => ({
   rename: undefined as ((src: string, dest: string) => void) | undefined,
   copy: undefined as ((src: string, dest: string) => void) | undefined,
+  writeStream: undefined as (() => import("node:stream").Writable) | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const renameSync = (src: string, dest: string) => (fault.rename ?? actual.renameSync)(src, dest);
   const copyFileSync = (src: string, dest: string) => (fault.copy ?? actual.copyFileSync)(src, dest);
-  return { ...actual, renameSync, copyFileSync, default: { ...actual, renameSync, copyFileSync } };
+  const createWriteStream = ((...args: Parameters<typeof actual.createWriteStream>) =>
+    fault.writeStream ? fault.writeStream() : actual.createWriteStream(...args)) as typeof actual.createWriteStream;
+  const replaced = { renameSync, copyFileSync, createWriteStream };
+  return { ...actual, ...replaced, default: { ...actual, ...replaced } };
 });
 
 /** How the next unlinks of a temporary upload fail, if they do. */
@@ -129,6 +133,7 @@ afterEach(() => {
   unlinkFailure = "none";
   fault.rename = undefined;
   fault.copy = undefined;
+  fault.writeStream = undefined;
   stopLog();
   for (const { res } of admitted.splice(0)) res.emit("close");
 });
@@ -360,6 +365,42 @@ describe("commitUpload's fs failures", () => {
 });
 
 describe("receiving", () => {
+  it("a write error on the temporary file reaches multer only through the callback, made safe: the file stream never errors", async () => {
+    const part = join(TMP, "00000000-0000-4000-8000-000000000000.part");
+    fault.writeStream = () =>
+      new Writable({
+        write(_chunk, _enc, done) {
+          done(Object.assign(new Error(`ENOSPC: no space left on device, write '${part}'`), { code: "ENOSPC", errno: -28, syscall: "write", path: part }));
+        },
+      });
+    const up = admit();
+    // multer listens for errors on the file stream and answers the first one
+    // it sees as it is, so the raw fs error must never appear there.
+    const source = new Readable({ read() {} });
+    const sourceErrors: unknown[] = [];
+    source.on("error", (e) => sourceErrors.push(e));
+    const file = { fieldname: "images", originalname: "notes.txt", encoding: "7bit", mimetype: "text/plain", stream: source } as unknown as Express.Multer.File;
+    const result = new Promise<unknown>((resolve) => quota.uploadStorage._handleFile(up.req, file, (err) => resolve(err)));
+    // The first chunk fails the write while the client's stream is still open, as a
+    // full disk does mid-upload; the rest arrives only afterwards.
+    source.push(Buffer.alloc(KB, 1));
+    const err = await result;
+    await new Promise((r) => setTimeout(r, 20)); // any destroy() of the source would have emitted by now
+    source.push(Buffer.alloc(KB, 2));
+    source.push(null);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(source.readableEnded).toBe(true); // the rest of the file was drained, not left stalled
+    expect(err).toBeInstanceOf(quota.UploadRefusal);
+    expect(err).toMatchObject({ status: 500, code: "upload_receive_failed", message: "Could not receive notes.txt (ENOSPC)." });
+    expect(JSON.stringify({ message: (err as Error).message })).not.toContain(DATA);
+    expect(sourceErrors).toEqual([]);
+    expect(logLines.some((l) => l.includes("Could not receive upload") && l.includes(TMP))).toBe(true);
+    // Its reservation goes with the request, as ever.
+    up.res.emit("close");
+    expect(usage().reserved).toBe(0);
+    expect(list(TMP)).toEqual([]);
+  });
+
   it("a temp directory that cannot be made is refused with its code, not its path", async () => {
     writeFileSync(TMP, "not a directory");
     try {

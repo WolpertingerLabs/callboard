@@ -339,9 +339,20 @@ class BoundedDiskStorage implements multer.StorageEngine {
       },
     });
     const out = createWriteStream(tempPath, { flags: "wx", mode: SECRET_FILE_MODE });
-    pipeline(file.stream, meter, out).then(
+    // The file stream is piped in, not part of the pipeline: a pipeline
+    // destroys every stream in it with the failure, and multer answers an
+    // error on the file stream as it is, and may do so before `cb` runs. A
+    // failure on our side (a refusal, the temporary file's write, whose
+    // message names its path) must reach multer only through `cb`, made
+    // client-safe. An error on the file stream itself (the client's body)
+    // still fails the write.
+    file.stream.on("error", (err) => meter.destroy(err));
+    file.stream.pipe(meter);
+    pipeline(meter, out).then(
       () => cb(null, { path: tempPath, size, sha256: hash.digest("hex"), tempName } as Partial<Express.Multer.File>),
       (err: unknown) => {
+        file.stream.unpipe(meter);
+        file.stream.resume(); // drain the rest of this file, as the refusals above do
         removeTemp(budget, tempName);
         cb(receiveFailure(err, file.originalname));
       },
