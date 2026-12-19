@@ -225,6 +225,26 @@ let lastProbeAt = 0;
 let lastProbeResult: EngineStatus[] | null = null;
 let refreshInFlight: Promise<EngineRefreshResult> | null = null;
 
+/**
+ * Orders runs by when they *started*, so the throttle replays the newest probe
+ * rather than whichever one happened to settle last.
+ *
+ * Two runs can overlap: a forced one (the install runner) neither joins nor
+ * becomes `refreshInFlight`, and it clears `getEngineStatuses`' in-flight map,
+ * so it assembles alongside a Recheck already under way. The ordering that loses
+ * is the likely one — the Recheck probed before the install finished, the forced
+ * run after — and if the Recheck settled last it would overwrite "installed"
+ * with "missing" for the rest of the window. Same remedy as `cacheGeneration` in
+ * `utils/binary-version.ts`.
+ *
+ * `probeGeneration` counts runs started; `publishedGeneration` is the run whose
+ * result `lastProbeResult` holds. A run publishes only if it is newer than that,
+ * so an older run that settles late cannot replace a newer one, but it *can*
+ * still publish if the newer one threw — its answer is then the freshest there is.
+ */
+let probeGeneration = 0;
+let publishedGeneration = 0;
+
 /** What `POST /api/engines/refresh` answers with. */
 export interface EngineRefreshResult {
   engines: EngineStatus[];
@@ -327,6 +347,7 @@ export async function refreshEngineStatuses(opts: EngineRefreshOptions = {}): Pr
   }
 
   lastProbeAt = now;
+  const generation = ++probeGeneration;
   const run = (async (): Promise<EngineRefreshResult> => {
     resetEngineProbeCaches({ recheck: true });
     for (const listener of recheckListeners) {
@@ -337,7 +358,12 @@ export async function refreshEngineStatuses(opts: EngineRefreshOptions = {}): Pr
       }
     }
     const engines = await getEngineStatuses({ refresh: true });
-    lastProbeResult = engines;
+    // Only the shared cache is guarded. A superseded run still answers its own
+    // caller(s) with what it probed: they asked, and that is what it saw.
+    if (generation > publishedGeneration) {
+      lastProbeResult = engines;
+      publishedGeneration = generation;
+    }
     return { engines, probed: true };
   })().finally(() => {
     // A forced probe never became the shared in-flight promise, so it must not
@@ -350,11 +376,17 @@ export async function refreshEngineStatuses(opts: EngineRefreshOptions = {}): Pr
   return { ...result, engines: withInstallCapability(result.engines, opts.capability) };
 }
 
-/** Test seam: forget when the last real probe ran, so the next refresh is not throttled. */
+/**
+ * Test seam: forget when the last real probe ran, so the next refresh is not throttled.
+ *
+ * Also retires every run already in flight, so one started before the reset
+ * cannot settle afterwards and repopulate the cache this just emptied.
+ */
 export function resetEngineRefreshThrottle(): void {
   lastProbeAt = 0;
   lastProbeResult = null;
   refreshInFlight = null;
+  publishedGeneration = ++probeGeneration;
 }
 
 // ── The engine table ────────────────────────────────────────────────
