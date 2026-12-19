@@ -14,7 +14,7 @@ process.env.CALLBOARD_DATA_DIR = tmpRoot;
 // The service imports from "fs"; count its reads so a full rescan shows up.
 vi.mock("fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs")>();
-  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), writeFileSync: vi.fn(actual.writeFileSync) };
 });
 const fs = await import("fs");
 const { allUploadsExist, ImageStorageService, safeFileName, storeBase64Image } = await import("./image-storage.js");
@@ -152,6 +152,17 @@ describe("file attachments", () => {
     const imageId = storeBase64Image(b64("shared-bytes"), "image/png");
     expect(imageId).not.toBe(file.image!.id);
     expect(fileFor(imageId!)).toBe(`${imageId}.png`);
+  });
+});
+
+describe("storeImage failures", () => {
+  it("tells the client the errno code, never the fs message with its data-dir path", async () => {
+    vi.mocked(fs.writeFileSync).mockImplementationOnce((path) => {
+      throw Object.assign(new Error(`ENOSPC: no space left on device, write '${String(path)}'`), { code: "ENOSPC", syscall: "write", path });
+    });
+    const result = await ImageStorageService.storeImage(Buffer.from("no room"), "full.png", "image/png");
+    expect(result).toEqual({ success: false, error: "Could not store full.png (ENOSPC)." });
+    expect(JSON.stringify(result)).not.toContain(tmpRoot);
   });
 });
 

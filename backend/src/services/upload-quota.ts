@@ -59,6 +59,21 @@ export class UploadRefusal extends Error {
   }
 }
 
+/**
+ * The errno code of a system error (`ENOSPC`), or undefined. What a client is
+ * told about a failed write: never the error's message, which for Node's fs
+ * errors carries absolute paths in the data directory.
+ */
+export function fsErrorCode(err: unknown): string | undefined {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]+$/.test(code) ? code : undefined;
+}
+
+/** For a log line (server-side only): the error's full message, paths included. */
+export function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 // ── Store accounting ────────────────────────────────────────────────
 
 /** Disk bytes (4 KiB blocks) of the regular files in `images/`; built by one listing on first need. */
@@ -194,6 +209,16 @@ function removeTemp(budget: UploadBudget | undefined, name: string): void {
   }
 }
 
+/** Remove what a failed copy into `images/` left as `storedAs`: that exact name, a regular file only. */
+function removePartialCopy(storedAs: string): void {
+  try {
+    const outcome = unlinkKnownFile(DATA_DIR, [IMAGES_DIR_NAME], storedAs);
+    if (outcome === "refused") log.warn(`Did not remove the partial upload ${storedAs}: not a regular file in ${IMAGES_DIR_NAME}/`);
+  } catch (err) {
+    log.warn(`Could not remove the partial upload ${storedAs}: ${describeError(err)}`);
+  }
+}
+
 function settle(budget: UploadBudget): void {
   if (budget.closed) return;
   budget.closed = true;
@@ -253,6 +278,20 @@ export interface TempUpload {
 
 export type UploadedFile = Express.Multer.File & TempUpload;
 
+/**
+ * A system error while receiving a file (the temp directory, the temporary
+ * file's write), as a refusal the client may see: its errno code and a fixed
+ * sentence. The full error, paths included, is logged. Anything else (a
+ * refusal of ours, a stream ending early) is passed on as it is.
+ */
+function receiveFailure(err: unknown, originalName: string): unknown {
+  if (err instanceof UploadRefusal) return err;
+  const code = fsErrorCode(err);
+  if (code === undefined || typeof (err as NodeJS.ErrnoException).syscall !== "string") return err;
+  log.error(`Could not receive upload ${JSON.stringify(originalName)}: ${describeError(err)}`);
+  return new UploadRefusal(500, "upload_receive_failed", `Could not receive ${originalName} (${code}).`);
+}
+
 class BoundedDiskStorage implements multer.StorageEngine {
   _handleFile(req: Request, file: Express.Multer.File, cb: (error?: unknown, info?: Partial<Express.Multer.File>) => void): void {
     const budget = budgets.get(req);
@@ -268,7 +307,7 @@ class BoundedDiskStorage implements multer.StorageEngine {
       ensureSecretDirSync(UPLOAD_TMP_DIR);
     } catch (err) {
       file.stream.resume();
-      return cb(err);
+      return cb(receiveFailure(err, file.originalname));
     }
     const tempName = `${randomUUID()}.part`;
     const tempPath = join(UPLOAD_TMP_DIR, tempName);
@@ -295,7 +334,7 @@ class BoundedDiskStorage implements multer.StorageEngine {
       () => cb(null, { path: tempPath, size, sha256: hash.digest("hex"), tempName } as Partial<Express.Multer.File>),
       (err: unknown) => {
         removeTemp(budget, tempName);
-        cb(err);
+        cb(receiveFailure(err, file.originalname));
       },
     );
   }
@@ -312,7 +351,9 @@ export const uploadStorage: multer.StorageEngine = new BoundedDiskStorage();
 
 /**
  * Move an uploaded temporary file into `images/` as `storedAs`, turning its
- * reservation into stored bytes. Throws if it cannot.
+ * reservation into stored bytes. Throws if it cannot, leaving nothing in
+ * `images/`: the temporary file and its reservation stay the request's, and go
+ * when its response closes.
  */
 export function commitUpload(req: Request, file: UploadedFile, storedAs: string): string {
   const budget = budgets.get(req);
@@ -322,7 +363,16 @@ export function commitUpload(req: Request, file: UploadedFile, storedAs: string)
     renameSync(file.path, dest);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
-    copyFileSync(file.path, dest);
+    try {
+      copyFileSync(file.path, dest);
+    } catch (copyErr) {
+      // A copy that failed partway (ENOSPC) may have left part of the file,
+      // which the accounting never counted: remove it, by the name just given.
+      removePartialCopy(storedAs);
+      throw copyErr;
+    }
+    // Copied: a temporary file that cannot be removed now is logged, and the
+    // sweep takes it (it is no longer live).
     removeTemp(budget, file.tempName);
   }
   if (budget) {

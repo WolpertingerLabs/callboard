@@ -1,8 +1,8 @@
-import { Router, type Request, type RequestHandler } from "express";
+import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
 import { ImageStorageService, type StoredImage } from "../services/image-storage.js";
-import { admitUpload, uploadStorage, type UploadedFile } from "../services/upload-quota.js";
+import { admitUpload, describeError, fsErrorCode, uploadStorage, type UploadedFile } from "../services/upload-quota.js";
 import { markUploadsReferenced } from "../services/upload-retention.js";
 import { chatFileService } from "../services/chat-file-service.js";
 import { updateChatWithImages } from "../services/image-metadata.js";
@@ -64,6 +64,17 @@ function storeUploads(req: Request, files: UploadedFile[]): { stored: StoredImag
 }
 
 /**
+ * Answer an upload that failed after its files were stored or refused: the
+ * full error is logged, the client gets only its errno code (`details`), never
+ * its message, which for an fs error carries absolute paths in the data
+ * directory.
+ */
+function uploadFailed(res: Response, error: unknown): void {
+  log.error(`Image upload error: ${describeError(error)}`);
+  res.status(500).json({ error: "Failed to upload images", details: fsErrorCode(error) ?? "internal_error" });
+}
+
+/**
  * Upload images for a chat
  * POST /api/chats/:chatId/images
  */
@@ -112,11 +123,7 @@ imagesRouter.post("/:chatId/images", admitUpload, uploadImages, async (req: Requ
       errors: errors.length > 0 ? errors : undefined,
     });
   } catch (error) {
-    log.error(`Image upload error: ${error}`);
-    res.status(500).json({
-      error: "Failed to upload images",
-      details: error instanceof Error ? error.message : "Unknown error",
-    });
+    uploadFailed(res, error);
   }
 });
 
@@ -158,11 +165,7 @@ imagesRouter.post("/upload", admitUpload, uploadImages, async (req, res) => {
       errors: errors.length > 0 ? errors : undefined,
     });
   } catch (error) {
-    log.error(`Image upload error: ${error}`);
-    res.status(500).json({
-      error: "Failed to upload images",
-      details: error instanceof Error ? error.message : "Unknown error",
-    });
+    uploadFailed(res, error);
   }
 });
 
