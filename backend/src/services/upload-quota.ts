@@ -218,7 +218,11 @@ function removeTemp(budget: UploadBudget | undefined, name: string): void {
 function removePartialCopy(storedAs: string): void {
   try {
     const outcome = unlinkKnownFile(DATA_DIR, [IMAGES_DIR_NAME], storedAs);
-    if (outcome === "refused") log.warn(`Did not remove the partial upload ${storedAs}: not a regular file in ${IMAGES_DIR_NAME}/`);
+    if (outcome === "refused") {
+      log.warn(
+        `Did not remove the partial upload ${storedAs}: refused (${IMAGES_DIR_NAME}/ is a symlink or not under the data directory, or the entry is not a regular file)`,
+      );
+    }
   } catch (err) {
     log.warn(`Could not remove the partial upload ${storedAs}: ${describeError(err)}`);
   }

@@ -9,6 +9,7 @@ import http from "node:http";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import type { AddressInfo } from "node:net";
 
 const DATA = mkdtempSync(join(tmpdir(), "callboard-upload-errors-"));
@@ -17,12 +18,16 @@ process.env.CALLBOARD_DATA_DIR = DATA;
 const fault = vi.hoisted(() => ({
   rename: undefined as ((src: string, dest: string) => void) | undefined,
   metadata: undefined as (() => void) | undefined,
+  writeStream: undefined as (() => Writable) | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const renameSync = (src: string, dest: string) => (fault.rename ?? actual.renameSync)(src, dest);
-  return { ...actual, renameSync, default: { ...actual, renameSync } };
+  const createWriteStream = ((...args: Parameters<typeof actual.createWriteStream>) =>
+    fault.writeStream ? fault.writeStream() : actual.createWriteStream(...args)) as typeof actual.createWriteStream;
+  const replaced = { renameSync, createWriteStream };
+  return { ...actual, ...replaced, default: { ...actual, ...replaced } };
 });
 
 vi.mock("../services/image-metadata.js", () => ({
@@ -66,6 +71,7 @@ beforeEach(() => {
 afterEach(() => {
   fault.rename = undefined;
   fault.metadata = undefined;
+  fault.writeStream = undefined;
   stopLog();
 });
 
@@ -104,6 +110,50 @@ describe("upload error hygiene", () => {
       await settled();
     });
   }
+
+  for (const path of ["/api/images/upload", "/api/chats/c1/images"]) {
+    it(`${path}: a write error on the temporary file is a 500 with the code, not the upload-tmp path`, async () => {
+      // As a full disk fails the write: Node's message names the .part file.
+      fault.writeStream = () =>
+        new Writable({
+          write(_chunk, _enc, done) {
+            const part = join(TMP, "00000000-0000-4000-8000-000000000000.part");
+            done(Object.assign(new Error(`ENOSPC: no space left on device, write '${part}'`), { code: "ENOSPC", errno: -28, syscall: "write", path: part }));
+          },
+        });
+      const res = await upload(path);
+      expect(res.status).toBe(500);
+      expect(res.text).not.toContain(DATA);
+      expect(res.text).not.toContain("upload-tmp");
+      expect(JSON.parse(res.text)).toEqual({ error: "Could not receive notes.txt (ENOSPC).", code: "upload_receive_failed" });
+      expect(logLines.some((l) => l.includes("Could not receive upload") && l.includes(TMP))).toBe(true);
+      expect(list(IMAGES)).toEqual([]);
+      await settled();
+    });
+  }
+
+  it("the client's file name is quoted in the log: a newline in it cannot start a forged line", async () => {
+    fault.rename = (src, dest) => {
+      throw fsError("ENOSPC", "rename", src, dest);
+    };
+    // RFC 5987 filename*, which busboy decodes, so the name carries a real newline.
+    const boundary = "XBOUNDARY";
+    const body =
+      `--${boundary}\r\nContent-Disposition: form-data; name="images"; filename*=UTF-8''a%0A%5B2026-01-01%5D%20%5Berror%5D%20forged.txt\r\n` +
+      `Content-Type: text/plain\r\n\r\nhello\r\n--${boundary}--\r\n`;
+    const res = await fetch(`http://127.0.0.1:${port}/api/images/upload`, {
+      method: "POST",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    });
+    expect(res.status).toBe(200);
+    const line = logLines.find((l) => l.includes("Could not store upload"));
+    expect(line).toBeDefined();
+    // One line (its own line ending only), with the name JSON-escaped in it.
+    expect(line!.trimEnd()).not.toMatch(/[\r\n]/);
+    expect(line).toContain(String.raw`"a\n[2026-01-01] [error] forged.txt"`);
+    await settled();
+  });
 
   it("a failure after storing is a 500 with the code as details, not the message", async () => {
     fault.metadata = () => {
