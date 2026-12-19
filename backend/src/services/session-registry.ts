@@ -265,6 +265,57 @@ class SessionRegistry extends EventEmitter {
   notifyStartAbandoned(chatId: string): void {
     this.emit("start_abandoned", chatId);
   }
+
+  // ── Yielding starts ─────────────────────────────────────────────────
+  //
+  // A held-message delivery starts a turn because the chat went idle; a user
+  // sending to the chat starts one because they asked to. When the two
+  // overlap, the user's wins: whichever reached `sendMessage`'s
+  // stop-and-register second would otherwise stop the other's run, so a
+  // slow held start could abort the turn the user had just sent.
+  //
+  // A held delivery registers a {@link StartYield} for its whole start; any
+  // other start on the chat preempts it ({@link preemptYieldingStarts}).
+  // The held start checks the flag (synchronously) before it writes the
+  // chat's settings and again right before it stops the chat's run, and
+  // backs off with {@link StartPreemptedError} if it is set.
+
+  private _yielding = new Map<string, Set<StartYield>>();
+
+  /** Register a start that yields to any other start on `chatId` until {@link removeYieldingStart}. */
+  addYieldingStart(chatId: string, start: StartYield): void {
+    let starts = this._yielding.get(chatId);
+    if (!starts) {
+      starts = new Set();
+      this._yielding.set(chatId, starts);
+    }
+    starts.add(start);
+  }
+
+  removeYieldingStart(chatId: string, start: StartYield): void {
+    const starts = this._yielding.get(chatId);
+    if (!starts) return;
+    starts.delete(start);
+    if (starts.size === 0) this._yielding.delete(chatId);
+  }
+
+  /** A start that does not yield is on its way on `chatId`: every yielding start there backs off. */
+  preemptYieldingStarts(chatId: string): void {
+    for (const start of this._yielding.get(chatId) ?? []) start.preempted = true;
+  }
+}
+
+/** A start that gives way to any other start on its chat (a held-message delivery). Sticky once set. */
+export interface StartYield {
+  preempted: boolean;
+}
+
+/** Thrown by a yielding start that another start preempted before it stopped the chat's run. */
+export class StartPreemptedError extends Error {
+  constructor(chatId: string) {
+    super(`Another turn is starting on chat ${chatId}; this one gave way to it`);
+    this.name = "StartPreemptedError";
+  }
 }
 
 /** Singleton session registry instance */

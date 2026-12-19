@@ -36,7 +36,7 @@ vi.mock("./session-callbacks.js", () => ({
   clearChatDepth: () => {},
 }));
 
-const { sessionRegistry } = await import("./session-registry.js");
+const { sessionRegistry, StartPreemptedError } = await import("./session-registry.js");
 /** Chats with no stored record — every other chat here has one (delivery requires it). */
 const noRecord = new Set<string>();
 const { chatFileService } = await import("./chat-file-service.js");
@@ -159,6 +159,8 @@ describe("held-message dispatcher", () => {
       effort: "high",
       maxTurns: 7,
       activePlugins: ["x"],
+      // Gives way to any other start on the chat (held-delivery-yields.test.ts).
+      yieldTo: { preempted: false },
     });
     expect(heldMessageService.list(id)).toEqual([]);
     expect(sessionRegistry.isStarting(id)).toBe(false);
@@ -555,5 +557,75 @@ describe("third review", () => {
     start.ok(id);
     await settle();
     expect(stopSession).toHaveBeenCalledOnce();
+  });
+});
+
+describe("yielding to another start on the chat", () => {
+  it("starts as a yielding start that another start preempts, and drops it when done", async () => {
+    const id = chat();
+    heldMessageService.add(id, { text: "one" });
+    const start = deferredStart();
+    const delivery = deliverHeld(id);
+    const yieldTo = startChatTurn.mock.calls[0]![0].yieldTo as { preempted: boolean };
+    expect(yieldTo).toEqual({ preempted: false });
+    sessionRegistry.preemptYieldingStarts("some-other-chat");
+    expect(yieldTo.preempted).toBe(false);
+    sessionRegistry.preemptYieldingStarts(id);
+    expect(yieldTo.preempted).toBe(true);
+    start.refuse("whatever");
+    await delivery;
+    // Gone from the registry: a later preemption doesn't reach a finished start.
+    const again = { preempted: false };
+    sessionRegistry.addYieldingStart(id, again);
+    sessionRegistry.removeYieldingStart(id, again);
+    sessionRegistry.preemptYieldingStarts(id);
+    expect(again.preempted).toBe(false);
+  });
+
+  it("a delivered start leaves no yielding start behind for later sends to preempt", async () => {
+    const id = chat();
+    heldMessageService.add(id, { text: "one" });
+    await stop(id);
+    const yieldTo = startChatTurn.mock.calls[0]![0].yieldTo as { preempted: boolean };
+    sessionRegistry.preemptYieldingStarts(id);
+    expect(yieldTo.preempted).toBe(false);
+  });
+
+  it("a start that gave way puts the item back as queued, in its place, with nothing behind it paused", async () => {
+    const id = chat();
+    const first = heldMessageService.add(id, { text: "first" });
+    heldMessageService.add(id, { text: "second" });
+    startChatTurn.mockRejectedValueOnce(new StartPreemptedError(id));
+    expect(await deliverHeld(id)).toBe(false);
+    expect(heldMessageService.list(id).map((m) => [m.text, m.state, m.reason])).toEqual([
+      ["first", "queued", undefined],
+      ["second", "queued", undefined],
+    ]);
+    // And it is the first to go once the chat is idle.
+    await stop(id);
+    expect(startChatTurn.mock.calls.at(-1)![0].prompt).toBe(first.text);
+  });
+
+  it("preempted after its start registered: the run is aborted and the item kept paused", async () => {
+    const id = chat();
+    const item = heldMessageService.add(id, { text: "overtaken" });
+    const start = deferredStart();
+    const delivery = deliverHeld(id);
+    sessionRegistry.preemptYieldingStarts(id);
+    start.ok(id);
+    expect(await delivery).toBe(false);
+    expect(stopSession).toHaveBeenCalledOnce();
+    expect(heldMessageService.list(id)).toEqual([expect.objectContaining({ id: item.id, state: "paused", reason: PAUSE_REASON_STOPPED_MID_SEND })]);
+  });
+
+  it("a start that timed out gives way, so a late one stops nothing it reaches", async () => {
+    const id = chat();
+    dispatcherDeps.deliveryTimeoutMs = 20;
+    heldMessageService.add(id, { text: "slow" });
+    const start = deferredStart();
+    expect(await deliverHeld(id)).toBe(false);
+    expect((startChatTurn.mock.calls[0]![0].yieldTo as { preempted: boolean }).preempted).toBe(true);
+    start.refuse("late");
+    await settle();
   });
 });

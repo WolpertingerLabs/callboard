@@ -77,7 +77,7 @@ import { patchCardFields, readCardFields } from "./card-fields.js";
 import { archivedAfter, reopenArchivedRoot } from "./chat-archive.js";
 import { reopenArchivedChildChain } from "./child-archive.js";
 import { clearListCaches } from "./list-caches.js";
-import { sessionRegistry } from "./session-registry.js";
+import { sessionRegistry, StartPreemptedError, type StartYield } from "./session-registry.js";
 import { pendingRequests, USER_DENIED_MESSAGE, type PendingRequest } from "./pending-requests.js";
 import {
   detectHardStop,
@@ -1055,6 +1055,14 @@ export interface SendMessageOptions {
   activePlugins?: string[];
   /** For existing chats: the chat ID to continue */
   chatId?: string;
+  /**
+   * Set by a held-message delivery: this start gives way to any other start
+   * on the chat (see `SessionRegistry.addYieldingStart`). Checked right before
+   * the chat's current run is stopped; once preempted, the start throws
+   * {@link StartPreemptedError} instead. Every start without it preempts the
+   * chat's yielding starts.
+   */
+  yieldTo?: StartYield;
   /** For new chats: the working directory (used as cwd for the SDK, also stored with chat) */
   folder?: string;
   /** For new chats: initial permission settings */
@@ -1302,6 +1310,8 @@ export async function sendMessage(opts: SendMessageOptions): Promise<EventEmitte
   }
   const chatId = opts.chatId;
   const startToken = sessionRegistry.markStarting(chatId);
+  // A send that isn't a held delivery wins over one that is (see `yieldTo`).
+  if (!opts.yieldTo) sessionRegistry.preemptYieldingStarts(chatId);
   try {
     return await runSendMessage(opts, startToken, setup);
   } catch (err) {
@@ -1482,6 +1492,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
     if (opts.requireExplicitCompletion === undefined && initialMetadata.requireExplicitCompletion === true) {
       opts.requireExplicitCompletion = true;
     }
+    // The commit point: from here to `register` is synchronous, so a start
+    // that is still allowed here stops the chat's run and takes its place
+    // with nothing in between. A held delivery another start has preempted
+    // backs off instead of stopping that start's run.
+    if (opts.yieldTo?.preempted) throw new StartPreemptedError(opts.chatId);
     stopSession(opts.chatId);
   } else if (opts.folder) {
     // New chat flow — store the actual working directory (may be a worktree).

@@ -307,6 +307,20 @@ export class HeldMessageService {
     write(chatId, items);
   }
 
+  /**
+   * Give a claimed item back, unsent, as `queued` in the place it held — a
+   * delivery that gave way to another start on the chat. It goes out when
+   * that start's turn ends, like any message held behind a running turn.
+   * Nothing queued behind it is touched.
+   */
+  unclaim(chatId: string, id: string): void {
+    const items = read(chatId, true);
+    const item = items.find((m) => m.id === id);
+    if (!item || item.state !== "delivering") return;
+    item.state = "queued";
+    write(chatId, items);
+  }
+
   /** Remove an item whose turn has started. */
   removeDelivered(chatId: string, id: string): void {
     const items = read(chatId, true);

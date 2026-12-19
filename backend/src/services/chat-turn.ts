@@ -26,7 +26,7 @@ import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { findChatForStatus, withSessionProvider } from "../utils/chat-lookup.js";
 import { createLogger } from "../utils/logger.js";
 import { assertNoOrphanedRun } from "./interrupted-runs-state.js";
-import { sessionRegistry } from "./session-registry.js";
+import { sessionRegistry, StartPreemptedError } from "./session-registry.js";
 
 const log = createLogger("chat-turn");
 
@@ -50,6 +50,12 @@ export interface ChatTurnRequest {
    */
   apiProfile?: unknown;
   chatView?: SendMessageOptions["chatView"];
+  /**
+   * Set by a held-message delivery: this turn gives way to any other start
+   * on the chat (see `SendMessageOptions.yieldTo`). A turn without it
+   * preempts the chat's yielding starts from the moment it is asked for.
+   */
+  yieldTo?: SendMessageOptions["yieldTo"];
 }
 
 export type ChatTurnResult = { ok: true; emitter: EventEmitter } | { ok: false; status: number; body: Record<string, unknown> };
@@ -73,6 +79,9 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
   const storedChat = chatFileService.getChat(req.chatId);
   const markId = storedChat?.id ?? req.chatId;
   const token = sessionRegistry.markStarting(markId);
+  // Before any await: a held delivery still in its own preflight sees this
+  // and backs off before it writes the chat's settings.
+  if (!req.yieldTo) sessionRegistry.preemptYieldingStarts(markId);
   let threw = true;
   let result: ChatTurnResult | undefined;
   try {
@@ -89,7 +98,8 @@ export async function startChatTurn(req: ChatTurnRequest): Promise<ChatTurnResul
 }
 
 async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | null): Promise<ChatTurnResult> {
-  const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, apiProfile, chatView } = req;
+  const { chatId, prompt, imageIds, activePlugins, maxTurns, acknowledgeBranchDrift, model, effort, requireExplicitCompletion, apiProfile, chatView, yieldTo } =
+    req;
   try {
     assertNativeAgentControllable(chatId);
   } catch (error) {
@@ -158,6 +168,11 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
       return { ok: false, status: 400, body: { error: (error as Error).message } };
     }
   }
+  // A held delivery another start preempted during the awaits above gives
+  // way here, before the freshness check (that start may have switched the
+  // chat's profile, which is not this delivery's failure) and before any
+  // write: its model / effort must not become the settings that turn runs on.
+  if (yieldTo?.preempted) throw new StartPreemptedError(chatRecord.id);
   // Validation awaits may let another run rotate this chat or change its
   // execution settings. Never repair an old identity or validate one owner
   // and then write settings onto another. Unrelated metadata may still merge.
@@ -230,6 +245,7 @@ async function startChatTurnUnmarked(req: ChatTurnRequest, storedChat: Chat | nu
     imageMetadata: imageMetadata.length > 0 ? imageMetadata : undefined,
     activePlugins,
     maxTurns,
+    ...(yieldTo && { yieldTo }),
     // Per-message override; omitted (undefined) inherits the chat's
     // persisted requireExplicitCompletion setting.
     ...(typeof requireExplicitCompletion === "boolean" && { requireExplicitCompletion }),
