@@ -19,7 +19,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -34,14 +34,19 @@ const fault = vi.hoisted(() => ({
   rename: undefined as ((src: string, dest: string) => void) | undefined,
   copy: undefined as ((src: string, dest: string) => void) | undefined,
   writeStream: undefined as (() => import("node:stream").Writable) | undefined,
+  /** Every write stream the engine created, real or replaced. */
+  made: [] as import("node:stream").Writable[],
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const renameSync = (src: string, dest: string) => (fault.rename ?? actual.renameSync)(src, dest);
   const copyFileSync = (src: string, dest: string) => (fault.copy ?? actual.copyFileSync)(src, dest);
-  const createWriteStream = ((...args: Parameters<typeof actual.createWriteStream>) =>
-    fault.writeStream ? fault.writeStream() : actual.createWriteStream(...args)) as typeof actual.createWriteStream;
+  const createWriteStream = ((...args: Parameters<typeof actual.createWriteStream>) => {
+    const stream = fault.writeStream ? fault.writeStream() : actual.createWriteStream(...args);
+    fault.made.push(stream);
+    return stream;
+  }) as typeof actual.createWriteStream;
   const replaced = { renameSync, copyFileSync, createWriteStream };
   return { ...actual, ...replaced, default: { ...actual, ...replaced } };
 });
@@ -134,6 +139,7 @@ afterEach(() => {
   fault.rename = undefined;
   fault.copy = undefined;
   fault.writeStream = undefined;
+  fault.made = [];
   stopLog();
   for (const { res } of admitted.splice(0)) res.emit("close");
 });
@@ -365,6 +371,134 @@ describe("commitUpload's fs failures", () => {
 });
 
 describe("receiving", () => {
+  /** Descriptors this process holds open on files under the data dir (Linux), else undefined. */
+  const openFds = (): string[] | undefined => {
+    if (!existsSync("/proc/self/fd")) return undefined;
+    return readdirSync("/proc/self/fd").flatMap((fd) => {
+      try {
+        const target = readlinkSync(`/proc/self/fd/${fd}`);
+        return target.includes(DATA) ? [target] : [];
+      } catch {
+        return [];
+      }
+    });
+  };
+
+  /**
+   * Start receiving a file from a stream the test drives; `calls` counts the
+   * engine's callbacks. Resolves once the first chunk is in the temporary file.
+   */
+  async function receiving(originalname = "big.txt") {
+    const up = admit();
+    const source = new Readable({ read() {} });
+    source.on("error", () => {}); // multer's listener, in the route
+    const calls: unknown[] = [];
+    const file = { fieldname: "images", originalname, encoding: "7bit", mimetype: "text/plain", stream: source } as unknown as Express.Multer.File;
+    quota.uploadStorage._handleFile(up.req, file, (err) => calls.push(err ?? null));
+    source.push(Buffer.alloc(KB, 1));
+    await vi.waitFor(() => expect(list(TMP)).toHaveLength(1));
+    await vi.waitFor(() => expect(usage().reserved).toBe(KB));
+    return { up, source, calls };
+  }
+
+  const settleTicks = () => new Promise((r) => setTimeout(r, 50));
+
+  it("a client stream that errors mid-file closes the temporary file and calls back once", async () => {
+    const { up, source, calls } = await receiving();
+    const aborted = new Error("aborted");
+    source.destroy(aborted);
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+    await settleTicks();
+    expect(calls).toEqual([aborted]); // not a system error: passed on as it is
+    expect(fault.made).toHaveLength(1);
+    expect(fault.made[0].closed).toBe(true);
+    expect(openFds() ?? []).toEqual([]);
+    expect(list(TMP)).toEqual([]);
+    up.res.emit("close");
+    expect(usage().reserved).toBe(0);
+  });
+
+  it("a client stream that closes before its end (no error) also closes the temporary file and calls back once", async () => {
+    const { up, source, calls } = await receiving();
+    source.destroy();
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+    await settleTicks();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ code: "ERR_STREAM_PREMATURE_CLOSE" });
+    expect(fault.made[0].closed).toBe(true);
+    expect(openFds() ?? []).toEqual([]);
+    expect(list(TMP)).toEqual([]);
+    up.res.emit("close");
+    expect(usage().reserved).toBe(0);
+  });
+
+  it("positive control: a normal end writes the whole file, closes it and calls back once, with no error", async () => {
+    const { up, source, calls } = await receiving();
+    source.push(Buffer.alloc(KB, 2));
+    source.push(null);
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+    await settleTicks();
+    expect(calls).toEqual([null]);
+    expect(fault.made[0].closed).toBe(true);
+    expect(fault.made[0].destroyed).toBe(true); // autoDestroy after its finish, not a teardown
+    expect(fault.made[0].writableFinished).toBe(true);
+    expect(openFds() ?? []).toEqual([]);
+    const [temp] = list(TMP);
+    expect(readFileSync(join(TMP, temp))).toEqual(Buffer.concat([Buffer.alloc(KB, 1), Buffer.alloc(KB, 2)]));
+    up.res.emit("close");
+    expect(list(TMP)).toEqual([]);
+  });
+
+  it("positive control, slow disk: a normal end while bytes are still buffered loses none of them", async () => {
+    // The client's stream ends while the temporary file is still behind; a
+    // normal end must leave the meter to flush, never tear it down.
+    const written: Buffer[] = [];
+    fault.writeStream = () =>
+      new Writable({
+        highWaterMark: 1,
+        write(chunk: Buffer, _enc, done) {
+          written.push(chunk);
+          setTimeout(done, 5);
+        },
+      });
+    const up = admit();
+    const source = new Readable({ read() {} });
+    const calls: unknown[] = [];
+    const file = { fieldname: "images", originalname: "slow.txt", encoding: "7bit", mimetype: "text/plain", stream: source } as unknown as Express.Multer.File;
+    quota.uploadStorage._handleFile(up.req, file, (err) => calls.push(err ?? null));
+    for (let i = 0; i < 8; i++) source.push(Buffer.alloc(KB, i));
+    source.push(null);
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+    await settleTicks();
+    expect(calls).toEqual([null]);
+    expect(Buffer.concat(written).length).toBe(8 * KB);
+    up.res.emit("close");
+  });
+
+  it("the client's file name is quoted in the receive-failure log: a newline in it cannot start a forged line", async () => {
+    fault.writeStream = () =>
+      new Writable({
+        write(_chunk, _enc, done) {
+          done(Object.assign(new Error(`ENOSPC: no space left on device, write '${join(TMP, "x.part")}'`), { code: "ENOSPC", syscall: "write" }));
+        },
+      });
+    const name = "a\n[2026-01-01] [error] forged.txt";
+    const up = admit();
+    const err = await receive(up, Buffer.from("x"), name).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ code: "upload_receive_failed" });
+    const line = logLines.find((l) => l.includes("Could not receive upload"));
+    expect(line).toBeDefined();
+    expect(line!.trimEnd()).not.toMatch(/[\r\n]/);
+    expect(line).toContain(String.raw`"a\n[2026-01-01] [error] forged.txt"`);
+  });
+
   it("a write error on the temporary file reaches multer only through the callback, made safe: the file stream never errors", async () => {
     const part = join(TMP, "00000000-0000-4000-8000-000000000000.part");
     fault.writeStream = () =>

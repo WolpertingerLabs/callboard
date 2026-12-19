@@ -24,7 +24,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, createWriteStream, lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { Transform } from "node:stream";
+import { finished, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Request, RequestHandler, Response } from "express";
 import type multer from "multer";
@@ -344,9 +344,13 @@ class BoundedDiskStorage implements multer.StorageEngine {
     // error on the file stream as it is, and may do so before `cb` runs. A
     // failure on our side (a refusal, the temporary file's write, whose
     // message names its path) must reach multer only through `cb`, made
-    // client-safe. An error on the file stream itself (the client's body)
-    // still fails the write.
-    file.stream.on("error", (err) => meter.destroy(err));
+    // client-safe. The file stream ending any other way than normally (an
+    // error, the client aborting, a close before its end) still tears the
+    // write down, closing the temporary file and settling `cb` once, as the
+    // pipeline did; a normal end just ends the meter through the pipe.
+    finished(file.stream, (err) => {
+      if (err) meter.destroy(err);
+    });
     file.stream.pipe(meter);
     pipeline(meter, out).then(
       () => cb(null, { path: tempPath, size, sha256: hash.digest("hex"), tempName } as Partial<Express.Multer.File>),
