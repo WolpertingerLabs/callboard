@@ -36,6 +36,17 @@ let sentConfig: Array<{ model?: string; effort?: string }>;
 let chatCounter: number;
 let jobCounter: number;
 
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
+
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
   vi.resetModules();
@@ -82,7 +93,7 @@ function makeJob(def: Record<string, unknown>): string {
 /** Simulate the active step session of `runId` finishing: persist its result, emit the stop. */
 function endStep(runId: string, stepId: string, result?: JobStepResult): void {
   const chatId = store.getRun(runId)!.activeStep!.chatId!;
-  if (result) store.recordStepResult(runId, stepId, result);
+  if (result) reportAsLiveSession(runId, stepId, result);
   activeSessions.delete(chatId);
   registry.emit("change", { event: "session_stopped", chatId });
 }

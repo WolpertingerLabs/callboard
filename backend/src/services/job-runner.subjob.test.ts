@@ -36,6 +36,17 @@ let jobCounter: number;
 /** The options of every step session started, in order. */
 let sendCalls: Array<Record<string, unknown>>;
 
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
+
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
   vi.resetModules();
@@ -94,7 +105,7 @@ function makeChildJob(extra: Record<string, unknown> = {}): string {
 /** Simulate the active step session of `runId` finishing: persist its result, emit the stop. */
 function endStep(runId: string, stepId: string, result?: JobStepResult): void {
   const chatId = store.getRun(runId)!.activeStep!.chatId!;
-  if (result) store.recordStepResult(runId, stepId, result);
+  if (result) reportAsLiveSession(runId, stepId, result);
   activeSessions.delete(chatId);
   registry.emit("change", { event: "session_stopped", chatId });
 }
@@ -398,7 +409,7 @@ describe("job step — pause/resume and restart", () => {
     const { parentRunId, childRunId } = await spawnParentAndChild(parentId);
 
     // Child reported its result but the backend died before harvesting.
-    store.recordStepResult(childRunId, "work", { outputs: { result: "ok" } });
+    reportAsLiveSession(childRunId, "work", { outputs: { result: "ok" } });
 
     await load(dataDir); // reboot: child harvests its dead session, then notifies the parent
 
@@ -512,7 +523,7 @@ describe("job step — orphan adoption after a crash mid-spawn", () => {
       ],
     });
     const { parentRunId, childRunId } = await spawnParentAndChild(parentId);
-    store.recordStepResult(childRunId, "work", { outputs: { result: "ok" } });
+    reportAsLiveSession(childRunId, "work", { outputs: { result: "ok" } });
 
     // Simulate the crash window: child persisted, parent died before its
     // waiting_child linkage was saved.
