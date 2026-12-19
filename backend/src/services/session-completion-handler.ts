@@ -37,6 +37,7 @@ import {
   type CallbackOutcome,
   type PendingCallback,
   markChildComplete,
+  settleCallbacksForChild,
   getReadyForParent,
   removeCallbacks,
   parentsWithReadyCallbacks,
@@ -291,7 +292,7 @@ export function initSessionCompletionHandler(deps: { sendMessage: MessageSender;
     // parent turn mid-shutdown, would both be wrong.
     if (isShuttingDown()) return;
     // Fire-and-forget; never let a delivery failure crash the registry emit.
-    void handleSessionStopped(event.chatId).catch((err) => {
+    void handleSessionStopped(event.chatId, event.startFailed === true).catch((err) => {
       log.error(`Completion handling for ${event.chatId} failed: ${err?.message ?? err}`);
     });
   });
@@ -308,9 +309,12 @@ export function initSessionCompletionHandler(deps: { sendMessage: MessageSender;
   log.info("Session completion handler initialized");
 }
 
-async function handleSessionStopped(stoppedChatId: string): Promise<void> {
-  // 1. Promote callbacks waiting on this (child) session to "ready".
-  markChildComplete(stoppedChatId);
+async function handleSessionStopped(stoppedChatId: string, startFailed = false): Promise<void> {
+  // 1. Promote callbacks waiting on this (child) session to "ready" — as
+  //    completed, unless the stop is of a start that failed before its run
+  //    launched: the parent is told the turn never ran, not that it finished.
+  if (startFailed) settleCallbacksForChild([stoppedChatId], "start_failed");
+  else markChildComplete(stoppedChatId);
 
   // 2. Re-attempt delivery for every parent that has ready callbacks, plus the
   //    stopped chat itself (it may be a parent that just freed up). tryDeliver
@@ -557,6 +561,12 @@ function completedHeader(childChatIds: string[], kinds: CallbackKind[]): string 
 }
 
 function cutOffLine(childChatId: string, outcome: CallbackOutcome): string {
+  if (outcome === "start_failed") {
+    return (
+      `🔔 Session "${childChatId}" did not run: its turn failed to start, so nothing was done. ` +
+      "Check get_session_status or read_session_messages, and send to it again if the work is still needed."
+    );
+  }
   const why = outcome === "interrupted_dismissed" ? "dismissed by the user" : "it had already stopped reporting — likely an earlier restart";
   return (
     `🔔 Session "${childChatId}" was cut off when Callboard restarted and was not resumed (${why}). ` +

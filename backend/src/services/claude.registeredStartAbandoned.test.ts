@@ -64,6 +64,7 @@ const { sessionRegistry } = await import("./session-registry.js");
 const { ClaudeSpawner } = await import("./claude-spawn-options.js");
 const { initHeldMessageDispatcher } = await import("./held-message-dispatcher.js");
 const { heldMessageService } = await import("./held-message-service.js");
+const callbacks = await import("./session-callbacks.js");
 
 initHeldMessageDispatcher();
 
@@ -306,6 +307,63 @@ describe("a deterministic failure with a held message waiting", () => {
     expect(sessionRegistry.get(chat.id)?.emitter).toBe(next);
     stopSession(chat.id);
     await settle(50);
+  });
+});
+
+describe("a parent waiting on the chat whose start failed", () => {
+  /** A provider that records the text of each turn it is asked to run, and parks it. */
+  function recordingProvider(texts: string[]): AgentProvider {
+    const parked = parkedProvider("claude-code");
+    return {
+      ...parked,
+      query(opts: any) {
+        if (typeof opts.prompt === "string") texts.push(opts.prompt);
+        else
+          void (async () => {
+            for await (const message of opts.prompt as AsyncIterable<unknown>) {
+              texts.push(JSON.stringify(message));
+              break;
+            }
+          })();
+        return parked.query(opts);
+      },
+    };
+  }
+
+  it("is told the turn never ran, not that it completed (an existing chat, e.g. continue_chat)", async () => {
+    const parent = makeChat();
+    const child = makeChat();
+    const texts: string[] = [];
+    setAgentProviderForTesting(recordingProvider(texts));
+    const reg = callbacks.registerCompletionCallback({ childChatId: child.id, parentChatId: parent.id, ceiling: { permissions: null }, kind: "continued" });
+    expect(reg.registered).toBe(true);
+
+    // The child's next start fails after registering; the parent's delivery then starts normally.
+    fail.binary = async () => {
+      fail.binary = null;
+      throw new Error("claude binary not found");
+    };
+    await expect(sendMessage({ prompt: "child work", chatId: child.id })).rejects.toThrow("claude binary not found");
+    await settle(600);
+
+    const toParent = texts.join("\n");
+    expect(toParent).toContain(`Session \\"${child.id}\\" did not run: its turn failed to start`);
+    expect(toParent).not.toContain("has completed");
+    expect(callbacks.listPendingForParent(parent.id)).toEqual([]);
+  });
+
+  it("is never told anything for a new chat whose start failed (start_chat_session / talk_to_agent)", async () => {
+    // Those tools register the callback on `chat_created`, which a start that
+    // fails before its run launches never reaches: no callback, no notice.
+    const parent = makeChat();
+    const texts: string[] = [];
+    setAgentProviderForTesting(recordingProvider(texts));
+    SITES[0].arm();
+    const before = callbacks.listReadyCallbacks().length + callbacks.listWaitingCallbacks().length;
+    await expect(sendMessage({ prompt: "spawned work", folder: workDir, clientTrackingId: `new-rsa-cb-${++seq}`, parentChatId: parent.id })).rejects.toThrow();
+    await settle();
+    expect(callbacks.listReadyCallbacks().length + callbacks.listWaitingCallbacks().length).toBe(before);
+    expect(texts).toEqual([]);
   });
 });
 

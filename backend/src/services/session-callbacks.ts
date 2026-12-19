@@ -97,14 +97,16 @@ export interface PendingCallback {
    * Set when the callback was made ready without the child finishing: a
    * Callboard restart cut it off and the user dismissed it
    * (`interrupted_dismissed`), or it was already not running when the daemon
-   * booted and nothing will ever report it (`lost`). Only changes the
+   * booted and nothing will ever report it (`lost`), or a turn on it failed
+   * to start after registering, so it stopped without running
+   * (`start_failed`). Only changes the
    * notification's wording. Store-internal; absent ⇒ the child completed.
    */
   outcome?: CallbackOutcome;
 }
 
 /** Why a callback is ready although its child never finished — see {@link PendingCallback.outcome}. */
-export type CallbackOutcome = "interrupted_dismissed" | "lost";
+export type CallbackOutcome = "interrupted_dismissed" | "lost" | "start_failed";
 
 interface CallbackStore {
   callbacks: PendingCallback[];
