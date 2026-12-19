@@ -44,6 +44,17 @@ let chatCounter: number;
  * the runner is initialized (its session_stopped listener registered, and any
  * resumable runs in `dir` picked up).
  */
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
+
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
   vi.resetModules();
@@ -99,7 +110,7 @@ function branchStatus(runId: string, branchId: string): string | undefined {
 /** Simulate a branch session finishing: persist its result, then emit the stop. */
 function endBranch(runId: string, parentStepId: string, branchId: string, result?: JobStepResult): void {
   const chatId = store.getRun(runId)!.activeStep!.parallel!.branches[branchId].chatId!;
-  if (result) store.recordStepResult(runId, parentStepId, result, branchId);
+  if (result) reportAsLiveSession(runId, parentStepId, result, branchId);
   activeSessions.delete(chatId);
   registry.emit("change", { event: "session_stopped", chatId });
 }
@@ -392,8 +403,8 @@ describe("parallel — restart recovery (item 9)", () => {
 
     // Both branches reported results (complete_job_step) but the backend went
     // down before harvesting — their sessions are gone, results persisted.
-    store.recordStepResult(runId, "checks", { outputs: { r: "A" } }, "a");
-    store.recordStepResult(runId, "checks", { outputs: { r: "B" } }, "b");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "A" } }, "a");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "B" } }, "b");
 
     // Simulate the reboot: fresh module graph over the same on-disk run file.
     // getActiveSession now returns undefined (sessions died with the process).

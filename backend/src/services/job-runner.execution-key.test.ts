@@ -58,6 +58,17 @@ let sentSessions: SentSession[];
  */
 let holdSession: ((ctx: SentSession) => Promise<void> | undefined) | null;
 
+/**
+ * complete_job_step from the step session that is live right now: it reports
+ * with the execution key its jobContext carries, which is the one on the
+ * record it was spawned for.
+ */
+function reportAsLiveSession(runId: string, stepId: string, result: JobStepResult, branchId?: string): boolean {
+  const active = store.getRun(runId)?.activeStep;
+  const executionKey = branchId ? active?.parallel?.branches[branchId]?.executionKey : active?.executionKey;
+  return store.recordStepResult(runId, stepId, result, { ...(branchId && { branchId }), executionKey });
+}
+
 async function load(dir: string): Promise<void> {
   process.env.CALLBOARD_DATA_DIR = dir;
   vi.resetModules();
@@ -113,14 +124,14 @@ function makeChildJob(): string {
 /** Simulate the active step session of `runId` finishing: persist its result, emit the stop. */
 function endStep(runId: string, stepId: string, result?: JobStepResult): void {
   const chatId = store.getRun(runId)!.activeStep!.chatId!;
-  if (result) store.recordStepResult(runId, stepId, result);
+  if (result) reportAsLiveSession(runId, stepId, result);
   activeSessions.delete(chatId);
   registry.emit("change", { event: "session_stopped", chatId });
 }
 
 function endBranch(runId: string, stepId: string, branchId: string, result?: JobStepResult): void {
   const chatId = store.getRun(runId)!.activeStep!.parallel!.branches[branchId].chatId!;
-  if (result) store.recordStepResult(runId, stepId, result, branchId);
+  if (result) reportAsLiveSession(runId, stepId, result, branchId);
   activeSessions.delete(chatId);
   registry.emit("change", { event: "session_stopped", chatId });
 }
@@ -258,7 +269,7 @@ describe("execution keys — a retried step never adopts the previous attempt's 
       ],
     });
     const { parentRunId, childRunId: attempt1Child } = await spawnParentAndChild(parentId);
-    store.recordStepResult(attempt1Child, "work", { outputs: { result: "from attempt 1" } });
+    reportAsLiveSession(attempt1Child, "work", { outputs: { result: "from attempt 1" } });
 
     // The on-disk state after two kills: attempt 1's child was spawned but its
     // linkage never landed (so it is not in history either), and attempt 2 was
@@ -317,7 +328,7 @@ describe("execution keys — a retried step never adopts the previous attempt's 
     });
     const attempt2Child = store.getRun(parentRunId)!.activeStep!.childRunId!;
     await flush(() => !!store.getRun(attempt2Child)?.activeStep?.chatId);
-    store.recordStepResult(attempt2Child, "work", { outputs: { result: "from attempt 2" } });
+    reportAsLiveSession(attempt2Child, "work", { outputs: { result: "from attempt 2" } });
 
     // Killed in attempt 2's linkage window: the child exists, the parent has
     // not recorded it.
@@ -381,7 +392,7 @@ describe("execution keys — crash windows around a sub-job spawn", () => {
       ],
     });
     const { parentRunId, childRunId } = await spawnParentAndChild(parentId);
-    store.recordStepResult(childRunId, "work", { outputs: { result: "ok" } });
+    reportAsLiveSession(childRunId, "work", { outputs: { result: "ok" } });
 
     // waiting_child is already durable (it is written with the intent); only
     // the linkage is missing.
@@ -425,8 +436,8 @@ describe("execution keys — parallel branches", () => {
 
     // a and b reported and their sessions died with the process; c never got
     // as far as creating a session (no chat carries its key).
-    store.recordStepResult(runId, "checks", { outputs: { r: "A" } }, "a");
-    store.recordStepResult(runId, "checks", { outputs: { r: "B" } }, "b");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "A" } }, "a");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "B" } }, "b");
     const run = store.getRun(runId)!;
     delete run.activeStep!.parallel!.branches.c.chatId;
     store.saveRun(run);
@@ -470,8 +481,8 @@ describe("execution keys — parallel branches", () => {
     const branches = store.getRun(runId)!.activeStep!.parallel!.branches;
     const chatA = branches.a.chatId!;
     const keyB = branches.b.executionKey!;
-    store.recordStepResult(runId, "checks", { outputs: { r: "A" } }, "a");
-    store.recordStepResult(runId, "checks", { outputs: { r: "B" } }, "b");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "A" } }, "a");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "B" } }, "b");
 
     // b's session did get created — the chat record claude.ts writes carries
     // its execution key — but the branch's chatId never reached the run file.
@@ -508,7 +519,7 @@ describe("execution keys — parallel branches", () => {
     });
     const runId = runner.spawnJobRun(jobId, {}).runId;
     await flush(() => Object.values(store.getRun(runId)!.activeStep!.parallel!.branches).every((b) => !!b.chatId));
-    store.recordStepResult(runId, "checks", { outputs: { r: "A" } }, "a");
+    reportAsLiveSession(runId, "checks", { outputs: { r: "A" } }, "a");
 
     // b never got as far as a session, and its definition is gone from the
     // run's frozen copy — the shape a hand-edited run file or a bad migration
@@ -777,7 +788,7 @@ describe("execution keys — runs persisted before they existed", () => {
       ],
     });
     const { parentRunId, childRunId } = await spawnParentAndChild(parentId);
-    store.recordStepResult(childRunId, "work", { outputs: { result: "ok" } });
+    reportAsLiveSession(childRunId, "work", { outputs: { result: "ok" } });
 
     // Rewrite both runs the way the previous release persisted them: no keys
     // anywhere, and the parent still "running" (the old code wrote
@@ -827,7 +838,7 @@ describe("execution keys — a keyed run killed before its key was written", () 
       ],
     });
     const { parentRunId, childRunId: attempt1Child } = await spawnParentAndChild(parentId);
-    store.recordStepResult(attempt1Child, "work", { outputs: { result: "from attempt 1" } });
+    reportAsLiveSession(attempt1Child, "work", { outputs: { result: "from attempt 1" } });
 
     // Two kills again: attempt 1's child was spawned but its linkage never
     // landed (so it is not in history either), and the run was then killed on
