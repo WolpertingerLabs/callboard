@@ -25,7 +25,7 @@
  * avoid a circular import, mirroring the setMessageSender pattern used elsewhere.
  */
 import type { EventEmitter } from "events";
-import { sessionRegistry, type SessionEvent } from "./session-registry.js";
+import { sessionRegistry, StartPreemptedError, type SessionEvent, type StartYield } from "./session-registry.js";
 import type { Chat } from "shared";
 import { chatFileService } from "./chat-file-service.js";
 import { getAgent } from "./agent-file-service.js";
@@ -70,6 +70,7 @@ export type IdleDeliveryHook = (chatId: string) => Promise<boolean>;
 
 let _sendMessage: MessageSender | null = null;
 let _getActiveSession: ActiveSessionLookup | null = null;
+let _stopSession: ((chatId: string) => boolean) | null = null;
 let _initialized = false;
 let _idleHook: IdleDeliveryHook | null = null;
 
@@ -272,9 +273,14 @@ function isBusy(chatId: string): boolean {
  * Wire up the global completion listener. Safe to call once; subsequent calls
  * only refresh the injected dependencies.
  */
-export function initSessionCompletionHandler(deps: { sendMessage: MessageSender; getActiveSession: ActiveSessionLookup }): void {
+export function initSessionCompletionHandler(deps: {
+  sendMessage: MessageSender;
+  getActiveSession: ActiveSessionLookup;
+  stopSession?: (chatId: string) => boolean;
+}): void {
   _sendMessage = deps.sendMessage;
   _getActiveSession = deps.getActiveSession;
+  _stopSession = deps.stopSession ?? null;
 
   if (_initialized) return;
   _initialized = true;
@@ -441,13 +447,42 @@ async function tryDeliver(parentChatId: string, origin: IdleOrigin): Promise<voi
 
     // Resume the existing parent chat as a fresh turn, under its own policy.
     const prompt = [callbackPrompt, ...notices.map((n) => n.text)].filter(Boolean).join("\n\n---\n\n");
-    await _sendMessage!({ chatId: parentChatId, prompt: toPromptIterable(prompt), maxTurns: 200 });
+    // Idle-triggered, like a held message: it gives way to any other start on
+    // the parent (the user's own send), which would otherwise be stopped by
+    // this one if this reached sendMessage's stop-and-register second.
+    const yieldTo: StartYield = { preempted: false };
+    sessionRegistry.addYieldingStart(parentChatId, yieldTo);
+    let emitter: EventEmitter;
+    try {
+      emitter = await _sendMessage!({ chatId: parentChatId, prompt: toPromptIterable(prompt), maxTurns: 200, yieldTo });
+    } finally {
+      sessionRegistry.removeYieldingStart(parentChatId, yieldTo);
+    }
+    if (yieldTo.preempted) {
+      // The other start arrived after this one registered: it is stopping
+      // this run, which may never have reached the engine. Stop it here too
+      // (only if it is still this run), and keep the callbacks and notices
+      // for when that start's turn ends — never removed as delivered.
+      if (sessionRegistry.get(parentChatId)?.emitter === emitter) _stopSession?.(parentChatId);
+      log.info(`Delivery to parent ${parentChatId} overtaken by another start as it began — kept for that turn's end`);
+      return;
+    }
     startedTurnUnderGuard.add(parentChatId);
     if (ready.length) setChatDepth(parentChatId, depth);
     removeCallbacks(ids);
     removeChatNotices(parentChatId, noticeIds);
     log.info(`Delivered ${ids.length} completion(s) and ${noticeIds.length} notice(s) to chat ${parentChatId}${ready.length ? ` (depth ${depth})` : ""}`);
   } catch (err: any) {
+    if (err instanceof StartPreemptedError) {
+      // Gave way to another start before stopping anything: not a failure.
+      // Everything stays ready and goes out when that start's turn ends —
+      // or, if that start is refused, on the guard's replay: its
+      // `start_abandoned` reaches us under this guard as a held-only miss
+      // (it isn't our own failing send), so record a full one here.
+      missedWhileGuarded.add(parentChatId);
+      log.info(`Delivery to parent ${parentChatId} gave way to another start — kept for that turn's end`);
+      return;
+    }
     // Leave callbacks in "ready" (and notices queued) so they retry on a
     // future session stop — notices only up to their attempt cap.
     log.error(`Delivery to parent ${parentChatId} failed: ${err.message}`);
