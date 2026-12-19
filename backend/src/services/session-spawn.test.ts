@@ -63,6 +63,63 @@ describe("awaitChatCreated", () => {
     await expect(strict).rejects.toThrow("ended early");
     expect(b.listenerCount("event")).toBe(0);
   });
+
+  describe("onLateChatCreated", () => {
+    it("hears a chat_created that lands while the caller is still awaiting I/O before handling the timeout", async () => {
+      const emitter = new EventEmitter();
+      const late: string[] = [];
+      const pending = awaitChatCreated(emitter, { ...opts, timeoutMs: 5, onLateChatCreated: (id) => late.push(id) });
+      // A caller that does real asynchronous work before it gets to its catch.
+      const handled = pending.catch(async (err) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setImmediate(resolve));
+        return err;
+      });
+      // Emitted after the timeout, inside that gap.
+      setTimeout(() => emitter.emit("event", { type: "chat_created", chatId: "late-chat" }), 10);
+      expect(await handled).toBeInstanceOf(ChatCreatedTimeoutError);
+      expect(late).toEqual(["late-chat"]);
+      expect(emitter.listenerCount("event")).toBe(0);
+    });
+
+    it("is listening from the timeout itself: a chat_created in the same tick is heard", async () => {
+      vi.useFakeTimers();
+      const emitter = new EventEmitter();
+      const late: string[] = [];
+      const pending = awaitChatCreated(emitter, { ...opts, onLateChatCreated: (id) => late.push(id) });
+      const assertion = expect(pending).rejects.toBeInstanceOf(ChatCreatedTimeoutError);
+      vi.advanceTimersByTime(1000);
+      emitter.emit("event", { type: "chat_created", chatId: "same-tick" });
+      await assertion;
+      expect(late).toEqual(["same-tick"]);
+    });
+
+    it("detaches on done or error without calling back, and is never attached unless the wait times out", async () => {
+      vi.useFakeTimers();
+      for (const end of [{ type: "done" }, { type: "error", content: "x" }]) {
+        const emitter = new EventEmitter();
+        const late: string[] = [];
+        const pending = awaitChatCreated(emitter, { ...opts, onLateChatCreated: (id) => late.push(id) });
+        const assertion = expect(pending).rejects.toBeInstanceOf(ChatCreatedTimeoutError);
+        vi.advanceTimersByTime(1000);
+        await assertion;
+        expect(emitter.listenerCount("event")).toBe(1);
+        emitter.emit("event", end);
+        emitter.emit("event", { type: "chat_created", chatId: "after-end" });
+        expect(late).toEqual([]);
+        expect(emitter.listenerCount("event")).toBe(0);
+      }
+
+      const resolved = new EventEmitter();
+      const late: string[] = [];
+      const ok = awaitChatCreated(resolved, { ...opts, onLateChatCreated: (id) => late.push(id) });
+      resolved.emit("event", { type: "chat_created", chatId: "on-time" });
+      await expect(ok).resolves.toBe("on-time");
+      resolved.emit("event", { type: "chat_created", chatId: "again" });
+      expect(late).toEqual([]);
+      expect(resolved.listenerCount("event")).toBe(0);
+    });
+  });
 });
 
 describe("toPromptIterable", () => {

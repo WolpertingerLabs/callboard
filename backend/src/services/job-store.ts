@@ -40,6 +40,11 @@ export const JOB_TARGET_FAIL = "fail";
 
 export const TERMINAL_JOB_RUN_STATUSES: ReadonlySet<JobRunStatus> = new Set(["succeeded", "failed", "cancelled"]);
 
+/** A parallel branch whose outcome is decided: its session's result is no longer wanted. */
+export function isBranchTerminal(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export const DEFAULT_MAX_TOTAL_SESSIONS = 50;
 export const DEFAULT_MAX_DURATION_HOURS = 168;
 /** Max sub-job nesting depth ("job" steps). The runtime guard behind the static cycle check, since definitions drift after validation. */
@@ -726,6 +731,7 @@ export function recordStepResult(runId: string, stepId: string, result: JobStepR
     return false;
   }
   let record: { executionKey?: string; pendingResult?: JobStepResult } = run.activeStep;
+  let branchStatus: string | undefined;
   if (branchId) {
     const branch = run.activeStep.parallel?.branches[branchId];
     if (!branch) {
@@ -733,6 +739,21 @@ export function recordStepResult(runId: string, stepId: string, result: JobStepR
       return false;
     }
     record = branch;
+    branchStatus = branch.status;
+  }
+  // An attempt that is already decided takes no more results, even from its
+  // own session — the rule the runner applies to a late spawn: failRun leaves
+  // activeStep (and its keys) in place, and a branch that failed or lost its
+  // race keeps its key. Refusing writes nothing, so it cannot hold up a live
+  // step: steps advance when a session ends, never on its report.
+  const decided = TERMINAL_JOB_RUN_STATUSES.has(run.status)
+    ? `the run ${run.status}`
+    : branchStatus && isBranchTerminal(branchStatus)
+      ? `the branch ${branchStatus}`
+      : undefined;
+  if (decided) {
+    log.warn(`recordStepResult: run ${runId} step ${stepId}${branchId ? ` branch ${branchId}` : ""} is already decided (${decided}) — ignoring`);
+    return false;
   }
   if (record.executionKey !== executionKey) {
     log.warn(

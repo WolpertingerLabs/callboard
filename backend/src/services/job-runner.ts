@@ -60,6 +60,7 @@ import {
   JOB_TARGET_END,
   JOB_TARGET_FAIL,
   TERMINAL_JOB_RUN_STATUSES,
+  isBranchTerminal,
   DEFAULT_MAX_TOTAL_SESSIONS,
   DEFAULT_MAX_DURATION_HOURS,
   MAX_JOB_DEPTH,
@@ -1199,25 +1200,9 @@ function handleAttemptSpawnFailure(runId: string, stepId: string, attempt: numbe
 /** How long a step spawn waits for its session's `chat_created` before giving up on it. */
 const STEP_SESSION_START_TIMEOUT_MS = 30_000;
 
-/**
- * Stop a step session whose start this runner gave up waiting for. Until it
- * has a chat record the registry knows it by the tracking id the spawn chose,
- * then by its chat id — the two change together — so stop it by the tracking
- * id now and, should `chat_created` still arrive, by the chat id then. The
- * late listener detaches on the run's end. Mirrors the rerun route's
- * stopLateFreshChat.
- */
-function abandonSpawn(emitter: EventEmitter, trackingId: string, runId: string, stepId: string, branchId: string | undefined): void {
-  const what = `Run ${runId}: step "${stepId}"${branchId ? ` branch "${branchId}"` : ""}`;
-  if (deps().stopSession(trackingId)) log.warn(`${what}: stopped the session it gave up waiting for (${trackingId})`);
-  const onLate = (event: { type?: string; chatId?: string }) => {
-    if (event.type === "chat_created" && event.chatId) {
-      log.warn(`${what}: session ${event.chatId} started after the spawn gave up on it — stopping it`);
-      deps().stopSession(event.chatId);
-    }
-    if (event.type === "chat_created" || event.type === "done" || event.type === "error") emitter.off("event", onLate);
-  };
-  emitter.on("event", onLate);
+/** Label for a step spawn in log lines. */
+function spawnLabel(runId: string, stepId: string, branchId: string | undefined): string {
+  return `Run ${runId}: step "${stepId}"${branchId ? ` branch "${branchId}"` : ""}`;
 }
 
 interface SpawnStepOptions {
@@ -1300,7 +1285,7 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
   const chatTitle = `${run.title || run.jobName} — ${stepDisplay}${opts.branchId ? ` (${opts.branchId})` : ""}`;
 
   // The id the session is registered under until it has a chat record, so a
-  // spawn this runner gives up on can still be stopped (see abandonSpawn).
+  // spawn this runner gives up on can still be stopped.
   const trackingId = `new-job-${randomUUID()}`;
 
   const emitter = await deps().sendMessage({
@@ -1350,13 +1335,24 @@ async function spawnStepSession(runId: string, stepId: string, prompt: string, o
       timeoutMs: STEP_SESSION_START_TIMEOUT_MS,
       timeoutMessage: "Timed out waiting for step session to start",
       failMessage: "Step session failed to start",
+      // A timeout gives up on a session that is still starting: sendMessage
+      // runs it detached, and nothing else would ever stop it. Left alone it
+      // would run unattended, and report through complete_job_step as if it
+      // were the retry. Should it get its chat after all, stop it by its chat
+      // id. Hooked into the timeout itself, so it is listening from the moment
+      // the wait gives up, not from whenever the catch below gets to run.
+      onLateChatCreated: (lateChatId) => {
+        log.warn(`${spawnLabel(runId, stepId, opts.branchId)}: session ${lateChatId} started after the spawn gave up on it — stopping it`);
+        deps().stopSession(lateChatId);
+      },
     });
   } catch (err) {
-    // The caller fails or retries this attempt, but a timeout gives up on a
-    // session that is still starting: sendMessage runs it detached, and
-    // nothing else would ever stop it. Left alone it would run unattended,
-    // and report through complete_job_step as if it were the retry.
-    if (err instanceof ChatCreatedTimeoutError) abandonSpawn(emitter, trackingId, runId, stepId, opts.branchId);
+    // And until it has a chat it is registered under the tracking id: stop it
+    // by that now. If it got its chat in the meantime this finds nothing, and
+    // the hook above has stopped it by its chat id instead.
+    if (err instanceof ChatCreatedTimeoutError && deps().stopSession(trackingId)) {
+      log.warn(`${spawnLabel(runId, stepId, opts.branchId)}: stopped the session it gave up waiting for (${trackingId})`);
+    }
     throw err;
   }
 
@@ -1842,10 +1838,6 @@ function routeStepFailure(run: JobRun, onFailure: string | undefined, message: s
 
 function routeParallelFailure(run: JobRun, step: ParallelJobStep, message: string): void {
   routeStepFailure(run, step.onFailure, message);
-}
-
-function isBranchTerminal(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 /**

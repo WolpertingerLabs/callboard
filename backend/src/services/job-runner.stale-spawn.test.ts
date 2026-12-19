@@ -192,6 +192,74 @@ describe("a step spawn that times out waiting for its session", () => {
     expect(stopCalls).toEqual([spawns[0].trackingId]);
   });
 
+  it("is stopped by its chat id when chat_created lands right after the timeout, before the runner has handled it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const job = store.createJob({ name: "agent-once", steps: [{ id: "A", type: "agent", prompt: "x" }] as never });
+    const runId = runner.spawnJobRun(job.id, {}).runId;
+    await flush(() => spawns.length === 1);
+    // The timeout fires and rejects the wait; the session gets its chat in the
+    // same tick, before the rejection reaches any catch.
+    vi.advanceTimersByTime(30_000);
+    const late = created(0);
+    await flush(() => store.getRun(runId)!.status === "failed");
+    await settle();
+    expect(stopCalls).toContain(late);
+    expect(activeSessions.has(late)).toBe(false);
+    // Nothing of the runner's is left listening once the session ends.
+    spawns[0].emitter.emit("event", { type: "done" });
+    expect(spawns[0].emitter.listenerCount("event")).toBe(0);
+  });
+
+  it("with no retry, a report already in flight when the run fails is refused, though the record keeps its key", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const job = store.createJob({ name: "agent-once", steps: [{ id: "A", type: "agent", prompt: "x", outputs: ["answer"] }] as never });
+    const runId = runner.spawnJobRun(job.id, {}).runId;
+    await flush(() => spawns.length === 1);
+    vi.advanceTimersByTime(30_000);
+    await flush(() => store.getRun(runId)!.status === "failed");
+    expect(store.getRun(runId)!.activeStep?.executionKey).toBe(spawns[0].jobContext.executionKey);
+
+    expect(await report(0, { answer: "too late" })).toBe(false);
+    expect(store.getRun(runId)!.activeStep?.pendingResult).toBeUndefined();
+  });
+
+  it("a branch failed by its own spawn timeout refuses its session's report; the live sibling's is still accepted", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const job = store.createJob({
+      name: "all-timeout",
+      steps: [
+        {
+          id: "P",
+          type: "parallel",
+          mode: "all",
+          branches: [
+            { id: "b1", type: "agent", prompt: "x", outputs: ["answer"] },
+            { id: "b2", type: "agent", prompt: "x", outputs: ["answer"] },
+          ],
+        },
+      ] as never,
+    });
+    const runId = runner.spawnJobRun(job.id, {}).runId;
+    await flush(() => spawns.length === 2);
+    const i1 = spawns.findIndex((s) => s.jobContext.branchId === "b1");
+    const i2 = spawns.findIndex((s) => s.jobContext.branchId === "b2");
+    const c1 = created(i1);
+    await flush(() => branch(runId, "b1")?.chatId === c1);
+    vi.advanceTimersByTime(30_000); // only b2 is still waiting
+    await flush(() => branch(runId, "b2")?.status === "failed");
+    expect(store.getRun(runId)!.status).toBe("running");
+    expect(branch(runId, "b2")?.executionKey).toBe(spawns[i2].jobContext.executionKey);
+
+    expect(await report(i2, { answer: "too late" })).toBe(false);
+    expect(branch(runId, "b2")?.pendingResult).toBeUndefined();
+    expect(await report(i1, { answer: "live" })).toBe(true);
+    expect(branch(runId, "b1")?.pendingResult).toEqual({ outputs: { answer: "live" } });
+
+    end(c1);
+    await flush(() => store.getRun(runId)!.status === "failed"); // "all" with a failed branch
+    expect(store.getRun(runId)!.history.find((h) => h.branchId === "b1")?.outputs).toEqual({ answer: "live" });
+  });
+
   it("cannot report its result into the retry; the retry's own report is the one harvested", async () => {
     const { runId, c2 } = await retryAfterTimeout();
     // Attempt 1's session calls complete_job_step: its key is not the retry's.
@@ -229,9 +297,10 @@ describe("a step spawn that times out waiting for its session", () => {
 // ── recordStepResult: which attempt a result is for ─────────────────────
 
 describe("recordStepResult — the reporting session's key must be the record's", () => {
+  let handMade = 0;
   /** A run whose activeStep is set by hand: `key` on the step, `branchKey` on branch b (when given). */
   function runWith(key: string | undefined, branchKey?: string | undefined, withBranch = false): string {
-    const job = store.createJob({ name: "hand-made", steps: [{ id: "A", type: "agent", prompt: "x" }] as never });
+    const job = store.createJob({ name: `hand-made-${++handMade}`, steps: [{ id: "A", type: "agent", prompt: "x" }] as never });
     const runId = runner.spawnJobRun(job.id, {}).runId;
     const run = store.getRun(runId)!;
     run.activeStep = {
@@ -266,6 +335,35 @@ describe("recordStepResult — the reporting session's key must be the record's"
     expect(store.recordStepResult(runId, "A", { summary: "keyed" }, { executionKey: "r:A:1" })).toBe(false);
     expect(store.recordStepResult(runId, "A", { summary: "legacy" }, { executionKey: undefined })).toBe(true);
     expect(store.getRun(runId)!.activeStep?.pendingResult).toEqual({ summary: "legacy" });
+  });
+
+  it("refuses a result for a decided attempt even under its own key: a terminal run, or a terminal branch", () => {
+    for (const status of ["failed", "cancelled", "succeeded"] as const) {
+      const runId = runWith("r:A:1");
+      const run = store.getRun(runId)!;
+      run.status = status;
+      store.saveRun(run);
+      expect(store.recordStepResult(runId, "A", { summary: "late" }, { executionKey: "r:A:1" })).toBe(false);
+      expect(store.getRun(runId)!.activeStep?.pendingResult).toBeUndefined();
+    }
+    for (const status of ["completed", "failed", "cancelled"] as const) {
+      const runId = runWith("r:A:1", "r:A:1:b", true);
+      const run = store.getRun(runId)!;
+      run.activeStep!.parallel!.branches.b.status = status;
+      store.saveRun(run);
+      expect(store.recordStepResult(runId, "A", { summary: "late" }, { branchId: "b", executionKey: "r:A:1:b" })).toBe(false);
+      expect(store.getRun(runId)!.activeStep?.parallel?.branches.b.pendingResult).toBeUndefined();
+    }
+  });
+
+  it("accepts a live branch's report, starting or running", () => {
+    for (const status of ["starting", "running"] as const) {
+      const runId = runWith("r:A:1", "r:A:1:b", true);
+      const run = store.getRun(runId)!;
+      run.activeStep!.parallel!.branches.b.status = status;
+      store.saveRun(run);
+      expect(store.recordStepResult(runId, "A", { summary: "live" }, { branchId: "b", executionKey: "r:A:1:b" })).toBe(true);
+    }
   });
 
   it("compares a branch report with the branch's key", () => {
