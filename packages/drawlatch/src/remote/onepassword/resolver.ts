@@ -68,6 +68,8 @@ export const MAX_VALUE_BYTES = 64 * 1024;
 export const DEFAULT_REFRESH_HOURS = 6;
 /** How long the timer waits at most before looking at the clock again. */
 export const MAX_TIMER_MS = 5 * MINUTE;
+/** The same while new values could not be handed on yet. */
+export const APPLY_RETRY_MS = 30 * SECOND;
 const MAX_REFRESH_HOURS = 24 * 7;
 
 /** The configured refresh interval in ms. A bad value gets the default, and a log line. */
@@ -336,7 +338,9 @@ export class OnePasswordResolver {
     if (at > wantedAt) this.reportPause(at);
     // Checked now and then even when the time is far off: the machine may
     // sleep, or the config be trimmed to fit the budget.
-    const wait = Math.min(Math.max(at - now, refresh ? 0 : GATHER_MS), MAX_TIMER_MS);
+    // Sooner while values wait for the config to become readable.
+    const longest = this.unapplied.size > 0 ? APPLY_RETRY_MS : MAX_TIMER_MS;
+    const wait = Math.min(Math.max(at - now, refresh ? 0 : GATHER_MS), longest);
     this.timer = setTimeout(() => this.due(), wait);
     this.timer.unref();
   }

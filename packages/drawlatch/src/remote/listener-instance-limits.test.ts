@@ -347,7 +347,10 @@ describe('the global cap when running instances', () => {
     );
     await manager.startAll();
     // Default (single-instance) listeners, c:b and d:a here, don't count.
-    expect(manager.getAllStatuses().filter((st) => st.instanceId !== undefined)).toHaveLength(4);
+    // The two over the cap are listed too, as stopped.
+    const named = manager.getAllStatuses().filter((st) => st.instanceId !== undefined);
+    expect(named.filter((st) => st.state !== 'stopped')).toHaveLength(4);
+    expect(named.filter((st) => st.error?.includes('global limit'))).toHaveLength(2);
     // Callers start in config order: all of c's, then d's first.
     const runs = (caller: string, conn: string, id: string) => manager.has(caller, conn, id);
     expect(['x0', 'x1', 'x2'].every((id) => runs('c', 'a', id))).toBe(true);
@@ -392,7 +395,7 @@ describe('the global cap when running instances', () => {
       [0, 1, 2, 3, 4].map((i) => manager.startOne('c', 'a', `x${i}`)),
     );
     expect((results as { success: boolean }[]).filter((r) => r.success)).toHaveLength(2);
-    expect(manager.getAllStatuses().length).toBe(2);
+    expect(manager.getAllStatuses().filter((st) => st.state !== 'stopped')).toHaveLength(2);
   });
 });
 

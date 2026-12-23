@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import type { LookupOutcome, ReferenceResult } from './client.js';
 import {
+  APPLY_RETRY_MS,
   BURST_GAP_MS,
   DAMAGED_SPEND,
   lookupCost,
@@ -738,7 +739,8 @@ describe('a config that cannot be read', () => {
     await run(1000);
     expect(applied).toEqual([]);
     broken = false;
-    await run(MAX_TIMER_MS);
+    await run(APPLY_RETRY_MS);
+    expect(applied).toEqual([[A]]);
     await run(HOUR);
     expect(applied).toEqual([[A]]);
     expect(logged.join()).not.toContain('apply-canary');
