@@ -84,10 +84,9 @@ function loadSessions(): SessionsFile {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    console.warn(
-      `[auth] ${file} is not valid JSON (${(err as Error).message}); using an empty store`,
-    );
+  } catch {
+    // Not the parser's message: it quotes the file, which holds session tokens.
+    console.warn(`[auth] ${file} is not valid JSON; using an empty store`);
     return freshStore();
   }
   if (

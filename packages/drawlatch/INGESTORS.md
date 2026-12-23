@@ -296,7 +296,7 @@ Listener fields shown in the dashboard come from the template's `listenerConfig`
 
 ## Trigger rules (experimental)
 
-`triggerRules` on a caller forwards matching events to a Claude Code remote trigger. The daemon POSTs `{ "event": { source, instanceId, eventType, receivedAt, data } }` to `https://api.anthropic.com/v1/code/triggers/<triggerId>/run`, using an `ANTHROPIC_API_KEY` given as a **literal** value in the caller's `env`.
+`triggerRules` on a caller forwards matching events to a Claude Code remote trigger. The daemon POSTs `{ "event": { source, instanceId, eventType, receivedAt, data } }` to `https://api.anthropic.com/v1/code/triggers/<triggerId>/run`, using an `ANTHROPIC_API_KEY` given as a **literal** value (or a [1Password reference](README.md#1password-references)) in the caller's `env`.
 
 ```json
 {
@@ -313,4 +313,4 @@ Listener fields shown in the dashboard come from the template's `listenerConfig`
 }
 ```
 
-A rule matches when `source`, the optional `instanceId`, `eventTypes`, and every `filter` entry (dot path in the event's `data` → allowed values) all match. Set `"enabled": false` to turn a rule off (default `true`). `throttle.maxPerMinute` defaults to 10. `throttle.deduplicateBy` is a dot path in `data`; a rule skips an event whose value at that path it has recently dispatched (up to 1000 remembered values per rule). Rules are attached only to listeners started at daemon boot, so a listener restarted later (by `control_listener`, `set_listener_params`, or the dashboard) stops triggering until the next daemon restart.
+A rule matches when `source`, the optional `instanceId`, `eventTypes`, and every `filter` entry (dot path in the event's `data` → allowed values) all match. Set `"enabled": false` to turn a rule off (default `true`). `throttle.maxPerMinute` defaults to 10. `throttle.deduplicateBy` is a dot path in `data`; a rule skips an event whose value at that path it has recently dispatched (up to 1000 remembered values per rule). Rules see events from every listener of the caller, including one started or restarted after daemon boot. The rules themselves are read at boot.

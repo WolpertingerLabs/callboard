@@ -181,7 +181,7 @@ export class SlackSocketModeIngestor extends BaseIngestor {
       this.state = 'error';
       this.errorMessage = scrubSecrets(
         `Failed to call apps.connections.open: ${err instanceof Error ? err.message : String(err)}`,
-        this.secrets,
+        this.errorScrubValues(),
       );
       log.error(`${this.errorMessage} (${this.connectionAlias})`);
       return;

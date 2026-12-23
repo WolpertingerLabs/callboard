@@ -23,6 +23,15 @@ import {
 } from './connections.js';
 import { isSecretSetForCaller } from './env-utils.js';
 import { isReservedEnvKey } from './reserved-env-keys.js';
+import {
+  isReferenceLike,
+  lookupReference,
+  noteSecrets,
+  parseReference,
+  previousValueEntries,
+  secretNotes,
+  type SecretNotes,
+} from './op-reference.js';
 import { composeGoogleRoute, validateGoogleSelection } from './google.js';
 import { ownEntry } from './safe-keys.js';
 import { writeSecretFile } from './secret-file.js';
@@ -769,6 +778,13 @@ export interface ResolvedRoute {
   /** Names of secrets a caller may not reference in a URL, request header, or
    *  request body (tiers 1 and 2; see withheldSecretNames()). Names only. */
   withheldSecrets: string[];
+  /** Secrets set to a 1Password reference: name → reference, null if it is
+   *  malformed. Operator-only: never shown to an agent. */
+  secretReferences?: Record<string, string | null>;
+  /** Those with no value now. While any is listed the connection sends nothing. */
+  unavailableSecrets?: string[];
+  /** Earlier values, only for scrubbing. See previousSecretValues(). */
+  previousSecrets?: Record<string, string[]>;
   allowedEndpoints: string[];
   /** Carried from a custom connector's config. See Route.allowPrivateNetwork. */
   allowPrivateNetwork?: AllowPrivateNetwork | false;
@@ -918,6 +934,11 @@ export interface RemoteServerConfig {
    *  DEFAULT_LISTENER_LIMITS in remote/ingestors/listener-limits.ts. Operator
    *  only: no tool writes it. */
   listenerLimits?: Partial<ListenerLimitsConfig>;
+  /** 1Password references (remote/onepassword/). Operator only: no tool writes it. */
+  onePassword?: {
+    /** Hours between refreshes of every referenced value. Default 6, minimum 1. */
+    refreshIntervalHours?: number;
+  };
 }
 
 /** The settings of `listenerLimits` (all positive integers). */
@@ -1119,8 +1140,7 @@ export function loadProxyConfig(): ProxyConfig {
   let config: ProxyConfig;
 
   if (fs.existsSync(getProxyConfigPath())) {
-    const raw = JSON.parse(fs.readFileSync(getProxyConfigPath(), 'utf-8'));
-    config = { ...def, ...raw };
+    config = { ...def, ...readConfigObject(getProxyConfigPath()) };
   } else {
     config = def;
   }
@@ -1578,12 +1598,84 @@ export function loadRemoteConfig(): RemoteServerConfig {
   return config;
 }
 
+/**
+ * A config file that can't be used. The message names the file and, when
+ * known, the place, never its directory or its content: the parser's own
+ * message quotes the text around the error, which may be a secret, and this
+ * one reaches logs, tool results and the dashboard.
+ */
+export class ConfigFileError extends Error {}
+
+/**
+ * Where JSON.parse() gave up on `text`, or undefined if it didn't. Its message
+ * names the position only for some errors, so this looks for the shortest
+ * beginning of the text that fails for another reason than being cut off.
+ */
+function jsonErrorPosition(text: string): number | undefined {
+  const position = (length: number): number | undefined => {
+    try {
+      JSON.parse(text.slice(0, length));
+    } catch (err) {
+      const { message } = err as Error;
+      if (message === 'Unexpected end of JSON input') return length;
+      // At the end only: other messages quote the text.
+      const at = / at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(message)?.[1];
+      return at === undefined ? length - 1 : Number(at);
+    }
+    return undefined;
+  };
+  if (position(text.length) === undefined) return undefined;
+  let [good, bad] = [0, text.length];
+  while (bad - good > 1) {
+    const middle = Math.floor((good + bad) / 2);
+    if ((position(middle) ?? middle) < middle) bad = middle;
+    else good = middle;
+  }
+  return position(bad);
+}
+
+/** Read a config file that holds a JSON object. Throws {@link ConfigFileError}. */
+export function readConfigObject(file: string): Record<string, unknown> {
+  const name = path.basename(file);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? 'unknown error';
+    throw new ConfigFileError(`${name} could not be read (${code})`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    const before = text.slice(0, jsonErrorPosition(text)).split('\n');
+    throw new ConfigFileError(
+      `${name} is not valid JSON (line ${before.length}, column ${before.at(-1)!.length + 1})`,
+    );
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ConfigFileError(`${name} must hold a JSON object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+/** What an agent is told about an error: never a path, or the operator's config. */
+export function agentErrorMessage(err: unknown): string {
+  if (err instanceof ConfigFileError) {
+    return "drawlatch can't read its configuration right now. Ask the operator to check it.";
+  }
+  const { code, path: file } = (err ?? {}) as { code?: unknown; path?: unknown };
+  if (typeof code === 'string' && typeof file === 'string') {
+    return `drawlatch couldn't access one of its own files (${code}). Ask the operator.`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** remote.config.json merged over the defaults, without recording it as current. */
 function readRemoteConfigFile(): RemoteServerConfig {
   const def = remoteDefaults();
   if (!fs.existsSync(getRemoteConfigPath())) return def;
-  const raw = JSON.parse(fs.readFileSync(getRemoteConfigPath(), 'utf-8'));
-  return { ...def, ...raw };
+  return { ...def, ...readConfigObject(getRemoteConfigPath()) };
 }
 
 // ── Split config saving ─────────────────────────────────────────────────────
@@ -2135,7 +2227,9 @@ export function compileSecretScrubber(secrets: Record<string, string>): SecretSc
     }
   }
   forms.sort(([, a], [, b]) => b.length - a.length);
-  const replacements = forms.map(([name, form]) => [form, `\${${name}}`] as const);
+  const replacements = forms.map(
+    ([name, form]) => [form, `\${${name.split('\0', 1)[0]}}`] as const,
+  );
   if (replacements.length === 0) return (text) => text;
 
   return (text) => {
@@ -2159,37 +2253,163 @@ export function compileSecretScrubber(secrets: Record<string, string>): SecretSc
  *
  * When `callerAlias` is omitted, step 2 is skipped (used for resolving
  * the caller's own env mapping where prefixing doesn't apply).
+ *
+ * A configured value that is a 1Password reference (op-reference.ts) becomes
+ * its loaded value. One that isn't loaded, or is malformed, is left out and
+ * noted as unavailable: never returned as a literal, and never replaced by a
+ * value from a later step. A value taken from `envOverrides` is already
+ * resolved, so it isn't read as a reference again.
+ *
+ * `quiet` leaves out the warning for a variable that isn't set.
  */
 export function resolveSecrets(
   secretsMap: Record<string, string>,
   envOverrides?: Record<string, string>,
   callerAlias?: string,
+  quiet = false,
 ): Record<string, string> {
   const resolved: Record<string, string> = {};
+  const notes: SecretNotes = { references: new Map(), unavailable: new Set(), previous: new Map() };
+  const overrideNotes = secretNotes(envOverrides);
+  /** Store a configured value, following it if it is a reference. */
+  const set = (key: string, value: string): void => {
+    if (!isReferenceLike(value)) {
+      resolved[key] = value;
+      return;
+    }
+    const parsed = parseReference(value);
+    const ref = 'ref' in parsed ? parsed.ref : null;
+    const found = ref === null ? undefined : lookupReference(ref);
+    notes.references.set(key, ref);
+    if (!found) {
+      notes.unavailable.add(key);
+      return;
+    }
+    resolved[key] = found.value;
+    if (found.previous.length > 0) notes.previous.set(key, found.previous);
+  };
   for (const [key, value] of Object.entries(secretsMap)) {
     const envMatch = /^\$\{(.+)\}$/.exec(value);
     if (envMatch) {
       const varName = envMatch[1];
       // 1. Caller's explicit env mapping (pre-resolved values)
+      const reference = overrideNotes?.references.get(varName);
+      if (reference !== undefined) {
+        notes.references.set(key, reference);
+        const previous = overrideNotes?.previous.get(varName);
+        if (previous) notes.previous.set(key, previous);
+        if (overrideNotes?.unavailable.has(varName)) {
+          notes.unavailable.add(key);
+          continue;
+        }
+      }
       let envVal = envOverrides?.[varName];
+      if (envVal !== undefined) {
+        resolved[key] = envVal;
+        continue;
+      }
       // 2. Prefixed env var (e.g., ALICE_GITHUB_TOKEN for caller "alice" + var "GITHUB_TOKEN").
       //    Not a key another caller could own too (see "Caller alias collisions").
-      if (envVal === undefined && callerAlias) {
+      if (callerAlias) {
         const key = `${callerEnvPrefix(callerAlias)}_${varName}`;
         if (!isEnvKeyBlockedFor(callerAlias, key)) envVal = process.env[key];
       }
       if (envVal !== undefined) {
-        resolved[key] = envVal;
-      } else {
+        set(key, envVal);
+      } else if (!quiet) {
         console.error(
           `[secrets] Warning: env var ${varName} not found for key ${key}${callerAlias ? ` (caller: ${callerAlias})` : ''}`,
         );
       }
     } else {
-      resolved[key] = value;
+      set(key, value);
     }
   }
+  if (notes.references.size > 0) noteSecrets(resolved, notes);
   return resolved;
+}
+
+/** A resolved route's 1Password fields, or nothing when it uses no reference. */
+function referenceFields(
+  secrets: Record<string, string>,
+): Pick<ResolvedRoute, 'secretReferences' | 'unavailableSecrets' | 'previousSecrets'> {
+  const n = secretNotes(secrets);
+  if (!n) return {};
+  return {
+    secretReferences: Object.fromEntries(n.references),
+    ...(n.unavailable.size > 0 && { unavailableSecrets: [...n.unavailable] }),
+    ...(n.previous.size > 0 && { previousSecrets: Object.fromEntries(n.previous) }),
+  };
+}
+
+/**
+ * A route's earlier secret values (from before a rotation) as a scrub map, on
+ * the same terms as the current ones: with `'withheld'`, only the secrets
+ * withheldSecretValues() covers. Never use these to substitute or send.
+ */
+export function previousSecretValues(
+  route: Pick<ResolvedRoute, 'previousSecrets'> & WithholdingRouteFields,
+  which: 'all' | 'withheld',
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const withheld = signerOnlySecretNames(route);
+  for (const name of route.withheldSecrets ?? []) withheld.add(name);
+  for (const [name, values] of Object.entries(route.previousSecrets ?? {})) {
+    if (which === 'withheld' && !withheld.has(name)) continue;
+    Object.assign(out, Object.fromEntries(previousValueEntries(name, values)));
+  }
+  return out;
+}
+
+/** Where one configured reference is used. */
+export interface ReferenceUse {
+  caller: string;
+  /** Absent for a value in the caller's `env` that no connection reads. */
+  connection?: string;
+  secret: string;
+  /** Null when the configured value is malformed. */
+  ref: string | null;
+}
+
+/** Every 1Password reference the config uses, with who uses it. Operator-only. */
+export function referenceUses(config: RemoteServerConfig): ReferenceUse[] {
+  const uses: ReferenceUse[] = [];
+  for (const [caller, callerConfig] of Object.entries(config.callers)) {
+    const env = resolveSecrets(callerConfig.env ?? {}, undefined, undefined, true);
+    const routed = new Set<string>();
+    let routes: Route[] = [];
+    try {
+      routes = resolveCallerRoutesChecked(config, caller).routes;
+    } catch {
+      // A caller that can't be resolved uses none (validateRemoteConfig reports it).
+    }
+    for (const route of routes) {
+      const notes = secretNotes(resolveSecrets(route.secrets ?? {}, env, caller, true));
+      for (const [secret, ref] of notes?.references ?? []) {
+        uses.push({ caller, ...(route.alias && { connection: route.alias }), secret, ref });
+        if (ref !== null) routed.add(ref);
+      }
+    }
+    // Read outside any connection: a trigger rule's ANTHROPIC_API_KEY.
+    for (const [secret, ref] of secretNotes(env)?.references ?? []) {
+      if (ref === null || !routed.has(ref)) uses.push({ caller, secret, ref });
+    }
+  }
+  return uses;
+}
+
+/** One line per malformed 1Password reference, for the log and doctor. The
+ *  value isn't quoted: it may be a secret pasted into the wrong place. */
+export function malformedReferenceProblems(config: RemoteServerConfig): string[] {
+  return referenceUses(config)
+    .filter((u) => u.ref === null)
+    .map(
+      (u) =>
+        `Caller "${u.caller}": ${u.connection ? `${u.connection} ` : ''}secret ${u.secret} is not a ` +
+        'valid 1Password reference (op://vault/item/field or op://vault/item/section/field, whole ' +
+        'value, no one-time passwords). ' +
+        (u.connection ? 'That connection is unavailable until it is fixed.' : 'It has no value.'),
+    );
 }
 
 /**
@@ -2234,6 +2454,7 @@ export function resolveRoutes(
         },
       }),
       secrets: resolvedSecrets,
+      ...referenceFields(resolvedSecrets),
       withheldSecrets: [...withheldSecretNames(route)],
       allowedEndpoints: route.allowedEndpoints,
       ...(route.allowPrivateNetwork !== undefined && {

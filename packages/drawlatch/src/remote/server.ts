@@ -31,7 +31,10 @@ import {
   callerCollisionProblems,
   callerEnvPrefix,
   envKeyConflictProblems,
+  agentErrorMessage,
   isEnvKeyBlockedFor,
+  malformedReferenceProblems,
+  referenceUses,
   reservedEnvKeyProblems,
   noteRemoteConfig,
   resolveSecrets,
@@ -64,7 +67,11 @@ import { IngestorManager } from './ingestors/index.js';
 import { callerRequiredSecrets, listConnectionTemplates } from '../shared/connections.js';
 import { googleBootNotes } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
+import { setReferenceLookup } from '../shared/op-reference.js';
 import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
+import { workerLookup } from './onepassword/client.js';
+import { RUN_STARTED_AT } from './onepassword/state.js';
+import { OnePasswordResolver, refreshIntervalMs } from './onepassword/resolver.js';
 import { beginAuditShutdown, flushQuotaMarkersWithin, resumeAuditIngest } from './audit-log.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { releaseAllWaits, resumeWaits } from './wait-for-events.js';
@@ -531,6 +538,11 @@ export interface CreateAppOptions {
    * the stream answers 503.
    */
   localStreamToken?: string | null | (() => string | null);
+  /**
+   * The 1Password cache (remote/onepassword/), already installed as the
+   * reference lookup. Its changes are applied to live sessions and listeners.
+   */
+  onePassword?: OnePasswordResolver;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -667,6 +679,26 @@ export function createApp(options: CreateAppOptions = {}) {
   const ingestorManager = options.ingestorManager ?? new IngestorManager(config, configLoader);
   app.locals.ingestorManager = ingestorManager;
 
+  // New 1Password values: re-resolve every live session (cheap, and only
+  // when something changed), then restart the listeners that use them.
+  options.onePassword?.onChange((refs) => {
+    // Throws while the config can't be read: the resolver then tries again.
+    if (!options.config) loadRemoteConfig();
+    for (const alias of new Set([...sessions.values()].map((s) => s.callerAlias))) {
+      try {
+        refreshCallerSessions(alias);
+      } catch (err) {
+        console.error(`[remote] Could not refresh sessions of "${alias}":`, agentErrorMessage(err));
+      }
+    }
+    void ingestorManager.secretsChanged(refs).catch((err: unknown) => {
+      console.error(
+        '[remote] Could not restart listeners with new credentials:',
+        agentErrorMessage(err),
+      );
+    });
+  });
+
   // Log connector and caller summary
   const connectorCount = config.connectors?.length ?? 0;
   const callerCount = Object.keys(config.callers).length;
@@ -716,6 +748,7 @@ export function createApp(options: CreateAppOptions = {}) {
     ...callerCollisionProblems(config.callers),
     ...envKeyConflictProblems(config),
     ...reservedEnvKeyProblems(config),
+    ...malformedReferenceProblems(config),
   ]) {
     console.error(`[remote] ERROR: ${problem}`);
   }
@@ -782,7 +815,7 @@ export function createApp(options: CreateAppOptions = {}) {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('[remote] Handshake init failed:', message);
-      res.status(403).json({ error: message });
+      res.status(403).json({ error: agentErrorMessage(err) });
     }
   });
 
@@ -982,7 +1015,7 @@ export function createApp(options: CreateAppOptions = {}) {
             type: 'proxy_response',
             id: 'error',
             success: false,
-            error: message,
+            error: agentErrorMessage(err),
             timestamp: Date.now(),
           };
           const encrypted = session.channel.encryptJSON(errorResponse);
@@ -1004,6 +1037,8 @@ export function createApp(options: CreateAppOptions = {}) {
       status: 'ok',
       activeSessions: sessions.size,
       uptime: process.uptime(),
+      // Tells doctor which records are this run's.
+      startedAt: RUN_STARTED_AT,
       // Public tunnel URL (not a secret) so `drawlatch status` and the start
       // command's tunnel-URL probe can surface it without authenticating.
       tunnelUrl: getTunnelUrl(),
@@ -1381,8 +1416,23 @@ export async function exitAfterFlushingMarkers(
 
 // ── Start ──────────────────────────────────────────────────────────────────
 
+/**
+ * Take the 1Password service account token out of the environment, where any
+ * child process would inherit it. The reserved-key list keeps callers from
+ * reading or writing the variable; after this there is nothing there to read.
+ */
+export function takeOnePasswordToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const token = env.OP_SERVICE_ACCOUNT_TOKEN?.trim();
+  delete env.OP_SERVICE_ACCOUNT_TOKEN;
+  return token === '' ? undefined : token;
+}
+
+/** How long listeners wait at startup for the first 1Password lookup. */
+const ONEPASSWORD_START_WAIT_MS = 10_000;
+
 export function main(): void {
   console.log('[remote] Starting drawlatch server...');
+  const onePasswordToken = takeOnePasswordToken();
 
   // Own our on-disk layout: migrate any legacy key directories before loading
   // keys/config (item G). Idempotent and safe on every startup.
@@ -1472,12 +1522,22 @@ export function main(): void {
   // token. Rotated at every start; written 0600 to the config dir for
   // `drawlatch watch`. Never fatal: without it, the stream answers 503.
   let getStreamToken: () => string | null = () => null;
-  const app = createApp({ localStreamToken: () => getStreamToken() });
+  // Installed before anything resolves a secret. Started once the server is
+  // listening, so a start that fails to bind makes no lookup.
+  const onePassword = new OnePasswordResolver({
+    token: onePasswordToken,
+    client: workerLookup,
+    inUse: () => referenceUses(loadRemoteConfig()).flatMap((u) => (u.ref ? [u.ref] : [])),
+    refreshMs: refreshIntervalMs(config.onePassword?.refreshIntervalHours),
+  });
+  setReferenceLookup(onePassword.lookup);
+  const app = createApp({ localStreamToken: () => getStreamToken(), onePassword });
   const ingestorManager = app.locals.ingestorManager as IngestorManager;
 
   // Holds the tunnel stop function if a tunnel is active (set inside the
   // listen callback, read by the shutdown handler — both share this scope).
   let stopTunnel: (() => Promise<void>) | undefined;
+  let stopping = false;
 
   const server = app.listen(
     port,
@@ -1486,6 +1546,7 @@ export function main(): void {
       void (async () => {
         console.log(`[remote] Secure remote server listening on ${host}:${port}`);
         console.log(`[remote] PID: ${process.pid}, Node: ${process.version}`);
+        onePassword.start();
 
         // If a tunnel was requested, start it before ingestors so that
         // process.env.DRAWLATCH_TUNNEL_URL is available during secret resolution.
@@ -1544,6 +1605,11 @@ export function main(): void {
           }
         }
 
+        // Listeners need their credentials to start; those still without one
+        // are started when it arrives. Nothing to wait for without references.
+        await onePassword.ready(ONEPASSWORD_START_WAIT_MS);
+        if (stopping) return;
+
         // Start ingestors after tunnel (if any) is ready
         ingestorManager.startAll().catch((err: unknown) => {
           console.error('[remote] Failed to start ingestors:', err);
@@ -1556,6 +1622,8 @@ export function main(): void {
   // close the server.
   const shutdown = () => {
     console.log('[remote] Shutting down gracefully...');
+    stopping = true;
+    onePassword.stop();
 
     void gracefulShutdown(server, ingestorManager, stopTunnel).then(() => {
       console.log('[remote] Server closed.');

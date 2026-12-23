@@ -225,6 +225,11 @@ export class EncryptedChannel {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- T is used by callers for type narrowing of the return value
   decryptJSON<T = unknown>(packed: Buffer): T {
     const plaintext = this.decrypt(packed);
-    return JSON.parse(plaintext.toString('utf-8')) as T;
+    try {
+      return JSON.parse(plaintext.toString('utf-8')) as T;
+    } catch {
+      // Not the parser's message: it quotes the text, which may hold a secret.
+      throw new Error('The decrypted message is not valid JSON');
+    }
   }
 }

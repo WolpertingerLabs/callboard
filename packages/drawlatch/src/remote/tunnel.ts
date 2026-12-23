@@ -48,10 +48,25 @@ const INSTALL_HINT =
  */
 export async function isCloudflaredAvailable(): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn('cloudflared', ['--version'], { stdio: 'ignore' });
+    const child = spawn('cloudflared', ['--version'], {
+      stdio: 'ignore',
+      env: cloudflaredEnv(),
+    });
     child.on('error', () => resolve(false));
     child.on('close', (code) => resolve(code === 0));
   });
+}
+
+/**
+ * The environment cloudflared gets: what a program needs to run, reach the
+ * network and find its certificates, plus its own TUNNEL_* settings. The
+ * daemon's own holds every connection secret, so it is never passed whole.
+ */
+const CLOUDFLARED_ENV =
+  /^(PATH|PATHEXT|HOME|USER|LOGNAME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|TZ|LANG|LC_[A-Z]+|XDG_CONFIG_HOME|XDG_RUNTIME_DIR|SSL_CERT_FILE|SSL_CERT_DIR|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|GODEBUG|TUNNEL_[A-Z0-9_]+)$/i;
+
+export function cloudflaredEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => CLOUDFLARED_ENV.test(name)));
 }
 
 // ── Main entry point ─────────────────────────────────────────────────────
@@ -80,7 +95,7 @@ export async function startTunnel(options: TunnelOptions): Promise<TunnelResult>
   const child: ChildProcess = spawn(
     'cloudflared',
     ['tunnel', '--url', localUrl, '--no-autoupdate'],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['ignore', 'pipe', 'pipe'], env: cloudflaredEnv() },
   );
 
   return new Promise<TunnelResult>((resolve, reject) => {

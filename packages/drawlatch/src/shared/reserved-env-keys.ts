@@ -33,6 +33,7 @@ const RESERVED = new Set([
   'LOG_LEVEL',
   'MCP_CONFIG_DIR',
   'MCP_KEY_ALIAS',
+  'OP_SERVICE_ACCOUNT_TOKEN',
   'SESSION_COOKIE_NAME',
 
   // Node and its bundled libraries (`node --help`, "Environment variables").
@@ -124,6 +125,12 @@ const RESERVED = new Set([
   'USER',
   'USERPROFILE',
   'WINDIR',
+  'XDG_CONFIG_HOME',
+  'XDG_RUNTIME_DIR',
+
+  // The ws package
+  'WS_NO_BUFFER_UTIL',
+  'WS_NO_UTF_8_VALIDATE',
 ]);
 
 const RESERVED_NAMESPACES = [

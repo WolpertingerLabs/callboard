@@ -323,9 +323,15 @@ export async function readTextCapped(response: Response, maxBytes: number): Prom
   return new TextDecoder().decode(await readBodyCapped(response, maxBytes));
 }
 
-/** readTextCapped(), parsed as JSON. Throws a SyntaxError as `json()` does. */
+/** readTextCapped(), parsed as JSON. Throws a SyntaxError as `json()` does,
+ *  but without quoting the body: listener errors reach logs and agents. */
 export async function readJsonCapped(response: Response, maxBytes: number): Promise<unknown> {
-  return JSON.parse(await readTextCapped(response, maxBytes)) as unknown;
+  const text = await readTextCapped(response, maxBytes);
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new SyntaxError('The response body is not valid JSON');
+  }
 }
 
 /**

@@ -29,6 +29,7 @@ import {
   getRemoteConfigPath,
   loadRemoteConfig,
   newEnvKeyConflicts,
+  readConfigObject,
   resolveCallerRoutesChecked,
   writeFileAtomic,
   type CallerConfig,
@@ -151,9 +152,8 @@ function writeSelection(alias: string, next: GoogleCallerConfig | undefined): un
   if (!fs.existsSync(file)) {
     throw new HttpError(409, `remote.config.json has no caller "${alias}"`);
   }
-  const text = fs.readFileSync(file, 'utf-8');
-  const raw: unknown = JSON.parse(text);
-  const callers = isObj(raw) && Object.hasOwn(raw, 'callers') ? raw.callers : undefined;
+  const raw = readConfigObject(file);
+  const callers = Object.hasOwn(raw, 'callers') ? raw.callers : undefined;
   const caller = isObj(callers) && Object.hasOwn(callers, alias) ? callers[alias] : undefined;
   if (!isObj(caller)) {
     throw new HttpError(409, `remote.config.json has no caller "${alias}"`);
@@ -173,7 +173,8 @@ function writeSelection(alias: string, next: GoogleCallerConfig | undefined): un
     callers: { ...current.callers, [alias]: caller as unknown as CallerConfig },
   });
   if (added.length > 0) throw new HttpError(409, envKeyConflictError(added).message);
-  const out = JSON.stringify(raw, null, 2) + (text.endsWith('\n') ? '\n' : '');
+  const out =
+    JSON.stringify(raw, null, 2) + (fs.readFileSync(file, 'utf-8').endsWith('\n') ? '\n' : '');
   // Temp file + rename, mode 0600 (shared with saveRemoteConfig).
   writeFileAtomic(file, out);
   return before;

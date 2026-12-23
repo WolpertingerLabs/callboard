@@ -19,6 +19,7 @@ import {
   type RemoteServerConfig,
   type CallerConfig,
 } from './config.js';
+import { isReferenceLike, parseReference } from './op-reference.js';
 import { isReservedEnvKey } from './reserved-env-keys.js';
 
 // ── Caller prefix helpers ────────────────────────────────────────────────────
@@ -316,6 +317,12 @@ export function setCallerSecrets(
       );
     }
     if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
+    if (isReferenceLike(value)) {
+      const parsed = parseReference(value);
+      if ('error' in parsed) {
+        throw new Error(`Secret "${secretName}": invalid 1Password reference: ${parsed.error}`);
+      }
+    }
   }
 
   // Never create, change or delete a reserved env var (reserved-env-keys.ts),

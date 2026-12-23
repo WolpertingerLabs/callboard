@@ -272,7 +272,8 @@ describe('admin API and peer loading', () => {
       '/api/admin',
       createAdminRouter({
         getSessionsSnapshot: () => [],
-        ingestorManager: () => ({}) as unknown as IngestorManagerType,
+        ingestorManager: () =>
+          ({ secretsEdited: () => Promise.resolve() }) as unknown as IngestorManagerType,
         loadConfig: () => loadRemoteConfig(),
         resolveRoutesForCaller: () => [],
         refreshCaller: () => undefined,

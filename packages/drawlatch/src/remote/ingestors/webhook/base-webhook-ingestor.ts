@@ -137,7 +137,10 @@ export abstract class WebhookIngestor extends BaseIngestor {
           log.error(`${this.connectionAlias}: ${err.message}`);
           return;
         }
-        const error = scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets);
+        const error = scrubSecrets(
+          err instanceof Error ? err.message : String(err),
+          this.errorScrubValues(),
+        );
         log.warn(`Webhook lifecycle error for ${this.connectionAlias}: ${error}`);
         this.registrationState = {
           registered: false,
@@ -195,7 +198,7 @@ export abstract class WebhookIngestor extends BaseIngestor {
       } catch (err) {
         log.warn(
           `Webhook unregistration failed for ${this.connectionAlias}: ` +
-            scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets),
+            scrubSecrets(err instanceof Error ? err.message : String(err), this.errorScrubValues()),
         );
       }
     }
@@ -231,7 +234,7 @@ export abstract class WebhookIngestor extends BaseIngestor {
         // Scrubbed here as well as in the lifecycle manager: this is the one
         // place every registration error passes on its way to ingestor_status.
         ...(this.registrationState.error && {
-          error: scrubSecrets(this.registrationState.error, this.secrets),
+          error: scrubSecrets(this.registrationState.error, this.errorScrubValues()),
         }),
       };
     }

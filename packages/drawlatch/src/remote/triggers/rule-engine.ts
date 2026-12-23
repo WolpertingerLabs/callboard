@@ -20,6 +20,7 @@ import {
   TRIGGER_DISPATCH_TIMEOUT_MS,
   scrubSecrets,
 } from '../../shared/config.js';
+import { previousValueEntries, secretNotes } from '../../shared/op-reference.js';
 import { createLogger } from '../../shared/logger.js';
 import { readErrorText, safeFetch, sameOriginAs } from '../safe-fetch.js';
 
@@ -64,7 +65,7 @@ interface RuleState {
 
 export class TriggerRuleEngine {
   private readonly rules: TriggerRule[];
-  private readonly secrets: Record<string, string>;
+  private secrets: Record<string, string>;
   private readonly ruleStates = new Map<string, RuleState>();
 
   /** Recent dispatch results for diagnostics. */
@@ -86,6 +87,26 @@ export class TriggerRuleEngine {
     if (this.rules.length > 0) {
       log.info(`Trigger rule engine initialized with ${this.rules.length} active rule(s)`);
     }
+  }
+
+  /** Use these secrets from now on (one was rotated). Rule state is kept. */
+  setSecrets(secrets: Record<string, string>): void {
+    this.secrets = secrets;
+  }
+
+  /** Whether a 1Password reference is among the secrets. */
+  usesReferences(): boolean {
+    return secretNotes(this.secrets) !== undefined;
+  }
+
+  /** The secrets, and any earlier value of one that was rotated. */
+  private scrubValues(): Record<string, string> {
+    const previous = secretNotes(this.secrets)?.previous ?? [];
+    const out = { ...this.secrets };
+    for (const [name, values] of previous) {
+      Object.assign(out, Object.fromEntries(previousValueEntries(name, values)));
+    }
+    return out;
   }
 
   /** Handle an ingestor event — evaluate all rules and dispatch matches. */
@@ -250,7 +271,7 @@ export class TriggerRuleEngine {
         // Scrubbed whole, then cut, so a secret straddling the cut is gone too.
         const errorBody = scrubSecrets(
           await readErrorText(response, ERROR_BODY_MAX_BYTES),
-          this.secrets,
+          this.scrubValues(),
         );
         this.logDispatch({
           rule: rule.name,
@@ -265,7 +286,10 @@ export class TriggerRuleEngine {
         );
       }
     } catch (err) {
-      const error = scrubSecrets(err instanceof Error ? err.message : String(err), this.secrets);
+      const error = scrubSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.scrubValues(),
+      );
       this.logDispatch({
         rule: rule.name,
         success: false,

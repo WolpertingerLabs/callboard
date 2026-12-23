@@ -29,6 +29,7 @@ import {
   compileSecretScrubber,
   signerOnlySecretNames,
   isDaemonSignedRoute,
+  previousSecretValues,
   substitutableSecrets,
   templateSecrets,
   withheldSecretValues,
@@ -42,6 +43,7 @@ import {
   type RemoteServerConfig,
   type ResolvedRoute,
   type Route,
+  agentErrorMessage,
 } from '../shared/config.js';
 import {
   callerOptionalSecrets,
@@ -52,6 +54,7 @@ import {
 import { googleCredentialRoutes, googleLevelScopes, googleScopeLabel } from '../shared/google.js';
 import { assertSafeConnectionKey, assertSafeInstanceId, ownEntry } from '../shared/safe-keys.js';
 import { isSecretSetForCaller, setCallerSecrets } from '../shared/env-utils.js';
+import { connectionUnavailableMessage, isReferenceLike } from '../shared/op-reference.js';
 import {
   SIGV4_RESERVED_HEADERS,
   SIGV4_RESERVED_QUERY_PARAMS,
@@ -494,8 +497,14 @@ export async function executeProxyRequest(
   }
 
   if (!matched) {
+    // A URL naming a secret that isn't loaded can't be matched; say that
+    // rather than blame the URL.
+    const missing = routes.find((r) => r.unavailableSecrets?.some((n) => url.includes(`\${${n}}`)));
+    if (missing) throw new Error(connectionUnavailableMessage(missing.alias));
     throw new Error(`Endpoint not allowed: ${url}`);
   }
+  // A 1Password reference without a value: nothing is sent on the connection.
+  if (matched.unavailableSecrets) throw new Error(connectionUnavailableMessage(matched.alias));
 
   // Secrets this route may substitute, and the ones it withholds (signing
   // credentials, header-only secrets). A reference to a withheld one anywhere
@@ -777,9 +786,15 @@ export async function executeProxyRequest(
     outboundHeaders = { ...outboundHeaders, Authorization: auth.authorization };
     return auth.accessToken !== previous;
   };
-  /** Everything scrubbed from headers, URLs, and errors: every route secret,
+  /** Everything scrubbed from headers, URLs, and errors: every route secret
+   *  (and, after a 1Password rotation, its earlier values),
    *  the minted token(s), and every vault value this request substituted. */
-  const allSecrets = () => ({ ...matched.secrets, ...tokenScrub, ...vault.scrub });
+  const allSecrets = () => ({
+    ...previousSecretValues(matched, 'all'),
+    ...matched.secrets,
+    ...tokenScrub,
+    ...vault.scrub,
+  });
   // A token error can carry token-endpoint text (a granted scope), so it is
   // scrubbed like any other error before it reaches the agent or the logs.
   try {
@@ -850,7 +865,16 @@ export async function executeProxyRequest(
     const text = await readTextCapped(resp, resolveResponseLimit(matched.maxResponseBytes));
     let rawBody: unknown;
     if (contentType.includes('application/json')) {
-      rawBody = JSON.parse(text);
+      try {
+        rawBody = JSON.parse(text);
+      } catch {
+        // Not the parser's message: it quotes the body, perhaps cutting a
+        // secret the upstream echoed, and a part of one isn't scrubbed.
+        throw new Error(
+          `Upstream answered HTTP ${resp.status} with a body that is not valid JSON, although ` +
+            'its Content-Type says it is.',
+        );
+      }
     } else if (mediaType.endsWith('+json')) {
       try {
         rawBody = JSON.parse(text);
@@ -867,7 +891,12 @@ export async function executeProxyRequest(
     // responses; scrubbing those would corrupt data and protect nothing.
     // The minted OAuth2 token counts as withheld too, and so does every vault
     // value substituted into this request (reveal items included).
-    const withheldValues = { ...withheldSecretValues(matched), ...tokenScrub, ...vault.scrub };
+    const withheldValues = {
+      ...previousSecretValues(matched, 'withheld'),
+      ...withheldSecretValues(matched),
+      ...tokenScrub,
+      ...vault.scrub,
+    };
     const responseBody =
       Object.keys(withheldValues).length > 0 ? scrubSecretsDeep(rawBody, withheldValues) : rawBody;
     // Every route secret plus the minted token(s), compiled once for all the
@@ -1071,10 +1100,21 @@ function assertAgentMayEnable(
 
 function assertAgentMaySetSecrets(
   config: RemoteServerConfig,
-  names: string[],
+  secrets: Record<string, string>,
   context: ToolContext,
 ): void {
   if (context.origin === 'admin') return;
+  const names = Object.keys(secrets);
+  // A reference reads whatever the service account can see. Only the operator
+  // chooses what that is, whatever `selfManage` says.
+  const references = names.filter((name) => isReferenceLike(secrets[name]));
+  if (references.length > 0) {
+    throw new Error(
+      `set_secrets cannot set ${references.join(', ')} to a 1Password reference (op://…) from ` +
+        'the agent: only the operator can add one (drawlatch dashboard or .env). Nothing was ' +
+        'changed.',
+    );
+  }
   const credentials = signingCredentialNames(config);
   const refused = names.filter((name) => credentials.has(name));
   if (refused.length === 0) return;
@@ -1378,6 +1418,10 @@ export const toolHandlers: Record<string, ToolHandler> = {
       return { success: false, connection, error: `Unknown connection: ${connection}` };
     }
 
+    if (route.unavailableSecrets) {
+      return { success: false, connection, error: connectionUnavailableMessage(connection) };
+    }
+
     // OAuth2: always mint first, so a credential problem is reported as one
     // rather than as a failed API call. Scope names only.
     let oauth2Report: Record<string, unknown> | undefined;
@@ -1544,6 +1588,10 @@ export const toolHandlers: Record<string, ToolHandler> = {
         supported: false,
         error: 'This event listener does not have a test configuration.',
       };
+    }
+
+    if (route.unavailableSecrets) {
+      return { success: false, connection, error: connectionUnavailableMessage(connection) };
     }
 
     const testConfig = route.testIngestor;
@@ -1758,7 +1806,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
         success: false,
         connection,
         action,
-        error: err instanceof Error ? err.message : String(err),
+        error: agentErrorMessage(err),
       };
     }
   },
@@ -1905,6 +1953,22 @@ export const toolHandlers: Record<string, ToolHandler> = {
     const prepared = withoutRedactedMarkers(params, route.listenerConfig.fields);
     if ('error' in prepared) return { success: false, connection, error: prepared.error };
     const incoming = prepared.params;
+
+    // Listener params are plain values. A reference would be sent as text by
+    // the operator's mistake, or be an agent's attempt to have one read.
+    const referenced = Object.entries(incoming)
+      .filter(([, v]) => (Array.isArray(v) ? v.some(isReferenceLike) : isReferenceLike(v)))
+      .map(([key]) => key);
+    if (referenced.length > 0) {
+      return {
+        success: false,
+        connection,
+        ...(instance_id && { instance_id }),
+        error:
+          `1Password references (op://…) are not supported in listener params: ` +
+          `${referenced.join(', ')}. Use one in a connection secret instead.`,
+      };
+    }
 
     // Load config, modify, save
     const config = loadRemoteConfig();
@@ -2413,7 +2477,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
 
     const config = loadRemoteConfig();
     assertMaySelfManage('set_secrets', config.callers[context.callerAlias], context);
-    assertAgentMaySetSecrets(config, Object.keys(secrets), context);
+    assertAgentMaySetSecrets(config, secrets, context);
 
     const { config: updatedConfig, status } = setCallerSecrets(
       secrets,
@@ -2425,8 +2489,20 @@ export const toolHandlers: Record<string, ToolHandler> = {
 
     // Invalidate cached resolved routes so new secrets take effect immediately
     context.refreshRoutes();
-
-    return { success: true, secretsSet: status };
+    const result = { success: true, secretsSet: status };
+    // The operator may be cutting off access: listeners that use a 1Password
+    // reference get the change too. Not for an agent, which has
+    // control_listener, and may not start what the operator disabled.
+    if (context.origin !== 'admin') return result;
+    return context.ingestorManager.secretsEdited(context.callerAlias).then(
+      () => result,
+      (err: unknown) => ({
+        ...result,
+        warning:
+          'Saved, but the listeners could not be updated; restart drawlatch: ' +
+          (err instanceof Error ? err.message : String(err)),
+      }),
+    );
   },
 
   // ── Vault (see src/remote/vault/) ──────────────────────────────────────

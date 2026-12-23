@@ -113,7 +113,10 @@ function agentContext(alias: string): ToolContext {
   return {
     callerAlias: alias,
     origin: 'agent',
-    ingestorManager: { stopOne: () => Promise.resolve() } as unknown as IngestorManager,
+    ingestorManager: {
+      stopOne: () => Promise.resolve(),
+      secretsEdited: () => Promise.resolve(),
+    } as unknown as IngestorManager,
     refreshRoutes: () => undefined,
   };
 }
