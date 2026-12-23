@@ -172,19 +172,25 @@ describe("the operator's override of a disabled listener", () => {
   });
 });
 
-it('a deleted caller leaves nothing waiting or listed', async () => {
-  values = {};
-  setUp();
-  await manager.startAll();
-  expect(manager.getStatuses('alice')).toHaveLength(3);
-  edit((c) => {
-    Reflect.deleteProperty(c.callers, 'alice');
-  });
-  await manager.secretsEdited('alice');
-  expect(manager.getStatuses('alice')).toEqual([]);
-  const { heldForSecrets } = manager as unknown as { heldForSecrets: Map<string, string[]> };
-  expect(heldForSecrets.size).toBe(0);
-});
+it.each(['a value', 'the config'])(
+  'a deleted caller leaves nothing waiting for %s',
+  async (what) => {
+    if (what === 'a value') values = {};
+    setUp();
+    const saved = fs.readFileSync(configFile(), 'utf8');
+    if (what === 'the config') fs.writeFileSync(configFile(), '{');
+    await manager.startAll();
+    fs.writeFileSync(configFile(), saved);
+    expect(manager.getStatuses('alice')).toHaveLength(3);
+    edit((c) => {
+      Reflect.deleteProperty(c.callers, 'alice');
+    });
+    await manager.secretsEdited('alice');
+    expect(manager.getStatuses('alice')).toEqual([]);
+    const { heldForSecrets } = manager as unknown as { heldForSecrets: Map<string, string[]> };
+    expect(heldForSecrets.size).toBe(0);
+  },
+);
 
 it('one listener that cannot be constructed does not stop the others at boot', async () => {
   broken.add('b');
@@ -237,8 +243,10 @@ describe('a config that cannot be read for a while', () => {
     expect(running().sort()).toEqual(['b', 'c']);
 
     fs.writeFileSync(configFile(), '{');
-    await manager.startOne('alice', 'a').catch(() => undefined);
+    await manager.startAll();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
     await manager.stopAll();
+    expect(vi.getTimerCount()).toBe(0);
     fs.writeFileSync(configFile(), saved);
     const count = made.length;
     await vi.advanceTimersByTimeAsync(5 * RETRY_MS);
