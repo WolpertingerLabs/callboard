@@ -64,6 +64,9 @@ const ADVICE: Partial<Record<FailureCode, string>> = {
 const DASHBOARD_TEXT: Partial<Record<FailureCode, string>> = {
   no_token: 'No 1Password token is set',
   invalid_token: 'The 1Password token is not a service account token',
+  spaced_out:
+    'Several lookups were made in the last few minutes, so this one waits a little. ' +
+    'Refresh now skips the wait',
   budget_paused: "Held back by Drawlatch's own daily limit on 1Password requests",
 };
 

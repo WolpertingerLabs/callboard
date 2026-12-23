@@ -23,7 +23,7 @@ import { useToast } from './Toast';
 import './OnePasswordSection.css';
 
 const POLL_MS = 10_000;
-/** While a lookup is running. */
+/** While a lookup is running, or a reference waits to be read. */
 const POLL_BUSY_MS = 1_500;
 /** A list this short is shown even when nothing in it needs attention. */
 const SHORT_LIST = 8;
@@ -79,7 +79,7 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
       setView(res);
       setError(null);
     },
-    view?.lookingUp ? POLL_BUSY_MS : POLL_MS,
+    view?.lookingUp || view?.references.some((r) => r.state === 'waiting') ? POLL_BUSY_MS : POLL_MS,
     { enabled: daemon === 'up' },
   );
 
@@ -358,7 +358,8 @@ function Panel({ view, refreshing, refusal, onRefresh, onSetToken, onRemoveToken
 const PAUSE_TEXT: Record<NonNullable<AdminOnePassword['pause']>['reason'], string> = {
   rate_limited: '1Password limited the number of requests, so Drawlatch is waiting.',
   budget: "Lookups are held back by Drawlatch's own daily limit on 1Password requests.",
-  spacing: 'Several lookups were made in the last few minutes, so the next one is spaced out.',
+  spacing:
+    'Several lookups were made in the last few minutes, so the next one waits a little. Refresh now skips the wait.',
   too_many_references:
     'There are too many references for the daily request limit (165 at most), so none is looked up. Remove some.',
 };

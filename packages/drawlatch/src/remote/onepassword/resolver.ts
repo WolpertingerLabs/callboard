@@ -8,8 +8,8 @@
  *   - again after a failure that may pass (backoff with jitter);
  *   - when the operator adds a reference, sets another token or asks for it.
  * Lookups the operator is waiting for (`asked`) are held back by the budget and
- * 1Password's rate limit only. The rest, a restart's included, are also spaced
- * out, so that a restart loop can't use the day up.
+ * 1Password's rate limit only. The rest, those a restart or an agent causes
+ * included, are also spaced out, so that a loop of them can't use the day up.
  *
  * A failed lookup keeps the last good value (`stale`). Values live in memory
  * only. The budget exists because a personal 1Password account allows 1,000
@@ -54,8 +54,8 @@ export const TOTAL_BUDGET = 800;
 export const DAMAGED_SPEND = 600;
 export const lookupCost = (references: number): number => 5 + 3 * references;
 
-/** After this many lookups in BURST_WINDOW_MS, the next waits BURST_GAP_MS,
- *  unless the operator is waiting for it. */
+/** After this many lookups in BURST_WINDOW_MS, the next waits BURST_GAP_MS.
+ *  Those the operator is waiting for neither wait nor count here. */
 export const BURST_LOOKUPS = 3;
 export const BURST_WINDOW_MS = 10 * MINUTE;
 export const BURST_GAP_MS = 5 * MINUTE;
@@ -63,8 +63,8 @@ export const BURST_GAP_MS = 5 * MINUTE;
 const RETRY_MIN_MS = 30 * SECOND;
 const RETRY_MAX_MS = 30 * MINUTE;
 const RATE_LIMIT_WAITS_MS = [1 * HOUR, 2 * HOUR, 4 * HOUR, 6 * HOUR];
-/** References are gathered for this long: at start, and after the operator's
- *  last change, so that several saves in a row are one lookup. */
+/** References are gathered for this long: at start, and after the last new
+ *  one or token, so that several changes in a row are one lookup. */
 const GATHER_MS = 250;
 export const ASKED_GATHER_MS = SECOND;
 /** How long an earlier value is still scrubbed after a rotation, and how many. */
@@ -109,6 +109,8 @@ interface Lookup {
   refresh: boolean;
   /** For the first of several references only. */
   probe: boolean;
+  /** The operator is waiting for it. */
+  asked: boolean;
   /** When it is due, and when it may run. Times are time(). */
   wantedAt: number;
   at: number;
@@ -292,6 +294,15 @@ export class OnePasswordResolver {
   }
 
   /**
+   * The operator changed the config: they are waiting for the references that
+   * are new in it. Call it before anything resolves the new config: what
+   * lookup() meets first counts as found by the daemon, or caused by an agent.
+   */
+  configChanged(): void {
+    if (this.started) this.wantNew();
+  }
+
+  /**
    * Look every reference up again now, because the operator asked. Within the
    * same budget and rate-limit waits as any refresh. When the refresh part of
    * the budget is used up, only what has no value is looked up.
@@ -299,7 +310,7 @@ export class OnePasswordResolver {
   refreshNow(): RefreshAnswer {
     if (!this.token?.startsWith('ops_')) return { ok: false, reason: 'no_token' };
     this.forgetUnused();
-    for (const ref of this.inUse() ?? []) this.want(ref);
+    this.wantNew();
     if (this.entries.size === 0) return { ok: false, reason: 'no_references' };
     if (this.running) return { ok: true, joined: true };
     this.loadStateOnce();
@@ -387,12 +398,12 @@ export class OnePasswordResolver {
 
   /**
    * The cached value (synchronous; see op-reference.ts). A reference never
-   * seen before is queued for a lookup; one that failed is not, so asking
-   * again costs nothing.
+   * seen before is queued for a lookup, unless this is only to `peek`; one
+   * that failed is not, so asking again costs nothing.
    */
-  readonly lookup = (ref: string): ReferenceValue | undefined => {
-    const entry = this.want(ref);
-    if (entry.value === undefined) return undefined;
+  readonly lookup = (ref: string, peek = false): ReferenceValue | undefined => {
+    const entry = peek ? this.entries.get(ref) : this.want(ref);
+    if (entry?.value === undefined) return undefined;
     const now = this.time();
     return {
       value: entry.value,
@@ -445,15 +456,25 @@ export class OnePasswordResolver {
     }
   }
 
-  private want(ref: string): Entry {
+  /** want() what the config uses, for the operator. */
+  private wantNew(): void {
+    for (const ref of this.inUse() ?? []) this.want(ref, true);
+  }
+
+  /**
+   * The entry for `ref`, queued for a lookup if it is new. `asked`: by the
+   * operator. Otherwise a session or listener came across it, which an agent
+   * can bring about: it may enable a connection whose secret is a reference.
+   */
+  private want(ref: string, asked = false): Entry {
     let entry = this.entries.get(ref);
     if (!entry) {
       entry = { pending: true, previous: [] };
       this.entries.set(ref, entry);
       if (this.started) {
-        // Only the operator can put a reference into a running daemon's config.
-        entry.asked = this.time();
-        this.gatherUntil = entry.asked + ASKED_GATHER_MS;
+        const now = this.time();
+        if (asked) entry.asked = now;
+        this.gatherUntil = now + ASKED_GATHER_MS;
         this.schedule();
       }
     }
@@ -475,10 +496,14 @@ export class OnePasswordResolver {
     return this.spent(now) + cost > budget ? 'budget' : 'spacing';
   }
 
-  /** The earliest time rate limit, budget and (if `spaced`) spacing allow a lookup of this cost. */
+  /**
+   * The earliest time rate limit, budget and (if `spaced`) spacing allow a
+   * lookup of this cost. Spacing is about the daemon's own lookups: what the
+   * operator asked for doesn't keep a restart soon after it waiting.
+   */
   private allowedAt(cost: number, budget: number, now: number, spaced: boolean): number {
     let at = Math.max(now, this.blockedUntil);
-    const recent = this.lookups.filter((l) => now - l.at < BURST_WINDOW_MS);
+    const recent = this.lookups.filter((l) => !l.asked && now - l.at < BURST_WINDOW_MS);
     if (spaced && recent.length >= BURST_LOOKUPS) {
       at = Math.max(at, recent[recent.length - 1].at + BURST_GAP_MS);
     }
@@ -531,6 +556,7 @@ export class OnePasswordResolver {
       refs: probe ? refs.slice(0, 1) : refs,
       refresh,
       probe,
+      asked,
       wantedAt,
       at: Math.max(wantedAt, allowedAt),
       allowedAt,
@@ -598,7 +624,11 @@ export class OnePasswordResolver {
     const { signal } = this.abort;
     const { refs } = lookup;
     // Counted in full, on disk, before it is made; unrecorded means not made.
-    const record: LookupRecord = { at: this.time(), cost: lookupCost(refs.length) };
+    const record: LookupRecord = {
+      at: this.time(),
+      cost: lookupCost(refs.length),
+      ...(lookup.asked && { asked: true }),
+    };
     try {
       this.lookups = this.lookups.filter((l) => record.at - l.at < DAY);
       this.lookups.push(record);
@@ -819,7 +849,7 @@ export class OnePasswordResolver {
     const state: LookupState = {
       version: 1,
       startedAt: RUN_STARTED_AT,
-      lookups: this.lookups.map((l) => ({ at: this.wallTime(l.at), cost: l.cost })),
+      lookups: this.lookups.map((l) => ({ ...l, at: this.wallTime(l.at) })),
       ...(this.blockedUntil > this.time() && { blockedUntil: this.wallTime(this.blockedUntil) }),
       ...(this.resumesAt !== undefined && { resumesAt: this.wallTime(this.resumesAt) }),
       rateLimits: this.rateLimits,

@@ -1169,17 +1169,18 @@ export function createApp(options: CreateAppOptions = {}) {
   // locked state (the daemon must never exit just because it is unconfigured).
 
   /** Resolve the live routes (with secrets) for a caller, for tool dispatch. */
-  const resolveRoutesForCaller = (alias: string): ResolvedRoute[] => {
+  const resolveRoutesForCaller = (alias: string, quiet = false): ResolvedRoute[] => {
     const freshConfig = options.config ?? loadRemoteConfig();
     const caller = freshConfig.callers[alias] as CallerConfig | undefined;
     if (!caller) return [];
     const callerRoutes = resolveCallerRoutes(freshConfig, alias);
-    const callerEnvResolved = resolveSecrets(caller.env ?? {});
-    return resolveRoutes(callerRoutes, callerEnvResolved, alias);
+    const callerEnvResolved = resolveSecrets(caller.env ?? {}, undefined, undefined, quiet);
+    return resolveRoutes(callerRoutes, callerEnvResolved, alias, quiet);
   };
 
   /** Register or refresh the authorized peer for a (possibly new) caller. */
   const reloadPeer = (alias: string): void => {
+    options.onePassword?.configChanged();
     const freshConfig = options.config ?? loadRemoteConfig();
     const callerConfig = freshConfig.callers[alias] as CallerConfig | undefined;
     if (!callerConfig) return;
@@ -1225,7 +1226,11 @@ export function createApp(options: CreateAppOptions = {}) {
       ingestorManager: () => app.locals.ingestorManager as IngestorManager,
       loadConfig: () => options.config ?? loadRemoteConfig(),
       resolveRoutesForCaller,
-      refreshCaller: refreshCallerSessions,
+      refreshCaller: (alias) => {
+        // First: the operator made this change, not an agent.
+        options.onePassword?.configChanged();
+        refreshCallerSessions(alias);
+      },
       reloadPeer,
       removePeer,
       audit: (action, details) => auditLog('admin', action, details ?? {}),

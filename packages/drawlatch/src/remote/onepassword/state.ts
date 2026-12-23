@@ -49,7 +49,9 @@ export const FAILURE_TEXT: Record<FailureCode, string> = {
   sdk_unavailable: 'the optional package @1password/sdk is not installed or could not be loaded',
   state_unwritable: 'could not record the lookup in data/onepassword.json, so none was made',
   budget_paused: "held back by drawlatch's own daily limit on 1Password requests",
-  spaced_out: 'several lookups were made in the last few minutes, so this one waits a little',
+  spaced_out:
+    'several lookups were made in the last few minutes, so this one waits a little; ' +
+    "Refresh now on the dashboard's Secrets page skips the wait",
   too_many_references: 'too many references for the daily request limit (165 at most)',
   not_found: 'no such vault, item or field, or the service account cannot see it',
   ambiguous: 'more than one vault, item or field matches; use IDs',
@@ -66,6 +68,8 @@ export interface LookupRecord {
   at: number;
   /** 1Password requests it may have used. */
   cost: number;
+  /** The operator was waiting for it: it doesn't count towards spacing. */
+  asked?: true;
 }
 
 export interface ReferenceRecord {
@@ -129,7 +133,11 @@ function parseState(raw: unknown): LookupState | undefined {
   }
   return {
     version: 1,
-    lookups: (lookups as LookupRecord[]).map(({ at, cost }) => ({ at, cost })),
+    lookups: (lookups as LookupRecord[]).map(({ at, cost, asked }) => ({
+      at,
+      cost,
+      ...(asked === true && { asked }),
+    })),
     ...(isTime(startedAt) && { startedAt }),
     ...(blockedUntil !== undefined && { blockedUntil }),
     ...(isTime(resumesAt) && { resumesAt }),

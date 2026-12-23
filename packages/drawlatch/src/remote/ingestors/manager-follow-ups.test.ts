@@ -161,6 +161,15 @@ describe("the operator's override of a disabled listener", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('is checked for without holding the process open', async () => {
+    setUp();
+    disable(true);
+    vi.useRealTimers();
+    await manager.startOne('alice', 'a', undefined, operator);
+    const { overrideCheck } = manager as unknown as { overrideCheck?: NodeJS.Timeout };
+    expect(overrideCheck?.hasRef()).toBe(false);
+  });
+
   it('is not one when the listener was enabled as it started', async () => {
     setUp();
     disable(false);
@@ -436,6 +445,22 @@ describe('listeners whose secret is taken away', () => {
     stop.mockRestore();
     await manager.stopOne('alice', 'a');
     expect(JSON.stringify(manager.getStatuses('alice'))).not.toContain('may still be running');
+  });
+
+  it.each(ways.slice(0, 2))('one that cannot be stopped does not wait: %s', async (_how, take) => {
+    setUpTwo();
+    await manager.startAll();
+    vi.spyOn(live('a').fake, 'stop').mockRejectedValue(new Error('stop-canary'));
+    const had = [values, fs.readFileSync(configFile(), 'utf8')] as const;
+    await take();
+    const { heldForSecrets } = manager as unknown as { heldForSecrets: Map<string, string[]> };
+    expect([...heldForSecrets.keys()].sort()).toEqual(['alice:b:_default', 'alice:c:_default']);
+    // So none starts beside it once the value is back.
+    values = had[0];
+    fs.writeFileSync(configFile(), had[1]);
+    await manager.secretsChanged(new Set([REF, REF2]));
+    expect(running().sort()).toEqual(['a', 'b', 'c']);
+    expect(made.filter((m) => m.of === 'a')).toHaveLength(1);
   });
 
   it('start with a value that arrives while they stop, unless someone stopped them', async () => {

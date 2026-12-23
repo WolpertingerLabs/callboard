@@ -71,7 +71,9 @@ export interface ReferenceValue {
   previous: string[];
 }
 
-export type ReferenceLookup = (ref: string) => ReferenceValue | undefined;
+/** `peek`: only look at what is loaded. Otherwise a reference that is new is
+ *  queued to be looked up. */
+export type ReferenceLookup = (ref: string, peek?: boolean) => ReferenceValue | undefined;
 
 let lookup: ReferenceLookup | undefined;
 
@@ -81,8 +83,8 @@ export function setReferenceLookup(fn: ReferenceLookup | undefined): void {
 }
 
 /** The value of `ref` if it is loaded. Never waits. */
-export function lookupReference(ref: string): ReferenceValue | undefined {
-  return lookup?.(ref);
+export function lookupReference(ref: string, peek = false): ReferenceValue | undefined {
+  return lookup?.(ref, peek);
 }
 
 /** What resolveSecrets() learned besides the values themselves. */

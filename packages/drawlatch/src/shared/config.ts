@@ -2260,7 +2260,8 @@ export function compileSecretScrubber(secrets: Record<string, string>): SecretSc
  * value from a later step. A value taken from `envOverrides` is already
  * resolved, so it isn't read as a reference again.
  *
- * `quiet` leaves out the warning for a variable that isn't set.
+ * `quiet` is for looking at a config rather than using it: no warning for a
+ * variable that isn't set, and no lookup for a reference that is new.
  */
 export function resolveSecrets(
   secretsMap: Record<string, string>,
@@ -2279,7 +2280,7 @@ export function resolveSecrets(
     }
     const parsed = parseReference(value);
     const ref = 'ref' in parsed ? parsed.ref : null;
-    const found = ref === null ? undefined : lookupReference(ref);
+    const found = ref === null ? undefined : lookupReference(ref, quiet);
     notes.references.set(key, ref);
     if (!found) {
       notes.unavailable.add(key);
@@ -2429,9 +2430,10 @@ export function resolveRoutes(
   routes: Route[],
   envOverrides?: Record<string, string>,
   callerAlias?: string,
+  quiet = false,
 ): ResolvedRoute[] {
   return routes.map((route) => {
-    const resolvedSecrets = resolveSecrets(route.secrets ?? {}, envOverrides, callerAlias);
+    const resolvedSecrets = resolveSecrets(route.secrets ?? {}, envOverrides, callerAlias, quiet);
     // Header-only secrets resolve here, and only here. Signing credentials are
     // never substituted, so a header that references one keeps its literal
     // placeholder and executeProxyRequest rejects it.

@@ -153,6 +153,18 @@ describe('looking up', () => {
     expect(c).toHaveBeenCalledTimes(2);
   });
 
+  it('only looking at a value asks for nothing', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    expect(r.lookup(A, true)?.value).toBe('aaaa');
+    expect(r.lookup(B, true)).toBeUndefined();
+    await run(HOUR);
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status().references.has(B)).toBe(false);
+  });
+
   it('refreshes at the interval, dropping what is no longer used', async () => {
     let inUse = [A, B];
     const c = client({ [A]: { value: 'aaaa' }, [B]: { value: 'bbbb' } });
@@ -629,6 +641,18 @@ describe('the budget', () => {
       if (n <= 35) expect(gaps.slice(0, 4)).toEqual([1, 2, 4, 6]);
       expect(minutes).toBeLessThanOrEqual(24 * 60);
     });
+  });
+
+  // A probe and all of them together cost more than refreshes may use in a day.
+  it.each([163, 164, 165])('%i references are refreshed again after a failure', async (n) => {
+    const refs = many(n);
+    const next = Object.fromEntries(refs.map((ref) => [ref, { value: 'bbbb' }]));
+    const c = client(valued(refs), 'unreachable', next);
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(5 * 24 * HOUR);
+    expect(c.mock.calls.slice(0, 4).map(([, asked]) => asked.length)).toEqual([n, n, 1, n]);
+    for (const ref of refs) expect(r.lookup(ref)?.value).toBe('bbbb');
   });
 
   it('makes no lookup too big for a day', async () => {
@@ -1115,9 +1139,11 @@ describe('another token, or none', () => {
     expect(c).toHaveBeenCalledTimes(2);
     await run(2_000);
     expect(c).toHaveBeenCalledTimes(3);
+    await run(2 * MIN);
+    expect(c).toHaveBeenCalledTimes(4);
     // Spaced out again; why the last one failed is still what is shown.
     await run(2 * MIN);
-    expect(c).toHaveBeenCalledTimes(3);
+    expect(c).toHaveBeenCalledTimes(4);
     expect(r.status().pause).toMatchObject({ reason: 'spacing' });
     expect(r.status().references.get(A)).toMatchObject({ state: 'stale', code: 'unreachable' });
   });
@@ -1155,7 +1181,7 @@ describe("the operator's changes", () => {
     await run(1000);
     const add = (...more: string[]) => {
       refs.push(...more);
-      for (const ref of more) r.lookup(ref);
+      r.configChanged();
     };
     return { r, add };
   };
@@ -1243,21 +1269,92 @@ describe("the operator's changes", () => {
     expect(r.lookup(B)?.value).toBe('aaaa');
   });
 
-  it('do not include what is there at the next start: a restart is spaced out', async () => {
-    const c = client(valued([A, B, ...many(3)]));
+  it('do not count towards the spacing of a restart, only towards the budget', async () => {
+    const more = [B, ...many(3)];
+    const c = client(valued([A, ...more]));
     const { r, add } = await started(c);
-    for (const ref of [B, ...many(3)]) {
+    for (const ref of more) {
       add(ref);
       await run(2000);
     }
-    expect(c).toHaveBeenCalledTimes(5);
+    r.setToken('ops_other-canary');
+    await run(2000);
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    await run(2000);
+    expect(c).toHaveBeenCalledTimes(7);
+    const spent = 5 * lookupCost(1) + 2 * lookupCost(5);
+    expect(r.status().spent).toBe(spent);
     r.stop();
-    const again = client(valued([A]));
-    const next = resolver(again);
-    next.start();
+    // Two restarts have room next to the first start; then they are spaced.
+    for (const calls of [1, 1, 0]) {
+      const again = client(valued([A]));
+      const next = resolver(again);
+      next.start();
+      await run(5000);
+      expect(again).toHaveBeenCalledTimes(calls);
+      next.stop();
+      if (calls === 0) {
+        expect(next.status().spent).toBe(spent + 2 * lookupCost(1));
+        expect(next.status().references.get(A)).toMatchObject({ code: 'spaced_out' });
+      }
+    }
+  });
+
+  it('that failed are retried as spaced out as any retry', async () => {
+    const c = client(valued([A]), 'unreachable');
+    const { add } = await started(c);
+    add(B);
+    // The start and two retries are the burst. The change itself isn't in it.
+    await run(5 * MIN);
+    expect(c).toHaveBeenCalledTimes(4);
+    expect(saved().lookups.map((l) => l.asked ?? false)).toEqual([false, true, false, false]);
+  });
+
+  it('are told from what an agent brings into use, which is gathered and spaced out', async () => {
+    const [D, ...agents] = many(6);
+    const refs = [A];
+    const c = client(valued([A, B, D, ...agents]));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    for (const ref of agents) {
+      refs.push(ref);
+      r.lookup(ref);
+      await run(1500);
+    }
+    // With the start, three; the rest wait together.
+    expect(c.mock.calls.map(([, asked]) => asked)).toEqual([[A], [agents[0]], [agents[1]]]);
+    expect(r.status().pause).toMatchObject({ reason: 'spacing' });
+    // The operator's own change isn't held up by them, and doesn't bring them along.
+    refs.push(B);
+    r.configChanged();
+    await run(ASKED_GATHER_MS + 100);
+    expect(c.mock.calls.slice(3).map(([, asked]) => asked)).toEqual([[B]]);
+    // Nor does a change that has nothing to do with them.
+    r.configChanged();
+    await run(2000);
+    expect(c).toHaveBeenCalledTimes(4);
+    await run(BURST_GAP_MS);
+    expect(c.mock.calls.slice(4).map(([, asked]) => asked)).toEqual([agents.slice(2)]);
+  });
+
+  it('that cannot be read from the config change nothing', async () => {
+    const c = client(valued([A]));
+    let broken = false;
+    const r = resolver(c, {
+      inUse: () => {
+        if (broken) throw new Error('config-canary');
+        return [A];
+      },
+    });
+    r.start();
+    await run(1000);
+    broken = true;
+    r.configChanged();
     await run(MIN);
-    expect(again).not.toHaveBeenCalled();
-    expect(next.status().references.get(A)).toMatchObject({ code: 'spaced_out' });
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+    expect(logged.join()).not.toContain('config-canary');
   });
 
   // The guarantee behind all of it.
@@ -1288,7 +1385,8 @@ describe("the operator's changes", () => {
       await run(5 * MIN);
       if (how.startsWith('references') || (mixed && i % 7 === 0)) {
         refs.push(`op://v/new/f${i}`);
-        r.lookup(refs.at(-1)!);
+        if (mixed && i % 2 === 0) r.lookup(refs.at(-1)!);
+        else r.configChanged();
       }
       if (how.includes('tokens in turn') || (mixed && i % 5 === 0)) r.setToken(`ops_${i % 2}`);
       if (how.includes('removed') || (mixed && i % 11 === 0)) {

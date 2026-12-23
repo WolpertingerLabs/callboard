@@ -191,7 +191,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   /**
    * Which of these secrets of a caller are 1Password references without a
    * value now: configured, but not usable. Only for connections it has
-   * enabled: asking about a reference nothing uses would look it up.
+   * enabled: nothing looks up a reference that isn't used.
    */
   function unavailableOf(names: string[], alias: string, caller: CallerConfig): string[] {
     const env = resolveSecrets(caller.env ?? {}, undefined, undefined, true);

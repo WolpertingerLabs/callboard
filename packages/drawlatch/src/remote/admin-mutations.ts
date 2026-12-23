@@ -30,7 +30,7 @@ export interface AdminMutationDeps {
   ingestorManager: () => IngestorManager;
   loadConfig: () => RemoteServerConfig;
   /** Resolve the live routes for a caller (with secrets) for tool dispatch. */
-  resolveRoutesForCaller: (alias: string) => ResolvedRoute[];
+  resolveRoutesForCaller: (alias: string, quiet?: boolean) => ResolvedRoute[];
   /** Re-resolve routes for all active sessions of a caller (live reload). */
   refreshCaller: (alias: string) => void;
   /** Register/refresh the authorized peer for a newly-created caller. */
@@ -96,7 +96,8 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
       const result = await dispatchTool(
         tool,
         input,
-        deps.resolveRoutesForCaller(alias),
+        // A page that is only being read must not cause a 1Password lookup.
+        deps.resolveRoutesForCaller(alias, res.req.method === 'GET'),
         ctx(alias),
       );
       res.json(result);
