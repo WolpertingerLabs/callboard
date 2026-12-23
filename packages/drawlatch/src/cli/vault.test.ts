@@ -978,7 +978,14 @@ describe('drawlatch vault source scan', () => {
   });
 
   it('no file it loads names the vault files, the admin password or the admin API', () => {
+    // The reserved-key list names the password variables so that no caller can
+    // reach them. It is only a list: no imports, and it reads no variable.
+    const LIST = 'src/shared/reserved-env-keys.ts';
+    expect(fs.readFileSync(path.join(repoRoot, LIST), 'utf8')).not.toMatch(
+      /^\s*import\s|process\.env/m,
+    );
     const offenders = graph.filter((f) => {
+      if (f === LIST) return false;
       const text = fs.readFileSync(path.join(repoRoot, f), 'utf8');
       return (
         text.includes(VAULT_FILE) ||

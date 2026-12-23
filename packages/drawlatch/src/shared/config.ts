@@ -22,6 +22,7 @@ import {
   validateOAuth2Route,
 } from './connections.js';
 import { isSecretSetForCaller } from './env-utils.js';
+import { isReservedEnvKey } from './reserved-env-keys.js';
 import { composeGoogleRoute, validateGoogleSelection } from './google.js';
 import { ownEntry } from './safe-keys.js';
 import { writeSecretFile } from './secret-file.js';
@@ -1157,6 +1158,9 @@ export const NO_CALLER_ALIAS = '-no-caller-';
 //
 // Separately, an `env` mapping can name any env var (see "Env key claims"),
 // so a full key claimed by two callers is contested too.
+//
+// And some keys are no caller's at all, whoever spells them: the ones the
+// daemon, Node or the system read for themselves (reserved-env-keys.ts).
 
 /** Env var prefix for a caller: "default" → "DEFAULT", "my-agent" → "MY_AGENT". */
 export function callerEnvPrefix(callerAlias: string): string {
@@ -1353,8 +1357,8 @@ export function envKeyOwnership(config: RemoteServerConfig): {
 }
 
 /**
- * Whether `alias` must not read or write the full env key `key`: it lies in
- * a namespace `alias` shares with an overlapping caller, or another caller
+ * Whether `alias` must not read or write the full env key `key`: it is
+ * reserved (reserved-env-keys.ts), lies in a namespace `alias` shares with an overlapping caller, or another caller
  * claims it too (or instead). A key only `alias` claims, or nobody claims
  * outside a shared namespace, is fine.
  */
@@ -1364,6 +1368,7 @@ export function envKeyBlockedFor(
   key: string,
   owners: Map<string, string> = envKeyOwnership(config).owners,
 ): boolean {
+  if (isReservedEnvKey(key)) return true;
   if (inContestedNamespace(config.callers, alias, key)) return true;
   const owner = owners.get(key);
   return owner !== undefined && owner !== alias;
@@ -1395,6 +1400,8 @@ export function contestedKeysFreedByDeleting(
   const survivors = Object.keys(rest);
   const freed = new Set<string>();
   for (const key of candidates) {
+    // Never a caller's, so there is nothing to clear for the survivor.
+    if (isReservedEnvKey(key)) continue;
     if (
       survivors.some(
         (r) => contested(config, ownersBefore, r, key) && !contested(after, ownersAfter, r, key),
@@ -1466,6 +1473,25 @@ export function envKeyConflictProblems(config: RemoteServerConfig): string[] {
 }
 
 /**
+ * One line per secret a caller's connections or `env` place in a reserved
+ * variable (reserved-env-keys.ts), for the boot log and `drawlatch doctor`.
+ */
+export function reservedEnvKeyProblems(config: RemoteServerConfig): string[] {
+  const problems = new Set<string>();
+  for (const alias of Object.keys(config.callers)) {
+    for (const { key, secret } of callerEnvKeyClaims(config, alias)) {
+      if (!isReservedEnvKey(key)) continue;
+      problems.add(
+        `Caller "${alias}": its secret ${secret} would be the env var ${key}, which is ` +
+          'reserved for drawlatch or the system, so it is not resolved, set or deleted. ' +
+          `Give the caller another alias, or put the value in callers.${alias}.env.${secret}.`,
+      );
+    }
+  }
+  return [...problems];
+}
+
+/**
  * The most recently loaded or saved config (loadRemoteConfig,
  * saveRemoteConfig, or createApp for a config passed in). resolveSecrets and
  * isSecretSetForCaller have no config to hand, so they consult this.
@@ -1487,6 +1513,7 @@ export function noteRemoteConfig(config: RemoteServerConfig): void {
  * not read `key`.
  */
 export function isEnvKeyBlockedFor(alias: string, key: string): boolean {
+  if (isReservedEnvKey(key)) return true;
   if (currentConfig === undefined) return false;
   if (inContestedNamespace(currentConfig.callers, alias, key)) return true;
   // Route resolution (which computing ownership runs) may ask; claims get no veto there.
