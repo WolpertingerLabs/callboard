@@ -8,7 +8,7 @@ import { useNow, usePolling } from "../hooks/usePolling";
 import DaemonOffline from "../components/DaemonOffline";
 import { LoadingState } from "../components/EmptyState";
 import { formatUptime, toEpochMs } from "../utils/format";
-import { countRequiredSecrets } from "./SecretMatrix";
+import { countSecrets, unavailableText, type SecretCounts } from "../utils/secretCounts";
 import "./Overview.css";
 
 const POLL_INTERVAL_MS = 5_000;
@@ -42,7 +42,7 @@ interface OverviewData {
   /** From the listener list, which tells "reconnecting" apart from
    *  "starting" (health's counts merge the two). */
   listeners: ListenerCounts | null;
-  secrets: { total: number; present: number } | null;
+  secrets: SecretCounts | null;
 }
 
 type Errors = Partial<Record<keyof OverviewData, string>>;
@@ -83,7 +83,7 @@ export default function Overview() {
       if (isDaemonDown(ingestorsRes)) next.listeners = ingestorsRes.error;
       else patch.listeners = countListeners(ingestorsRes);
       if (isDaemonDown(secretsRes)) next.secrets = secretsRes.error;
-      else patch.secrets = countRequiredSecrets(secretsRes);
+      else patch.secrets = countSecrets(secretsRes);
       setData((prev) => ({ ...prev, ...patch }));
       setErrors(next);
     },
@@ -160,6 +160,7 @@ export default function Overview() {
   };
 
   const missingSecrets = secrets ? secrets.total - secrets.present : 0;
+  const unavailableSecrets = secrets && unavailableText(secrets);
 
   return (
     <>
@@ -279,6 +280,9 @@ export default function Overview() {
           </span>
           {missingSecrets > 0 && (
             <span className="card-sub dl-ov-warn">{missingSecrets} missing</span>
+          )}
+          {unavailableSecrets && (
+            <span className="card-sub dl-ov-warn">{unavailableSecrets}</span>
           )}
           <CardError message={errors.secrets} />
         </Link>

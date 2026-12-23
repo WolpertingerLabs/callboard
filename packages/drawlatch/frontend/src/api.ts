@@ -10,6 +10,7 @@ import type {
   AdminHealth,
   AdminIngestor,
   AdminMeta,
+  AdminOnePassword,
   AdminSecret,
   AdminSession,
   AdminVaultDecision,
@@ -49,7 +50,8 @@ export type DaemonResponse<T> = T | DaemonDownEnvelope;
 /** Result of a mutating call — never an "offline" envelope; errors are explicit. */
 export type MutationResult<T> =
   | { ok: true; data: T }
-  | { ok: false; error: string; status?: number };
+  /** `until` (epoch ms): the refusal lasts until then, when the daemon said so. */
+  | { ok: false; error: string; status?: number; until?: number };
 
 export function isDaemonDown<T>(
   body: DaemonResponse<T>,
@@ -180,7 +182,13 @@ async function mutate<T>(
     if (isGatewayFailure(res.status, (parsed as { error?: unknown } | null)?.error)) {
       notifyUnreachable();
     }
-    return { ok: false, error, status: res.status };
+    const until = (parsed as { until?: unknown } | null)?.until;
+    return {
+      ok: false,
+      error,
+      status: res.status,
+      ...(typeof until === "number" && { until }),
+    };
   }
   return { ok: true, data: parsed as T };
 }
@@ -334,6 +342,15 @@ export const api = {
       "DELETE",
       `/api/admin/callers/${enc(alias)}/google`,
     ),
+
+  // ── 1Password ─────────────────────────────────────────────────────────
+  onePassword: () => getJson<AdminOnePassword>("/api/admin/1password"),
+  setOnePasswordToken: (token: string) =>
+    mutate<AdminOnePassword>("PUT", "/api/admin/1password/token", { token }),
+  removeOnePasswordToken: () =>
+    mutate<AdminOnePassword>("DELETE", "/api/admin/1password/token"),
+  // With a body: the daemon wants a JSON content type here.
+  refreshOnePassword: () => mutate<AdminOnePassword>("POST", "/api/admin/1password/refresh", {}),
 
   // ── Connection enable / secrets / test ────────────────────────────────
   setConnectionEnabled: (

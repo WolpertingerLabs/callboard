@@ -16,12 +16,15 @@ import type {
   AdminConnectionStatus,
   AdminGoogleCatalog,
   AdminGoogleSelection,
+  AdminOnePasswordReference,
 } from "drawlatch-admin-types";
+import { isReferenceLike, parseReference } from "drawlatch-op-reference";
 import { api, isDaemonDown } from "../api";
 import { AuthSummary, SECRET_HELP, shortScope } from "./AuthSummary";
 import ConfirmDialog from "./ConfirmDialog";
 import EmptyState from "./EmptyState";
 import GoogleSelectionEditor from "./GoogleSelectionEditor";
+import { REFERENCE_STATE, RetryNote } from "./OnePasswordSection";
 import Modal from "./Modal";
 import { useToast } from "./Toast";
 import {
@@ -140,6 +143,27 @@ export default function ConfigureConnectionModal({
   const requiredSecrets = modeSecrets ?? connection.requiredSecrets;
   const optionalSecrets = modeSecrets ? [] : connection.optionalSecrets;
 
+  // Which of these secrets are 1Password references now, and how they stand.
+  // Extra information: without it the fields work as before.
+  const [references, setReferences] = useState<Map<string, FieldReference>>(new Map());
+  useEffect(() => {
+    let live = true;
+    void api.onePassword().then((view) => {
+      if (!live || isDaemonDown(view)) return;
+      const mine = (u: { caller: string; connection?: string }) =>
+        u.caller === caller && u.connection === connection.alias;
+      const found = new Map<string, FieldReference>();
+      for (const r of view.references) {
+        for (const u of r.uses) if (mine(u)) found.set(u.secret, r);
+      }
+      for (const u of view.malformed) if (mine(u)) found.set(u.secret, "malformed");
+      setReferences(found);
+    });
+    return () => {
+      live = false;
+    };
+  }, [caller, connection.alias]);
+
   const isSetMap = useMemo<Record<string, boolean>>(
     () => ({
       ...connection.requiredSecretsSet,
@@ -209,6 +233,9 @@ export default function ConfigureConnectionModal({
     }
     return out;
   }, [values, clearing, requiredSecrets, optionalSecrets]);
+
+  // A malformed reference is refused by the daemon too; say so before that.
+  const badReference = Object.entries(pendingSecrets).find(([, v]) => referenceProblem(v))?.[0];
 
   const hasChanges = Object.keys(pendingSecrets).length > 0 || selectionDirty;
   // Typed but not yet counted (a value for the other Google mode) still
@@ -287,7 +314,7 @@ export default function ConfigureConnectionModal({
   ]);
 
   const handleSave = useCallback(async () => {
-    if (!hasChanges || selectionProblem || saving) return;
+    if (!hasChanges || selectionProblem || badReference || saving) return;
     if (selectionDirty && catalog && draftSelection) {
       // Confirm whenever reach could grow: a new scope, a mode change, or a
       // subject set or changed.
@@ -301,6 +328,7 @@ export default function ConfigureConnectionModal({
   }, [
     hasChanges,
     selectionProblem,
+    badReference,
     saving,
     selectionDirty,
     catalog,
@@ -347,7 +375,11 @@ export default function ConfigureConnectionModal({
   const googleReady = isGoogle && googleLoad.phase === "ready" && catalog && draft;
 
   const statusText =
-    save.phase === "error" ? save.message : save.phase !== "saved" ? selectionProblem : null;
+    save.phase === "error"
+      ? save.message
+      : save.phase !== "saved"
+        ? (selectionProblem ?? (badReference && `Fix ${badReference} before saving.`))
+        : null;
 
   const footer = (
     <>
@@ -395,7 +427,7 @@ export default function ConfigureConnectionModal({
         type="button"
         className="btn btn-primary"
         onClick={() => void handleSave()}
-        disabled={!hasChanges || selectionProblem !== null || saving}
+        disabled={!hasChanges || selectionProblem !== null || !!badReference || saving}
       >
         {saving && <Loader2 size={14} className="spinner" aria-hidden="true" />}
         {saving ? "Saving…" : "Save"}
@@ -533,6 +565,7 @@ export default function ConfigureConnectionModal({
                       onChange={(v) => setValue(name, v)}
                       onClear={() => markClear(name)}
                       onUndoClear={() => undoClear(name)}
+                      reference={references.get(name)}
                     />
                   ))}
                 </div>
@@ -567,6 +600,7 @@ export default function ConfigureConnectionModal({
                         onChange={(v) => setValue(name, v)}
                         onClear={() => markClear(name)}
                         onUndoClear={() => undoClear(name)}
+                        reference={references.get(name)}
                       />
                     ))}
                   </div>
@@ -644,6 +678,16 @@ export default function ConfigureConnectionModal({
 
 // ── Secret field ───────────────────────────────────────────────────────
 
+/** A secret's current 1Password reference. */
+type FieldReference = AdminOnePasswordReference | "malformed";
+
+/** What is wrong with a value meant as a 1Password reference, or null. */
+function referenceProblem(value: string): string | null {
+  if (!isReferenceLike(value)) return null;
+  const parsed = parseReference(value);
+  return "error" in parsed ? parsed.error : null;
+}
+
 interface SecretFieldProps {
   name: string;
   /** Whether a value is currently stored for this secret. */
@@ -654,6 +698,8 @@ interface SecretFieldProps {
   onChange: (value: string) => void;
   onClear: () => void;
   onUndoClear: () => void;
+  /** Set when the stored value is a 1Password reference. */
+  reference?: FieldReference;
   inputRef?: React.Ref<HTMLInputElement>;
 }
 
@@ -665,11 +711,19 @@ function SecretField({
   onChange,
   onClear,
   onUndoClear,
+  reference,
   inputRef,
 }: SecretFieldProps) {
   const [reveal, setReveal] = useState(false);
   const inputId = `dl-secret-${name}`;
   const helpId = SECRET_HELP[name] ? `${inputId}-help` : undefined;
+  const typed = !clearing && isReferenceLike(value);
+  const problem = typed ? referenceProblem(value) : null;
+  const refId = typed || (reference && !clearing && !value) ? `${inputId}-ref` : undefined;
+
+  /** Set, but to a reference without a value: said below the field. */
+  const unusable =
+    reference === "malformed" || reference?.state === "failed" || reference?.state === "waiting";
 
   const placeholder = clearing
     ? "(will be removed on save)"
@@ -697,8 +751,8 @@ function SecretField({
           ) : (
             currentlySet && (
               <>
-                <span className="dl-secrets-set-badge">
-                  <Check size={11} aria-hidden="true" />
+                <span className={`dl-secrets-set-badge${unusable ? " is-unusable" : ""}`}>
+                  {!unusable && <Check size={11} aria-hidden="true" />}
                   Set
                 </span>
                 <button
@@ -721,14 +775,17 @@ function SecretField({
         <input
           ref={inputRef}
           id={inputId}
-          className={"dl-secrets-input" + (clearing ? " is-clearing" : "")}
+          className={
+            "dl-secrets-input" + (clearing ? " is-clearing" : "") + (problem ? " is-invalid" : "")
+          }
           type={reveal ? "text" : "password"}
           autoComplete="off"
           spellCheck={false}
           disabled={clearing}
           value={clearing ? "" : value}
           placeholder={placeholder}
-          aria-describedby={helpId}
+          aria-describedby={[helpId, refId].filter(Boolean).join(" ") || undefined}
+          aria-invalid={problem ? true : undefined}
           onChange={(e) => onChange(e.target.value)}
         />
         {!clearing && (
@@ -748,6 +805,30 @@ function SecretField({
           </button>
         )}
       </div>
+      {refId && (
+        <p
+          className={`dl-secrets-help dl-secrets-ref${problem ? " is-error" : ""}`}
+          id={refId}
+          role={typed ? "status" : undefined}
+        >
+          {problem
+            ? `Not a valid 1Password reference: ${problem}.`
+            : typed
+              ? "1Password reference. Its value is looked up after you save."
+              : reference === "malformed"
+                ? "The stored value is a malformed 1Password reference. Enter it again."
+                : reference && (
+                    <>
+                      <span className={`badge ${REFERENCE_STATE[reference.state].badge}`}>
+                        {REFERENCE_STATE[reference.state].label}
+                      </span>{" "}
+                      <span className="mono">{reference.ref}</span>
+                      {reference.reason && <> {reference.reason}</>}
+                      <RetryNote at={reference.retryAt} />
+                    </>
+                  )}
+        </p>
+      )}
       {helpId && (
         <p className="dl-secrets-help" id={helpId}>
           {SECRET_HELP[name]}

@@ -56,6 +56,20 @@ describe('runLookupWorker', () => {
     });
   });
 
+  it('ends the worker when told to, and knows what it had cost', async () => {
+    const code = `
+      import { workerData } from 'node:worker_threads';
+      Atomics.add(workerData.use, 0, 2);
+      setInterval(() => {}, 1000);`;
+    const ending = new AbortController();
+    const outcome = runLookupWorker('ops_x', ['r'], script(code), 30_000, ending.signal);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    ending.abort();
+    expect(await outcome).toMatchObject({ ok: false, requests: 2, signedIn: false });
+    const late = runLookupWorker('ops_x', ['r'], script(code), 30_000, ending.signal);
+    expect(await late).toMatchObject({ ok: false, requests: 0 });
+  });
+
   it('passes the worker only the proxy settings, and discards its output', async () => {
     vi.stubEnv('ALICE_GITHUB_TOKEN', 'secret');
     vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid:1');

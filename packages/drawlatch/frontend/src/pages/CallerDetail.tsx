@@ -527,24 +527,31 @@ function EnabledBadge({ enabled }: { enabled: boolean }) {
   );
 }
 
+const SECRET_REF_STATE = {
+  present: { glyph: "✓", label: "set" },
+  unavailable: { glyph: "!", label: "set, but unavailable" },
+  missing: { glyph: "✗", label: "missing" },
+};
+
 function SecretRefList({ secrets, emptyText }: { secrets: AdminSecretRef[]; emptyText: string }) {
   if (secrets.length === 0) {
     return <span className="cell-muted">{emptyText}</span>;
   }
   return (
     <ul className="secret-ref-list">
-      {secrets.map((s) => (
-        <li
-          key={s.name}
-          className={`secret-ref-pill mono secret-ref-${s.present ? "present" : "missing"}`}
-        >
-          <span className="secret-ref-mark" aria-hidden="true">
-            {s.present ? "✓" : "✗"}
-          </span>
-          <span>{s.name}</span>
-          <span className="sr-only">{s.present ? " (set)" : " (missing)"}</span>
-        </li>
-      ))}
+      {secrets.map((s) => {
+        const state = s.unavailable ? "unavailable" : s.present ? "present" : "missing";
+        const { glyph, label } = SECRET_REF_STATE[state];
+        return (
+          <li key={s.name} className={`secret-ref-pill mono secret-ref-${state}`}>
+            <span className="secret-ref-mark" aria-hidden="true">
+              {glyph}
+            </span>
+            <span>{s.name}</span>
+            <span className="sr-only"> ({label})</span>
+          </li>
+        );
+      })}
     </ul>
   );
 }

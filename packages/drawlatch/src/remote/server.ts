@@ -67,7 +67,7 @@ import { IngestorManager } from './ingestors/index.js';
 import { callerRequiredSecrets, listConnectionTemplates } from '../shared/connections.js';
 import { googleBootNotes } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
-import { setReferenceLookup } from '../shared/op-reference.js';
+import { lookupReference, setReferenceLookup } from '../shared/op-reference.js';
 import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
 import { workerLookup } from './onepassword/client.js';
 import { RUN_STARTED_AT } from './onepassword/state.js';
@@ -121,8 +121,14 @@ import { parseCookies } from '../auth/cookies.js';
 
 // ── Environment loading ─────────────────────────────────────────────────────
 
+/** OP_SERVICE_ACCOUNT_TOKEN was in the environment before .env was loaded. */
+let tokenInEnvironment = false;
+/** It came from the legacy .env in the working directory. */
+let tokenInLegacyEnv = false;
+
 /** Load environment from ~/.drawlatch/.env, falling back to cwd .env (legacy). */
 function loadEnvFile(): void {
+  tokenInEnvironment = process.env.OP_SERVICE_ACCOUNT_TOKEN !== undefined;
   const configDirEnvPath = getEnvFilePath();
   if (fs.existsSync(configDirEnvPath)) {
     dotenv.config({ path: configDirEnvPath, quiet: true });
@@ -131,6 +137,7 @@ function loadEnvFile(): void {
   // Backward compat: fall back to cwd .env
   const result = dotenv.config({ quiet: true });
   if (result.parsed) {
+    tokenInLegacyEnv = 'OP_SERVICE_ACCOUNT_TOKEN' in result.parsed;
     console.warn(
       `[remote] Loaded .env from working directory. ` +
         `Move it to ${configDirEnvPath} for portable operation.`,
@@ -518,6 +525,35 @@ function refreshCallerSessions(callerAlias: string): void {
   }
 }
 
+/** The route as it is once the values of `refs` that are gone have been taken
+ *  out: unavailable, and holding none of them. */
+export function withoutMissingValues(
+  route: ResolvedRoute,
+  refs: ReadonlySet<string>,
+): ResolvedRoute {
+  const gone = Object.entries(route.secretReferences ?? {})
+    .filter(([, ref]) => ref !== null && refs.has(ref) && !lookupReference(ref))
+    .map(([name]) => name);
+  if (gone.length === 0) return route;
+  const left = Object.entries(route.secrets).filter(([name]) => !gone.includes(name));
+  return {
+    ...route,
+    headers: {},
+    secrets: Object.fromEntries(left),
+    unavailableSecrets: [...new Set([...(route.unavailableSecrets ?? []), ...gone])],
+  };
+}
+
+/**
+ * Take values that are gone (the 1Password token was removed) out of every
+ * live session, without reading the config: it may be unreadable just then.
+ */
+function dropMissingValues(refs: ReadonlySet<string>): void {
+  for (const session of sessions.values()) {
+    session.resolvedRoutes = session.resolvedRoutes.map((r) => withoutMissingValues(r, refs));
+  }
+}
+
 // ── Express app ────────────────────────────────────────────────────────────
 
 /** Options for creating the app — allows dependency injection for tests */
@@ -543,6 +579,9 @@ export interface CreateAppOptions {
    * reference lookup. Its changes are applied to live sessions and listeners.
    */
   onePassword?: OnePasswordResolver;
+  /** Whether the next start gets OP_SERVICE_ACCOUNT_TOKEN from something other
+   *  than the config directory's .env file. */
+  onePasswordTokenOutside?: () => boolean;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -682,8 +721,14 @@ export function createApp(options: CreateAppOptions = {}) {
   // New 1Password values: re-resolve every live session (cheap, and only
   // when something changed), then restart the listeners that use them.
   options.onePassword?.onChange((refs) => {
+    dropMissingValues(refs);
     // Throws while the config can't be read: the resolver then tries again.
-    if (!options.config) loadRemoteConfig();
+    try {
+      if (!options.config) loadRemoteConfig();
+    } catch (err) {
+      void ingestorManager.stopWithoutValue(refs).catch(() => undefined);
+      throw err;
+    }
     for (const alias of new Set([...sessions.values()].map((s) => s.callerAlias))) {
       try {
         refreshCallerSessions(alias);
@@ -1185,11 +1230,27 @@ export function createApp(options: CreateAppOptions = {}) {
       removePeer,
       audit: (action, details) => auditLog('admin', action, details ?? {}),
       defaultEndpointUrl,
+      onePassword: options.onePassword,
+      onePasswordTokenOutside: options.onePasswordTokenOutside,
       version: PKG_VERSION,
       port,
       startedAt,
     }),
   );
+  // A body that can't be parsed. Express would answer with, and log, the
+  // parser's own message, which quotes the body: it may hold a secret.
+  const badBody: express.ErrorRequestHandler = (err, _req, res, next) => {
+    const { type, status } = err as { type?: unknown; status?: unknown };
+    if (res.headersSent || typeof type !== 'string' || typeof status !== 'number') {
+      next(err);
+      return;
+    }
+    const tooLarge = type === 'entity.too.large';
+    res
+      .status(status)
+      .json({ error: tooLarge ? 'Request body too large' : 'Request body is not valid JSON' });
+  };
+  app.use('/api/admin', badBody);
 
   // ── Webhook receiver ─────────────────────────────────────────────────
 
@@ -1427,6 +1488,16 @@ export function takeOnePasswordToken(env: NodeJS.ProcessEnv = process.env): stri
   return token === '' ? undefined : token;
 }
 
+/**
+ * Whether the next start gets the token from outside the config directory's
+ * .env file, so that the dashboard can't remove it: from the environment,
+ * which wins over the file, or from a legacy .env in the working directory,
+ * read only while the file doesn't exist.
+ */
+export function tokenFromOutside(): boolean {
+  return tokenInEnvironment || (tokenInLegacyEnv && !fs.existsSync(getEnvFilePath()));
+}
+
 /** How long listeners wait at startup for the first 1Password lookup. */
 const ONEPASSWORD_START_WAIT_MS = 10_000;
 
@@ -1531,7 +1602,11 @@ export function main(): void {
     refreshMs: refreshIntervalMs(config.onePassword?.refreshIntervalHours),
   });
   setReferenceLookup(onePassword.lookup);
-  const app = createApp({ localStreamToken: () => getStreamToken(), onePassword });
+  const app = createApp({
+    localStreamToken: () => getStreamToken(),
+    onePassword,
+    onePasswordTokenOutside: tokenFromOutside,
+  });
   const ingestorManager = app.locals.ingestorManager as IngestorManager;
 
   // Holds the tunnel stop function if a tunnel is active (set inside the

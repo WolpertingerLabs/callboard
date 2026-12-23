@@ -219,8 +219,8 @@ describe('referenceUses', () => {
     expect(referenceUses(config)).toEqual([
       { caller: 'alice', connection: 'one', secret: 'T', ref: REF },
       { caller: 'alice', secret: 'ANTHROPIC_API_KEY', ref: 'op://v/i/key' },
+      // Also in bob's `env`, but listed once.
       { caller: 'bob', connection: 'one', secret: 'T', ref: null },
-      { caller: 'bob', secret: 'T', ref: null },
     ]);
     vi.stubEnv('ALICE_T', undefined);
     referenceUses(config);

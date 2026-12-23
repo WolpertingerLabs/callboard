@@ -6,28 +6,12 @@ import { useDaemon } from "../contexts/DaemonContext";
 import { useNow, usePolling } from "../hooks/usePolling";
 import DaemonOffline from "../components/DaemonOffline";
 import EmptyState, { LoadingState } from "../components/EmptyState";
+import OnePasswordSection from "../components/OnePasswordSection";
 import { timeAgo } from "../utils/format";
+import { countSecrets, unavailableText, type SecretCounts } from "../utils/secretCounts";
 import "./SecretMatrix.css";
 
 const POLL_INTERVAL_MS = 10_000;
-
-/**
- * Required secrets, counted per caller and connection: "present of total".
- * The one definition, shared by this page and the Overview card.
- */
-export function countRequiredSecrets(secrets: readonly AdminSecret[]): {
-  total: number;
-  present: number;
-} {
-  let total = 0;
-  let present = 0;
-  for (const s of secrets) {
-    if (!s.required) continue;
-    total += 1;
-    if (s.present) present += 1;
-  }
-  return { total, present };
-}
 
 export default function SecretMatrix() {
   const { daemon } = useDaemon();
@@ -55,7 +39,7 @@ export default function SecretMatrix() {
   );
 
   const matrix = useMemo(() => (secrets ? buildMatrix(secrets) : null), [secrets]);
-  const summary = useMemo(() => (secrets ? countRequiredSecrets(secrets) : null), [secrets]);
+  const summary = useMemo(() => (secrets ? countSecrets(secrets) : null), [secrets]);
 
   const header = (
     <header className="page-header">
@@ -71,27 +55,24 @@ export default function SecretMatrix() {
       {summary && summary.total > 0 && daemon !== "down" && (
         <span className="page-subtitle">
           {summary.present} of {summary.total} required secrets configured
+          {summary.unavailable > 0 && (
+            <span className="dl-matrix-unavailable"> · {unavailableText(summary)}</span>
+          )}
         </span>
       )}
     </header>
   );
 
-  if (daemon === "down") {
-    return (
-      <>
-        {header}
-        <DaemonOffline action="load the secrets matrix" />
-      </>
-    );
-  }
-
+  const down = daemon === "down";
   return (
     <>
       {header}
 
-      {!secrets && !error && <LoadingState label="Loading secrets…" />}
+      {down && <DaemonOffline action="load the secrets matrix" />}
 
-      {error && (
+      {!down && !secrets && !error && <LoadingState label="Loading secrets…" />}
+
+      {!down && error && (
         <div className={`banner ${secrets ? "banner-warn" : "banner-offline"}`} role="status">
           <AlertTriangle size={14} aria-hidden="true" />
           <span>
@@ -102,37 +83,40 @@ export default function SecretMatrix() {
         </div>
       )}
 
-      {matrix && matrix.groups.length === 0 && (
-        <EmptyState
-          icon={<KeyRound size={20} />}
-          title="No secrets declared"
-          body="None of your callers' connections declare required or optional secrets."
-        />
-      )}
+      {/* Mounted while offline too: it may hold a dialog someone is typing in. */}
+      <OnePasswordSection>
+        {matrix && matrix.groups.length === 0 && (
+          <EmptyState
+            icon={<KeyRound size={20} />}
+            title="No secrets declared"
+            body="None of your callers' connections declare required or optional secrets."
+          />
+        )}
 
-      {matrix && matrix.groups.length > 0 && (
-        <>
-          <div className="dl-matrix-toolbar">
-            <label className="dl-matrix-toggle">
-              <input
-                type="checkbox"
-                checked={onlyMissing}
-                onChange={(e) => setOnlyMissing(e.target.checked)}
-              />
-              <span>Only show missing required secrets</span>
-            </label>
-            <Legend />
-          </div>
-          <MatrixTable matrix={matrix} onlyMissing={onlyMissing} />
-        </>
-      )}
+        {matrix && matrix.groups.length > 0 && (
+          <>
+            <div className="dl-matrix-toolbar">
+              <label className="dl-matrix-toggle">
+                <input
+                  type="checkbox"
+                  checked={onlyMissing}
+                  onChange={(e) => setOnlyMissing(e.target.checked)}
+                />
+                <span>Only show missing required secrets</span>
+              </label>
+              <Legend unavailable={secrets?.some((s) => s.unavailable) === true} />
+            </div>
+            <MatrixTable matrix={matrix} onlyMissing={onlyMissing} />
+          </>
+        )}
+      </OnePasswordSection>
     </>
   );
 }
 
 // ── Model ────────────────────────────────────────────────────────────────
 
-type Cell = { required: boolean; present: boolean } | undefined;
+type Cell = Pick<AdminSecret, "required" | "present" | "unavailable"> | undefined;
 
 interface SecretRow {
   name: string;
@@ -145,7 +129,7 @@ interface SecretRow {
 interface ConnectionGroup {
   connection: string;
   rows: SecretRow[];
-  required: { total: number; present: number };
+  counts: SecretCounts;
 }
 
 interface Matrix {
@@ -157,7 +141,7 @@ interface Matrix {
 function buildMatrix(secrets: readonly AdminSecret[]): Matrix {
   const callers = new Set<string>();
   const byConnection = new Map<string, Map<string, SecretRow>>();
-  const requiredByConnection = new Map<string, AdminSecret[]>();
+  const listed = new Map<string, AdminSecret[]>();
 
   for (const s of secrets) {
     callers.add(s.callerAlias);
@@ -170,13 +154,9 @@ function buildMatrix(secrets: readonly AdminSecret[]): Matrix {
     }
     // If a name is required for any caller, the row is a required one.
     row.required ||= s.required;
-    row.cells.set(s.callerAlias, { required: s.required, present: s.present });
+    row.cells.set(s.callerAlias, s);
     if (s.required && !s.present) row.missingRequired = true;
-    if (s.required) {
-      const list = requiredByConnection.get(s.connection) ?? [];
-      list.push(s);
-      requiredByConnection.set(s.connection, list);
-    }
+    listed.set(s.connection, [...(listed.get(s.connection) ?? []), s]);
   }
 
   const groups: ConnectionGroup[] = [...byConnection.entries()]
@@ -185,7 +165,7 @@ function buildMatrix(secrets: readonly AdminSecret[]): Matrix {
       rows: [...rows.values()].sort((a, b) =>
         a.required !== b.required ? (a.required ? -1 : 1) : a.name.localeCompare(b.name),
       ),
-      required: countRequiredSecrets(requiredByConnection.get(connection) ?? []),
+      counts: countSecrets(listed.get(connection) ?? []),
     }))
     .sort((a, b) => a.connection.localeCompare(b.connection));
 
@@ -194,12 +174,17 @@ function buildMatrix(secrets: readonly AdminSecret[]): Matrix {
 
 // ── View ─────────────────────────────────────────────────────────────────
 
-function Legend() {
+function Legend({ unavailable }: { unavailable: boolean }) {
   return (
     <ul className="dl-matrix-legend" aria-label="Legend">
       <li>
         <Mark kind="set" /> Set
       </li>
+      {unavailable && (
+        <li>
+          <Mark kind="unavailable" /> Set, but unavailable
+        </li>
+      )}
       <li>
         <Mark kind="missing" /> Required, missing
       </li>
@@ -221,11 +206,15 @@ function MatrixTable({ matrix, onlyMissing }: { matrix: Matrix; onlyMissing: boo
     : matrix.groups;
 
   if (groups.length === 0) {
+    const unavailable = matrix.groups.reduce((n, g) => n + g.counts.unavailable, 0);
     return (
       <EmptyState
-        icon={<CheckCircle2 size={20} />}
+        icon={unavailable > 0 ? <AlertTriangle size={20} /> : <CheckCircle2 size={20} />}
         title="All required secrets are set"
-        body="Every caller has every required secret configured."
+        body={
+          "Every caller has every required secret configured." +
+          (unavailable > 0 ? ` But ${unavailable} can't be read from 1Password now.` : "")
+        }
       />
     );
   }
@@ -251,9 +240,15 @@ function MatrixTable({ matrix, onlyMissing }: { matrix: Matrix; onlyMissing: boo
                 <div className="dl-matrix-group-inner">
                   <span className="mono dl-matrix-group-name">{group.connection}</span>
                   <span className="dl-matrix-group-meta">
-                    {group.required.total === 0
+                    {group.counts.total === 0
                       ? "optional only"
-                      : `${group.required.present} of ${group.required.total} required set`}
+                      : `${group.counts.present} of ${group.counts.total} required set`}
+                    {group.counts.unavailable > 0 && (
+                      <span className="dl-matrix-unavailable">
+                        {" "}
+                        · {unavailableText(group.counts)}
+                      </span>
+                    )}
                   </span>
                 </div>
               </th>
@@ -326,6 +321,7 @@ function CallerHeader({ alias }: { alias: string }) {
 
 function CellMark({ cell }: { cell: Cell }) {
   if (!cell) return <Mark kind="unused" label="not used" />;
+  if (cell.unavailable) return <Mark kind="unavailable" label="set, but unavailable" />;
   if (cell.present) return <Mark kind="set" label="set" />;
   return cell.required ? (
     <Mark kind="missing" label="missing" />
@@ -350,7 +346,7 @@ function breakAfterUnderscores(name: string) {
   ));
 }
 
-const MARK_GLYPH = { set: "✓", missing: "✗", unset: "○", unused: "—" } as const;
+const MARK_GLYPH = { set: "✓", unavailable: "!", missing: "✗", unset: "○", unused: "—" } as const;
 
 /** The glyph is decorative; the label is screen-reader text (a span's
  *  aria-label is ignored). */

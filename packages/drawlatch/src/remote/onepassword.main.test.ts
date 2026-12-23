@@ -120,13 +120,40 @@ it('removes the token from the environment, and starts listeners after the first
   main();
   expect(process.env).not.toHaveProperty('OP_SERVICE_ACCOUNT_TOKEN');
   await vi.waitFor(() => expect(fakes.lookup).toHaveBeenCalledTimes(1), 5000);
-  expect(fakes.lookup).toHaveBeenCalledWith('ops_token', [REF]);
+  expect(fakes.lookup).toHaveBeenCalledWith('ops_token', [REF], expect.any(AbortSignal));
   expect(tokenInEnv).toBeUndefined();
   await new Promise((resolve) => setTimeout(resolve, 100));
   expect(startAll).not.toHaveBeenCalled();
 
   finish({ ok: true, requests: 3, signedIn: true, results: new Map([[REF, { value: 'loaded' }]]) });
   await vi.waitFor(() => expect(startAll).toHaveBeenCalledTimes(1), 5000);
+});
+
+it.each([
+  ['the environment', { env: true }, true],
+  ['the environment, though .env has one too', { env: true, file: true }, true],
+  ['.env', { file: true }, false],
+  ['the .env of the working directory', { legacy: true }, true],
+  ['nowhere', {}, false],
+])('knows whether the dashboard can remove a token from %s', async (_what, from, outside) => {
+  const { env, file, legacy } = from as { env?: true; file?: true; legacy?: true };
+  const line = 'OP_SERVICE_ACCOUNT_TOKEN=ops_file\n';
+  const cwd = path.join(dir, 'cwd');
+  fs.mkdirSync(cwd);
+  vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+  if (env) process.env.OP_SERVICE_ACCOUNT_TOKEN = 'ops_env';
+  if (file) fs.writeFileSync(path.join(dir, '.env'), line);
+  if (legacy) fs.writeFileSync(path.join(cwd, '.env'), line);
+  // The environment is looked at when the module loads.
+  vi.resetModules();
+  const fresh = await import('./server.js');
+  expect(fresh.takeOnePasswordToken()).toBe(
+    env ? 'ops_env' : outside || file ? 'ops_file' : undefined,
+  );
+  expect(fresh.tokenFromOutside()).toBe(outside);
+  // Once .env exists, the one in the working directory is no longer read.
+  fs.writeFileSync(path.join(dir, '.env'), line);
+  expect(fresh.tokenFromOutside()).toBe(env === true);
 });
 
 it('starts no listener when stopped during the first lookup', async () => {

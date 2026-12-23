@@ -20,7 +20,7 @@ import {
   TRIGGER_DISPATCH_TIMEOUT_MS,
   scrubSecrets,
 } from '../../shared/config.js';
-import { previousValueEntries, secretNotes } from '../../shared/op-reference.js';
+import { noteSecrets, previousValueEntries, secretNotes } from '../../shared/op-reference.js';
 import { createLogger } from '../../shared/logger.js';
 import { readErrorText, safeFetch, sameOriginAs } from '../safe-fetch.js';
 
@@ -92,6 +92,18 @@ export class TriggerRuleEngine {
   /** Use these secrets from now on (one was rotated). Rule state is kept. */
   setSecrets(secrets: Record<string, string>): void {
     this.secrets = secrets;
+  }
+
+  /** Drop the secrets whose 1Password reference `gone` accepts. */
+  dropReferences(gone: (ref: string) => boolean): void {
+    const notes = secretNotes(this.secrets);
+    if (!notes) return;
+    const left = Object.entries(this.secrets).filter(([name]) => {
+      const ref = notes.references.get(name);
+      return !ref || !gone(ref);
+    });
+    this.secrets = Object.fromEntries(left);
+    noteSecrets(this.secrets, notes);
   }
 
   /** Whether a 1Password reference is among the secrets. */

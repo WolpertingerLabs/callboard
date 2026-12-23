@@ -2377,6 +2377,7 @@ export function referenceUses(config: RemoteServerConfig): ReferenceUse[] {
   for (const [caller, callerConfig] of Object.entries(config.callers)) {
     const env = resolveSecrets(callerConfig.env ?? {}, undefined, undefined, true);
     const routed = new Set<string>();
+    const malformed = new Set<string>();
     let routes: Route[] = [];
     try {
       routes = resolveCallerRoutesChecked(config, caller).routes;
@@ -2388,11 +2389,13 @@ export function referenceUses(config: RemoteServerConfig): ReferenceUse[] {
       for (const [secret, ref] of notes?.references ?? []) {
         uses.push({ caller, ...(route.alias && { connection: route.alias }), secret, ref });
         if (ref !== null) routed.add(ref);
+        else malformed.add(secret);
       }
     }
     // Read outside any connection: a trigger rule's ANTHROPIC_API_KEY.
     for (const [secret, ref] of secretNotes(env)?.references ?? []) {
-      if (ref === null || !routed.has(ref)) uses.push({ caller, secret, ref });
+      const listed = ref === null ? malformed.has(secret) : routed.has(ref);
+      if (!listed) uses.push({ caller, secret, ref });
     }
   }
   return uses;

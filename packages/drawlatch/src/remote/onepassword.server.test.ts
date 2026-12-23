@@ -36,9 +36,15 @@ import { allowLoopbackUpstreams } from './__fixtures__/loopback-egress.js';
 import { BaseIngestor } from './ingestors/base-ingestor.js';
 import { IngestorManager } from './ingestors/manager.js';
 import { registerIngestorFactory } from './ingestors/registry.js';
-import type { LookupOutcome } from './onepassword/client.js';
+import type { LookupClient, LookupOutcome } from './onepassword/client.js';
 import { OnePasswordResolver } from './onepassword/resolver.js';
-import { createApp, takeOnePasswordToken } from './server.js';
+import type {
+  AdminCallerConnection,
+  AdminConnectionStatus,
+  AdminOnePassword,
+  AdminSecret,
+} from './admin-types.js';
+import { createApp, takeOnePasswordToken, withoutMissingValues } from './server.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { TriggerRuleEngine } from './triggers/rule-engine.js';
 
@@ -115,6 +121,8 @@ let logged: string[];
 /** Current 1Password contents; a missing reference is not found. */
 let onePassword: Record<string, string>;
 let lookups: string[][];
+/** Stands in for the lookup below, when set. */
+let client: LookupClient | undefined;
 
 beforeEach(() => {
   savedEnv = { ...process.env };
@@ -127,6 +135,7 @@ beforeEach(() => {
   contentType = 'text/plain';
   onePassword = { [REF]: VALUE, [REF2]: 'other-value' };
   lookups = [];
+  client = undefined;
   logged = [];
   for (const level of ['log', 'warn', 'error', 'info', 'debug'] as const) {
     vi.spyOn(console, level).mockImplementation((...a: unknown[]) => {
@@ -186,12 +195,17 @@ function config(over: Partial<RemoteServerConfig> = {}): RemoteServerConfig {
 }
 
 /** Boot what main() wires up. Returns a caller's tool client. */
-async function boot(cfg = config(), wait = true) {
+async function boot(
+  cfg = config(),
+  wait = true,
+  over: { token?: string; outside?: () => boolean } = {},
+) {
   saveRemoteConfig(cfg);
   resolver = new OnePasswordResolver({
-    token: TOKEN,
-    client: (_token, refs): Promise<LookupOutcome> => {
+    token: 'token' in over ? over.token : TOKEN,
+    client: (token, refs, signal): Promise<LookupOutcome> => {
       lookups.push(refs);
+      if (client) return client(token, refs, signal);
       return Promise.resolve({
         ok: true,
         requests: 3,
@@ -222,6 +236,8 @@ async function boot(cfg = config(), wait = true) {
     ingestorManager: manager,
     disableRateLimiting: true,
     onePassword: resolver,
+    onePasswordTokenOutside: over.outside,
+    localStreamToken: () => 'stream-token',
   });
   server = await new Promise<http.Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -878,7 +894,7 @@ describe('changing a secret reaches running listeners', () => {
     onePassword[REF2] = 'other-value';
     const others = running().filter(([k]) => k !== 'alice:svc:_default');
     await edit('alice', { T: after });
-    await vi.waitFor(() => expect(listeners).toHaveLength(4));
+    await vi.waitFor(() => expect(listeners).toHaveLength(4), 3000);
     expect(listeners[3].secrets.T).toBe(value);
     for (const [key, fake] of others) expect(new Map(running()).get(key)).toBe(fake);
   });
@@ -1115,6 +1131,479 @@ describe('who may add a reference', () => {
   });
 });
 
+/** Sign in to the dashboard. Returns a client for /api/admin/1password. */
+async function cookieOf(base: string): Promise<string> {
+  const salt = generateSalt();
+  process.env.AUTH_PASSWORD_SALT = salt;
+  process.env.AUTH_PASSWORD_HASH = await hashPassword('operator-pass', salt);
+  const login = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'operator-pass' }),
+  });
+  expect(login.status).toBe(200);
+  return login.headers.getSetCookie()[0].split(';')[0];
+}
+
+async function signIn(base: string) {
+  const cookie = await cookieOf(base);
+  return async (method: string, sub = '', body: unknown = {}, headers = {}) => {
+    const res = await fetch(`${base}/api/admin/1password${sub}`, {
+      method,
+      headers: { cookie, 'Content-Type': 'application/json', ...headers },
+      ...(method !== 'GET' && { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    return {
+      status: res.status,
+      headers: res.headers,
+      text,
+      view: text.startsWith('{') ? (JSON.parse(text) as AdminOnePassword) : undefined,
+    };
+  };
+}
+
+describe('the dashboard', () => {
+  const OTHER = `ops_token-canary-${crypto.randomUUID()}`;
+  const envFile = () =>
+    fs.existsSync(getEnvFilePath()) ? fs.readFileSync(getEnvFilePath(), 'utf8') : '';
+  const statuses = () => manager!.getAllStatuses().map((s) => `${s.connection}:${s.state}`);
+
+  it('needs the password for every route', async () => {
+    const { base } = await boot();
+    await signIn(base);
+    for (const [method, sub] of [
+      ['GET', ''],
+      ['PUT', '/token'],
+      ['DELETE', '/token'],
+      ['POST', '/refresh'],
+    ]) {
+      const res = await fetch(`${base}/api/admin/1password${sub}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(method === 'PUT' && { body: JSON.stringify({ token: OTHER }) }),
+      });
+      expect([method, res.status]).toEqual([method, 401]);
+    }
+    expect(envFile()).toBe('');
+    expect(resolver!.status().token).toBe('set');
+  });
+
+  it('shows who uses each reference, its state and why, and never a value', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = REF;
+    process.env.ALICE_OPEN = 'op://Drawlatch/svc/missing';
+    const { base } = await boot(
+      config({
+        callers: {
+          alice: { connections: ['svc', 'plain'] },
+          bob: { connections: ['svc'], env: { OPEN: 'op://malformed-canary' } },
+        },
+      }),
+    );
+    const { status, view, text, headers } = await (await signIn(base))('GET');
+    expect(status).toBe(200);
+    expect(headers.get('cache-control')).toBe('no-store');
+    expect(view).toMatchObject({
+      token: { state: 'set', inEnvFile: false, outside: false },
+      lookingUp: false,
+      budget: { spent: 11, refreshLimit: 500, limit: 800 },
+      malformed: [{ caller: 'bob', connection: 'svc', secret: 'OPEN' }],
+    });
+    expect(view!.references.find((r) => r.ref === REF)).toMatchObject({
+      state: 'ok',
+      uses: [
+        { caller: 'alice', connection: 'svc', secret: 'T' },
+        { caller: 'bob', connection: 'svc', secret: 'T' },
+      ],
+    });
+    const missing = view!.references.find((r) => r.ref.endsWith('missing'))!;
+    expect(missing.state).toBe('failed');
+    expect(missing.reason).toMatch(/^No such vault, item or field.*Check the reference/);
+    expect(view!.references).toHaveLength(2);
+    expect(text).not.toMatch(/canary/);
+  });
+
+  it('a new token is saved, used at once, and left nowhere else', async () => {
+    process.env.ALICE_T = REF;
+    const used: string[] = [];
+    const { base, connect } = await boot(config(), true, { token: undefined });
+    const alice = await connect('alice');
+    expect((await alice('http_request', get('/x'))).success).toBe(false);
+    await manager!.startAll();
+    const admin = await signIn(base);
+    expect((await admin('GET')).view!.references[0].reason).toBe(
+      'No 1Password token is set. Set a service account token.',
+    );
+    client = (token, refs) => {
+      used.push(token);
+      return Promise.resolve({
+        ok: true,
+        requests: 3,
+        signedIn: true,
+        results: new Map(refs.map((r) => [r, { value: onePassword[r] }])),
+      });
+    };
+    const put = await admin('PUT', '/token', { token: `  ${OTHER}\n` });
+    expect(put.status).toBe(200);
+    expect(put.view!.token).toEqual({ state: 'set', inEnvFile: true, outside: false });
+    await vi.waitFor(() => expect(resolver!.lookup(REF)?.value).toBe(VALUE), 3000);
+    expect(used).toEqual([OTHER]);
+    expect((await alice('http_request', get('/x'))).success).toBe(true);
+    await vi.waitFor(() => expect(statuses()).toContain('svc:connected'));
+
+    expect(envFile()).toBe(`OP_SERVICE_ACCOUNT_TOKEN=${OTHER}\n`);
+    expect(fs.statSync(getEnvFilePath()).mode & 0o777).toBe(0o600);
+    expect(JSON.stringify(process.env)).not.toContain(OTHER);
+    expect(put.text + (await admin('GET')).text + logged.join()).not.toContain('token-canary');
+  });
+
+  it.each([
+    '',
+    'canary-not-a-token',
+    'ops_',
+    'ops_canary with spaces',
+    'ops_canary\nNODE_OPTIONS=x',
+    'ops_canary"',
+    `ops_canary${'x'.repeat(20_000)}`,
+    ['ops_canary'],
+    null,
+  ])('refuses %j without repeating it', async (token) => {
+    const { base } = await boot();
+    const r = await (await signIn(base))('PUT', '/token', { token });
+    expect(r.status).toBe(400);
+    expect(r.text).toContain('Nothing was changed');
+    expect(r.text + logged.join()).not.toContain('canary');
+    expect(envFile()).toBe('');
+    expect(resolver!.status().token).toBe('set');
+  });
+
+  it('does not repeat a body it cannot parse, or that is too large', async () => {
+    const { base } = await boot();
+    const admin = await signIn(base);
+    const bad = await admin('PUT', '/token', `{"token": ${OTHER}}`);
+    expect([bad.status, bad.text]).toEqual([400, '{"error":"Request body is not valid JSON"}']);
+    const large = await admin('PUT', '/token', JSON.stringify({ token: OTHER.repeat(40_000) }));
+    expect(large.status).toBe(413);
+    expect(bad.text + large.text + logged.join()).not.toMatch(/canary|ops_/);
+  });
+
+  it('saving the token in use again looks nothing up', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    const { view } = await admin('PUT', '/token', { token: TOKEN });
+    expect(view!.token).toMatchObject({ state: 'set', inEnvFile: true });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(lookups).toHaveLength(1);
+    expect((await admin('GET')).view!.budget.spent).toBe(8);
+  });
+
+  it('says when a reference that is held back is looked up again', async () => {
+    process.env.ALICE_T = REF;
+    const file = path.join(dir, 'data', 'onepassword.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lookup = (cost: number) => ({ at: Date.now() - 60_000, cost });
+    const record = (...costs: number[]) =>
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ version: 1, lookups: costs.map(lookup), rateLimits: 0, references: {} }),
+      );
+    record(8, 8, 8);
+    const { base } = await boot();
+    const { view } = await (await signIn(base))('GET');
+    const [held] = view!.references;
+    expect(held).toMatchObject({ state: 'failed' });
+    expect(held.reason).toMatch(/^Several lookups were made/);
+    expect(held.reason).not.toContain('daily');
+    expect(held.retryAt! - Date.now()).toBeGreaterThan(3 * 60_000);
+    expect(held.retryAt! - Date.now()).toBeLessThan(5 * 60_000);
+    expect(view!.pause).toEqual({ reason: 'spacing', until: expect.any(Number) as number });
+  });
+
+  it('says which configured secrets are unavailable, and nothing without a reference', async () => {
+    process.env.ALICE_SLACK_BOT_TOKEN = 'op://Drawlatch/svc/missing';
+    process.env.ALICE_SLACK_APP_TOKEN = REF;
+    process.env.BOB_SLACK_BOT_TOKEN = 'plain-token';
+    process.env.BOB_OPENAI_API_KEY = 'op://Drawlatch/svc/unused';
+    const { base } = await boot(
+      config({
+        callers: { alice: { connections: ['slack'] }, bob: { connections: ['slack'] } },
+      }),
+    );
+    const cookie = await cookieOf(base);
+    const read = async <T>(sub: string) =>
+      (await (await fetch(`${base}/api/admin${sub}`, { headers: { cookie } })).json()) as T;
+    const secrets = await read<AdminSecret[]>('/secrets');
+    const marked = secrets.filter((s) => s.unavailable).map((s) => `${s.callerAlias} ${s.name}`);
+    expect(marked).toEqual(['alice SLACK_BOT_TOKEN']);
+    expect(secrets.filter((s) => s.present)).toHaveLength(3);
+    const status = async (who: string) =>
+      (await read<AdminConnectionStatus[]>(`/callers/${who}/connection-status`)).filter(
+        (c) => 'unavailableSecrets' in c,
+      );
+    expect(await status('alice')).toMatchObject([
+      { alias: 'slack', unavailableSecrets: ['SLACK_BOT_TOKEN'] },
+    ]);
+    expect(await status('bob')).toEqual([]);
+    const refs = async (who: string) =>
+      (await read<AdminCallerConnection[]>(`/callers/${who}/connections`))[0].requiredSecrets;
+    expect((await refs('alice')).find((s) => s.name === 'SLACK_BOT_TOKEN')).toEqual({
+      name: 'SLACK_BOT_TOKEN',
+      present: true,
+      unavailable: true,
+    });
+    expect(JSON.stringify(await refs('bob'))).not.toContain('unavailable');
+    // Asking about a connection that is off doesn't look its reference up.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(lookups.flat()).not.toContain('op://Drawlatch/svc/unused');
+  });
+
+  it('changes nothing when the .env file cannot be written', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    fs.rmSync(getEnvFilePath(), { force: true });
+    fs.mkdirSync(getEnvFilePath());
+    const r = await admin('PUT', '/token', { token: OTHER });
+    expect([r.status, r.text]).toEqual([500, expect.stringContaining('Nothing was changed')]);
+    const used: string[] = [];
+    client = (token) => {
+      used.push(token);
+      return Promise.resolve({
+        ok: true,
+        requests: 3,
+        signedIn: true,
+        results: new Map([[REF, { value: VALUE }]]),
+      });
+    };
+    await refresh();
+    expect(used).toEqual([TOKEN]);
+    expect(resolver!.lookup(REF)?.value).toBe(VALUE);
+    // Removal still ends its use here, and says the file has to be edited.
+    const del = await admin('DELETE', '/token');
+    expect([del.status, del.text]).toEqual([500, expect.stringContaining('no longer in use')]);
+    expect(resolver!.lookup(REF)).toBeUndefined();
+  });
+
+  it('removing the token cuts off live sessions and listeners at once', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = 'plain-token';
+    fs.writeFileSync(getEnvFilePath(), `KEEP=1\nOP_SERVICE_ACCOUNT_TOKEN=${TOKEN}\n`);
+    const { base, connect } = await boot();
+    await manager!.startAll();
+    const alice = await connect('alice');
+    const bob = await connect('bob');
+    const [ofAlice, ofBob] = listeners;
+    const del = await (await signIn(base))('DELETE', '/token');
+    expect(del.status).toBe(200);
+    expect(del.view!.token).toEqual({ state: 'none', inEnvFile: false, outside: false });
+    expect(del.view!.references[0]).toMatchObject({ state: 'failed' });
+    expect(envFile()).toBe('KEEP=1\n');
+
+    const r = await alice('http_request', get('/x'));
+    expect(JSON.stringify(r)).toContain('is unavailable');
+    expect(received).toEqual([]);
+    expect((await bob('http_request', get('/x'))).success).toBe(true);
+    await vi.waitFor(() => expect(ofAlice.fake.getStatus().state).toBe('stopped'));
+    expect(ofBob.fake.getStatus().state).toBe('connected');
+    expect(listeners).toHaveLength(2);
+
+    // With a token again, both are back without anyone starting them.
+    await (
+      await signIn(base)
+    )('PUT', '/token', { token: OTHER });
+    await vi.waitFor(() => expect(listeners).toHaveLength(3), 3000);
+    expect((await alice('http_request', get('/x'))).success).toBe(true);
+  });
+
+  it('does so even while the config cannot be read', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = 'plain-token';
+    const cfg = config();
+    cfg.callers.alice.env = { ANTHROPIC_API_KEY: REF, KEEP: 'plain' };
+    cfg.callers.alice.triggerRules = [
+      { name: 'r', source: 'svc', target: { type: 'remote_trigger', triggerId: 't' } },
+    ];
+    const { base, connect } = await boot(cfg);
+    await manager!.startAll();
+    const { triggerEngines } = manager as unknown as {
+      triggerEngines: Map<string, { secrets: Record<string, string> }>;
+    };
+    expect(triggerEngines.get('alice')!.secrets).toEqual({
+      ANTHROPIC_API_KEY: VALUE,
+      KEEP: 'plain',
+    });
+    const alice = await connect('alice');
+    const bob = await connect('bob');
+    const admin = await signIn(base);
+    const file = path.join(dir, 'remote.config.json');
+    const good = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '{ "config-canary": ');
+    const del = await admin('DELETE', '/token');
+    expect(del.status).toBe(500);
+    expect(del.text).toContain("That was done, but Drawlatch can't list");
+    expect(del.text + logged.join()).not.toContain('canary');
+    const r = await alice('http_request', get('/x'));
+    expect(JSON.stringify(r)).toContain('is unavailable');
+    expect(received).toEqual([]);
+    expect((await bob('http_request', get('/x'))).success).toBe(true);
+    await vi.waitFor(() => expect(listeners[0].fake.getStatus().state).toBe('stopped'));
+    expect(listeners[1].fake.getStatus().state).toBe('connected');
+    expect(triggerEngines.get('alice')!.secrets).toEqual({ KEEP: 'plain' });
+    fs.writeFileSync(file, good);
+  });
+
+  it('leaves no trace of a value in the route it cuts off, and other routes as they are', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = 'plain-token';
+    await boot();
+    const routes = ['alice', 'bob'].map(
+      (who) => resolveRoutes(resolveCallerRoutes(loadRemoteConfig(), who), undefined, who)[0],
+    );
+    expect(JSON.stringify(routes[0])).toContain(VALUE);
+    expect(withoutMissingValues(routes[0], new Set([REF]))).toBe(routes[0]);
+    setReferenceLookup(() => undefined);
+    const cut = withoutMissingValues(routes[0], new Set([REF]));
+    expect(cut.unavailableSecrets).toEqual(['T']);
+    expect(JSON.stringify(cut)).not.toContain('canary');
+    expect(withoutMissingValues(routes[1], new Set([REF]))).toBe(routes[1]);
+  });
+
+  it('a lookup in flight brings nothing back after a removal', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    let finish!: (o: LookupOutcome) => void;
+    let signal: AbortSignal | undefined;
+    client = (_t, _r, s) => {
+      signal = s;
+      return new Promise((resolve) => (finish = resolve));
+    };
+    const admin = await signIn(base);
+    expect((await admin('POST', '/refresh')).view!.lookingUp).toBe(true);
+    await admin('DELETE', '/token');
+    expect(signal!.aborted).toBe(true);
+    finish({
+      ok: true,
+      requests: 3,
+      signedIn: true,
+      results: new Map([[REF, { value: NEXT }]]),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(resolver!.lookup(REF)).toBeUndefined();
+    const { view } = await admin('GET');
+    expect(view!.references[0].state).toBe('failed');
+    expect(view).not.toHaveProperty('refreshedAt');
+    // Its cost still counts.
+    expect(view!.budget.spent).toBe(16);
+  });
+
+  it('is honest about a token from outside the .env file', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot(config(), true, { outside: () => true });
+    const admin = await signIn(base);
+    expect((await admin('GET')).view!.token).toEqual({
+      state: 'set',
+      inEnvFile: false,
+      outside: true,
+    });
+    const del = await admin('DELETE', '/token');
+    expect(del.view!.token).toEqual({ state: 'none', inEnvFile: false, outside: true });
+    expect(resolver!.lookup(REF)).toBeUndefined();
+  });
+
+  it('refreshes once for any number of clicks, then says when it may again', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => (finish = resolve));
+    client = async (_t, refs) => {
+      await held;
+      return {
+        ok: true,
+        requests: 3,
+        signedIn: true,
+        results: new Map(refs.map((r) => [r, { value: NEXT }])),
+      };
+    };
+    const clicks = await Promise.all([1, 2, 3].map(() => admin('POST', '/refresh')));
+    expect(clicks.map((c) => c.status)).toEqual([200, 200, 200]);
+    expect(lookups).toHaveLength(2);
+    finish();
+    await vi.waitFor(() => expect(resolver!.lookup(REF)?.value).toBe(NEXT));
+    const again = await admin('POST', '/refresh');
+    expect(again.status).toBe(429);
+    expect(again.text).toContain('less than a minute ago');
+    expect(Number(again.headers.get('retry-after'))).toBeGreaterThan(50);
+    expect(lookups).toHaveLength(2);
+  });
+
+  it('refreshes only for a JSON request, which another origin cannot send', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    for (const type of ['text/plain', 'application/x-www-form-urlencoded']) {
+      const r = await admin('POST', '/refresh', '{}', { 'Content-Type': type });
+      expect(r.status).toBe(415);
+    }
+    expect(lookups).toHaveLength(1);
+    // And a preflight is not answered for one.
+    const res = await fetch(`${base}/api/admin/1password/token`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://127.0.0.1:1', 'Access-Control-Request-Method': 'PUT' },
+    });
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
+    expect(res.headers.get('access-control-allow-methods')).toBeNull();
+  });
+
+  it.each([
+    [undefined, REF, 'No usable 1Password token'],
+    [TOKEN, 'plain', 'No secret uses a 1Password reference'],
+  ])('refuses to refresh without a token or a reference (%#)', async (token, secret, text) => {
+    process.env.ALICE_T = secret;
+    const { base } = await boot(config(), true, { token });
+    const r = await (await signIn(base))('POST', '/refresh');
+    expect([r.status, r.text]).toEqual([409, expect.stringContaining(text)]);
+    expect(lookups).toEqual([]);
+  });
+
+  it('the live event stream carries events, and never the token or a value', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    const abort = new AbortController();
+    const res = await fetch(`${base}/events/stream`, {
+      headers: { Authorization: 'Bearer stream-token' },
+      signal: abort.signal,
+    });
+    expect(res.status).toBe(200);
+    let seen = '';
+    const reading = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body!) seen += decoder.decode(chunk);
+    })().catch(() => undefined);
+    await manager!.startAll();
+    onePassword[REF] = NEXT;
+    await admin('POST', '/refresh');
+    await vi.waitFor(() => expect(resolver!.lookup(REF)?.value).toBe(NEXT));
+    await vi.waitFor(() => expect(listeners.length).toBeGreaterThan(2));
+    listeners.at(-1)!.fake.emitEvent({ text: 'an event' });
+    await admin('PUT', '/token', { token: OTHER });
+    await admin('DELETE', '/token');
+    await vi.waitFor(() => expect(seen).toContain('an event'));
+    abort.abort();
+    await reading;
+    expect(seen).not.toMatch(/canary|op:/);
+  });
+
+  it('no tool sets, removes or refreshes anything', () => {
+    expect(Object.keys(toolHandlers).filter((t) => /1p|password|token|refresh/i.test(t))).toEqual(
+      [],
+    );
+  });
+});
+
 it('takeOnePasswordToken removes the token from the environment', () => {
   const env = { OP_SERVICE_ACCOUNT_TOKEN: ' ops_x \n', OTHER: 'y' };
   expect(takeOnePasswordToken(env)).toBe('ops_x');
@@ -1164,7 +1653,7 @@ it('no tool, admin GET, log line or file carries a value, the token or a referen
   });
   expect(login.status).toBe(200);
   const cookie = login.headers.getSetCookie()[0].split(';')[0];
-  const source = ['admin.ts', 'admin-vault.ts', 'admin-google.ts']
+  const source = ['admin.ts', 'admin-vault.ts', 'admin-google.ts', 'admin-onepassword.ts']
     .map((f) => fs.readFileSync(path.join(import.meta.dirname, f), 'utf8'))
     .join('\n');
   const paths = [...source.matchAll(/router\.get\(\s*'([^']+)'/g)].map((m) => m[1]);

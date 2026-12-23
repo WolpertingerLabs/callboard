@@ -729,6 +729,14 @@ button {
   border-color: var(--danger-border);
 }
 
+.secret-ref-unavailable .secret-ref-mark {
+  color: var(--warning-text);
+}
+
+.secret-ref-unavailable {
+  border-color: var(--warning-border);
+}
+
 /* ── Ingestor table ─────────────────────────────────────────────────── */
 
 /* The header cell stays a table cell so its colSpan holds; the flex row is

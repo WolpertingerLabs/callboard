@@ -142,6 +142,8 @@ export interface AdminConnectionStatus extends AdminConnectionTemplate {
   enabled: boolean;
   requiredSecretsSet: Record<string, boolean>;
   optionalSecretsSet: Record<string, boolean>;
+  /** Those set to a 1Password reference that has no value now, if any. */
+  unavailableSecrets?: string[];
   /** Enabled oauth2 connections: the auth this caller actually gets. */
   callerAuth?: AdminConnectionAuth;
   /** Enabled but dropped for this caller (e.g. an invalid oauth2Overrides
@@ -153,6 +155,8 @@ export interface AdminConnectionStatus extends AdminConnectionTemplate {
 export interface AdminSecretRef {
   name: string;
   present: boolean;
+  /** Present, but a 1Password reference that has no value now. */
+  unavailable?: true;
 }
 
 export interface AdminListenerInstance {
@@ -229,6 +233,8 @@ export interface AdminSecret {
   name: string;
   required: boolean;
   present: boolean;
+  /** Present, but a 1Password reference that has no value now. */
+  unavailable?: true;
 }
 
 // ── /admin/vault/* and /admin/callers/:alias/vault/* ────────────────────
@@ -402,6 +408,64 @@ export interface AdminGoogleSelection {
   problem?: string;
   /** Cross-service scope notes that apply to the selection. */
   notes: string[];
+}
+
+// ── /admin/1password ─────────────────────────────────────────────────────
+// src/remote/admin-onepassword.ts. No tool reads or changes any of it.
+
+/** Who uses a 1Password reference. */
+export interface AdminOnePasswordUse {
+  caller: string;
+  /** Absent for a value in the caller's `env` that no connection reads. */
+  connection?: string;
+  secret: string;
+}
+
+export interface AdminOnePasswordReference {
+  /** `op://…`, as configured. Never its value. */
+  ref: string;
+  /** `stale`: an earlier value is still in use; `waiting`: not looked up yet. */
+  state: 'ok' | 'stale' | 'failed' | 'waiting';
+  /** Why it is `stale` or `failed`, and what to do about it. */
+  reason?: string;
+  /** Epoch ms: when the value in use was read, and when it was last tried. */
+  loadedAt?: number;
+  triedAt?: number;
+  /** Not looked up yet, for the reason given, but it will be then. */
+  retryAt?: number;
+  uses: AdminOnePasswordUse[];
+}
+
+/** GET, and the answer to every change. Times are epoch ms. Never the token. */
+export interface AdminOnePassword {
+  token: {
+    /** `invalid`: set, but not a service account token. */
+    state: 'set' | 'invalid' | 'none';
+    /** Saved in the daemon's .env file, where the dashboard keeps it. */
+    inEnvFile: boolean;
+    /** Also given to the daemon from outside that file (its environment).
+     *  The dashboard can't remove it there, and it wins at the next start. */
+    outside: boolean;
+  };
+  lookingUp: boolean;
+  /** When 1Password last answered. */
+  refreshedAt?: number;
+  nextAt?: number;
+  /** "Refresh now" is refused before this. */
+  refreshableAt?: number;
+  /** Requests over the last 24 hours. An estimate. */
+  budget: { spent: number; refreshLimit: number; limit: number };
+  /** Values read with a token since replaced are still in use: the new one
+   *  hasn't been answered for them yet. */
+  earlierTokenInUse?: boolean;
+  /** Lookups are held back. `until` is absent when time alone won't end it. */
+  pause?: {
+    reason: 'rate_limited' | 'budget' | 'spacing' | 'too_many_references';
+    until?: number;
+  };
+  references: AdminOnePasswordReference[];
+  /** Secrets whose reference is malformed. */
+  malformed: AdminOnePasswordUse[];
 }
 
 // ── Daemon reachability envelope ─────────────────────────────────────────

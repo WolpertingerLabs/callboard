@@ -39,6 +39,16 @@ export function timeAgo(
   return `${Math.floor(h / 24)}d ago`;
 }
 
+/** "in 40s", "in 5m", "in 3h 20m" for a time to come; "now" once it is here. */
+export function timeUntil(ms: number, now: number = Date.now()): string {
+  const s = Math.ceil((ms - now) / 1000);
+  if (s <= 0) return "now";
+  if (s < 60) return `in ${s}s`;
+  const m = Math.ceil(s / 60);
+  if (m < 60) return `in ${m}m`;
+  return m % 60 === 0 ? `in ${m / 60}h` : `in ${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 /** "1 listener" / "3 listeners". */
 export function plural(n: number, word: string, pluralWord = `${word}s`): string {
   return `${n} ${n === 1 ? word : pluralWord}`;

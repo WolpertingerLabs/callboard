@@ -189,6 +189,10 @@
   color: var(--success-text);
 }
 
+.dl-secrets-set-badge.is-unusable {
+  color: var(--text-muted);
+}
+
 /* Carries .dl-tap-compact (index.css): an 11px caption sharing a 22px row
  * with the "Set" badge, which the <768px tap-target rule would double in
  * height. See the media query below for the extra breathing room its hit
@@ -294,6 +298,14 @@
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--text-muted);
+}
+
+.dl-secrets-ref {
+  overflow-wrap: anywhere;
+}
+
+.dl-secrets-ref.is-error {
+  color: var(--danger-text);
 }
 
 @media (max-width: 768px) {
