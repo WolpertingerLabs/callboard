@@ -607,7 +607,7 @@ export class PollIngestor extends BaseIngestor {
 
   /** Replace every secret and recent token in `text` with its placeholder. */
   private scrub(text: string): string {
-    return scrubSecrets(text, { ...this.secrets, ...this.extraScrubValues() });
+    return scrubSecrets(text, { ...this.errorScrubValues(), ...this.extraScrubValues() });
   }
 
   /**

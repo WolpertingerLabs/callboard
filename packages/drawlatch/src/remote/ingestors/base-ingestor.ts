@@ -149,6 +149,12 @@ export abstract class BaseIngestor extends EventEmitter implements PoolMember {
     this.scrubWithheld = Object.keys(values).length > 0 ? compileSecretScrubber(values) : undefined;
   }
 
+  /** Everything to scrub from this listener's error text: all its secrets,
+   *  and what setWithheldSecrets() added (a rotated secret's earlier values). */
+  protected errorScrubValues(): Record<string, string> {
+    return { ...this.withheldValues, ...this.secrets };
+  }
+
   /**
    * Set this instance's event budgets (see EventBudget). `window`, when
    * given, is the rate window to count in, shared with this listener's
@@ -381,7 +387,7 @@ export abstract class BaseIngestor extends EventEmitter implements PoolMember {
       lastEventAt: this.lastEventAt,
       // Error text can quote an upstream response or a resolved URL; it reaches
       // the agent through ingestor_status, so scrub every secret from it.
-      ...(this.errorMessage && { error: scrubSecrets(this.errorMessage, this.secrets) }),
+      ...(this.errorMessage && { error: scrubSecrets(this.errorMessage, this.errorScrubValues()) }),
     };
   }
 }

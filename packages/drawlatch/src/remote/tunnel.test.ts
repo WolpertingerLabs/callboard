@@ -18,7 +18,7 @@ vi.mock('node:child_process', () => ({
 }));
 
 import { spawn } from 'node:child_process';
-import { startTunnel, isCloudflaredAvailable } from './tunnel.js';
+import { cloudflaredEnv, startTunnel, isCloudflaredAvailable } from './tunnel.js';
 
 const mockSpawn = spawn as unknown as ReturnType<typeof vi.fn>;
 
@@ -258,5 +258,45 @@ describe('startTunnel', () => {
     tunnelChild._stderr.emit('data', Buffer.from('https://test-args.trycloudflare.com\n'));
     const result = await promise;
     await result.stop();
+  });
+});
+
+describe('cloudflaredEnv', () => {
+  it('passes what cloudflared needs and no secret', () => {
+    const needed = {
+      PATH: '/bin',
+      HOME: '/h',
+      https_proxy: 'http://p',
+      NO_PROXY: 'x',
+      SSL_CERT_FILE: '/c',
+      TUNNEL_TRANSPORT_PROTOCOL: 'http2',
+    };
+    const env = {
+      ...needed,
+      ALICE_GITHUB_TOKEN: 'secret',
+      MY_PATH: 'secret',
+      PATH_TOKEN: 'secret',
+      AUTH_PASSWORD_HASH: 'secret',
+      OP_SERVICE_ACCOUNT_TOKEN: 'secret',
+    };
+    expect(cloudflaredEnv(env)).toEqual(needed);
+  });
+
+  it('is what both spawns get', async () => {
+    vi.stubEnv('ALICE_GITHUB_TOKEN', 'tunnel-canary');
+    mockSpawn.mockReset();
+    mockSpawn.mockImplementation(() => {
+      const child = createFakeChild();
+      setTimeout(() => child.emit('close', 0), 0);
+      return child;
+    });
+    await isCloudflaredAvailable();
+    await startTunnel({ port: 1, host: '127.0.0.1', timeout: 50 }).catch(() => undefined);
+    expect(mockSpawn.mock.calls.length).toBeGreaterThanOrEqual(3);
+    for (const [, , options] of mockSpawn.mock.calls as [string, string[], { env?: object }][]) {
+      expect(options.env).toBeDefined();
+      expect(JSON.stringify(options.env)).not.toContain('tunnel-canary');
+    }
+    vi.unstubAllEnvs();
   });
 });

@@ -90,7 +90,7 @@ The local MCP server exposes these tools. Every call goes through the encrypted 
 | `test_connection` | Run a connection's built-in credential check. Some cost a little credit; see [CONNECTIONS.md](CONNECTIONS.md#available-connections). On an [OAuth2](#oauth2-token-minting) connection it mints a token first and reports `oauth2: { tokenMinted, requestedScopes, grantedScopes, missingScopes }` (requested scope names only; with no scopes requested, `grantedScopeCount` instead of `grantedScopes`); without a test request that is the whole test. For a connection with several tests (`google`, one per selected service, or a connector's `testConnections`), it runs each and reports `services: { <name>: { level, success, status, … } }`, with `success` true only when all pass; on `google` it adds `consentScopes` and, when the token's scopes don't match the selection, a `hint` naming the services and levels of any missing scopes (extra scopes the token was granted are only counted). |
 | `list_connection_templates` | All built-in templates, with which are enabled for this caller and which secrets are set (booleans). Custom connectors aren't listed. Each entry's `selfManageable` says whether the two tools below will work for this caller, and `operatorOnly` marks a daemon-signed connection (OAuth2 or AWS SigV4, such as `google` and `aws`) that the agent can't enable (custom daemon-signed connectors, which aren't listed, are operator-only too). |
 | `set_connection_enabled` | Enable or disable a connection for this caller. Refused when the caller has `selfManage: false`. Enabling a daemon-signed connection ([OAuth2](#oauth2-token-minting) or [AWS SigV4](#aws-sigv4-signing), built-in or custom, including `aws` and `google`) is always refused to the agent, whatever `selfManage` says, even when it is already enabled; disabling one is allowed. |
-| `set_secrets` | Set or delete (empty string) this caller's secrets. Write-only. Refused when the caller has `selfManage: false`. A call that sets or deletes a signing credential is always refused to the agent, and nothing in it is written. That means a name in any [OAuth2](#oauth2-token-minting) connection's `secretRefs` or an [AWS SigV4](#aws-sigv4-signing) connection's signing keys, built-in or custom, plus any variable such a secret's value refers to (`RT` defined as `${ACME_REFRESH}` makes `ACME_REFRESH` refused too). |
+| `set_secrets` | Set or delete (empty string) this caller's secrets. Write-only. Refused when the caller has `selfManage: false`. A call that sets or deletes a signing credential is always refused to the agent, and nothing in it is written. That means a name in any [OAuth2](#oauth2-token-minting) connection's `secretRefs` or an [AWS SigV4](#aws-sigv4-signing) connection's signing keys, built-in or custom, plus any variable such a secret's value refers to (`RT` defined as `${ACME_REFRESH}` makes `ACME_REFRESH` refused too). A [1Password reference](#1password-references) (`op://…`) as a value is always refused to the agent as well. |
 | `get_secret_status` | Which required and optional secrets are set for a built-in connection (booleans). |
 | `poll_events` | Read buffered listener events after a cursor. |
 | `ingestor_status` | State, buffer size, event counts, and errors for this caller's listeners. |
@@ -131,6 +131,7 @@ keys/server/           the daemon's Ed25519 + X25519 keypair
 keys/callers/<alias>/  one keypair per caller (public half only, when issued as a bundle)
 logs/drawlatch.log     daemon log (drawlatch logs), mode 0600, rotated at 10 MiB (keeps .1 to .5)
 data/sessions.json     dashboard login sessions
+data/onepassword.json  when 1Password was asked and how each reference stands; never a value (see 1Password references)
 audit/<caller>/        append-only audit logs shipped by callers (see Audit log)
 vault.enc.json         encrypted vault, created on the first save (see Vault)
 keys/vault.key         the vault's key, mode 0600, created with vault.enc.json (SENSITIVE)
@@ -155,6 +156,7 @@ Each key directory holds `signing.{pub,key}.pem` and `exchange.{pub,key}.pem`. P
 | `connectors` | `[]` | Custom connector definitions (see below). |
 | `tunnel` | `false` | Start a Cloudflare quick tunnel at boot. Env override: `DRAWLATCH_TUNNEL=1`, or `--tunnel`. |
 | `listenerLimits` | see [INGESTORS.md](INGESTORS.md#limits) | Ceilings on listener instances, limits on listener param values, and event budgets (per instance, per caller and daemon-wide). Operator only: no tool writes it. |
+| `onePassword` | `{ "refreshIntervalHours": 6 }` | How often [1Password references](#1password-references) are read again, in hours (1 to 168). Operator only: no tool writes it. Applies at the next restart. |
 
 `LOG_LEVEL` in `.env` or the environment sets daemon log verbosity: `error`, `warn`, `info` (default), or `debug`.
 
@@ -206,6 +208,43 @@ Agents can also keep their own secrets in a per-caller, encrypted [vault](#vault
 If a secret isn't set, its placeholder is sent literally (for example, `Authorization: Bearer ${GITHUB_TOKEN}`), and the upstream API will usually answer `401`. An [`awsSigV4`](#aws-sigv4-signing) connection without its signing keys fails the request instead of sending it. `drawlatch doctor`, `drawlatch config`, and the dashboard's Secrets page show what's missing. They check only built-in templates, and only secrets used in a template's headers or, for `aws`, its signing keys, or for `google`, the credentials of the auth mode the caller selects: custom connectors are skipped, and a token that goes in the URL (Telegram, Trello) isn't flagged. `doctor` also prints the unprefixed name ("Set GITHUB_TOKEN in …/.env"); whatever it says, set `<ALIAS>_<NAME>` (`DEFAULT_GITHUB_TOKEN` for the default caller).
 
 > **Known issue:** an `env` value that redirects to another variable, such as `"GITHUB_TOKEN": "${ALICE_TOKEN}"`, is ignored; the prefixed variable (`<ALIAS>_GITHUB_TOKEN`) is used if set. Status checks still report the redirected secret as set. Use a literal value or the prefixed variable instead.
+
+#### 1Password references
+
+A connection secret can be a [1Password secret reference](https://developer.1password.com/docs/cli/secret-reference-syntax/) instead of the value itself:
+
+```bash
+# ~/.drawlatch/.env
+OP_SERVICE_ACCOUNT_TOKEN=ops_...
+DEFAULT_GITHUB_TOKEN=op://Drawlatch/GitHub/token
+```
+
+The daemon reads the value through 1Password's official SDK and uses it as if you had written it there. This is optional: with no reference configured, drawlatch never loads the SDK or contacts 1Password. It only reads; nothing is ever written to 1Password. The [vault](#vault) is separate and unchanged.
+
+**Setup.**
+
+1. In 1Password, create a vault for drawlatch and put in it only the items its connections need. A service account can't read your Personal (Private) vault, and its vaults can't be changed after it is created.
+2. Create a [service account](https://developer.1password.com/docs/service-accounts/get-started/) with **read** access to that vault only.
+3. Put its token in `.env` as `OP_SERVICE_ACCOUNT_TOKEN`, set secrets to references (in `.env`, on the dashboard's Secrets page, in a caller's `env`, or as a literal in a connector's `secrets`), and run `drawlatch restart`.
+4. Run `drawlatch doctor`: it shows each reference and how its last lookup went.
+
+**What counts as a reference.** A whole value starting with `op://`: `op://vault/item/field` or `op://vault/item/section/field`, optionally with `?attribute=…`. Names or IDs both work; a name with characters other than letters, digits, spaces, `-`, `_` and `.` needs its ID. Not supported: a reference inside a longer value, one-time passwords (`?attribute=otp`), and listener params. References in request text, vault items and connection headers are ordinary text and are never looked up. Only the operator can add a reference: `set_secrets` and `set_listener_params` refuse them.
+
+**When it is read.** At startup, when a new reference is added, and every 6 hours (`onePassword.refreshIntervalHours`), never for an agent's request. After changing a value in 1Password, restart drawlatch to use it at once. A changed value reaches live sessions, restarts the listeners that use it, and the old value is still scrubbed from responses for 24 hours.
+
+**When it can't be read.**
+
+- *A value was read before:* the daemon keeps using it, in memory only, and tries again. This includes a revoked token or a deleted item.
+- *It was never read since the daemon started:* the whole connection is unavailable, even if only one of its secrets is missing: requests fail with a clear error, its listeners wait, and nothing is sent. Other connections aren't affected. It recovers by itself once the lookup succeeds. A connection problem is retried within minutes, a refused token hourly, and a reference 1Password answered but couldn't resolve (a wrong name, an empty field) at the next refresh or restart. A value that is empty, shorter than 4 characters (too short to [scrub](#header-only-secrets)) or larger than 64 KiB counts as unreadable. A value of several lines works, except in a header.
+- The `op://` text is never sent in place of the value.
+
+> **To cut off access,** revoking the token or deleting the item in 1Password is not enough: a running daemon keeps the last value. Also remove the reference and run `drawlatch restart` (or delete the secret on the dashboard, which takes effect immediately). To stop using 1Password altogether, remove `OP_SERVICE_ACCOUNT_TOKEN` and restart. If the credential may have leaked, rotate it at the service it belongs to.
+
+**Quota.** A personal 1Password account allows 1,000 service account requests per 24 hours in total. Drawlatch limits itself to an estimated 500, counted across restarts in `data/onepassword.json`, and spaces lookups out when it is restarted repeatedly (from the fourth lookup in 10 minutes, one per 5 minutes). It estimates 5 requests per lookup plus 3 per reference, so more than about 35 references need a longer refresh interval, and more than 165 can't be read at all. After a rate limit from 1Password it waits 1 hour, then 2, 4 and 6. That file holds references, times and error codes, never a value or the token.
+
+**The token** is as sensitive as everything it can read. The daemon removes it from its environment at startup, and neither agents nor the dashboard can read or change it. Values are kept in memory only and never written to disk.
+
+**Installation.** The SDK is an optional dependency (`@1password/sdk`), installed with drawlatch by default. Where it is missing (npm leaves it out of a project install with `--omit=optional`), everything except references works. Behind a proxy, Node uses `HTTPS_PROXY` only if `NODE_USE_ENV_PROXY=1` is set as well, and both must be in the environment drawlatch is started from, not in `.env`.
 
 #### Header-only secrets
 

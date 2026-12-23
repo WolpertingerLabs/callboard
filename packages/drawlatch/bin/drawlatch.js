@@ -12,6 +12,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 
 // ── Paths & constants ─────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -21,7 +22,7 @@ const SERVER_ENTRY = join(PKG_ROOT, "dist/remote/server.js");
 const GENERATE_KEYS_ENTRY = join(PKG_ROOT, "dist/cli/generate-keys.js");
 
 // Import config helpers from compiled drawlatch code
-const { getConfigDir, getEnvFilePath, getCallerKeysDir, getServerKeysDir, getProxyConfigPath, getRemoteConfigPath, loadProxyConfig, loadRemoteConfig, connectorWithholdingWarnings, resolveCallerRoutesChecked, reservedEnvKeyProblems, STOP_KILL_AFTER_MS } = await import(
+const { getConfigDir, getEnvFilePath, getCallerKeysDir, getServerKeysDir, getProxyConfigPath, getRemoteConfigPath, loadProxyConfig, loadRemoteConfig, connectorWithholdingWarnings, resolveCallerRoutesChecked, reservedEnvKeyProblems, referenceUses, malformedReferenceProblems, STOP_KILL_AFTER_MS } = await import(
   join(PKG_ROOT, "dist/shared/config.js")
 );
 
@@ -980,6 +981,58 @@ async function cmdDoctor() {
     try {
       for (const problem of reservedEnvKeyProblems(loadRemoteConfig())) {
         check("Reserved env var", false, problem);
+      }
+    } catch { /* skip */ }
+  }
+
+  // 9a''. 1Password references. Offline: it reports the daemon's last lookup
+  // (data/onepassword.json), so running doctor never spends a request.
+  if (hasRemoteConfig) {
+    try {
+      const config = loadRemoteConfig();
+      const uses = referenceUses(config);
+      const token = process.env.OP_SERVICE_ACCOUNT_TOKEN?.trim();
+      if (uses.length > 0 || token) {
+        const { loadOnePasswordState, FAILURE_TEXT } = await import(
+          join(PKG_ROOT, "dist/remote/onepassword/state.js")
+        );
+        check(
+          "1Password token (OP_SERVICE_ACCOUNT_TOKEN)",
+          token?.startsWith("ops_") ?? false,
+          token
+            ? "It must be a service account token (they start with ops_)"
+            : `Set it in ${ENV_FILE}, then run: drawlatch restart`,
+        );
+        let sdk = true;
+        try {
+          createRequire(import.meta.url).resolve("@1password/sdk");
+        } catch {
+          sdk = false;
+        }
+        check("1Password SDK (@1password/sdk)", sdk, "Optional package missing: reinstall drawlatch without --omit=optional");
+        for (const problem of malformedReferenceProblems(config)) {
+          check("1Password reference", false, problem);
+        }
+        const loaded = loadOnePasswordState();
+        if (loaded.status === "damaged") {
+          check("1Password lookup record (data/onepassword.json)", false, "Unreadable. The daemon replaces it at its next lookup");
+        }
+        const state = loaded.status === "ok" ? loaded.state : undefined;
+        const time = (ms) => (ms === undefined ? "never" : new Date(ms).toISOString());
+        for (const use of uses) {
+          if (use.ref === null) continue;
+          const label = `  ${use.caller}/${use.connection ?? "env"}: ${use.secret}`;
+          const record = state && Object.hasOwn(state.references, use.ref) ? state.references[use.ref] : undefined;
+          if (!record) {
+            console.log(`${`  ${label}`.padEnd(52)} not looked up yet`);
+            console.log(`    ${use.ref}`);
+          } else if (check(label, record.state === "ok", `${use.ref}: ${FAILURE_TEXT[record.code] ?? "the lookup failed"} (tried ${time(record.triedAt)})` + (record.state === "stale" ? `. The daemon still uses the value read ${time(record.loadedAt)}, until it restarts` : ". This connection is unavailable"))) {
+            console.log(`    ${use.ref} (read ${time(record.loadedAt)})`);
+          }
+        }
+        if (state?.blockedUntil > Date.now()) {
+          console.log(`    1Password rate limit: no lookup before ${time(state.blockedUntil)}`);
+        }
       }
     } catch { /* skip */ }
   }

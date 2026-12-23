@@ -65,6 +65,85 @@ describe.skipIf(!built)('drawlatch doctor', () => {
     }
   }
 
+  describe('1Password', () => {
+    const REF = 'op://Drawlatch/GitHub/token';
+    const config = (env: Record<string, string>) => ({
+      host: '127.0.0.1',
+      port: 1,
+      rateLimitPerMinute: 60,
+      callers: { alice: { connections: ['github'], env } },
+    });
+    /** Doctor's 1Password lines, with this `.env` and lookup record. */
+    function lines(env: Record<string, string>, dotenv = '', state?: unknown) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-doctor-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'remote.config.json'), JSON.stringify(config(env)));
+        fs.writeFileSync(path.join(dir, '.env'), dotenv);
+        const file = path.join(dir, 'data/onepassword.json');
+        if (state !== undefined) {
+          fs.mkdirSync(path.dirname(file));
+          fs.writeFileSync(file, typeof state === 'string' ? state : JSON.stringify(state));
+        }
+        const run = spawnSync(
+          process.execPath,
+          [path.join(repoRoot, 'bin/drawlatch.js'), 'doctor'],
+          { env: { ...process.env, MCP_CONFIG_DIR: dir }, encoding: 'utf8', timeout: 30_000 },
+        );
+        // Offline: it never makes a lookup, so never writes the record.
+        if (state === undefined) expect(fs.existsSync(file)).toBe(false);
+        return run.stdout + run.stderr;
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    const record = (r: unknown) => ({
+      version: 1,
+      lookups: [],
+      rateLimits: 0,
+      references: { [REF]: r },
+    });
+    const TOKEN = 'OP_SERVICE_ACCOUNT_TOKEN=ops_token-canary\n';
+
+    it('says nothing without a token or a reference', () => {
+      expect(lines({ GITHUB_TOKEN: 'plain' })).not.toMatch(/1Password|op:\/\//i);
+    });
+
+    it('asks for the token, and shows a reference not looked up yet', () => {
+      const out = lines({ GITHUB_TOKEN: REF });
+      expect(out).toMatch(/1Password token \(OP_SERVICE_ACCOUNT_TOKEN\)\s+FAIL/);
+      expect(out).toMatch(/1Password SDK \(@1password\/sdk\)\s+PASS/);
+      expect(out).toMatch(/alice\/github: GITHUB_TOKEN\s+not looked up yet\n\s+op:\/\/Drawlatch/);
+    });
+
+    it('reports a loaded, a stale and a failed reference, never the token', () => {
+      const at = Date.parse('2026-01-01T00:00:00Z');
+      const ok = lines({ GITHUB_TOKEN: REF }, TOKEN, record({ state: 'ok', loadedAt: at }));
+      expect(ok).toMatch(/1Password token \(OP_SERVICE_ACCOUNT_TOKEN\)\s+PASS/);
+      expect(ok).toContain(`${REF} (read 2026-01-01T00:00:00.000Z)`);
+      const stale = lines(
+        { GITHUB_TOKEN: REF },
+        TOKEN,
+        record({ state: 'stale', code: 'auth_failed', loadedAt: at, triedAt: at }),
+      );
+      expect(stale).toContain('1Password refused the service account token');
+      expect(stale).toContain('still uses the value read 2026-01-01');
+      const failed = lines(
+        { GITHUB_TOKEN: REF },
+        TOKEN,
+        record({ state: 'failed', code: 'not_found' }),
+      );
+      expect(failed).toMatch(/no such vault, item or field.*This connection is unavailable/);
+      expect(ok + stale + failed).not.toContain('token-canary');
+    });
+
+    it('reports a malformed reference and a damaged record without quoting either', () => {
+      const out = lines({ GITHUB_TOKEN: 'op://pasted-canary' }, TOKEN, '{"version": state-canary');
+      expect(out).toContain('github secret GITHUB_TOKEN is not a valid 1Password reference');
+      expect(out).toMatch(/1Password lookup record \(data\/onepassword.json\)\s+FAIL/);
+      expect(out).not.toContain('-canary');
+    });
+  });
+
   it('checks the google credentials of the mode each caller selects, and dropped connections', () => {
     const run = doctor({
       host: '127.0.0.1',

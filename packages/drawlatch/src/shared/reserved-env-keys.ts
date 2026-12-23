@@ -33,6 +33,7 @@ const RESERVED = new Set([
   'LOG_LEVEL',
   'MCP_CONFIG_DIR',
   'MCP_KEY_ALIAS',
+  'OP_SERVICE_ACCOUNT_TOKEN',
   'SESSION_COOKIE_NAME',
 
   // Node and its bundled libraries (`node --help`, "Environment variables").
