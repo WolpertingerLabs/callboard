@@ -232,6 +232,7 @@ async function boot(
     disableRateLimiting: true,
     onePassword: resolver,
     onePasswordTokenOutside: over.outside,
+    localStreamToken: () => 'stream-token',
   });
   server = await new Promise<http.Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1474,6 +1475,35 @@ describe('the dashboard', () => {
     const r = await (await signIn(base))('POST', '/refresh');
     expect([r.status, r.text]).toEqual([409, expect.stringContaining(text)]);
     expect(lookups).toEqual([]);
+  });
+
+  it('the live event stream carries events, and never the token or a value', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    const abort = new AbortController();
+    const res = await fetch(`${base}/events/stream`, {
+      headers: { Authorization: 'Bearer stream-token' },
+      signal: abort.signal,
+    });
+    expect(res.status).toBe(200);
+    let seen = '';
+    const reading = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body!) seen += decoder.decode(chunk);
+    })().catch(() => undefined);
+    await manager!.startAll();
+    onePassword[REF] = NEXT;
+    await admin('POST', '/refresh');
+    await vi.waitFor(() => expect(resolver!.lookup(REF)?.value).toBe(NEXT));
+    await vi.waitFor(() => expect(listeners.length).toBeGreaterThan(2));
+    listeners.at(-1)!.fake.emitEvent({ text: 'an event' });
+    await admin('PUT', '/token', { token: OTHER });
+    await admin('DELETE', '/token');
+    await vi.waitFor(() => expect(seen).toContain('an event'));
+    abort.abort();
+    await reading;
+    expect(seen).not.toMatch(/canary|op:/);
   });
 
   it('no tool sets, removes or refreshes anything', () => {
