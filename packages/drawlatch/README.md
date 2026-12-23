@@ -244,7 +244,7 @@ The daemon reads the value through 1Password's official SDK and uses it as if yo
 
 **The token** is as sensitive as everything it can read. The daemon removes it from its environment at startup, and neither agents nor the dashboard can read or change it. Values are kept in memory only and never written to disk.
 
-**Installation.** The SDK is an optional dependency (`@1password/sdk`), installed with drawlatch by default. Where it is missing (npm leaves it out of a project install with `--omit=optional`), everything except references works. Behind a proxy, Node uses `HTTPS_PROXY` only if `NODE_USE_ENV_PROXY=1` is set as well, and both must be in the environment drawlatch is started from, not in `.env`.
+**Installation.** The SDK is an optional dependency (`@1password/sdk`), installed with drawlatch by default. Where it is missing (npm leaves it out of a project install with `--omit=optional`), everything except references works. Behind a proxy, Node uses `HTTPS_PROXY` only if `NODE_USE_ENV_PROXY=1` is set as well, and both must be in the environment drawlatch is started from, not in `.env`. That needs Node 22.21 or later, or 24 or later; older 22 releases ignore the setting, so 1Password can't be reached through a proxy there.
 
 #### Header-only secrets
 
