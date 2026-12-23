@@ -23,7 +23,7 @@ import { useToast } from './Toast';
 import './OnePasswordSection.css';
 
 const POLL_MS = 10_000;
-/** While a lookup is running, or a reference waits to be read. */
+/** While a lookup is running, or a reference is about to be read. */
 const POLL_BUSY_MS = 1_500;
 /** A list this short is shown even when nothing in it needs attention. */
 const SHORT_LIST = 8;
@@ -79,7 +79,9 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
       setView(res);
       setError(null);
     },
-    view?.lookingUp || view?.references.some((r) => r.state === 'waiting') ? POLL_BUSY_MS : POLL_MS,
+    view?.lookingUp || view?.references.some((r) => r.state === 'waiting' && !r.reason)
+      ? POLL_BUSY_MS
+      : POLL_MS,
     { enabled: daemon === 'up' },
   );
 

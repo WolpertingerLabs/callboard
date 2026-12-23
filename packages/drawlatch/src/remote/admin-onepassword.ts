@@ -76,6 +76,9 @@ function reasonFor(code: FailureCode | undefined): string {
   return `${text[0].toUpperCase()}${text.slice(1)}.${advice ? ` ${advice}` : ''}`;
 }
 
+/** Added to the config by hand while the daemon runs. */
+const UNREAD = 'Read when its caller connects, or with Refresh now.';
+
 const REFUSED: Record<RefreshRefusal, string> = {
   no_token: 'No usable 1Password token is set.',
   no_references: 'No secret uses a 1Password reference.',
@@ -117,7 +120,10 @@ export function mountAdminOnePassword(router: express.Router, deps: AdminOnePass
       budget: { spent, refreshLimit: REFRESH_BUDGET, limit: TOTAL_BUDGET },
       references: [...byRef].map(([ref, users]) => {
         const record = references.get(ref);
-        if (!record) return { ref, state: 'waiting', uses: users };
+        if (!record) {
+          const reason = resolver.knows(ref) ? {} : { reason: UNREAD };
+          return { ref, state: 'waiting', ...reason, uses: users };
+        }
         const { state, code, ...times } = record;
         return {
           ref,

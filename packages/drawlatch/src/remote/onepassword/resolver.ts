@@ -39,6 +39,12 @@ const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+/**
+ * How long a lookup counts towards the budget, from its start. Longer than a
+ * day, because its requests go out until it ends (LOOKUP_TIMEOUT_MS at most),
+ * and because every restart rounds the recorded times.
+ */
+const BUDGET_WINDOW_MS = DAY + MINUTE;
 
 /**
  * Requests drawlatch allows itself in any 24 hours, out of a personal
@@ -184,13 +190,15 @@ export interface ResolverOptions {
 
 export class OnePasswordResolver {
   private readonly entries = new Map<string, Entry>();
-  /** Lookups in the last 24 hours, oldest first. Times here are time(). */
+  /** Lookups in the last BUDGET_WINDOW_MS, oldest first. Times here are time(). */
   private lookups: LookupRecord[] = [];
   private blockedUntil = 0;
   private rateLimits = 0;
   private resumesAt: number | undefined;
   private timer: NodeJS.Timeout | undefined;
   private running = false;
+  /** What the running lookup asks for. */
+  private inFlight: ReadonlySet<string> = new Set();
   private stopped = false;
   private started = false;
   /** When every reference is next refreshed. */
@@ -219,6 +227,8 @@ export class OnePasswordResolver {
   private refreshedAt: number | undefined;
   /** When a refresh by hand was last started. */
   private askedAt = -Infinity;
+  /** The references that one has yet to look up. */
+  private readonly byHand = new Set<string>();
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly refreshMs: number;
@@ -273,6 +283,8 @@ export class OnePasswordResolver {
     this.resumesAt = undefined;
     this.refreshAt = Infinity;
     this.refreshAsked = false;
+    // Those added to the config by hand too.
+    this.configChanged();
     const now = this.time();
     for (const [ref, entry] of this.entries) {
       if (entry.value !== undefined && token !== undefined) {
@@ -296,38 +308,54 @@ export class OnePasswordResolver {
   /**
    * The operator changed the config: they are waiting for the references that
    * are new in it. Call it before anything resolves the new config: what
-   * lookup() meets first counts as found by the daemon, or caused by an agent.
+   * lookup() meets first counts as found by the daemon, or caused by an agent,
+   * unless it is one of those they `saved` themselves.
    */
-  configChanged(): void {
-    if (this.started) this.wantNew();
+  configChanged(saved: Iterable<string> = []): void {
+    if (!this.started) return;
+    this.wantNew();
+    for (const ref of saved) {
+      const entry = this.entries.get(ref);
+      if (!entry) continue;
+      entry.asked = this.time();
+      this.gatherUntil = entry.asked + ASKED_GATHER_MS;
+      this.schedule();
+    }
+  }
+
+  /** Whether it was looked up, or will be. Not if it was added to the config
+   *  by hand and nothing has come across it. */
+  knows(ref: string): boolean {
+    return this.entries.has(ref);
   }
 
   /**
    * Look every reference up again now, because the operator asked. Within the
    * same budget and rate-limit waits as any refresh. When the refresh part of
-   * the budget is used up, only what has no value is looked up.
+   * the budget is used up, only what has no value is looked up. While a lookup
+   * of only some is running, this one follows it.
    */
   refreshNow(): RefreshAnswer {
     if (!this.token?.startsWith('ops_')) return { ok: false, reason: 'no_token' };
     this.forgetUnused();
     this.wantNew();
     if (this.entries.size === 0) return { ok: false, reason: 'no_references' };
-    if (this.running) return { ok: true, joined: true };
+    const joins =
+      this.byHand.size > 0 || [...this.entries.keys()].every((r) => this.inFlight.has(r));
+    if (this.running && joins) return { ok: true, joined: true };
     this.loadStateOnce();
     const now = this.time();
     const again = this.askedAt + REFRESH_COOLDOWN_MS;
     if (now < again) return { ok: false, reason: 'cooldown', until: this.wallTime(again) };
 
     const missing = [...this.entries].filter(([, e]) => e.value === undefined);
+    const unread = missing
+      .map(([ref]) => ref)
+      .filter((r) => !this.running || !this.inFlight.has(r));
     const all = this.plan([...this.entries.keys()], now, { refresh: true, asked: true });
     const possible =
       all.at <= now ||
-      (missing.length > 0 &&
-        this.plan(
-          missing.map(([ref]) => ref),
-          now,
-          { refresh: false, asked: true },
-        ).at <= now);
+      (unread.length > 0 && this.plan(unread, now, { refresh: false, asked: true }).at <= now);
     if (!possible) {
       return {
         ok: false,
@@ -338,6 +366,7 @@ export class OnePasswordResolver {
     }
     this.askedAt = now;
     if (all.at <= now && missing.length < this.entries.size) this.refreshAsked = true;
+    for (const ref of this.refreshAsked ? this.entries.keys() : unread) this.byHand.add(ref);
     for (const [, entry] of missing) {
       entry.pending = true;
       entry.asked = now;
@@ -486,7 +515,7 @@ export class OnePasswordResolver {
   }
 
   private spent(now: number): number {
-    return this.lookups.reduce((sum, l) => (now - l.at < DAY ? sum + l.cost : sum), 0);
+    return this.lookups.reduce((sum, l) => (now - l.at < BUDGET_WINDOW_MS ? sum + l.cost : sum), 0);
   }
 
   /** Why allowedAt() said `at`. */
@@ -511,9 +540,9 @@ export class OnePasswordResolver {
     let spent = this.spent(now);
     for (const l of this.lookups) {
       if (spent + cost <= budget) break;
-      if (now - l.at >= DAY) continue;
+      if (now - l.at >= BUDGET_WINDOW_MS) continue;
       spent -= l.cost;
-      at = Math.max(at, l.at + DAY);
+      at = Math.max(at, l.at + BUDGET_WINDOW_MS);
     }
     return spent + cost <= budget ? at : Infinity;
   }
@@ -602,13 +631,17 @@ export class OnePasswordResolver {
   private forgetUnused(): void {
     const inUse = this.inUse();
     for (const ref of [...this.entries.keys()]) {
-      if (inUse && !inUse.has(ref)) this.entries.delete(ref);
+      if (!inUse || inUse.has(ref)) continue;
+      this.entries.delete(ref);
+      this.byHand.delete(ref);
     }
   }
 
   private due(): void {
-    const now = this.time();
     this.apply();
+    // What is due now follows the running one (see run()).
+    if (this.running) return;
+    const now = this.time();
     let next = this.next(now);
     if (next.at === Infinity || (next.refresh && now >= next.wantedAt)) {
       this.forgetUnused();
@@ -623,6 +656,7 @@ export class OnePasswordResolver {
     this.running = true;
     const { signal } = this.abort;
     const { refs } = lookup;
+    this.inFlight = new Set(refs);
     // Counted in full, on disk, before it is made; unrecorded means not made.
     const record: LookupRecord = {
       at: this.time(),
@@ -630,7 +664,7 @@ export class OnePasswordResolver {
       ...(lookup.asked && { asked: true }),
     };
     try {
-      this.lookups = this.lookups.filter((l) => record.at - l.at < DAY);
+      this.lookups = this.lookups.filter((l) => record.at - l.at < BUDGET_WINDOW_MS);
       this.lookups.push(record);
       this.resumesAt = undefined;
       if (!this.save()) {
@@ -683,6 +717,7 @@ export class OnePasswordResolver {
     let changed = 0;
     let loaded = 0;
     for (const ref of lookup.refs) {
+      this.byHand.delete(ref);
       const entry = this.entries.get(ref);
       if (!entry) continue;
       entry.asked = undefined;
@@ -758,7 +793,11 @@ export class OnePasswordResolver {
       const entry = this.entries.get(ref);
       if (entry) entry.pending = true;
     }
-    this.refreshAsked = false;
+    // Asked for while this one was running: that still follows.
+    if (this.askedAt <= startedAt) {
+      this.refreshAsked = false;
+      this.byHand.clear();
+    }
     for (const entry of this.entries.values()) {
       // What has a value waits for the next refresh.
       if (entry.value !== undefined) entry.pending = false;
@@ -826,7 +865,7 @@ export class OnePasswordResolver {
       this.lookups = lookups
         // A time in the future (the clock moved back) counts as now.
         .map((l) => ({ ...l, at: now - Math.max(0, wall - l.at) }))
-        .filter((l) => now - l.at < DAY)
+        .filter((l) => now - l.at < BUDGET_WINDOW_MS)
         .sort((a, b) => a.at - b.at);
       if (blockedUntil !== undefined) {
         this.blockedUntil = now + Math.min(blockedUntil - wall, RATE_LIMIT_WAITS_MS[3]);

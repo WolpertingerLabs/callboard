@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { LookupOutcome, ReferenceResult } from './client.js';
+import { LOOKUP_TIMEOUT_MS, type LookupOutcome, type ReferenceResult } from './client.js';
 import {
   APPLY_RETRY_MS,
   ASKED_GATHER_MS,
@@ -19,7 +19,12 @@ import {
   refreshIntervalMs,
   type ResolverOptions,
 } from './resolver.js';
-import { loadOnePasswordState, onePasswordStatePath, type LookupState } from './state.js';
+import {
+  loadOnePasswordState,
+  onePasswordStatePath,
+  type LookupRecord,
+  type LookupState,
+} from './state.js';
 
 const A = 'op://v/i/a';
 const B = 'op://v/i/b';
@@ -420,10 +425,37 @@ describe('the budget', () => {
     resolver(c).start();
     await run(59 * MIN);
     expect(c).not.toHaveBeenCalled();
-    expect(saved().resumesAt).toBe(now + HOUR);
-    await run(2 * MIN);
+    expect(saved().resumesAt).toBe(now + HOUR + MIN);
+    await run(3 * MIN);
     expect(c).toHaveBeenCalledTimes(1);
     expect(saved().resumesAt).toBeUndefined();
+  });
+
+  it('counts a lookup until its last request is a day old, not its start', async () => {
+    write({ lookups: [{ at: Date.now(), cost: TOTAL_BUDGET }] });
+    const c = client({ [A]: { value: 'aaaa' } });
+    resolver(c).start();
+    // Its requests may have gone out until it timed out.
+    await run(24 * HOUR + LOOKUP_TIMEOUT_MS);
+    expect(c).not.toHaveBeenCalled();
+    await run(MIN);
+    expect(c).toHaveBeenCalledTimes(1);
+  });
+
+  it('still counts it after a restart, and after another lookup', async () => {
+    write({ lookups: [{ at: Date.now() - 24 * HOUR - 5000, cost: TOTAL_BUDGET - 100 }] });
+    const refs = [A];
+    const c = client(valued([A, ...many(40)]));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    expect(r.status().spent).toBe(TOTAL_BUDGET - 100 + lookupCost(1));
+    refs.push(...many(40));
+    r.configChanged();
+    await run(45_000);
+    expect(c).toHaveBeenCalledTimes(1);
+    await run(15_000);
+    expect(c).toHaveBeenCalledTimes(2);
   });
 
   it('keeps a part of the day for references without a value', async () => {
@@ -491,7 +523,7 @@ describe('the budget', () => {
     resolver(c, { inUse: () => refs }).start();
     await run(50 * MIN);
     expect(c).not.toHaveBeenCalled();
-    await run(11 * MIN);
+    await run(12 * MIN);
     expect(c.mock.calls.map(([, asked]) => asked.length)).toEqual([1, 39]);
   });
 
@@ -843,6 +875,16 @@ describe('the state file', () => {
     expect(c).toHaveBeenCalledTimes(times);
   });
 
+  it.each(['true', 1, {}, null, false])('ignores a malformed `asked`: %j', async (asked) => {
+    const lookup = { at: Date.now() - MIN, cost: 8, asked } as unknown as LookupRecord;
+    write({ lookups: [lookup, lookup, lookup] });
+    const c = client({ [A]: { value: 'aaaa' } });
+    resolver(c).start();
+    await run(1000);
+    expect(c).not.toHaveBeenCalled();
+    expect(fs.readFileSync(onePasswordStatePath(), 'utf8')).not.toContain('asked');
+  });
+
   it('is damaged, not missing, when it cannot be read', () => {
     fs.mkdirSync(onePasswordStatePath(), { recursive: true });
     expect(loadOnePasswordState()).toEqual({ status: 'damaged' });
@@ -1148,6 +1190,22 @@ describe('another token, or none', () => {
     expect(r.status().references.get(A)).toMatchObject({ state: 'stale', code: 'unreachable' });
   });
 
+  it.each([undefined, TOKEN])(
+    'reads what was added to the config by hand (before: %s)',
+    async (token) => {
+      const refs = [A];
+      const c = client(valued([A, B]));
+      const r = resolver(c, { inUse: () => refs, token });
+      r.start();
+      await run(1000);
+      refs.push(B);
+      r.setToken(OTHER);
+      await run(ASKED_GATHER_MS + 100);
+      expect(r.lookup(A, true)?.value).toBe('aaaa');
+      expect(r.lookup(B, true)?.value).toBe('aaaa');
+    },
+  );
+
   it('saving one does not end the wait between refreshes by hand', async () => {
     const r = resolver(client({ [A]: { value: 'aaaa' } }));
     r.start();
@@ -1338,6 +1396,28 @@ describe("the operator's changes", () => {
     expect(c.mock.calls.slice(4).map(([, asked]) => asked)).toEqual([agents.slice(2)]);
   });
 
+  it('include saving a reference an agent brought in, which then waits no longer', async () => {
+    const [D, ...more] = many(4);
+    const refs = [A];
+    const c = client(valued([A, D, ...more]));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    for (const ref of more) {
+      refs.push(ref);
+      r.lookup(ref);
+      await run(1500);
+    }
+    refs.push(D);
+    r.lookup(D);
+    await run(1500);
+    expect(c).toHaveBeenCalledTimes(3);
+    r.configChanged([D, A, 'op://v/not/used']);
+    await run(ASKED_GATHER_MS + 100);
+    expect(c.mock.calls.slice(3).map(([, asked]) => asked)).toEqual([[D]]);
+    expect(saved().lookups.at(-1)!.asked).toBe(true);
+  });
+
   it('that cannot be read from the config change nothing', async () => {
     const c = client(valued([A]));
     let broken = false;
@@ -1434,6 +1514,177 @@ describe('refreshing by hand', () => {
     await run(0);
     expect(c).toHaveBeenCalledTimes(3);
     expect(r.status().refreshedAt).toBeDefined();
+  });
+
+  it('shares a lookup of everything that is running anyway', async () => {
+    const ends: (() => void)[] = [];
+    const c = vi.fn(
+      (_t: string, asked: string[]): Promise<LookupOutcome> =>
+        new Promise((resolve) => {
+          const results = new Map(Object.entries(valued(asked)));
+          ends.push(() => resolve({ ok: true, requests: 3, signedIn: true, results }));
+        }),
+    );
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    for (const wait of [1000, 6 * HOUR]) {
+      await run(wait);
+      expect(r.refreshNow()).toEqual({ ok: true, joined: true });
+      ends.at(-1)!();
+      await run(5000);
+    }
+    expect(c.mock.calls.map(([, asked]) => asked)).toEqual([
+      [A, B],
+      [A, B],
+    ]);
+  });
+
+  it('makes one lookup at a time, also when another was about to start', async () => {
+    const refs = [A];
+    const ends: (() => void)[] = [];
+    const c = vi.fn(
+      (_t: string, asked: string[]): Promise<LookupOutcome> =>
+        new Promise((resolve) => {
+          const results = new Map(Object.entries(valued(asked)));
+          ends.push(() => resolve({ ok: true, requests: 3, signedIn: true, results }));
+        }),
+    );
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    ends[0]();
+    await run(1000);
+    refs.push(B);
+    r.configChanged();
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    await run(20_000);
+    expect(c.mock.calls.map(([, asked]) => asked)).toEqual([[A], [A, B]]);
+    ends[1]();
+    await run(5000);
+    expect(c).toHaveBeenCalledTimes(2);
+  });
+
+  describe('while only some are being looked up', () => {
+    /** A and B loaded, and a lookup of `added` running until `end` is called. */
+    const during = async (state?: Partial<LookupState>) => {
+      if (state) write(state);
+      const refs = [A, B];
+      const ends: ((o?: LookupOutcome) => void)[] = [];
+      let now = 0;
+      let most = 0;
+      const c = vi.fn((_t: string, asked: string[]): Promise<LookupOutcome> => {
+        most = Math.max(most, ++now);
+        const good: LookupOutcome = {
+          ok: true,
+          requests: 3,
+          signedIn: true,
+          results: new Map(Object.entries(valued(asked))),
+        };
+        return new Promise((resolve) => {
+          const end = (o: LookupOutcome = good) => {
+            now--;
+            resolve(o);
+          };
+          if (c.mock.calls.length === 1) end();
+          else ends.push(end);
+        });
+      });
+      const r = resolver(c, { inUse: () => refs });
+      r.start();
+      await run(1000);
+      const added = 'op://v/i/added';
+      refs.push(added);
+      r.configChanged();
+      await run(ASKED_GATHER_MS + 100);
+      const asked = () => c.mock.calls.slice(1).map(([, x]) => x);
+      expect(asked()).toEqual([[added]]);
+      return { r, refs, added, ends, asked, most: () => most };
+    };
+
+    it('reads the rest after it, once for any number of clicks', async () => {
+      const { r, added, ends, asked, most } = await during();
+      expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+      expect(r.refreshNow()).toEqual({ ok: true, joined: true });
+      await run(1000);
+      expect(asked()).toHaveLength(1);
+      ends[0]();
+      await run(100);
+      expect(asked()).toEqual([[added], [A, B, added]]);
+      expect(r.refreshNow()).toEqual({ ok: true, joined: true });
+      ends[1]();
+      await run(5000);
+      expect(asked()).toHaveLength(2);
+      expect(most()).toBe(1);
+      expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'cooldown' });
+    });
+
+    it('also when that one fails', async () => {
+      const { r, added, ends, asked } = await during();
+      r.refreshNow();
+      await run(1000);
+      ends[0]({ ok: false, code: 'timeout', requests: 1, signedIn: false });
+      await run(100);
+      // One reference first, as after any failure.
+      expect(asked()).toEqual([[added], [A]]);
+      expect(r.refreshNow()).toEqual({ ok: true, joined: true });
+      ends[1]();
+      await run(100);
+      expect(asked()[2]).toEqual([A, B, added]);
+      ends[2]({ ok: false, code: 'timeout', requests: 1, signedIn: false });
+      // That was it: from here on it is a retry like any other.
+      await run(10_000);
+      expect(asked()).toHaveLength(3);
+    });
+
+    it('does not wait for a reference that is no longer used', async () => {
+      const { r, refs, added, ends, asked } = await during();
+      r.refreshNow();
+      refs.splice(1, 1);
+      ends[0]();
+      await run(100);
+      expect(asked()[1]).toEqual([A, added]);
+      ends[1]();
+      await run(REFRESH_COOLDOWN_MS);
+      refs.push(B);
+      r.configChanged();
+      await run(ASKED_GATHER_MS + 100);
+      expect(asked()[2]).toEqual([B]);
+      expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    });
+
+    it('is refused when the rest can no longer be read today', async () => {
+      const { r, ends, asked } = await during({
+        lookups: [{ at: Date.now() - HOUR, cost: REFRESH_BUDGET - lookupCost(2) - 1 }],
+      });
+      // Only what is being read already has no value.
+      expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'budget' });
+      ends[0]();
+      await run(5000);
+      expect(asked()).toHaveLength(1);
+    });
+
+    it('is refused so soon after another', async () => {
+      const refs = [A];
+      let end: (() => void) | undefined;
+      const c = vi.fn((_t: string, asked: string[]): Promise<LookupOutcome> => {
+        const good = { ok: true as const, requests: 3, signedIn: true };
+        const results = new Map(Object.entries(valued(asked)));
+        return new Promise((resolve) => {
+          if (asked.includes(B)) end = () => resolve({ ...good, results });
+          else resolve({ ...good, results });
+        });
+      });
+      const r = resolver(c, { inUse: () => refs });
+      r.start();
+      await run(1000);
+      r.refreshNow();
+      await run(1000);
+      refs.push(B);
+      r.configChanged();
+      await run(ASKED_GATHER_MS + 100);
+      expect(end).toBeDefined();
+      expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'cooldown' });
+    });
   });
 
   it('is refused while 1Password limits requests', async () => {

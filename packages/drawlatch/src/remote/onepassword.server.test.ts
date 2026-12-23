@@ -1395,6 +1395,13 @@ describe('the dashboard', () => {
     cfg.callers.alice.env = { FREE: 'op://Drawlatch/svc/env' };
     saveRemoteConfig(cfg);
     await look();
+    const { references } = JSON.parse(
+      await (await fetch(`${base}/api/admin/1password`, { headers: { cookie } })).text(),
+    ) as AdminOnePassword;
+    // Says so, which also tells the page that there is nothing to poll for.
+    expect(references.filter((r) => r.state === 'waiting').map((r) => r.reason)).toEqual(
+      Array(2).fill('Read when its caller connects, or with Refresh now.'),
+    );
     await new Promise((resolve) => setTimeout(resolve, 1300));
     expect(lookups).toEqual([[REF], [REF]]);
   });
@@ -1439,6 +1446,23 @@ describe('the dashboard', () => {
     });
     expect(res.status).toBe(200);
     await vi.waitFor(() => expect(lookups).toEqual([[REF2]]), 3000);
+    // Saving what the agent brought in makes it the operator's.
+    const save = await fetch(`${base}/api/admin/callers/alice/connections/one/secrets`, {
+      method: 'PUT',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secrets: { ONE: REF } }),
+    });
+    expect(save.status).toBe(200);
+    await vi.waitFor(() => expect(lookups).toEqual([[REF2], [REF]]), 3000);
+  });
+
+  it('a reference that is about to be read has no such note', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot(config(), true, { token: undefined });
+    const { view } = await (await signIn(base))('PUT', '/token', { token: TOKEN });
+    expect(view!.references).toEqual([
+      { ref: REF, state: 'waiting', uses: [expect.anything() as unknown] },
+    ]);
   });
 
   it('what a new caller uses is looked up at once', async () => {

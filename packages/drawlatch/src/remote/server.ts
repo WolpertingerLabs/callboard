@@ -67,7 +67,7 @@ import { IngestorManager } from './ingestors/index.js';
 import { callerRequiredSecrets, listConnectionTemplates } from '../shared/connections.js';
 import { googleBootNotes } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
-import { lookupReference, setReferenceLookup } from '../shared/op-reference.js';
+import { lookupReference, parseReference, setReferenceLookup } from '../shared/op-reference.js';
 import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
 import { workerLookup } from './onepassword/client.js';
 import { RUN_STARTED_AT } from './onepassword/state.js';
@@ -1226,9 +1226,10 @@ export function createApp(options: CreateAppOptions = {}) {
       ingestorManager: () => app.locals.ingestorManager as IngestorManager,
       loadConfig: () => options.config ?? loadRemoteConfig(),
       resolveRoutesForCaller,
-      refreshCaller: (alias) => {
+      refreshCaller: (alias, saved = []) => {
         // First: the operator made this change, not an agent.
-        options.onePassword?.configChanged();
+        const refs = saved.map(parseReference).flatMap((p) => ('ref' in p ? [p.ref] : []));
+        options.onePassword?.configChanged(refs);
         refreshCallerSessions(alias);
       },
       reloadPeer,
