@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { LookupOutcome, ReferenceResult } from './client.js';
 import {
   APPLY_RETRY_MS,
+  ASKED_GATHER_MS,
   BURST_GAP_MS,
   DAMAGED_SPEND,
   lookupCost,
@@ -378,10 +379,26 @@ describe('the budget', () => {
     const r = resolver(c);
     r.start();
     await run(1000);
-    expect(saved().references[A].code).toBe('budget_paused');
+    // Its own reason, and when it goes on: not the daily limit.
+    expect(saved().references[A].code).toBe('spaced_out');
+    const { pause } = r.status();
+    expect(pause!.reason).toBe('spacing');
+    expect(pause!.until! - Date.now()).toBeGreaterThan(BURST_GAP_MS - MIN);
+    expect(pause!.until! - Date.now()).toBeLessThanOrEqual(BURST_GAP_MS);
+    expect(logged.join()).not.toContain('daily limit');
     await run(BURST_GAP_MS);
     expect(c).toHaveBeenCalledTimes(1);
     expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('keeps the reason of a failure whose retries are spaced out', async () => {
+    const c = client('unreachable');
+    const r = resolver(c);
+    r.start();
+    await run(4 * MIN);
+    expect(c).toHaveBeenCalledTimes(3);
+    expect(r.status().pause).toMatchObject({ reason: 'spacing' });
+    expect(r.status().references.get(A)).toMatchObject({ state: 'failed', code: 'unreachable' });
   });
 
   it('waits for spent requests to expire', async () => {
@@ -976,19 +993,148 @@ describe('another token, or none', () => {
     expect(r.lookup(A)?.value).toBe('aaaa');
   });
 
-  it('spaces out one token after another', async () => {
+  it('tries each new token promptly, once per pause in the changes', async () => {
     const c = client({ [A]: { value: 'aaaa' } });
     const r = resolver(c);
     r.start();
     await run(1000);
     for (let i = 0; i < 6; i++) {
       r.setToken(`ops_${i}`);
+      await run(300);
+      r.setToken(`ops_${i}b`);
       await run(1000);
     }
+    expect(c.mock.calls.map(([t]) => t).slice(1)).toEqual(
+      [0, 1, 2, 3, 4, 5].map((i) => `ops_${i}b`),
+    );
+    expect(r.status()).not.toHaveProperty('pause');
+  });
+
+  it('one set after a removal is used promptly, however often', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    for (let i = 0; i < 5; i++) {
+      r.setToken(undefined);
+      await run(5000);
+      r.setToken(TOKEN);
+      await run(ASKED_GATHER_MS);
+      expect(r.lookup(A)?.value).toBe('aaaa');
+    }
+    expect(c).toHaveBeenCalledTimes(6);
+  });
+
+  it('the token in use, saved again, changes nothing', async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    let answer!: (o: LookupOutcome) => void;
+    const c = vi.fn((_t: string, _r: string[], signal?: AbortSignal): Promise<LookupOutcome> => {
+      signals.push(signal);
+      return new Promise((resolve) => (answer = resolve));
+    });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    r.setToken(TOKEN);
+    expect(signals[0]!.aborted).toBe(false);
+    answer({ ok: true, results: new Map([[A, { value: 'aaaa' }]]), requests: 3, signedIn: true });
+    await run(0);
+    const before = r.status();
+    for (let i = 0; i < 5; i++) r.setToken(TOKEN);
+    await run(HOUR);
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status()).toMatchObject({ spent: before.spent, earlierTokenInUse: false });
+  });
+
+  it('re-reads what has a value within the refresh limit, and says it is not done yet', async () => {
+    const refs = many(60); // 185 requests each time
+    const c = client(valued(refs));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    r.setToken('ops_1');
+    await run(1000);
+    expect(c).toHaveBeenCalledTimes(2);
+    expect(r.status().earlierTokenInUse).toBe(false);
+    // 555 would be more than 500, though less than 800.
+    r.setToken('ops_2');
+    await run(HOUR);
+    expect(c).toHaveBeenCalledTimes(2);
+    expect(r.status()).toMatchObject({ earlierTokenInUse: true, pause: { reason: 'budget' } });
+    expect(r.lookup(refs[0])?.value).toBe('aaaa');
+    expect(r.status().references.get(refs[0])).toMatchObject({ state: 'ok' });
+    // Then it is made, by itself.
+    await run(23 * HOUR + MIN);
+    expect(c.mock.calls.at(-1)![0]).toBe('ops_2');
+    expect(r.status().earlierTokenInUse).toBe(false);
+  });
+
+  it('reads what has no value at once, when the rest has to wait', async () => {
+    const refs = [...many(60), B];
+    write({ lookups: [{ at: Date.now() - HOUR, cost: 200 }] });
+    const c = client({ ...valued(refs), [B]: { code: 'not_found' } }, valued(refs));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    r.setToken(OTHER);
+    await run(1000);
+    expect(c.mock.calls.slice(1)).toEqual([[OTHER, [B], expect.any(AbortSignal)]]);
+    expect(r.lookup(B)?.value).toBe('aaaa');
+    expect(r.status()).toMatchObject({ earlierTokenInUse: true, pause: { reason: 'budget' } });
+    await run(2 * HOUR);
+    expect(c).toHaveBeenCalledTimes(2);
+  });
+
+  it('a probe for values that are there counts as a refresh too', async () => {
+    const c = client(valued([A, B]), 'unreachable', valued([A, B]));
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    await run(1000);
+    write({});
+    r.setToken(OTHER);
+    await run(1000);
+    expect(c).toHaveBeenCalledTimes(2);
+    (r as unknown as { lookups: LookupState['lookups'] }).lookups.push({
+      at: (r as unknown as { time(): number }).time(),
+      cost: REFRESH_BUDGET - 20,
+    });
+    await run(2 * HOUR);
+    expect(c).toHaveBeenCalledTimes(2);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('after a failure it is retried like any other lookup', async () => {
+    const c = client({ [A]: { value: 'aaaa' } }, 'unreachable');
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    r.setToken(OTHER);
+    await run(1000);
+    expect(c).toHaveBeenCalledTimes(2);
+    await run(28_000);
+    expect(c).toHaveBeenCalledTimes(2);
+    await run(2_000);
+    expect(c).toHaveBeenCalledTimes(3);
+    // Spaced out again; why the last one failed is still what is shown.
+    await run(2 * MIN);
     expect(c).toHaveBeenCalledTimes(3);
     expect(r.status().pause).toMatchObject({ reason: 'spacing' });
-    await run(BURST_GAP_MS);
-    expect(c.mock.calls.at(-1)![0]).toBe('ops_5');
+    expect(r.status().references.get(A)).toMatchObject({ state: 'stale', code: 'unreachable' });
+  });
+
+  it('saving one does not end the wait between refreshes by hand', async () => {
+    const r = resolver(client({ [A]: { value: 'aaaa' } }));
+    r.start();
+    await run(1000);
+    expect(r.refreshNow()).toMatchObject({ ok: true });
+    await run(0);
+    r.setToken(OTHER);
+    await run(1000);
+    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'cooldown' });
+    r.setToken(undefined);
+    r.setToken(TOKEN);
+    await run(1000);
+    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'cooldown' });
   });
 
   it('logs neither token', async () => {
@@ -997,6 +1143,171 @@ describe('another token, or none', () => {
     r.setToken(OTHER);
     await run(1000);
     expect(logged.join() + fs.readFileSync(onePasswordStatePath(), 'utf8')).not.toContain('canary');
+  });
+});
+
+describe("the operator's changes", () => {
+  /** A daemon with one reference loaded, and a way to add more. */
+  const started = async (c: ResolverOptions['client']) => {
+    const refs = [A];
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    const add = (...more: string[]) => {
+      refs.push(...more);
+      for (const ref of more) r.lookup(ref);
+    };
+    return { r, add };
+  };
+
+  it('are looked up promptly, however many, and only what is new', async () => {
+    const more = many(8);
+    const c = client(valued([A, ...more]));
+    const { r, add } = await started(c);
+    for (const ref of more) {
+      add(ref);
+      await run(ASKED_GATHER_MS);
+      expect(c.mock.calls.at(-1)![1]).toEqual([ref]);
+      expect(r.lookup(ref)?.value).toBe('aaaa');
+      await run(20_000);
+    }
+    expect(c).toHaveBeenCalledTimes(9);
+    expect(r.status()).not.toHaveProperty('pause');
+  });
+
+  it('made in quick succession are one lookup', async () => {
+    const more = many(5);
+    const c = client(valued([A, ...more]));
+    const { add } = await started(c);
+    for (const ref of more) {
+      add(ref);
+      await run(ASKED_GATHER_MS - 100);
+    }
+    expect(c).toHaveBeenCalledTimes(1);
+    await run(200);
+    expect(c.mock.calls.slice(1).map(([, refs]) => refs)).toEqual([more]);
+  });
+
+  it('do not wait for a retry; an answer then brings the rest', async () => {
+    const c = client('auth_failed', valued([A, B]));
+    const { r, add } = await started(c);
+    add(B);
+    await run(ASKED_GATHER_MS + 100);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A], [B], [A]]);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('that fail are retried with the usual waits, not at once', async () => {
+    const c = client(valued([A]), 'unreachable');
+    const { add } = await started(c);
+    add(B);
+    await run(ASKED_GATHER_MS + 20_000);
+    expect(c).toHaveBeenCalledTimes(2);
+  });
+
+  it('made while a lookup is running still count when that one fails', async () => {
+    const ends: ((o: LookupOutcome) => void)[] = [];
+    const c = vi.fn(
+      (_t: string, _r: string[]): Promise<LookupOutcome> =>
+        new Promise((resolve) => ends.push(resolve)),
+    );
+    const { add } = await started(c);
+    add(B);
+    await run(5000);
+    expect(c).toHaveBeenCalledTimes(1);
+    ends[0]({ ok: false, code: 'auth_failed', requests: 1, signedIn: false });
+    await run(1000);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A], [B]]);
+  });
+
+  it('wait for the daily budget, and say so', async () => {
+    write({ lookups: [{ at: Date.now() - HOUR, cost: TOTAL_BUDGET - 10 }] });
+    const c = client(valued([A, B]));
+    const { r, add } = await started(c);
+    add(B);
+    await run(HOUR);
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status().references.get(B)).toMatchObject({ state: 'failed', code: 'budget_paused' });
+    expect(r.status().pause).toMatchObject({ reason: 'budget' });
+    expect(saved().resumesAt).toBeDefined();
+  });
+
+  it('wait while 1Password limits requests, and say so', async () => {
+    const c = client('rate_limited', valued([A, B]));
+    const { r, add } = await started(c);
+    add(B);
+    await run(59 * MIN);
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status().references.get(B)).toMatchObject({ code: 'rate_limited' });
+    await run(2 * MIN);
+    expect(r.lookup(B)?.value).toBe('aaaa');
+  });
+
+  it('do not include what is there at the next start: a restart is spaced out', async () => {
+    const c = client(valued([A, B, ...many(3)]));
+    const { r, add } = await started(c);
+    for (const ref of [B, ...many(3)]) {
+      add(ref);
+      await run(2000);
+    }
+    expect(c).toHaveBeenCalledTimes(5);
+    r.stop();
+    const again = client(valued([A]));
+    const next = resolver(again);
+    next.start();
+    await run(MIN);
+    expect(again).not.toHaveBeenCalled();
+    expect(next.status().references.get(A)).toMatchObject({ code: 'spaced_out' });
+  });
+
+  // The guarantee behind all of it.
+  it.each([
+    ['references added one by one', 1],
+    ['60 references, tokens in turn', 60],
+    ['60 references, the token removed and set', 60],
+    ['a mix of everything', 35],
+  ])('never use more than the daily budget: %s', async (how, n) => {
+    const refs = many(n);
+    const spent: { at: number; cost: number }[] = [];
+    let calls = 0;
+    const r = resolver(
+      (_t, asked) => {
+        spent.push({ at: Date.now(), cost: lookupCost(asked.length) });
+        const use = { requests: 3, signedIn: true };
+        return Promise.resolve(
+          how === 'a mix of everything' && ++calls % 3 === 0
+            ? { ok: false, code: 'timeout', ...use }
+            : { ok: true, results: new Map(Object.entries(valued(asked))), ...use },
+        );
+      },
+      { inUse: () => refs },
+    );
+    r.start();
+    const mixed = how === 'a mix of everything';
+    for (let i = 0; i < 30 * 12; i++) {
+      await run(5 * MIN);
+      if (how.startsWith('references') || (mixed && i % 7 === 0)) {
+        refs.push(`op://v/new/f${i}`);
+        r.lookup(refs.at(-1)!);
+      }
+      if (how.includes('tokens in turn') || (mixed && i % 5 === 0)) r.setToken(`ops_${i % 2}`);
+      if (how.includes('removed') || (mixed && i % 11 === 0)) {
+        r.setToken(undefined);
+        r.setToken('ops_x');
+      }
+      if (mixed) r.refreshNow();
+    }
+    expect(spent.length).toBeGreaterThan(2);
+    let most = 0;
+    for (const { at } of spent) {
+      const day = spent.filter((s) => s.at >= at && s.at < at + 24 * HOUR);
+      most = Math.max(
+        most,
+        day.reduce((sum, s) => sum + s.cost, 0),
+      );
+    }
+    expect(most).toBeLessThanOrEqual(TOTAL_BUDGET);
+    expect(most).toBeGreaterThan(REFRESH_BUDGET - lookupCost(60));
   });
 });
 
@@ -1079,19 +1390,16 @@ describe('refreshing by hand', () => {
     expect(c.mock.calls[1][1]).toEqual([B]);
   });
 
-  it('is refused when several lookups were just made', async () => {
-    let refs = [A];
-    const c = client(valued([A, B, 'op://v/i/c']));
-    const r = resolver(c, { inUse: () => refs });
+  it('is not spaced out', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    const r = resolver(c);
     r.start();
-    await run(1000);
-    for (const ref of [B, 'op://v/i/c']) {
-      refs = [...refs, ref];
-      r.lookup(ref);
-      await run(1000);
+    for (let i = 0; i < 6; i++) {
+      await run(REFRESH_COOLDOWN_MS + 1000);
+      expect(r.refreshNow()).toEqual({ ok: true, joined: false });
     }
-    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'spacing' });
-    expect(c).toHaveBeenCalledTimes(3);
+    await run(0);
+    expect(c).toHaveBeenCalledTimes(7);
   });
 
   it('says when there are too many references for any day', async () => {

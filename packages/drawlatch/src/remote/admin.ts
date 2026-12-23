@@ -30,6 +30,8 @@ import {
   getEnvFilePath,
   getRemoteConfigPath,
   resolveCallerRoutesChecked,
+  resolveSecrets,
+  type CallerConfig,
   type RemoteServerConfig,
 } from '../shared/config.js';
 import {
@@ -38,6 +40,7 @@ import {
   listConnectionTemplates,
   loadConnection,
 } from '../shared/connections.js';
+import { secretNotes } from '../shared/op-reference.js';
 import { validateGoogleSelection } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
 import { callerFingerprint } from '../shared/crypto/key-manager.js';
@@ -186,6 +189,27 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   }
 
   /**
+   * Which of these secrets of a caller are 1Password references without a
+   * value now: configured, but not usable. Only for connections it has
+   * enabled: asking about a reference nothing uses would look it up.
+   */
+  function unavailableOf(names: string[], alias: string, caller: CallerConfig): string[] {
+    const env = resolveSecrets(caller.env ?? {}, undefined, undefined, true);
+    const wanted = Object.fromEntries(names.map((name) => [name, `\${${name}}`]));
+    return [...(secretNotes(resolveSecrets(wanted, env, alias, true))?.unavailable ?? [])];
+  }
+
+  /** The caller's secrets by name, for a list: never a value. */
+  function secretRefs(names: string[], alias: string, caller: CallerConfig): AdminSecretRef[] {
+    const unavailable = unavailableOf(names, alias, caller);
+    return names.map((name) => ({
+      name,
+      present: isSecretSetForCaller(name, alias, caller.env),
+      ...(unavailable.includes(name) && { unavailable: true }),
+    }));
+  }
+
+  /**
    * Per-connection auth for one caller, after its oauth2Overrides, plus the
    * connections the daemon drops for it. Scope names and the admin-set
    * subject only; never a secret, token, or fingerprint.
@@ -282,6 +306,9 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       for (const s of optionalSecrets) {
         optionalSecretsSet[s] = isSecretSetForCaller(s, req.params.alias, caller.env);
       }
+      const unavailable = enabled.has(t.alias)
+        ? unavailableOf([...requiredSecrets, ...optionalSecrets], req.params.alias, caller)
+        : [];
       return {
         ...t,
         requiredSecrets,
@@ -289,6 +316,7 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
         enabled: enabled.has(t.alias),
         requiredSecretsSet,
         optionalSecretsSet,
+        ...(unavailable.length > 0 && { unavailableSecrets: unavailable }),
         ...(enabled.has(t.alias) && auth.has(t.alias) && { callerAuth: auth.get(t.alias) }),
         ...(enabled.has(t.alias) && dropped.has(t.alias) && { problem: dropped.get(t.alias) }),
       };
@@ -319,14 +347,8 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       const requiredNames = tpl ? callerRequiredSecrets(tpl, caller) : [];
       const optionalNames = tpl ? callerOptionalSecrets(tpl, caller) : [];
 
-      const requiredSecrets: AdminSecretRef[] = requiredNames.map((name) => ({
-        name,
-        present: isSecretSetForCaller(name, req.params.alias, caller.env),
-      }));
-      const optionalSecrets: AdminSecretRef[] = optionalNames.map((name) => ({
-        name,
-        present: isSecretSetForCaller(name, req.params.alias, caller.env),
-      }));
+      const requiredSecrets = secretRefs(requiredNames, req.params.alias, caller);
+      const optionalSecrets = secretRefs(optionalNames, req.params.alias, caller);
 
       // Listener params go through the same projection as the listener
       // tools (listener-redaction.ts): only keys the schema declares as
@@ -473,24 +495,13 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
       for (const connectionAlias of caller.connections) {
         const tpl = tplMap.get(connectionAlias);
         if (!tpl) continue; // custom connector — no template-defined secrets to enumerate
-        for (const name of callerRequiredSecrets(tpl, caller)) {
-          out.push({
-            callerAlias,
-            connection: connectionAlias,
-            name,
-            required: true,
-            present: isSecretSetForCaller(name, callerAlias, caller.env),
-          });
-        }
-        for (const name of callerOptionalSecrets(tpl, caller)) {
-          out.push({
-            callerAlias,
-            connection: connectionAlias,
-            name,
-            required: false,
-            present: isSecretSetForCaller(name, callerAlias, caller.env),
-          });
-        }
+        const add = (names: string[], required: boolean): void => {
+          for (const ref of secretRefs(names, callerAlias, caller)) {
+            out.push({ callerAlias, connection: connectionAlias, required, ...ref });
+          }
+        };
+        add(callerRequiredSecrets(tpl, caller), true);
+        add(callerOptionalSecrets(tpl, caller), false);
       }
     }
 

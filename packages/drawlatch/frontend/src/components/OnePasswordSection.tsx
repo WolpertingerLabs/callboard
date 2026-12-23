@@ -38,6 +38,21 @@ export const REFERENCE_STATE: Record<
   waiting: { label: 'Not read yet', badge: 'badge-muted' },
 };
 
+/** Those that need attention first; otherwise as listed. */
+const REFERENCE_ORDER: AdminOnePasswordReference['state'][] = ['failed', 'stale', 'waiting', 'ok'];
+const byAttention = (a: AdminOnePasswordReference, b: AdminOnePasswordReference): number =>
+  REFERENCE_ORDER.indexOf(a.state) - REFERENCE_ORDER.indexOf(b.state);
+
+interface Refusal {
+  error: string;
+  /** It ends by itself then (epoch ms). */
+  until?: number;
+}
+
+/**
+ * While the daemon is down only an open dialog is shown: what was typed stays,
+ * and a save in progress can still say how it went.
+ */
 export default function OnePasswordSection({ children }: { children: ReactNode }) {
   const { daemon } = useDaemon();
   const toast = useToast();
@@ -48,14 +63,17 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
 
   const { refresh: reload } = usePolling(
     async (ctx) => {
       const res = await api.onePassword();
       if (!ctx.active()) return;
       if (isDaemonDown(res)) {
-        setError(res.error);
+        // 404: a daemon from before this panel. Nothing is wrong with it.
+        const unknown = res.status === 404;
+        if (unknown) setView(null);
+        setError(unknown ? null : res.error);
         return;
       }
       setView(res);
@@ -66,10 +84,11 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
   );
 
   const refreshNow = async () => {
+    if (refreshing || view?.lookingUp) return;
     setRefreshing(true);
     const res = await api.refreshOnePassword();
     setRefreshing(false);
-    setRefreshError(res.ok ? null : res.error);
+    setRefusal(res.ok ? null : res);
     // Refused: the view says until when.
     if (res.ok) setView(res.data);
     void reload();
@@ -86,7 +105,7 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
       return;
     }
     setView(res.data);
-    setRefreshError(null);
+    setRefusal(null);
     setDialog(null);
     toast.show('1Password token removed');
   };
@@ -98,19 +117,20 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
       view.references.length > 0 ||
       view.malformed.length > 0);
 
+  const up = daemon !== 'down';
   return (
     <>
-      {error && (
+      {up && error && (
         <div className="banner banner-warn" role="status">
           <AlertTriangle size={14} aria-hidden="true" />
           <span>Couldn&apos;t load the 1Password status: {error}</span>
         </div>
       )}
-      {view && inUse && (
+      {up && view && inUse && (
         <Panel
           view={view}
           refreshing={refreshing}
-          refreshError={refreshError}
+          refusal={refusal}
           onRefresh={() => void refreshNow()}
           onSetToken={() => setDialog('token')}
           onRemoveToken={() => {
@@ -119,8 +139,8 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
           }}
         />
       )}
-      {children}
-      {view && !inUse && (
+      {up && children}
+      {up && view && !inUse && (
         <p className="dl-op-hint">
           Keep secrets in 1Password? Drawlatch can read them from a vault, using{' '}
           <code>op://vault/item/field</code> as a secret&apos;s value.{' '}
@@ -136,7 +156,7 @@ export default function OnePasswordSection({ children }: { children: ReactNode }
           onClose={() => setDialog(null)}
           onSaved={(next) => {
             setView(next);
-            setRefreshError(null);
+            setRefusal(null);
             setDialog(null);
             void reload();
             toast.show('1Password token saved');
@@ -169,20 +189,13 @@ const TOKEN_BADGE = {
 interface PanelProps {
   view: AdminOnePassword;
   refreshing: boolean;
-  refreshError: string | null;
+  refusal: Refusal | null;
   onRefresh: () => void;
   onSetToken: () => void;
   onRemoveToken: () => void;
 }
 
-function Panel({
-  view,
-  refreshing,
-  refreshError,
-  onRefresh,
-  onSetToken,
-  onRemoveToken,
-}: PanelProps) {
+function Panel({ view, refreshing, refusal, onRefresh, onSetToken, onRemoveToken }: PanelProps) {
   const now = useNow(1_000);
   const titleId = useId();
   const { token, references, malformed, budget, pause, lookingUp } = view;
@@ -205,7 +218,8 @@ function Panel({
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={onRefresh}
-              disabled={busy}
+              // Not `disabled`: that would drop the focus.
+              aria-disabled={busy || undefined}
             >
               {busy ? (
                 <Loader2 size={13} className="spinner" aria-hidden="true" />
@@ -230,9 +244,9 @@ function Panel({
         </div>
       </div>
 
-      {refreshError && (
+      {refusal && (refusal.until === undefined || now < refusal.until) && (
         <div className="modal-error" role="alert">
-          {refreshError}
+          {refusal.error}
         </div>
       )}
       {token.outside && (
@@ -255,6 +269,8 @@ function Panel({
                 ). Values already loaded stay in use.
               </>
             )}
+            {view.earlierTokenInUse &&
+              ' Some were read with the earlier token: the new one has not been tried for them yet.'}
           </span>
         </p>
       )}
@@ -300,21 +316,6 @@ function Panel({
             )}
           </summary>
           <ul>
-            {references.map((r) => (
-              <li key={r.ref}>
-                <div className="dl-op-ref-head">
-                  <span className="mono dl-op-ref">{r.ref}</span>
-                  <span className={`badge ${REFERENCE_STATE[r.state].badge}`}>
-                    {REFERENCE_STATE[r.state].label}
-                  </span>
-                </div>
-                {r.reason && <p className="dl-op-reason">{r.reason}</p>}
-                <Uses uses={r.uses} />
-                {r.loadedAt !== undefined && r.state !== 'failed' && (
-                  <span className="dl-op-when">Value read {timeAgo(r.loadedAt, now)}</span>
-                )}
-              </li>
-            ))}
             {malformed.length > 0 && (
               <li>
                 <div className="dl-op-ref-head">
@@ -327,6 +328,26 @@ function Panel({
                 <Uses uses={malformed} />
               </li>
             )}
+            {[...references].sort(byAttention).map((r) => (
+              <li key={r.ref}>
+                <div className="dl-op-ref-head">
+                  <span className="mono dl-op-ref">{r.ref}</span>
+                  <span className={`badge ${REFERENCE_STATE[r.state].badge}`}>
+                    {REFERENCE_STATE[r.state].label}
+                  </span>
+                </div>
+                {r.reason && (
+                  <p className="dl-op-reason">
+                    {r.reason}
+                    <RetryNote at={r.retryAt} />
+                  </p>
+                )}
+                <Uses uses={r.uses} />
+                {r.loadedAt !== undefined && r.state !== 'failed' && (
+                  <span className="dl-op-when">Value read {timeAgo(r.loadedAt, now)}</span>
+                )}
+              </li>
+            ))}
           </ul>
         </details>
       )}
@@ -341,6 +362,17 @@ const PAUSE_TEXT: Record<NonNullable<AdminOnePassword['pause']>['reason'], strin
   too_many_references:
     'There are too many references for the daily request limit (165 at most), so none is looked up. Remove some.',
 };
+
+/** When a reference that is held back is looked up again. */
+export function RetryNote({ at }: { at: number | undefined }) {
+  if (at === undefined) return null;
+  return (
+    <>
+      {' '}
+      It is looked up again at <Clock at={at} />.
+    </>
+  );
+}
 
 function Clock({ at }: { at: number }) {
   const d = new Date(at);
@@ -454,7 +486,10 @@ function TokenDialog({
     const res = await api.setOnePasswordToken(text);
     setSaving(false);
     if (res.ok) onSaved(res.data);
-    else setError(res.error);
+    // No answer: it may have arrived all the same.
+    else if (res.status === undefined) {
+      setError(`${res.error} The token may not have been saved. Save it again once it is back.`);
+    } else setError(res.error);
   };
 
   return (
@@ -507,7 +542,8 @@ function TokenDialog({
             id={`${id}-token`}
             className="input mono"
             type="password"
-            autoComplete="off"
+            // Browsers offer saved passwords in spite of "off".
+            autoComplete="new-password"
             spellCheck={false}
             placeholder="ops_…"
             value={value}

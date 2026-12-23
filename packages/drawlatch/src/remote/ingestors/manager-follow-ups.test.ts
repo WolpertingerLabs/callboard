@@ -14,7 +14,7 @@ import {
 } from '../../shared/config.js';
 import { setReferenceLookup } from '../../shared/op-reference.js';
 import { BaseIngestor } from './base-ingestor.js';
-import { IngestorManager } from './manager.js';
+import { IngestorManager, OVERRIDE_CHECK_MS } from './manager.js';
 import { registerIngestorFactory } from './registry.js';
 
 const REF = 'op://Vault/item/one';
@@ -138,6 +138,80 @@ describe("the operator's override of a disabled listener", () => {
     await manager.secretsChanged(new Set([REF2]));
     disable(true);
     await rotate('value-3');
+    expect(running()).toEqual([]);
+  });
+
+  it('ends when it is enabled, even if nothing else happens before it is disabled', async () => {
+    setUp();
+    disable(true);
+    await manager.startOne('alice', 'a', undefined, operator);
+    // Still in force for as long as the listener stays disabled.
+    await vi.advanceTimersByTimeAsync(3 * OVERRIDE_CHECK_MS);
+    await rotate('value-2');
+    expect(live('a').secrets.T).toBe('value-2');
+    await vi.advanceTimersByTimeAsync(3 * OVERRIDE_CHECK_MS);
+
+    disable(false);
+    await vi.advanceTimersByTimeAsync(OVERRIDE_CHECK_MS);
+    disable(true);
+    await rotate('value-3');
+    expect(running()).toEqual([]);
+    // Nothing is left to watch.
+    await vi.advanceTimersByTimeAsync(OVERRIDE_CHECK_MS);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('is not one when the listener was enabled as it started', async () => {
+    setUp();
+    disable(false);
+    await manager.startOne('alice', 'a', undefined, operator);
+    disable(true);
+    await rotate('value-2');
+    expect(running()).toEqual([]);
+  });
+
+  it('is not one either when it was enabled while it restarted', async () => {
+    setUp();
+    disable(true);
+    await manager.startOne('alice', 'a', undefined, operator);
+    whileStopping = {
+      of: 'a',
+      run: () => {
+        disable(false);
+        return Promise.resolve();
+      },
+    };
+    await rotate('value-2');
+    expect(running()).toEqual(['a']);
+    disable(true);
+    await rotate('value-3');
+    expect(running()).toEqual([]);
+  });
+
+  it('lasts through a config that cannot be read', async () => {
+    setUp();
+    disable(true);
+    await manager.startOne('alice', 'a', undefined, operator);
+    const saved = fs.readFileSync(configFile());
+    fs.writeFileSync(configFile(), '{');
+    await vi.advanceTimersByTimeAsync(OVERRIDE_CHECK_MS);
+    fs.writeFileSync(configFile(), saved);
+    await rotate('value-2');
+    expect(live('a').secrets.T).toBe('value-2');
+    await manager.stopAll();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('of one kind of refusal is not one of another', async () => {
+    setUp((c) => {
+      c.callers.alice.listenerInstances = { a: { one: { disabled: true } } };
+    });
+    await manager.startOne('alice', 'a', 'one', operator);
+    edit((c) => {
+      c.callers.alice.listenerInstances!.a.one.disabled = false;
+      c.callers.alice.ingestorOverrides = { a: { disabled: true } };
+    });
+    await rotate('value-2');
     expect(running()).toEqual([]);
   });
 
@@ -282,6 +356,150 @@ describe('a config that cannot be read for a while', () => {
     await manager.stopWithoutValue(new Set([REF]));
     expect(running()).toEqual(['b']);
     expect(manager.getStatuses('alice')).toHaveLength(3);
+  });
+});
+
+describe('listeners whose secret is taken away', () => {
+  /** What takes T from a and b, and gives c another value at the same time. */
+  const setUpTwo = () =>
+    setUp((c) => {
+      (c.connectors as { alias: string; secrets: Record<string, string> }[])[2].secrets = {
+        T: '${U}',
+      };
+      c.callers.alice.env!.U = REF2;
+    });
+  const ways: [string, () => Promise<void>][] = [
+    [
+      'the token is removed',
+      () => {
+        values = {};
+        return manager.secretsChanged(new Set([REF, REF2]));
+      },
+    ],
+    [
+      'the token is removed, and the config cannot be read',
+      () => {
+        values = {};
+        fs.writeFileSync(configFile(), '{');
+        return manager.stopWithoutValue(new Set([REF, REF2]));
+      },
+    ],
+    [
+      'the secrets are deleted',
+      () => {
+        edit((c) => {
+          c.callers.alice.env = {};
+        });
+        return manager.secretsEdited('alice');
+      },
+    ],
+    [
+      'the secrets now name a reference without a value',
+      () => {
+        edit((c) => {
+          c.callers.alice.env = { T: 'op://Vault/item/new', U: 'op://Vault/item/new' };
+        });
+        return manager.secretsEdited('alice');
+      },
+    ],
+  ];
+
+  it.each(ways)('all stop at once, however slow the first is: %s', async (_how, take) => {
+    setUpTwo();
+    await manager.startAll();
+    let finish!: () => void;
+    whileStopping = { of: 'a', run: () => new Promise((resolve) => (finish = resolve)) };
+    const done = take();
+    await vi.advanceTimersByTimeAsync(10);
+    const state = (of: string) => live(of).fake.getStatus().state;
+    expect(['a', 'b', 'c'].map(state)).toEqual(['connected', 'stopped', 'stopped']);
+    finish();
+    await done;
+    expect(running()).toEqual([]);
+    expect(manager.getStatuses('alice').every((s) => s.error)).toBe(true);
+  });
+
+  it.each(ways)('one that cannot be stopped says so in its status: %s', async (_how, take) => {
+    setUpTwo();
+    await manager.startAll();
+    const stop = vi.spyOn(live('a').fake, 'stop').mockRejectedValue(new Error('stop-canary'));
+    await take();
+    expect(running()).toEqual(['a']);
+    for (const statuses of [manager.getStatuses('alice'), manager.getAllStatuses()]) {
+      const mine = statuses.filter((s) => s.connection === 'a');
+      expect(mine).toHaveLength(1);
+      expect(mine[0].error).toMatch(/could not be stopped and may still be running/);
+      expect(JSON.stringify(statuses)).not.toContain('stop-canary');
+    }
+    expect(logged.join('\n')).not.toContain('Stopped alice:a');
+    // A later stop that works ends that.
+    stop.mockRestore();
+    await manager.stopOne('alice', 'a');
+    expect(JSON.stringify(manager.getStatuses('alice'))).not.toContain('may still be running');
+  });
+
+  it('start with a value that arrives while they stop, unless someone stopped them', async () => {
+    setUpTwo();
+    await manager.startAll();
+    let finish!: () => void;
+    whileStopping = { of: 'a', run: () => new Promise((resolve) => (finish = resolve)) };
+    values = {};
+    const removed = manager.secretsChanged(new Set([REF, REF2]));
+    await vi.advanceTimersByTimeAsync(10);
+    const stopped = manager.stopOne('alice', 'b');
+    values = { [REF]: 'value-2', [REF2]: 'other-2' };
+    const back = manager.secretsChanged(new Set([REF, REF2]));
+    finish();
+    await Promise.all([removed, stopped, back]);
+    expect(running().sort()).toEqual(['a', 'c']);
+    expect(live('a').secrets.T).toBe('value-2');
+
+    whileStopping = { of: 'c', run: () => new Promise((resolve) => (finish = resolve)) };
+    values = {};
+    const again = manager.secretsChanged(new Set([REF2]));
+    await vi.advanceTimersByTimeAsync(10);
+    const byHand = manager.stopOne('alice', 'c');
+    finish();
+    await Promise.all([again, byHand]);
+    await rotate('value-3');
+    values = { [REF]: 'value-3', [REF2]: 'other-3' };
+    await manager.secretsChanged(new Set([REF2]));
+    expect(running()).toEqual(['a']);
+  });
+
+  it('are stopped before others are given a new value', async () => {
+    setUpTwo();
+    await manager.startAll();
+    const order: string[] = [];
+    vi.spyOn(live('b').fake, 'stop').mockImplementation(() => {
+      order.push('b');
+      return Promise.resolve();
+    });
+    vi.spyOn(live('c').fake, 'stop').mockImplementation(() => {
+      order.push('c');
+      return Promise.resolve();
+    });
+    values = { [REF2]: 'other-2' };
+    await manager.secretsChanged(new Set([REF2, REF]));
+    expect(order).toEqual(['b', 'c']);
+    expect(running()).toEqual(['c']);
+    expect(live('c').secrets.T).toBe('other-2');
+  });
+
+  it('start again with a value, but not once the secret was deleted meanwhile', async () => {
+    setUpTwo();
+    await manager.startAll();
+    const saved = fs.readFileSync(configFile());
+    values = {};
+    fs.writeFileSync(configFile(), '{');
+    await manager.stopWithoutValue(new Set([REF, REF2]));
+    fs.writeFileSync(configFile(), saved);
+    edit((c) => {
+      c.callers.alice.env = { U: 'plain-now' };
+    });
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    expect(running()).toEqual(['c']);
+    expect(live('c').secrets.T).toBe('plain-now');
   });
 });
 

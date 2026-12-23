@@ -24,7 +24,7 @@ import { AuthSummary, SECRET_HELP, shortScope } from "./AuthSummary";
 import ConfirmDialog from "./ConfirmDialog";
 import EmptyState from "./EmptyState";
 import GoogleSelectionEditor from "./GoogleSelectionEditor";
-import { REFERENCE_STATE } from "./OnePasswordSection";
+import { REFERENCE_STATE, RetryNote } from "./OnePasswordSection";
 import Modal from "./Modal";
 import { useToast } from "./Toast";
 import {
@@ -721,6 +721,10 @@ function SecretField({
   const problem = typed ? referenceProblem(value) : null;
   const refId = typed || (reference && !clearing && !value) ? `${inputId}-ref` : undefined;
 
+  /** Set, but to a reference without a value: said below the field. */
+  const unusable =
+    reference === "malformed" || reference?.state === "failed" || reference?.state === "waiting";
+
   const placeholder = clearing
     ? "(will be removed on save)"
     : currentlySet
@@ -747,8 +751,8 @@ function SecretField({
           ) : (
             currentlySet && (
               <>
-                <span className="dl-secrets-set-badge">
-                  <Check size={11} aria-hidden="true" />
+                <span className={`dl-secrets-set-badge${unusable ? " is-unusable" : ""}`}>
+                  {!unusable && <Check size={11} aria-hidden="true" />}
                   Set
                 </span>
                 <button
@@ -820,6 +824,7 @@ function SecretField({
                       </span>{" "}
                       <span className="mono">{reference.ref}</span>
                       {reference.reason && <> {reference.reason}</>}
+                      <RetryNote at={reference.retryAt} />
                     </>
                   )}
         </p>

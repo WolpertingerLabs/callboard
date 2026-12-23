@@ -43,6 +43,7 @@ import { useToast } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { TestResultView, toOutcome, type TestOutcome } from "../components/TestResult";
 import { GoogleBadges } from "../components/AuthSummary";
+import { countSecrets, unavailableText, type SecretCounts } from "../utils/secretCounts";
 import { toolResult } from "../utils/toolResult";
 import "./ConnectionsPage.css";
 
@@ -113,17 +114,22 @@ function stabilitiesFor(filter: StabilityFilter): Set<string> {
   return new Set(["stable", "beta", "dev"]);
 }
 
-function requiredCounts(c: AdminConnectionStatus): { set: number; total: number } {
-  return {
-    set: c.requiredSecrets.filter((s) => c.requiredSecretsSet[s]).length,
-    total: c.requiredSecrets.length,
-  };
+function secretCounts(c: AdminConnectionStatus): SecretCounts {
+  const state = (required: boolean, set: Record<string, boolean>) => (name: string) => ({
+    required,
+    present: set[name],
+    unavailable: c.unavailableSecrets?.includes(name),
+  });
+  return countSecrets([
+    ...c.requiredSecrets.map(state(true, c.requiredSecretsSet)),
+    ...c.optionalSecrets.map(state(false, c.optionalSecretsSet)),
+  ]);
 }
 
 /** Enabled, but a required secret is missing: it can't work yet. */
 function needsSecrets(c: AdminConnectionStatus): boolean {
-  const { set, total } = requiredCounts(c);
-  return c.enabled && set < total;
+  const { present, total } = secretCounts(c);
+  return c.enabled && present < total;
 }
 
 /** Group ingestors by connection alias (collecting multi-instance entries). */
@@ -681,10 +687,15 @@ function ConnectionCard({
   const nameId = useId();
 
   // ── Secret status ──
-  const { set: requiredSet, total: requiredTotal } = requiredCounts(c);
+  const counts = secretCounts(c);
+  const { present: requiredSet, total: requiredTotal } = counts;
+  const unavailable = unavailableText(counts);
   let secretText: string;
   let secretTone: "muted" | "success" | "warning";
-  if (requiredTotal === 0) {
+  if (unavailable) {
+    secretText = `${requiredSet}/${requiredTotal} secrets, ${unavailable}`;
+    secretTone = "warning";
+  } else if (requiredTotal === 0) {
     secretText = "No secrets needed";
     secretTone = "muted";
   } else if (requiredSet === requiredTotal) {
@@ -814,8 +825,8 @@ function ConnectionCard({
         )}
 
         <span className={`dl-conn-chip is-${secretTone}`}>
-          {requiredTotal > 0 &&
-            (requiredSet === requiredTotal ? (
+          {(requiredTotal > 0 || unavailable) &&
+            (requiredSet === requiredTotal && !unavailable ? (
               <Check size={11} aria-hidden="true" />
             ) : (
               <AlertTriangle size={11} aria-hidden="true" />

@@ -38,7 +38,12 @@ import { IngestorManager } from './ingestors/manager.js';
 import { registerIngestorFactory } from './ingestors/registry.js';
 import type { LookupClient, LookupOutcome } from './onepassword/client.js';
 import { OnePasswordResolver } from './onepassword/resolver.js';
-import type { AdminOnePassword } from './admin-types.js';
+import type {
+  AdminCallerConnection,
+  AdminConnectionStatus,
+  AdminOnePassword,
+  AdminSecret,
+} from './admin-types.js';
 import { createApp, takeOnePasswordToken, withoutMissingValues } from './server.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { TriggerRuleEngine } from './triggers/rule-engine.js';
@@ -889,7 +894,7 @@ describe('changing a secret reaches running listeners', () => {
     onePassword[REF2] = 'other-value';
     const others = running().filter(([k]) => k !== 'alice:svc:_default');
     await edit('alice', { T: after });
-    await vi.waitFor(() => expect(listeners).toHaveLength(4));
+    await vi.waitFor(() => expect(listeners).toHaveLength(4), 3000);
     expect(listeners[3].secrets.T).toBe(value);
     for (const [key, fake] of others) expect(new Map(running()).get(key)).toBe(fake);
   });
@@ -1127,7 +1132,7 @@ describe('who may add a reference', () => {
 });
 
 /** Sign in to the dashboard. Returns a client for /api/admin/1password. */
-async function signIn(base: string) {
+async function cookieOf(base: string): Promise<string> {
   const salt = generateSalt();
   process.env.AUTH_PASSWORD_SALT = salt;
   process.env.AUTH_PASSWORD_HASH = await hashPassword('operator-pass', salt);
@@ -1137,7 +1142,11 @@ async function signIn(base: string) {
     body: JSON.stringify({ password: 'operator-pass' }),
   });
   expect(login.status).toBe(200);
-  const cookie = login.headers.getSetCookie()[0].split(';')[0];
+  return login.headers.getSetCookie()[0].split(';')[0];
+}
+
+async function signIn(base: string) {
+  const cookie = await cookieOf(base);
   return async (method: string, sub = '', body: unknown = {}, headers = {}) => {
     const res = await fetch(`${base}/api/admin/1password${sub}`, {
       method,
@@ -1279,6 +1288,77 @@ describe('the dashboard', () => {
     expect(bad.text + large.text + logged.join()).not.toMatch(/canary|ops_/);
   });
 
+  it('saving the token in use again looks nothing up', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot();
+    const admin = await signIn(base);
+    const { view } = await admin('PUT', '/token', { token: TOKEN });
+    expect(view!.token).toMatchObject({ state: 'set', inEnvFile: true });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(lookups).toHaveLength(1);
+    expect((await admin('GET')).view!.budget.spent).toBe(8);
+  });
+
+  it('says when a reference that is held back is looked up again', async () => {
+    process.env.ALICE_T = REF;
+    const file = path.join(dir, 'data', 'onepassword.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lookup = (cost: number) => ({ at: Date.now() - 60_000, cost });
+    const record = (...costs: number[]) =>
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ version: 1, lookups: costs.map(lookup), rateLimits: 0, references: {} }),
+      );
+    record(8, 8, 8);
+    const { base } = await boot();
+    const { view } = await (await signIn(base))('GET');
+    const [held] = view!.references;
+    expect(held).toMatchObject({ state: 'failed' });
+    expect(held.reason).toMatch(/^Several lookups were made/);
+    expect(held.reason).not.toContain('daily');
+    expect(held.retryAt! - Date.now()).toBeGreaterThan(3 * 60_000);
+    expect(held.retryAt! - Date.now()).toBeLessThan(5 * 60_000);
+    expect(view!.pause).toEqual({ reason: 'spacing', until: expect.any(Number) as number });
+  });
+
+  it('says which configured secrets are unavailable, and nothing without a reference', async () => {
+    process.env.ALICE_SLACK_BOT_TOKEN = 'op://Drawlatch/svc/missing';
+    process.env.ALICE_SLACK_APP_TOKEN = REF;
+    process.env.BOB_SLACK_BOT_TOKEN = 'plain-token';
+    process.env.BOB_OPENAI_API_KEY = 'op://Drawlatch/svc/unused';
+    const { base } = await boot(
+      config({
+        callers: { alice: { connections: ['slack'] }, bob: { connections: ['slack'] } },
+      }),
+    );
+    const cookie = await cookieOf(base);
+    const read = async <T>(sub: string) =>
+      (await (await fetch(`${base}/api/admin${sub}`, { headers: { cookie } })).json()) as T;
+    const secrets = await read<AdminSecret[]>('/secrets');
+    const marked = secrets.filter((s) => s.unavailable).map((s) => `${s.callerAlias} ${s.name}`);
+    expect(marked).toEqual(['alice SLACK_BOT_TOKEN']);
+    expect(secrets.filter((s) => s.present)).toHaveLength(3);
+    const status = async (who: string) =>
+      (await read<AdminConnectionStatus[]>(`/callers/${who}/connection-status`)).filter(
+        (c) => 'unavailableSecrets' in c,
+      );
+    expect(await status('alice')).toMatchObject([
+      { alias: 'slack', unavailableSecrets: ['SLACK_BOT_TOKEN'] },
+    ]);
+    expect(await status('bob')).toEqual([]);
+    const refs = async (who: string) =>
+      (await read<AdminCallerConnection[]>(`/callers/${who}/connections`))[0].requiredSecrets;
+    expect((await refs('alice')).find((s) => s.name === 'SLACK_BOT_TOKEN')).toEqual({
+      name: 'SLACK_BOT_TOKEN',
+      present: true,
+      unavailable: true,
+    });
+    expect(JSON.stringify(await refs('bob'))).not.toContain('unavailable');
+    // Asking about a connection that is off doesn't look its reference up.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(lookups.flat()).not.toContain('op://Drawlatch/svc/unused');
+  });
+
   it('changes nothing when the .env file cannot be written', async () => {
     process.env.ALICE_T = REF;
     const { base } = await boot();
@@ -1287,7 +1367,18 @@ describe('the dashboard', () => {
     fs.mkdirSync(getEnvFilePath());
     const r = await admin('PUT', '/token', { token: OTHER });
     expect([r.status, r.text]).toEqual([500, expect.stringContaining('Nothing was changed')]);
+    const used: string[] = [];
+    client = (token) => {
+      used.push(token);
+      return Promise.resolve({
+        ok: true,
+        requests: 3,
+        signedIn: true,
+        results: new Map([[REF, { value: VALUE }]]),
+      });
+    };
     await refresh();
+    expect(used).toEqual([TOKEN]);
     expect(resolver!.lookup(REF)?.value).toBe(VALUE);
     // Removal still ends its use here, and says the file has to be edited.
     const del = await admin('DELETE', '/token');

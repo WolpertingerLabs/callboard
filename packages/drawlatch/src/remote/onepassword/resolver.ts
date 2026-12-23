@@ -5,7 +5,11 @@
  * in the background, never for an agent's request:
  *   - at start, and when a reference that has never been looked up appears;
  *   - for every reference in use, each refresh interval (6 hours by default);
- *   - again after a failure that may pass (backoff with jitter).
+ *   - again after a failure that may pass (backoff with jitter);
+ *   - when the operator adds a reference, sets another token or asks for it.
+ * Lookups the operator is waiting for (`asked`) are held back by the budget and
+ * 1Password's rate limit only. The rest, a restart's included, are also spaced
+ * out, so that a restart loop can't use the day up.
  *
  * A failed lookup keeps the last good value (`stale`). Values live in memory
  * only. The budget exists because a personal 1Password account allows 1,000
@@ -50,7 +54,8 @@ export const TOTAL_BUDGET = 800;
 export const DAMAGED_SPEND = 600;
 export const lookupCost = (references: number): number => 5 + 3 * references;
 
-/** After this many lookups in BURST_WINDOW_MS, the next waits BURST_GAP_MS. */
+/** After this many lookups in BURST_WINDOW_MS, the next waits BURST_GAP_MS,
+ *  unless the operator is waiting for it. */
 export const BURST_LOOKUPS = 3;
 export const BURST_WINDOW_MS = 10 * MINUTE;
 export const BURST_GAP_MS = 5 * MINUTE;
@@ -58,8 +63,10 @@ export const BURST_GAP_MS = 5 * MINUTE;
 const RETRY_MIN_MS = 30 * SECOND;
 const RETRY_MAX_MS = 30 * MINUTE;
 const RATE_LIMIT_WAITS_MS = [1 * HOUR, 2 * HOUR, 4 * HOUR, 6 * HOUR];
-/** New references are gathered for this long, so one save is one lookup. */
+/** References are gathered for this long: at start, and after the operator's
+ *  last change, so that several saves in a row are one lookup. */
 const GATHER_MS = 250;
+export const ASKED_GATHER_MS = SECOND;
 /** How long an earlier value is still scrubbed after a rotation, and how many. */
 export const PREVIOUS_VALUE_MS = DAY;
 const PREVIOUS_VALUES_MAX = 5;
@@ -111,8 +118,10 @@ interface Lookup {
 }
 
 interface Entry {
-  /** Needs a lookup: never had one, or it failed as a whole with nothing to fall back on. */
+  /** Has no value and needs a lookup: never had one, or it failed as a whole. */
   pending: boolean;
+  /** When the operator made the change this lookup is for, until it is made. */
+  asked?: number;
   value?: string;
   previous: { value: string; until: number }[];
   record?: ReferenceRecord;
@@ -123,6 +132,13 @@ interface Entry {
 
 /** Why no lookup is made for now. */
 export type PauseReason = 'rate_limited' | 'budget' | 'spacing' | 'too_many_references';
+const PAUSE_CODE: Record<PauseReason, FailureCode> = {
+  rate_limited: 'rate_limited',
+  budget: 'budget_paused',
+  spacing: 'spaced_out',
+  too_many_references: 'too_many_references',
+};
+export const PAUSE_CODES: ReadonlySet<FailureCode> = new Set(Object.values(PAUSE_CODE));
 
 export interface ResolverStatus {
   token: 'set' | 'invalid' | 'none';
@@ -138,13 +154,19 @@ export interface ResolverStatus {
   pause?: { reason: PauseReason; until?: number };
   /** The next refresh by hand is refused before this. */
   refreshableAt?: number;
+  /** Values read with a token since replaced are still in use. */
+  earlierTokenInUse: boolean;
   references: Map<string, ReferenceRecord>;
 }
 
 export type RefreshAnswer =
   /** `joined`: a lookup was being made already, and this request shares it. */
-  | { ok: true; joined: boolean }
-  | { ok: false; reason: 'no_token' | 'no_references' | 'cooldown' | PauseReason; until?: number };
+  { ok: true; joined: boolean } | { ok: false; reason: RefreshRefusal; until?: number };
+export type RefreshRefusal =
+  | 'no_token'
+  | 'no_references'
+  | 'cooldown'
+  | Exclude<PauseReason, 'spacing'>;
 
 export interface ResolverOptions {
   /** The service account token, or undefined when none is set. */
@@ -171,13 +193,17 @@ export class OnePasswordResolver {
   private started = false;
   /** When every reference is next refreshed. */
   private refreshAt = Infinity;
+  /** The operator is waiting for that refresh. */
+  private refreshAsked = false;
+  /** No lookup before this: more changes may follow. */
+  private gatherUntil = 0;
   /** No retry of a failed lookup before this. */
   private retryAt = 0;
   /** Failed lookups since every reference was last answered. */
   private failures = 0;
   /** A probe has succeeded since the last failure: the full lookup is next. */
   private probed = false;
-  private pausedLogged = false;
+  private pauseLogged: PauseReason | undefined;
   private configFailed = false;
   /** Values the rest of the daemon hasn't been given yet. */
   private readonly unapplied = new Set<string>();
@@ -214,8 +240,9 @@ export class OnePasswordResolver {
 
   /** Look up everything the config uses. With no reference in use, does nothing at all. */
   start(): void {
-    this.started = true;
     for (const ref of this.inUse() ?? []) this.want(ref);
+    this.started = true;
+    this.gatherUntil = this.time() + GATHER_MS;
     if (this.entries.size === 0) this.settle();
     else log.info(`${this.entries.size} 1Password reference(s) in use`);
     this.schedule();
@@ -223,14 +250,16 @@ export class OnePasswordResolver {
 
   /**
    * Use this token from now on, or none. A lookup in flight is ended, and
-   * nothing it finds is kept.
+   * nothing it finds is kept. The token already in use changes nothing.
    *
    * Without a token every value is dropped at once, and what uses them is
    * told. With another one they stay until it has been answered: a mistyped
    * token doesn't take every connection down. A reference it then can't read
-   * loses its value (see `earlierToken`).
+   * loses its value (see `earlierToken`). Reading those again is a refresh like
+   * any other, and may have to wait for its part of the budget.
    */
   setToken(token: string | undefined): void {
+    if (token === this.token) return;
     this.token = token;
     this.abort.abort();
     this.abort = new AbortController();
@@ -238,23 +267,27 @@ export class OnePasswordResolver {
     this.failures = 0;
     this.probed = false;
     this.retryAt = 0;
-    this.pausedLogged = false;
+    this.pauseLogged = undefined;
     this.resumesAt = undefined;
+    this.refreshAt = Infinity;
+    this.refreshAsked = false;
+    const now = this.time();
     for (const [ref, entry] of this.entries) {
-      entry.pending = true;
-      if (token !== undefined) {
-        entry.earlierToken = entry.value !== undefined;
+      if (entry.value !== undefined && token !== undefined) {
+        entry.earlierToken = true;
+        this.refreshAt = now;
+        this.refreshAsked = true;
         continue;
       }
       if (entry.value !== undefined) this.unapplied.add(ref);
-      this.entries.set(ref, { pending: true, previous: [] });
+      this.entries.set(ref, { pending: true, asked: now, previous: [] });
     }
     log.info(token === undefined ? 'Token removed; every value was dropped' : 'Token set');
     if (token === undefined) {
       this.refreshedAt = undefined;
-      this.refreshAt = Infinity;
       this.apply();
-    } else if (this.entries.size > 0) this.refreshAt = this.time();
+    }
+    this.gatherUntil = now + ASKED_GATHER_MS;
     this.schedule();
   }
 
@@ -274,28 +307,30 @@ export class OnePasswordResolver {
     const again = this.askedAt + REFRESH_COOLDOWN_MS;
     if (now < again) return { ok: false, reason: 'cooldown', until: this.wallTime(again) };
 
-    const all = [...this.entries.values()];
-    const missing = all.filter((e) => e.value === undefined);
-    // After a failure, one reference is tried first (see next()).
-    const cost = (n: number): number =>
-      lookupCost(n) + (this.failures > 0 && !this.probed && n > 1 ? lookupCost(1) : 0);
-    const full = cost(all.length);
-    const at = this.allowedAt(full, REFRESH_BUDGET, now);
-    let chosen = all;
-    if (at > now && missing.length > 0) {
-      const fits = lookupCost(missing.length) <= REFRESH_BUDGET;
-      if (fits && this.allowedAt(cost(missing.length), TOTAL_BUDGET, now) <= now) chosen = missing;
-    }
-    if (at > now && chosen === all) {
+    const missing = [...this.entries].filter(([, e]) => e.value === undefined);
+    const all = this.plan([...this.entries.keys()], now, { refresh: true, asked: true });
+    const possible =
+      all.at <= now ||
+      (missing.length > 0 &&
+        this.plan(
+          missing.map(([ref]) => ref),
+          now,
+          { refresh: false, asked: true },
+        ).at <= now);
+    if (!possible) {
       return {
         ok: false,
-        reason: this.pauseReason(at, full, REFRESH_BUDGET, now),
-        ...(at !== Infinity && { until: this.wallTime(at) }),
+        // Never spaced out: `asked`.
+        reason: all.heldBy as Exclude<PauseReason, 'spacing'>,
+        ...(all.at !== Infinity && { until: this.wallTime(all.at) }),
       };
     }
     this.askedAt = now;
-    this.retryAt = 0;
-    for (const entry of chosen) entry.pending = true;
+    if (all.at <= now && missing.length < this.entries.size) this.refreshAsked = true;
+    for (const [, entry] of missing) {
+      entry.pending = true;
+      entry.asked = now;
+    }
     this.due();
     return { ok: true, joined: false };
   }
@@ -325,6 +360,7 @@ export class OnePasswordResolver {
       spent: this.spent(now),
       ...(pause && { pause }),
       ...(refreshableAt > now && { refreshableAt: this.wallTime(refreshableAt) }),
+      earlierTokenInUse: [...this.entries.values()].some((e) => e.earlierToken === true),
       references: new Map(
         [...this.entries].flatMap(([ref, e]) => (e.record ? [[ref, e.record] as const] : [])),
       ),
@@ -414,7 +450,12 @@ export class OnePasswordResolver {
     if (!entry) {
       entry = { pending: true, previous: [] };
       this.entries.set(ref, entry);
-      if (this.started) this.schedule();
+      if (this.started) {
+        // Only the operator can put a reference into a running daemon's config.
+        entry.asked = this.time();
+        this.gatherUntil = entry.asked + ASKED_GATHER_MS;
+        this.schedule();
+      }
     }
     return entry;
   }
@@ -429,16 +470,16 @@ export class OnePasswordResolver {
 
   /** Why allowedAt() said `at`. */
   private pauseReason(at: number, cost: number, budget: number, now: number): PauseReason {
-    if (at === Infinity || cost > budget) return 'too_many_references';
+    if (at === Infinity) return 'too_many_references';
     if (this.blockedUntil > now && at <= this.blockedUntil) return 'rate_limited';
     return this.spent(now) + cost > budget ? 'budget' : 'spacing';
   }
 
-  /** The earliest time spacing, rate limit and budget allow a lookup of this cost. */
-  private allowedAt(cost: number, budget: number, now: number): number {
+  /** The earliest time rate limit, budget and (if `spaced`) spacing allow a lookup of this cost. */
+  private allowedAt(cost: number, budget: number, now: number, spaced: boolean): number {
     let at = Math.max(now, this.blockedUntil);
     const recent = this.lookups.filter((l) => now - l.at < BURST_WINDOW_MS);
-    if (recent.length >= BURST_LOOKUPS) {
+    if (spaced && recent.length >= BURST_LOOKUPS) {
       at = Math.max(at, recent[recent.length - 1].at + BURST_GAP_MS);
     }
     // Drop the oldest lookups until this one fits; it may run once they expire.
@@ -453,29 +494,47 @@ export class OnePasswordResolver {
   }
 
   /**
-   * The next lookup: references without a value first, else the refresh of
-   * them all. After a failure it is a probe, for one reference: a cheap way
-   * to find out that 1Password is back, made only while the full lookup that
-   * follows it still fits in the budget.
+   * The next lookup: what the operator is waiting for first, then references
+   * without a value, else the refresh of them all.
    */
   private next(now: number): Lookup {
     const waiting = this.waiting();
+    const all = [...this.entries.keys()];
+    if (this.refreshAsked) {
+      // Everything in one, unless that has to wait and something has no value.
+      const refresh = this.plan(all, now, { refresh: true, asked: true });
+      if (waiting.length === 0 || refresh.at <= now) return refresh;
+    }
+    const asked = waiting.filter((ref) => this.entries.get(ref)!.asked !== undefined);
+    if (asked.length > 0) return this.plan(asked, now, { refresh: false, asked: true });
     const refresh = waiting.length === 0;
-    const refs = refresh ? [...this.entries.keys()] : waiting;
-    const wantedAt = Math.max(refresh ? this.refreshAt : now, this.retryAt);
+    return this.plan(refresh ? all : waiting, now, { refresh, asked: false });
+  }
+
+  /**
+   * When these references can be looked up. After a failure it is a probe, for
+   * one reference: a cheap way to find out that 1Password is back, made only
+   * while the full lookup that follows it still fits in the budget.
+   */
+  private plan(
+    refs: string[],
+    now: number,
+    { refresh, asked }: { refresh: boolean; asked: boolean },
+  ): Lookup {
+    const wantedAt = asked ? now : Math.max(refresh ? this.refreshAt : now, this.retryAt);
     const full = lookupCost(refs.length);
     const probe = this.failures > 0 && !this.probed && refs.length > 1;
-    const cost = probe ? lookupCost(1) + full : full;
-    const budget = refresh && !probe ? REFRESH_BUDGET : TOTAL_BUDGET;
-    const allowed = full > REFRESH_BUDGET ? Infinity : this.allowedAt(cost, budget, now);
+    const budget = refresh ? REFRESH_BUDGET : TOTAL_BUDGET;
+    const cost = Math.min(probe ? lookupCost(1) + full : full, budget);
+    const allowedAt = full > REFRESH_BUDGET ? Infinity : this.allowedAt(cost, budget, now, !asked);
     return {
       refs: probe ? refs.slice(0, 1) : refs,
       refresh,
       probe,
       wantedAt,
-      at: Math.max(wantedAt, allowed),
-      allowedAt: allowed,
-      heldBy: this.pauseReason(allowed, cost, budget, now),
+      at: Math.max(wantedAt, allowedAt),
+      allowedAt,
+      heldBy: this.pauseReason(allowedAt, cost, budget, now),
     };
   }
 
@@ -501,14 +560,14 @@ export class OnePasswordResolver {
       return;
     }
     const now = this.time();
-    const { at, wantedAt, refresh } = this.next(now);
-    if (wantedAt === Infinity) return;
-    if (at > wantedAt) this.reportPause(at);
+    const next = this.next(now);
+    if (next.wantedAt === Infinity) return;
+    if (next.at > next.wantedAt) this.reportPause(next);
     // Checked now and then even when the time is far off: the machine may
     // sleep, or the config be trimmed to fit the budget.
     // Sooner while values wait for the config to become readable.
     const longest = this.unapplied.size > 0 ? APPLY_RETRY_MS : MAX_TIMER_MS;
-    const wait = Math.min(Math.max(at - now, refresh ? 0 : GATHER_MS), longest);
+    const wait = Math.min(Math.max(next.at, this.gatherUntil) - now, longest);
     this.timer = setTimeout(() => this.due(), wait);
     this.timer.unref();
   }
@@ -546,7 +605,7 @@ export class OnePasswordResolver {
       this.resumesAt = undefined;
       if (!this.save()) {
         this.lookups.pop();
-        this.failed(refs, 'state_unwritable', 0);
+        this.failed(refs, 'state_unwritable', 0, record.at);
         return;
       }
       const outcome = await this.options.client(this.token!, refs, signal);
@@ -556,10 +615,10 @@ export class OnePasswordResolver {
       // Stopped, or the token was replaced or removed: only the cost counts.
       if (this.stopped || signal.aborted) this.save();
       else if (outcome.ok) this.succeeded(lookup, outcome.results);
-      else this.failed(refs, outcome.code, record.cost);
+      else this.failed(refs, outcome.code, record.cost, record.at);
     } catch {
       // A client never rejects; if one does, its text isn't ours to log.
-      if (!this.stopped && !signal.aborted) this.failed(refs, 'unknown', record.cost);
+      if (!this.stopped && !signal.aborted) this.failed(refs, 'unknown', record.cost, record.at);
     } finally {
       // setToken() has started over already if it ended this one.
       if (!signal.aborted) {
@@ -572,7 +631,7 @@ export class OnePasswordResolver {
 
   private succeeded(lookup: Lookup, results: Map<string, ReferenceResult>): void {
     this.retryAt = 0;
-    this.pausedLogged = false;
+    this.pauseLogged = undefined;
     this.blockedUntil = 0;
     // A probe says 1Password answers, not that the full lookup will work: if
     // that fails again, the waits keep growing.
@@ -589,12 +648,14 @@ export class OnePasswordResolver {
       const all = lookup.refresh || lookup.refs.length === this.entries.size;
       this.refreshedAt = wall;
       this.refreshAt = all ? next : Math.min(this.refreshAt, next);
+      if (all) this.refreshAsked = false;
     }
     let changed = 0;
     let loaded = 0;
     for (const ref of lookup.refs) {
       const entry = this.entries.get(ref);
       if (!entry) continue;
+      entry.asked = undefined;
       const result = checkValue(results.get(ref) ?? { code: 'unknown' });
       if ('code' in result) {
         if (entry.earlierToken) {
@@ -640,8 +701,9 @@ export class OnePasswordResolver {
     }
   }
 
-  /** The lookup as a whole failed: every earlier value stays. */
-  private failed(refs: string[], code: FailureCode, cost: number): void {
+  /** The lookup as a whole failed: every earlier value stays. What it was for is
+   *  tried again by itself; only a change made since `startedAt` still counts as asked. */
+  private failed(refs: string[], code: FailureCode, cost: number, startedAt: number): void {
     const now = this.time();
     this.failures++;
     this.probed = false;
@@ -666,9 +728,11 @@ export class OnePasswordResolver {
       const entry = this.entries.get(ref);
       if (entry) entry.pending = true;
     }
-    // What has a value waits for the next refresh.
+    this.refreshAsked = false;
     for (const entry of this.entries.values()) {
+      // What has a value waits for the next refresh.
       if (entry.value !== undefined) entry.pending = false;
+      if (entry.asked !== undefined && entry.asked <= startedAt) entry.asked = undefined;
     }
     this.save();
   }
@@ -697,27 +761,25 @@ export class OnePasswordResolver {
     }
   }
 
-  private reportPause(until: number): void {
-    if (this.pausedLogged) return;
-    this.pausedLogged = true;
-    this.resumesAt = until === Infinity ? undefined : until;
-    const when =
-      until === Infinity
-        ? 'there are too many references'
-        : `until ${new Date(this.wallTime(until)).toISOString()}`;
-    log.warn(`1Password lookups are held back to protect the request quota: ${when}`);
-    const code =
-      until === Infinity
-        ? 'too_many_references'
-        : until === this.blockedUntil
-          ? 'rate_limited'
-          : 'budget_paused';
+  private reportPause({ at, heldBy }: Lookup): void {
+    const code = PAUSE_CODE[heldBy];
+    const resumesAt = at === Infinity ? undefined : at;
+    if (this.pauseLogged !== heldBy) {
+      const when = resumesAt && ` until ${new Date(this.wallTime(resumesAt)).toISOString()}`;
+      log.warn(`1Password lookups are held back${when ?? ''}: ${FAILURE_TEXT[code]}`);
+    }
+    let changed = this.pauseLogged !== heldBy || this.resumesAt !== resumesAt;
+    this.pauseLogged = heldBy;
+    this.resumesAt = resumesAt;
     for (const ref of this.waiting()) {
       const entry = this.entries.get(ref)!;
-      // One with a value (the token was replaced) still has it.
-      if (entry.value === undefined) entry.record = { state: 'failed', code };
+      const was = entry.record?.code;
+      // Retries are spaced out as well: why the last one failed says more.
+      if (was === code || (heldBy === 'spacing' && was && !PAUSE_CODES.has(was))) continue;
+      entry.record = { state: 'failed', code };
+      changed = true;
     }
-    this.save();
+    if (changed) this.save();
     // Nothing is coming soon: don't keep the listeners waiting.
     this.settle();
   }

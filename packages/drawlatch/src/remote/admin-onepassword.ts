@@ -28,7 +28,8 @@ import {
   REFRESH_BUDGET,
   TOTAL_BUDGET,
   type OnePasswordResolver,
-  type RefreshAnswer,
+  PAUSE_CODES,
+  type RefreshRefusal,
 } from './onepassword/resolver.js';
 import { FAILURE_TEXT, type FailureCode } from './onepassword/state.js';
 
@@ -72,14 +73,13 @@ function reasonFor(code: FailureCode | undefined): string {
   return `${text[0].toUpperCase()}${text.slice(1)}.${advice ? ` ${advice}` : ''}`;
 }
 
-const REFUSED: Record<Extract<RefreshAnswer, { ok: false }>['reason'], string> = {
+const REFUSED: Record<RefreshRefusal, string> = {
   no_token: 'No usable 1Password token is set.',
   no_references: 'No secret uses a 1Password reference.',
   cooldown: 'References were refreshed less than a minute ago. Try again in a minute.',
   rate_limited:
     '1Password limited the number of requests. Drawlatch is waiting before asking again.',
   budget: "Drawlatch's own daily limit on 1Password requests is used up for now.",
-  spacing: 'Several lookups were made in the last few minutes. Drawlatch is spacing them out.',
   too_many_references: 'There are too many references for the daily request limit (165 at most).',
 };
 
@@ -97,7 +97,7 @@ export function mountAdminOnePassword(router: express.Router, deps: AdminOnePass
     } catch {
       // Unreadable: then the next start won't get it from there either.
     }
-    const { token, references, spent, ...status } = resolver.status();
+    const { token, references, spent, earlierTokenInUse, ...status } = resolver.status();
     const byRef = new Map<string, AdminOnePasswordUse[]>();
     const malformed: AdminOnePasswordUse[] = [];
     for (const { ref, ...use } of uses) {
@@ -121,9 +121,14 @@ export function mountAdminOnePassword(router: express.Router, deps: AdminOnePass
           state,
           ...(state !== 'ok' && { reason: reasonFor(code) }),
           ...times,
+          ...(state === 'failed' &&
+            code &&
+            PAUSE_CODES.has(code) &&
+            status.pause?.until !== undefined && { retryAt: status.pause.until }),
           uses: users,
         };
       }),
+      ...(earlierTokenInUse && { earlierTokenInUse: true }),
       malformed,
     };
   };

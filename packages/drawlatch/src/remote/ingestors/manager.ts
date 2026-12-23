@@ -118,17 +118,20 @@ export interface LifecycleOptions {
   operator?: boolean;
 }
 
+/** Why an agent may not start a listener (agentStartRefusal). The operator's
+ *  start overrides one kind; another that comes up later still stands. */
+type RefusalKind = 'connection_disabled' | 'instance_disabled' | 'not_configured';
+
 /** What a listener was started with, to tell whether it needs a restart. */
 interface StartedWith extends Pick<ResolvedRoute, 'secrets' | 'secretReferences'> {
-  /** The refusal the operator overrode by starting it (agentStartRefusal). */
-  override?: string;
+  /** The refusal the operator overrode by starting it. */
+  override?: RefusalKind;
 }
 
 /** What was settled when a start was asked for, and still holds when the
  *  listener is created. Never a secret's value: those are read then. */
 interface StartTerms {
-  /** The refusal the operator overrode. Another one still stands. */
-  override?: string;
+  override?: RefusalKind;
   /** Secrets that were a 1Password reference. Not started once one is deleted:
    *  its `${NAME}` would be used as it stands. */
   references: string[];
@@ -142,8 +145,13 @@ interface StartContext {
 }
 
 const SECRET_DELETED = 'A secret it uses was deleted.';
+const STOP_FAILED =
+  'It could not be stopped and may still be running, with the secrets it was started with. ' +
+  'The operator can see why in the daemon log.';
 /** How often an unreadable config is tried again for what waits for it. */
 export const CONFIG_RETRY_MS = 30_000;
+/** How often the config is checked for the end of an operator's override. */
+export const OVERRIDE_CHECK_MS = 30_000;
 
 /**
  * An operation that starts listeners one after another, and what was stopped
@@ -209,6 +217,12 @@ export class IngestorManager {
   /** The secrets each running listener was started with; none once it is being stopped. */
   private readonly startedWith = new WeakMap<BaseIngestor, StartedWith>();
 
+  /** Listeners whose last stop failed. */
+  private readonly stopFailed = new WeakSet<BaseIngestor>();
+
+  /** See watchOverrides(). */
+  private overrideCheck: NodeJS.Timeout | undefined;
+
   /** Restarts, and starts of several listeners, in progress. */
   private readonly sequences = new Set<StartSequence>();
 
@@ -255,9 +269,9 @@ export class IngestorManager {
         return;
       }
       if (this.triggersPending) this.initTriggerEngines();
-      const waiting = [...this.heldForSecrets].filter(([, missing]) => missing.length === 0);
+      const waiting = [...this.heldForSecrets.keys()];
       void (async () => {
-        for (const [key] of waiting) await this.applySecrets(key, 'start');
+        for (const key of waiting) await this.applySecrets(key, 'start');
       })();
     }, CONFIG_RETRY_MS);
     this.configRetry.unref();
@@ -273,11 +287,29 @@ export class IngestorManager {
       const id = instance === DEFAULT_INSTANCE_ID ? undefined : instance;
       if (
         callerConfig &&
-        IngestorManager.agentStartRefusal(caller, callerConfig, connection, id) !== started.override
+        IngestorManager.agentStartRefusal(caller, callerConfig, connection, id)?.kind !==
+          started.override
       ) {
         started.override = undefined;
       }
     }
+  }
+
+  /** While an override lasts, look for its end: a listener is enabled by
+   *  editing the config file, which nothing else reports. */
+  private watchOverrides(): void {
+    if (this.overrideCheck || this.shutDown) return;
+    this.overrideCheck = setTimeout(() => {
+      this.overrideCheck = undefined;
+      try {
+        this.endOverrides(this.getConfig());
+      } catch {
+        // Unreadable for now: the overrides stay until it can be read.
+      }
+      const left = [...this.ingestors.values()].some((i) => this.startedWith.get(i)?.override);
+      if (left) this.watchOverrides();
+    }, OVERRIDE_CHECK_MS);
+    this.overrideCheck.unref();
   }
 
   /**
@@ -288,28 +320,52 @@ export class IngestorManager {
   async stopWithoutValue(refs: ReadonlySet<string>): Promise<void> {
     const gone = (ref: string): boolean => refs.has(ref) && !lookupReference(ref);
     for (const engine of this.triggerEngines.values()) engine.dropReferences(gone);
-    for (const [key, ingestor] of [...this.ingestors]) {
-      const used = Object.values(this.startedWith.get(ingestor)?.secretReferences ?? {});
-      if (!used.some((ref) => ref !== null && gone(ref))) continue;
-      if (this.ingestors.get(key) !== ingestor) continue;
-      const { caller, connection, instance } = parseKey(key);
-      const { type } = ingestor.getStatus();
-      await this.stopOneInstance(
-        caller,
-        connection,
-        instance === DEFAULT_INSTANCE_ID ? undefined : instance,
-      );
-      if (this.ingestors.has(key)) continue;
-      this.hold(key, type, connectionUnavailableMessage(connection));
-      this.awaitConfig();
-    }
+    await this.stopGone(refs);
+    // Once the config can be read, they may have something else to start with.
+    if (this.heldForSecrets.size > 0) this.awaitConfig();
+  }
+
+  /** Stop the listeners that use one of these references if it has no value
+   *  any more; they wait for one. */
+  private async stopGone(refs: ReadonlySet<string>): Promise<void> {
+    await Promise.all(
+      [...this.ingestors].map(async ([key, ingestor]) => {
+        const missing = Object.entries(this.startedWith.get(ingestor)?.secretReferences ?? {})
+          .filter(([, ref]) => ref !== null && refs.has(ref) && !lookupReference(ref))
+          .map(([name]) => name);
+        if (missing.length > 0) await this.stopToWait(key, ingestor, missing);
+      }),
+    );
+  }
+
+  /** Stop a listener until these secrets have a value again. One that someone
+   *  stops meanwhile stays stopped. */
+  private async stopToWait(key: string, ingestor: BaseIngestor, missing: string[]): Promise<void> {
+    const { type } = ingestor.getStatus();
+    await this.inSequence(key, async (stopped) => {
+      if (!(await this.stopKey(key)) || stopped(key)) return;
+      this.hold(key, type, connectionUnavailableMessage(parseKey(key).connection), missing);
+    });
+  }
+
+  /** Whether nothing runs under this key now. A failure is in the listener's status. */
+  private async stopKey(key: string): Promise<boolean> {
+    const { caller, connection, instance } = parseKey(key);
+    await this.stopOneInstance(
+      caller,
+      connection,
+      instance === DEFAULT_INSTANCE_ID ? undefined : instance,
+    );
+    return !this.ingestors.has(key);
   }
 
   /**
    * These 1Password references have a new value. Restart the running
    * listeners that use one, start the listeners held back for one, and hand
    * trigger rules their new key. Nothing else is touched: a listener someone
-   * stopped or disabled stays that way.
+   * stopped or disabled stays that way. Those that use one without a value
+   * are stopped first, all at once: a slow one must not keep the others
+   * running on what was taken away.
    */
   async secretsChanged(refs: ReadonlySet<string>): Promise<void> {
     const config = this.getConfig();
@@ -320,6 +376,7 @@ export class IngestorManager {
         engine.setSecrets(resolveSecrets(config.callers[callerAlias].env ?? {}));
       }
     }
+    await this.stopGone(refs);
     const restart = [...this.ingestors].filter(([, ingestor]) =>
       Object.values(this.startedWith.get(ingestor)?.secretReferences ?? {}).some(
         (ref) => ref !== null && refs.has(ref),
@@ -334,8 +391,8 @@ export class IngestorManager {
    * The operator changed, deleted or added secrets of this caller, or deleted
    * the caller. Its listeners on a connection that uses a 1Password
    * reference, or did when they started, are restarted if their secrets
-   * differ now, and stopped if one is gone. Other listeners keep what they
-   * have until they are restarted.
+   * differ now, and stopped (first, and all at once) if one is gone. Other
+   * listeners keep what they have until they are restarted.
    */
   async secretsEdited(callerAlias: string): Promise<void> {
     const config = this.getConfig();
@@ -357,14 +414,21 @@ export class IngestorManager {
       );
       return [gone ? 'stop' : 'start', now];
     };
+    const stops: Promise<void>[] = [];
+    const restarts: [string, BaseIngestor][] = [];
     for (const [key, ingestor] of [...this.ingestors].filter(([k]) => mine(k))) {
       const before = this.startedWith.get(ingestor);
       if (!before) continue;
       const [action, now] = plan(key, Object.keys(before.secrets));
       if (!before.secretReferences && !now?.secretReferences) continue;
       if (now && JSON.stringify(now.secrets) === JSON.stringify(before.secrets)) continue;
-      await this.applySecrets(key, action === 'stop' ? 'stop' : 'restart', ingestor);
+      if (action === 'stop') stops.push(this.applySecrets(key, 'stop', ingestor));
+      else if (now?.unavailableSecrets) {
+        stops.push(this.stopToWait(key, ingestor, now.unavailableSecrets));
+      } else restarts.push([key, ingestor]);
     }
+    await Promise.all(stops);
+    for (const [key, ingestor] of restarts) await this.applySecrets(key, 'restart', ingestor);
     for (const [key, missing] of [...this.heldForSecrets].filter(([k]) => mine(k))) {
       await this.applySecrets(key, plan(key, missing)[0]);
     }
@@ -388,12 +452,13 @@ export class IngestorManager {
     if (ingestor) {
       if (this.ingestors.get(key) !== ingestor || !this.startedWith.has(ingestor)) return;
     } else if (!this.heldForSecrets.has(key)) return;
+    const missing = this.heldForSecrets.get(key) ?? [];
     const { caller, connection, instance } = parseKey(key);
     const instanceId = instance === DEFAULT_INSTANCE_ID ? undefined : instance;
     try {
       if (action === 'stop') {
         const type = this.ingestors.get(key)?.getStatus().type ?? this.notStarted.get(key)?.type;
-        await this.stopOneInstance(caller, connection, instanceId);
+        if (!(await this.stopKey(key))) return;
         if (type) this.notStarted.set(key, { reason: SECRET_DELETED, type });
         log.info(`Stopped ${key}: a secret it uses was deleted`);
       } else if (action === 'restart') {
@@ -402,7 +467,10 @@ export class IngestorManager {
           k === key ? override : undefined,
         );
       } else {
-        await this.startOne(caller, connection, instanceId);
+        // Not without them, if they were deleted meanwhile.
+        await this.startOne(caller, connection, instanceId, {
+          terms: (k) => (k === key ? { references: missing } : undefined),
+        });
       }
     } catch (err) {
       const held = this.notStarted.get(key);
@@ -629,6 +697,8 @@ export class IngestorManager {
     this.shutDown = true;
     clearTimeout(this.configRetry);
     this.configRetry = undefined;
+    clearTimeout(this.overrideCheck);
+    this.overrideCheck = undefined;
     this.heldForSecrets.clear();
     this.overtake('');
     // Starts still in progress must not leave anything running.
@@ -722,7 +792,7 @@ export class IngestorManager {
 
     for (const [key, ingestor] of this.ingestors) {
       if (key.startsWith(prefix)) {
-        statuses.push(ingestor.getStatus());
+        statuses.push(this.statusOf(ingestor));
       }
     }
     for (const status of this.notStartedStatuses()) {
@@ -732,6 +802,11 @@ export class IngestorManager {
       }
     }
     return statuses;
+  }
+
+  private statusOf(ingestor: BaseIngestor): IngestorStatus {
+    const status = ingestor.getStatus();
+    return this.stopFailed.has(ingestor) ? { ...status, error: STOP_FAILED } : status;
   }
 
   /** A status for each configured listener the manager declined to start
@@ -765,7 +840,7 @@ export class IngestorManager {
     const out: (IngestorStatus & { callerAlias: string })[] = [];
     for (const [key, ingestor] of this.ingestors) {
       const { caller } = parseKey(key);
-      out.push({ ...ingestor.getStatus(), callerAlias: caller });
+      out.push({ ...this.statusOf(ingestor), callerAlias: caller });
     }
     out.push(...this.notStartedStatuses());
     return out;
@@ -847,11 +922,13 @@ export class IngestorManager {
     }
     const operator = options?.operator === true;
     /** The refusal this start overrides: only one that stands when it is asked for. */
-    const overrideFor = (id: string | undefined): string | undefined => {
+    const overrideFor = (id: string | undefined): RefusalKind | undefined => {
       if (options?.terms) return options.terms(makeKey(callerAlias, connectionAlias, id))?.override;
       if (!operator) return undefined;
       const caller = ownEntry(this.getConfig().callers, callerAlias);
-      return caller && IngestorManager.agentStartRefusal(callerAlias, caller, connectionAlias, id);
+      return (
+        caller && IngestorManager.agentStartRefusal(callerAlias, caller, connectionAlias, id)?.kind
+      );
     };
     const found = this.lookUp(callerAlias, connectionAlias, instanceId, overrideFor(instanceId));
     if ('error' in found) return refused(found.error);
@@ -897,13 +974,15 @@ export class IngestorManager {
     callerAlias: string,
     connectionAlias: string,
     instanceId: string | undefined,
-    override: string | undefined,
+    override: RefusalKind | undefined,
   ):
     | {
         config: RemoteServerConfig;
         callerConfig: CallerConfig;
         rawRoute: Route;
         ingestor: IngestorConfig;
+        /** `override`, if there is anything to override now. */
+        overridden: RefusalKind | undefined;
       }
     | { error: string } {
     // From disk in production, or the constructor's snapshot in tests.
@@ -940,9 +1019,9 @@ export class IngestorManager {
       connectionAlias,
       instanceId,
     );
-    return refusal !== undefined && refusal !== override
-      ? { error: refusal }
-      : { config, callerConfig, rawRoute, ingestor };
+    return refusal !== undefined && refusal.kind !== override
+      ? { error: refusal.message }
+      : { config, callerConfig, rawRoute, ingestor, overridden: refusal?.kind };
   }
 
   /**
@@ -961,28 +1040,34 @@ export class IngestorManager {
     callerConfig: CallerConfig,
     connectionAlias: string,
     instanceId: string | undefined,
-  ): string | undefined {
+  ): { kind: RefusalKind; message: string } | undefined {
     if (IngestorManager.connectionListenerDisabled(callerAlias, callerConfig, connectionAlias)) {
-      return (
-        `The listener for connection "${connectionAlias}" is disabled by the operator. ` +
-        'The operator must enable it before it, or any instance of it, can be started.'
-      );
+      return {
+        kind: 'connection_disabled',
+        message:
+          `The listener for connection "${connectionAlias}" is disabled by the operator. ` +
+          'The operator must enable it before it, or any instance of it, can be started.',
+      };
     }
     const instances = ownEntry(callerConfig.listenerInstances, connectionAlias);
     if (instanceId !== undefined) {
       const entry = ownEntry(instances, instanceId);
       if (!entry) {
-        return (
-          `Listener instance "${instanceId}" is not configured for connection ` +
-          `"${connectionAlias}". Only configured instances can be started ` +
-          '(list_listener_instances lists them).'
-        );
+        return {
+          kind: 'not_configured',
+          message:
+            `Listener instance "${instanceId}" is not configured for connection ` +
+            `"${connectionAlias}". Only configured instances can be started ` +
+            '(list_listener_instances lists them).',
+        };
       }
       if (listenerDisabled(entry.disabled, `${callerAlias}:${connectionAlias}:${instanceId}`)) {
-        return (
-          `Listener instance "${instanceId}" of connection "${connectionAlias}" is disabled ` +
-          'by the operator. The operator must enable it before it can be started.'
-        );
+        return {
+          kind: 'instance_disabled',
+          message:
+            `Listener instance "${instanceId}" of connection "${connectionAlias}" is disabled ` +
+            'by the operator. The operator must enable it before it can be started.',
+        };
       }
       return undefined;
     }
@@ -1263,7 +1348,8 @@ export class IngestorManager {
     this.notStarted.delete(key);
     this.heldForSecrets.delete(key);
     const { secrets, secretReferences } = resolvedRoute;
-    this.startedWith.set(ingestor, { secrets, secretReferences, override: terms.override });
+    this.startedWith.set(ingestor, { secrets, secretReferences, override: found.overridden });
+    if (found.overridden) this.watchOverrides();
 
     // Forward events to global listeners (SSE streams, etc.)
     // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-explicit-any -- BaseIngestor extends EventEmitter; .on() is inherited
@@ -1400,6 +1486,7 @@ export class IngestorManager {
       log.error(`Error stopping ${key}:`, err);
       // It may still run: later edits must reach it.
       if (startedWith) this.startedWith.set(ingestor, startedWith);
+      this.stopFailed.add(ingestor);
       return {
         success: false,
         connection: connectionAlias,
@@ -1429,15 +1516,15 @@ export class IngestorManager {
         success: false,
         connection: connectionAlias,
         ...(instanceId && { instanceId }),
-        error: refusal,
+        error: refusal.message,
       };
     }
-    const overrides = new Map<string, string | undefined>();
+    const overrides = new Map<string, RefusalKind | undefined>();
     const ids = Object.keys(ownEntry(callerConfig?.listenerInstances, connectionAlias) ?? {});
     for (const id of options?.operator && callerConfig ? [instanceId, ...ids] : []) {
       overrides.set(
         makeKey(callerAlias, connectionAlias, id),
-        IngestorManager.agentStartRefusal(callerAlias, callerConfig!, connectionAlias, id),
+        IngestorManager.agentStartRefusal(callerAlias, callerConfig!, connectionAlias, id)?.kind,
       );
     }
     return this.restart(callerAlias, connectionAlias, instanceId, (key) => overrides.get(key));
@@ -1452,7 +1539,7 @@ export class IngestorManager {
     connectionAlias: string,
     instanceId: string | undefined,
     /** The refusal the operator overrides for a key, if any. */
-    override: (key: string) => string | undefined,
+    override: (key: string) => RefusalKind | undefined,
   ): Promise<LifecycleResult | LifecycleResult[]> {
     // Stop all matching instances
     const prefix = instanceId

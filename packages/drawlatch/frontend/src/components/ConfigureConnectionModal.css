@@ -189,6 +189,10 @@
   color: var(--success-text);
 }
 
+.dl-secrets-set-badge.is-unusable {
+  color: var(--text-muted);
+}
+
 /* Carries .dl-tap-compact (index.css): an 11px caption sharing a 22px row
  * with the "Set" badge, which the <768px tap-target rule would double in
  * height. See the media query below for the extra breathing room its hit

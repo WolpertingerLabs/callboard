@@ -142,6 +142,8 @@ export interface AdminConnectionStatus extends AdminConnectionTemplate {
   enabled: boolean;
   requiredSecretsSet: Record<string, boolean>;
   optionalSecretsSet: Record<string, boolean>;
+  /** Those set to a 1Password reference that has no value now, if any. */
+  unavailableSecrets?: string[];
   /** Enabled oauth2 connections: the auth this caller actually gets. */
   callerAuth?: AdminConnectionAuth;
   /** Enabled but dropped for this caller (e.g. an invalid oauth2Overrides
@@ -153,6 +155,8 @@ export interface AdminConnectionStatus extends AdminConnectionTemplate {
 export interface AdminSecretRef {
   name: string;
   present: boolean;
+  /** Present, but a 1Password reference that has no value now. */
+  unavailable?: true;
 }
 
 export interface AdminListenerInstance {
@@ -229,6 +233,8 @@ export interface AdminSecret {
   name: string;
   required: boolean;
   present: boolean;
+  /** Present, but a 1Password reference that has no value now. */
+  unavailable?: true;
 }
 
 // ── /admin/vault/* and /admin/callers/:alias/vault/* ────────────────────
@@ -425,6 +431,8 @@ export interface AdminOnePasswordReference {
   /** Epoch ms: when the value in use was read, and when it was last tried. */
   loadedAt?: number;
   triedAt?: number;
+  /** Not looked up yet, for the reason given, but it will be then. */
+  retryAt?: number;
   uses: AdminOnePasswordUse[];
 }
 
@@ -447,6 +455,9 @@ export interface AdminOnePassword {
   refreshableAt?: number;
   /** Requests over the last 24 hours. An estimate. */
   budget: { spent: number; refreshLimit: number; limit: number };
+  /** Values read with a token since replaced are still in use: the new one
+   *  hasn't been answered for them yet. */
+  earlierTokenInUse?: boolean;
   /** Lookups are held back. `until` is absent when time alone won't end it. */
   pause?: {
     reason: 'rate_limited' | 'budget' | 'spacing' | 'too_many_references';
