@@ -15,7 +15,8 @@
  *   - Caller `env` mappings (e.g. "GITHUB_TOKEN": "${ACME_GITHUB_TOKEN}") are
  *     reduced to key-name lists — the value strings are NOT returned.
  *   - No mutations here: the mutating routes are mounted from
- *     admin-mutations.ts, admin-vault.ts and admin-google.ts.
+ *     admin-mutations.ts, admin-vault.ts, admin-google.ts and
+ *     admin-onepassword.ts.
  *   - No CORS.
  */
 
@@ -48,6 +49,7 @@ import {
 } from './listener-redaction.js';
 import { mountAdminMutations, type AdminMutationDeps } from './admin-mutations.js';
 import { mountAdminGoogle } from './admin-google.js';
+import { mountAdminOnePassword, type AdminOnePasswordDeps } from './admin-onepassword.js';
 import { mountAdminVault } from './admin-vault.js';
 import { itemCounts } from './vault/service.js';
 import type { IngestorManager } from './ingestors/index.js';
@@ -71,7 +73,7 @@ import type {
 import { callerChildPath } from '../shared/caller-paths.js';
 import { listenerDisabled } from './ingestors/listener-disabled.js';
 
-interface AdminRouterDeps extends AdminMutationDeps {
+interface AdminRouterDeps extends AdminMutationDeps, AdminOnePasswordDeps {
   /** Sanitized session snapshot — see Session in server.ts. */
   getSessionsSnapshot: () => SessionSnapshot[];
   /** Late-bound so tests can swap the manager without rebuilding the router. */
@@ -507,6 +509,10 @@ export function createAdminRouter(deps: AdminRouterDeps): express.Router {
   // The Google selection (src/remote/admin-google.ts): callers.<alias>.google
   // is written here and in remote.config.json only, never through a tool.
   mountAdminGoogle(router, deps);
+
+  // 1Password: status, token and refresh (src/remote/admin-onepassword.ts).
+  // Nothing there is a tool, and no response carries the token or a value.
+  mountAdminOnePassword(router, deps);
 
   return router;
 }

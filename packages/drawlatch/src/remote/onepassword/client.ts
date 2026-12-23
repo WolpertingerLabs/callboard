@@ -24,8 +24,15 @@ export interface LookupUse {
 export type LookupOutcome = LookupUse &
   ({ ok: true; results: Map<string, ReferenceResult> } | { ok: false; code: FailureCode });
 
-/** Looks references up. Never rejects; never reports 1Password's own text. */
-export type LookupClient = (token: string, refs: string[]) => Promise<LookupOutcome>;
+/**
+ * Looks references up. Never rejects; never reports 1Password's own text.
+ * Aborting ends it at once, as a failure: nothing reads with the token after.
+ */
+export type LookupClient = (
+  token: string,
+  refs: string[],
+  signal?: AbortSignal,
+) => Promise<LookupOutcome>;
 
 /** What the worker posts back, once. */
 export type WorkerReply =
@@ -68,9 +75,11 @@ export function runLookupWorker(
   refs: string[],
   entry: URL = WORKER_URL,
   timeoutMs: number = LOOKUP_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<LookupOutcome> {
   return new Promise((resolve) => {
     let worker: Worker | undefined;
+    const abort = (): void => finish({ ok: false, code: 'unknown' });
     const timer = setTimeout(() => finish({ ok: false, code: 'timeout' }), timeoutMs);
     let done = false;
     // Written by the worker, readable whatever becomes of it (see worker.ts).
@@ -79,11 +88,16 @@ export function runLookupWorker(
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       const spent = { requests: Atomics.load(use, 0), signedIn: Atomics.load(use, 1) === 1 };
       if (outcome.ok) resolve({ ...spent, ok: true, results: new Map(outcome.results) });
       else resolve({ ...spent, ok: false, code: outcome.code });
       void worker?.terminate().catch(() => undefined);
     };
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
     try {
       worker = new Worker(entry, {
         name: 'drawlatch-1password',
@@ -97,6 +111,7 @@ export function runLookupWorker(
       finish({ ok: false, code: 'crashed' });
       return;
     }
+    signal?.addEventListener('abort', abort);
     worker.stdout.resume();
     worker.stderr.resume();
     // Neither a shutdown nor a CLI exit waits for a lookup.
@@ -112,4 +127,5 @@ export function runLookupWorker(
   });
 }
 
-export const workerLookup: LookupClient = (token, refs) => runLookupWorker(token, refs);
+export const workerLookup: LookupClient = (token, refs, signal) =>
+  runLookupWorker(token, refs, WORKER_URL, LOOKUP_TIMEOUT_MS, signal);

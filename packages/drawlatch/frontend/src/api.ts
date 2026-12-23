@@ -10,6 +10,7 @@ import type {
   AdminHealth,
   AdminIngestor,
   AdminMeta,
+  AdminOnePassword,
   AdminSecret,
   AdminSession,
   AdminVaultDecision,
@@ -334,6 +335,15 @@ export const api = {
       "DELETE",
       `/api/admin/callers/${enc(alias)}/google`,
     ),
+
+  // ── 1Password ─────────────────────────────────────────────────────────
+  onePassword: () => getJson<AdminOnePassword>("/api/admin/1password"),
+  setOnePasswordToken: (token: string) =>
+    mutate<AdminOnePassword>("PUT", "/api/admin/1password/token", { token }),
+  removeOnePasswordToken: () =>
+    mutate<AdminOnePassword>("DELETE", "/api/admin/1password/token"),
+  // With a body: the daemon wants a JSON content type here.
+  refreshOnePassword: () => mutate<AdminOnePassword>("POST", "/api/admin/1password/refresh", {}),
 
   // ── Connection enable / secrets / test ────────────────────────────────
   setConnectionEnabled: (

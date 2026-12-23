@@ -6,6 +6,7 @@ import { useDaemon } from "../contexts/DaemonContext";
 import { useNow, usePolling } from "../hooks/usePolling";
 import DaemonOffline from "../components/DaemonOffline";
 import EmptyState, { LoadingState } from "../components/EmptyState";
+import OnePasswordSection from "../components/OnePasswordSection";
 import { timeAgo } from "../utils/format";
 import "./SecretMatrix.css";
 
@@ -102,30 +103,32 @@ export default function SecretMatrix() {
         </div>
       )}
 
-      {matrix && matrix.groups.length === 0 && (
-        <EmptyState
-          icon={<KeyRound size={20} />}
-          title="No secrets declared"
-          body="None of your callers' connections declare required or optional secrets."
-        />
-      )}
+      <OnePasswordSection>
+        {matrix && matrix.groups.length === 0 && (
+          <EmptyState
+            icon={<KeyRound size={20} />}
+            title="No secrets declared"
+            body="None of your callers' connections declare required or optional secrets."
+          />
+        )}
 
-      {matrix && matrix.groups.length > 0 && (
-        <>
-          <div className="dl-matrix-toolbar">
-            <label className="dl-matrix-toggle">
-              <input
-                type="checkbox"
-                checked={onlyMissing}
-                onChange={(e) => setOnlyMissing(e.target.checked)}
-              />
-              <span>Only show missing required secrets</span>
-            </label>
-            <Legend />
-          </div>
-          <MatrixTable matrix={matrix} onlyMissing={onlyMissing} />
-        </>
-      )}
+        {matrix && matrix.groups.length > 0 && (
+          <>
+            <div className="dl-matrix-toolbar">
+              <label className="dl-matrix-toggle">
+                <input
+                  type="checkbox"
+                  checked={onlyMissing}
+                  onChange={(e) => setOnlyMissing(e.target.checked)}
+                />
+                <span>Only show missing required secrets</span>
+              </label>
+              <Legend />
+            </div>
+            <MatrixTable matrix={matrix} onlyMissing={onlyMissing} />
+          </>
+        )}
+      </OnePasswordSection>
     </>
   );
 }

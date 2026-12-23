@@ -14,6 +14,7 @@ import {
   PREVIOUS_VALUE_MS,
   REFRESH_BUDGET,
   TOTAL_BUDGET,
+  REFRESH_COOLDOWN_MS,
   refreshIntervalMs,
   type ResolverOptions,
 } from './resolver.js';
@@ -61,7 +62,7 @@ let use = { requests: 1, signedIn: false };
 /** A client that gives these answers in turn, repeating the last. */
 function client(...answers: Answer[]) {
   let i = 0;
-  return vi.fn((_token: string, _refs: string[]): Promise<LookupOutcome> => {
+  return vi.fn((_token: string, _refs: string[], _signal?: AbortSignal): Promise<LookupOutcome> => {
     const a = answers[Math.min(i++, answers.length - 1)];
     return Promise.resolve(
       typeof a === 'string'
@@ -131,7 +132,7 @@ describe('looking up', () => {
     r.onChange(changed);
     r.start();
     await run(1000);
-    expect(c.mock.calls).toEqual([[TOKEN, [A, B]]]);
+    expect(c.mock.calls).toEqual([[TOKEN, [A, B], expect.any(AbortSignal)]]);
     expect(changed.mock.calls).toEqual([[new Set([A, B])]]);
     for (let i = 0; i < 50; i++) expect(r.lookup(A)?.value).toBe('aaaa');
     await run(5 * HOUR);
@@ -820,6 +821,307 @@ describe('the state file', () => {
     // The unreadable record's assumed burst, and the one lookup made.
     expect(saved().lookups).toHaveLength(4);
   });
+});
+
+const many = (n: number) => Array.from({ length: n }, (_, i) => `op://v/i/f${i}`);
+const valued = (refs: string[]) => Object.fromEntries(refs.map((r) => [r, { value: 'aaaa' }]));
+
+describe('another token, or none', () => {
+  const OTHER = 'ops_other-canary';
+
+  it('removal drops every value, earlier ones too, and says so once', async () => {
+    const c = client({ [A]: { value: 'aaaa' } }, { [A]: { value: 'bbbb' } });
+    const r = resolver(c);
+    r.start();
+    await run(6 * HOUR + 1000);
+    expect(r.lookup(A)).toEqual({ value: 'bbbb', previous: ['aaaa'] });
+    const changed = vi.fn();
+    r.onChange(changed);
+    r.setToken(undefined);
+    expect(changed.mock.calls).toEqual([[new Set([A])]]);
+    expect(r.lookup(A)).toBeUndefined();
+    await run(24 * HOUR);
+    expect(c).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(r.status()).toMatchObject({ token: 'none', lookingUp: false });
+    expect(r.status()).not.toHaveProperty('refreshedAt');
+    expect(r.status()).not.toHaveProperty('nextAt');
+    expect(saved().references[A]).toMatchObject({ state: 'failed', code: 'no_token' });
+  });
+
+  it('removal is handed on later when it cannot be now', async () => {
+    const r = resolver(client({ [A]: { value: 'aaaa' } }));
+    r.start();
+    await run(1000);
+    let broken = true;
+    const applied: string[][] = [];
+    r.onChange((refs) => {
+      if (broken) throw new Error('broken');
+      applied.push([...refs]);
+    });
+    r.setToken(undefined);
+    await run(APPLY_RETRY_MS * 3);
+    expect(applied).toEqual([]);
+    broken = false;
+    await run(APPLY_RETRY_MS);
+    expect(applied).toEqual([[A]]);
+  });
+
+  it.each([undefined, OTHER])('ends the lookup in flight; only its cost stays (%s)', async (to) => {
+    const ends: ((o: LookupOutcome) => void)[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const c = vi.fn((_t: string, _r: string[], signal?: AbortSignal): Promise<LookupOutcome> => {
+      signals.push(signal);
+      return new Promise((resolve) => ends.push(resolve));
+    });
+    const r = resolver(c);
+    const changed = vi.fn();
+    r.onChange(changed);
+    r.start();
+    await run(1000);
+    r.setToken(to);
+    expect(signals[0]!.aborted).toBe(true);
+    const old = new Map([[A, { value: 'old-value' }]]);
+    ends[0]({ ok: true, results: old, requests: 3, signedIn: true });
+    await run(0);
+    expect(r.lookup(A)).toBeUndefined();
+    expect(changed).not.toHaveBeenCalled();
+    expect(Object.values(saved().references).filter((x) => x.state === 'ok')).toEqual([]);
+    expect(saved().lookups[0].cost).toBe(lookupCost(1));
+    await run(1000);
+    expect(c.mock.calls.map(([t]) => t)).toEqual(to ? [TOKEN, OTHER] : [TOKEN]);
+    if (to) {
+      expect(r.status().lookingUp).toBe(true);
+      expect(signals[1]!.aborted).toBe(false);
+    }
+  });
+
+  it.each(['answers', 'throws'])('an ended lookup that still %s changes nothing', async (how) => {
+    const ends: { resolve: (o: LookupOutcome) => void; reject: (e: Error) => void }[] = [];
+    const c = vi.fn(
+      (_t: string, _r: string[]): Promise<LookupOutcome> =>
+        new Promise((resolve, reject) => ends.push({ resolve, reject })),
+    );
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    r.setToken(OTHER);
+    await run(1000);
+    expect(c).toHaveBeenCalledTimes(2);
+    if (how === 'throws') ends[0].reject(new Error('gone'));
+    else ends[0].resolve({ ok: true, results: new Map(), requests: 1, signedIn: true });
+    await run(MIN);
+    // The second one is still running, alone, and nothing was marked as failed.
+    expect(r.status().lookingUp).toBe(true);
+    expect(c).toHaveBeenCalledTimes(2);
+    expect(r.status().references.size).toBe(0);
+  });
+
+  it('replacing keeps each value until the new token is answered for it', async () => {
+    const c = client(
+      { [A]: { value: 'aaaa' }, [B]: { value: 'bbbb' } },
+      'auth_failed',
+      { [A]: { value: 'aaaa' } },
+      { [A]: { value: 'aaaa' }, [B]: { code: 'not_found' } },
+    );
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    await run(1000);
+    const changed = vi.fn();
+    r.onChange(changed);
+    r.setToken(OTHER);
+    await run(1000);
+    expect(c.mock.calls[1][0]).toBe(OTHER);
+    // A mistyped token takes nothing down.
+    expect(r.lookup(A)?.value).toBe('aaaa');
+    expect(r.lookup(B)?.value).toBe('bbbb');
+    expect(r.status().references.get(B)).toMatchObject({ state: 'stale', code: 'auth_failed' });
+    expect(changed).not.toHaveBeenCalled();
+    await run(2 * HOUR);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+    expect(r.lookup(B)).toBeUndefined();
+    expect(changed.mock.calls).toEqual([[new Set([B])]]);
+    expect(r.status().references.get(B)).toMatchObject({ state: 'failed', code: 'not_found' });
+  });
+
+  it('keeps the value of a reference that fails later under the same token', async () => {
+    const c = client(
+      { [A]: { value: 'aaaa' } },
+      { [A]: { value: 'aaaa' } },
+      { [A]: { code: 'not_found' } },
+    );
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    r.setToken(OTHER);
+    await run(7 * HOUR);
+    expect(c).toHaveBeenCalledTimes(3);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('neither resets the budget nor a rate limit', async () => {
+    const c = client('rate_limited', { [A]: { value: 'aaaa' } });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    const { spent } = r.status();
+    for (let i = 0; i < 5; i++) {
+      r.setToken(undefined);
+      r.setToken(OTHER);
+      await run(1000);
+    }
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status()).toMatchObject({ spent, pause: { reason: 'rate_limited' } });
+    await run(HOUR);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('spaces out one token after another', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    for (let i = 0; i < 6; i++) {
+      r.setToken(`ops_${i}`);
+      await run(1000);
+    }
+    expect(c).toHaveBeenCalledTimes(3);
+    expect(r.status().pause).toMatchObject({ reason: 'spacing' });
+    await run(BURST_GAP_MS);
+    expect(c.mock.calls.at(-1)![0]).toBe('ops_5');
+  });
+
+  it('logs neither token', async () => {
+    const r = resolver(client({ [A]: { value: 'aaaa' } }));
+    r.start();
+    r.setToken(OTHER);
+    await run(1000);
+    expect(logged.join() + fs.readFileSync(onePasswordStatePath(), 'utf8')).not.toContain('canary');
+  });
+});
+
+describe('refreshing by hand', () => {
+  it('asks again for everything, including what was not found, once a minute', async () => {
+    const c = client(
+      { [A]: { value: 'aaaa' }, [B]: { code: 'not_found' } },
+      { [A]: { value: 'aaab' }, [B]: { value: 'bbbb' } },
+    );
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    await run(HOUR);
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    expect(r.refreshNow()).toEqual({ ok: true, joined: true });
+    await run(0);
+    expect(c.mock.calls[1][1]).toEqual([A, B]);
+    expect(r.lookup(A)?.value).toBe('aaab');
+    expect(r.lookup(B)?.value).toBe('bbbb');
+    const again = Date.now() + REFRESH_COOLDOWN_MS;
+    const refused = r.refreshNow();
+    expect(refused).toMatchObject({ ok: false, reason: 'cooldown' });
+    expect(Math.abs((refused as { until: number }).until - again)).toBeLessThan(100);
+    expect(r.status().refreshableAt).toBeDefined();
+    await run(REFRESH_COOLDOWN_MS);
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    await run(0);
+    expect(c).toHaveBeenCalledTimes(3);
+    expect(r.status().refreshedAt).toBeDefined();
+  });
+
+  it('is refused while 1Password limits requests', async () => {
+    const c = client({ [A]: { value: 'aaaa' } }, 'rate_limited');
+    const r = resolver(c);
+    r.start();
+    await run(6 * HOUR + 1000);
+    expect(c).toHaveBeenCalledTimes(2);
+    await run(2 * MIN);
+    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'rate_limited' });
+    expect(r.status().pause).toMatchObject({ reason: 'rate_limited' });
+    await run(MIN);
+    expect(c).toHaveBeenCalledTimes(2);
+  });
+
+  it('says until when 1Password limits requests, not when the next refresh is', async () => {
+    const r = resolver(client({ [A]: { value: 'aaaa' } }, 'rate_limited'));
+    r.start();
+    await run(1000);
+    r.refreshNow();
+    await run(1000);
+    const { pause, nextAt } = r.status();
+    expect(pause!.reason).toBe('rate_limited');
+    expect(Math.abs(pause!.until! - Date.now() - HOUR)).toBeLessThan(5000);
+    expect(nextAt! - Date.now()).toBeGreaterThan(5 * HOUR);
+    await run(HOUR + 1000);
+    expect(r.status()).not.toHaveProperty('pause');
+  });
+
+  it('gets past a retry that is waiting, not past the budget', async () => {
+    const refs = many(60);
+    write({ lookups: [{ at: Date.now() - HOUR, cost: 200 }] });
+    const c = client(valued(refs));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'budget' });
+    expect(c).toHaveBeenCalledTimes(1);
+    expect(r.status().spent).toBe(200 + lookupCost(60));
+    expect(r.status().spent).toBeLessThanOrEqual(REFRESH_BUDGET);
+  });
+
+  it('uses the rest of the day only for what has no value', async () => {
+    const refs = [...many(60), B];
+    write({ lookups: [{ at: Date.now() - HOUR, cost: 200 }] });
+    const c = client({ ...valued(refs), [B]: { code: 'not_found' } });
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    await run(0);
+    expect(c.mock.calls[1][1]).toEqual([B]);
+  });
+
+  it('is refused when several lookups were just made', async () => {
+    let refs = [A];
+    const c = client(valued([A, B, 'op://v/i/c']));
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(1000);
+    for (const ref of [B, 'op://v/i/c']) {
+      refs = [...refs, ref];
+      r.lookup(ref);
+      await run(1000);
+    }
+    expect(r.refreshNow()).toMatchObject({ ok: false, reason: 'spacing' });
+    expect(c).toHaveBeenCalledTimes(3);
+  });
+
+  it('says when there are too many references for any day', async () => {
+    const r = resolver(client({}), { inUse: () => many(166) });
+    r.start();
+    await run(1000);
+    expect(r.refreshNow()).toEqual({ ok: false, reason: 'too_many_references' });
+    expect(r.status().pause).toEqual({ reason: 'too_many_references' });
+  });
+
+  it('tries at once after an outage, starting with one reference', async () => {
+    const c = client('unreachable', valued([A, B]));
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    await run(1000);
+    expect(r.refreshNow()).toEqual({ ok: true, joined: false });
+    await run(1000);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A, B], [A], [B]]);
+    expect(r.lookup(B)?.value).toBe('aaaa');
+  });
+});
+
+it('status holds no value and no token', async () => {
+  const r = resolver(client({ [A]: { value: 'value-canary' } }));
+  r.start();
+  await run(1000);
+  const s = r.status();
+  expect(JSON.stringify({ ...s, references: [...s.references] })).not.toContain('canary');
+  expect(s).toMatchObject({ token: 'set', spent: 8 });
+  expect(s.nextAt! - Date.now()).toBeGreaterThan(5 * HOUR);
 });
 
 it('refreshIntervalMs accepts 1 to 168 hours and defaults to 6', () => {

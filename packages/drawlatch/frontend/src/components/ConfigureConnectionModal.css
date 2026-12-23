@@ -296,6 +296,14 @@
   color: var(--text-muted);
 }
 
+.dl-secrets-ref {
+  overflow-wrap: anywhere;
+}
+
+.dl-secrets-ref.is-error {
+  color: var(--danger-text);
+}
+
 @media (max-width: 768px) {
   /* .dl-secrets-clear-btn / .dl-secrets-undo-btn keep their 22.5px box and
    * take their 44px touch target from a pseudo-element, so it reaches ~11px

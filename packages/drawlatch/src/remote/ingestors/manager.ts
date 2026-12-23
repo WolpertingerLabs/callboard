@@ -282,13 +282,15 @@ export class IngestorManager {
 
   /**
    * Stop the listeners that use one of these references if it has no value
-   * any more (the token was removed). For when the config can't be read:
-   * otherwise secretsChanged() does it, and more.
+   * any more (the token was removed), and take it from trigger rules. For
+   * when the config can't be read: otherwise secretsChanged() does it, and more.
    */
   async stopWithoutValue(refs: ReadonlySet<string>): Promise<void> {
+    const gone = (ref: string): boolean => refs.has(ref) && !lookupReference(ref);
+    for (const engine of this.triggerEngines.values()) engine.dropReferences(gone);
     for (const [key, ingestor] of [...this.ingestors]) {
       const used = Object.values(this.startedWith.get(ingestor)?.secretReferences ?? {});
-      if (!used.some((ref) => ref !== null && refs.has(ref) && !lookupReference(ref))) continue;
+      if (!used.some((ref) => ref !== null && gone(ref))) continue;
       if (this.ingestors.get(key) !== ingestor) continue;
       const { caller, connection, instance } = parseKey(key);
       const { type } = ingestor.getStatus();

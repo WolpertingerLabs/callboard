@@ -14,6 +14,14 @@ export default defineConfig({
         "remote",
         "admin-types.ts",
       ),
+      // Has no imports: the same check the daemon makes.
+      "drawlatch-op-reference": path.resolve(
+        __dirname,
+        "..",
+        "src",
+        "shared",
+        "op-reference.ts",
+      ),
     },
   },
   server: {

@@ -1019,7 +1019,7 @@ async function cmdDoctor() {
       token?.startsWith("ops_") ?? false,
       token
         ? "It must be a service account token (they start with ops_)"
-        : `Set it in ${ENV_FILE}, then run: drawlatch restart`,
+        : `Set it on the dashboard's Secrets page, or in ${ENV_FILE} and run: drawlatch restart`,
     );
     let sdk = true;
     try {
