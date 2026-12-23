@@ -32,6 +32,7 @@ import {
   callerEnvPrefix,
   envKeyConflictProblems,
   isEnvKeyBlockedFor,
+  reservedEnvKeyProblems,
   noteRemoteConfig,
   resolveSecrets,
   getEnvFilePath,
@@ -63,6 +64,7 @@ import { IngestorManager } from './ingestors/index.js';
 import { callerRequiredSecrets, listConnectionTemplates } from '../shared/connections.js';
 import { googleBootNotes } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
+import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
 import { beginAuditShutdown, flushQuotaMarkersWithin, resumeAuditIngest } from './audit-log.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
 import { releaseAllWaits, resumeWaits } from './wait-for-events.js';
@@ -713,6 +715,7 @@ export function createApp(options: CreateAppOptions = {}) {
   for (const problem of [
     ...callerCollisionProblems(config.callers),
     ...envKeyConflictProblems(config),
+    ...reservedEnvKeyProblems(config),
   ]) {
     console.error(`[remote] ERROR: ${problem}`);
   }
@@ -1510,7 +1513,7 @@ export function main(): void {
                   const envVar = match[1];
                   const fullUrl = `${tunnel.url}/webhooks/${webhookPath}`;
                   // Set bare env var
-                  if (!process.env[envVar]) {
+                  if (!isReservedEnvKey(envVar) && !process.env[envVar]) {
                     process.env[envVar] = fullUrl;
                     console.log(`[remote] Auto-set ${envVar}=${fullUrl}`);
                   }

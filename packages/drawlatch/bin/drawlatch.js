@@ -21,7 +21,7 @@ const SERVER_ENTRY = join(PKG_ROOT, "dist/remote/server.js");
 const GENERATE_KEYS_ENTRY = join(PKG_ROOT, "dist/cli/generate-keys.js");
 
 // Import config helpers from compiled drawlatch code
-const { getConfigDir, getEnvFilePath, getCallerKeysDir, getServerKeysDir, getProxyConfigPath, getRemoteConfigPath, loadProxyConfig, loadRemoteConfig, connectorWithholdingWarnings, resolveCallerRoutesChecked, STOP_KILL_AFTER_MS } = await import(
+const { getConfigDir, getEnvFilePath, getCallerKeysDir, getServerKeysDir, getProxyConfigPath, getRemoteConfigPath, loadProxyConfig, loadRemoteConfig, connectorWithholdingWarnings, resolveCallerRoutesChecked, reservedEnvKeyProblems, STOP_KILL_AFTER_MS } = await import(
   join(PKG_ROOT, "dist/shared/config.js")
 );
 
@@ -971,6 +971,15 @@ async function cmdDoctor() {
         for (const [connName, reason] of Object.entries(dropped)) {
           check(`  ${callerAlias}/${connName}: dropped`, false, reason);
         }
+      }
+    } catch { /* skip */ }
+  }
+
+  // 9a'. Secrets whose env var is one drawlatch or the system reads itself.
+  if (hasRemoteConfig) {
+    try {
+      for (const problem of reservedEnvKeyProblems(loadRemoteConfig())) {
+        check("Reserved env var", false, problem);
       }
     } catch { /* skip */ }
   }
