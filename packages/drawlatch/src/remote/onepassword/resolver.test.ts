@@ -532,6 +532,86 @@ describe('the budget', () => {
     });
   });
 
+  // One reference is answered, the rest together aren't.
+  describe('an outage of full lookups only', () => {
+    /** Until everything loads after `ms` of it: minutes taken, and the lookups made. */
+    const outage = async (
+      n: number,
+      ms: number,
+      code: 'timeout' | 'rate_limited',
+      random: number,
+    ) => {
+      const refs = Array.from({ length: n }, (_, i) => `op://v/i/f${i}`);
+      let down = true;
+      const spent: { at: number; cost: number; size: number }[] = [];
+      const r = resolver(
+        (_t, asked) => {
+          spent.push({ at: Date.now(), cost: lookupCost(asked.length), size: asked.length });
+          const use = { requests: 3, signedIn: true };
+          return Promise.resolve(
+            down && asked.length > 1
+              ? { ok: false, code, ...use }
+              : { ok: true, results: new Map(asked.map((x) => [x, { value: 'aaaa' }])), ...use },
+          );
+        },
+        { inUse: () => refs, random: () => random },
+      );
+      r.start();
+      await run(ms);
+      down = false;
+      let minutes = 0;
+      while (refs.some((ref) => !r.lookup(ref)) && minutes < 25 * 60) {
+        await run(MIN);
+        minutes++;
+      }
+      for (const { at } of spent) {
+        const day = spent.filter((s) => s.at >= at && s.at < at + 24 * HOUR);
+        expect(day.reduce((sum, s) => sum + s.cost, 0)).toBeLessThanOrEqual(TOTAL_BUDGET);
+      }
+      return { minutes, spent };
+    };
+    const both = (rows: [number, number][]) =>
+      rows.flatMap(([n, m]) => [0, 1].map((random) => [n, m, random] as const));
+
+    it.each(
+      both([
+        [10, 30],
+        [10, 60],
+        [10, 180],
+        [10, 480],
+        [35, 30],
+        [35, 60],
+        [60, 12],
+        [60, 30],
+      ]),
+    )('%i references, %i minutes (jitter %i): back within the hour', async (n, m, random) => {
+      expect((await outage(n, m * MIN, 'timeout', random)).minutes).toBeLessThanOrEqual(60);
+    });
+
+    it.each(
+      both([
+        [35, 480],
+        [60, 480],
+        [100, 60],
+        [100, 480],
+      ]),
+    )('%i references, %i minutes (jitter %i): back within a day', async (n, m, random) => {
+      expect((await outage(n, m * MIN, 'timeout', random)).minutes).toBeLessThanOrEqual(24 * 60);
+    });
+
+    it.each([10, 35, 60, 100])('%i references, rate limited: waits 1, 2, 4, 6 h', async (n) => {
+      const { minutes, spent } = await outage(n, 20 * HOUR, 'rate_limited', 1);
+      const full = spent.filter((s) => s.size > 1).map((s) => s.at);
+      const gaps = full.slice(1).map((at, i) => Math.floor((at - full[i]) / HOUR));
+      // Beyond that, a big lookup also waits for the budget.
+      [1, 2, 4, 6].slice(0, gaps.length).forEach((h, i) => {
+        expect(gaps[i]).toBeGreaterThanOrEqual(h);
+      });
+      if (n <= 35) expect(gaps.slice(0, 4)).toEqual([1, 2, 4, 6]);
+      expect(minutes).toBeLessThanOrEqual(24 * 60);
+    });
+  });
+
   it('makes no lookup too big for a day', async () => {
     const c = client({});
     const refs = Array.from({ length: 200 }, (_, i) => `op://v/i/f${i}`);

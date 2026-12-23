@@ -1606,6 +1606,34 @@ export function loadRemoteConfig(): RemoteServerConfig {
  */
 export class ConfigFileError extends Error {}
 
+/**
+ * Where JSON.parse() gave up on `text`, or undefined if it didn't. Its message
+ * names the position only for some errors, so this looks for the shortest
+ * beginning of the text that fails for another reason than being cut off.
+ */
+function jsonErrorPosition(text: string): number | undefined {
+  const position = (length: number): number | undefined => {
+    try {
+      JSON.parse(text.slice(0, length));
+    } catch (err) {
+      const { message } = err as Error;
+      if (message === 'Unexpected end of JSON input') return length;
+      // At the end only: other messages quote the text.
+      const at = / at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(message)?.[1];
+      return at === undefined ? length - 1 : Number(at);
+    }
+    return undefined;
+  };
+  if (position(text.length) === undefined) return undefined;
+  let [good, bad] = [0, text.length];
+  while (bad - good > 1) {
+    const middle = Math.floor((good + bad) / 2);
+    if ((position(middle) ?? middle) < middle) bad = middle;
+    else good = middle;
+  }
+  return position(bad);
+}
+
 /** Read a config file that holds a JSON object. Throws {@link ConfigFileError}. */
 export function readConfigObject(file: string): Record<string, unknown> {
   const name = path.basename(file);
@@ -1619,11 +1647,11 @@ export function readConfigObject(file: string): Record<string, unknown> {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
-  } catch (err) {
-    const position = /at position (\d+)/.exec((err as Error).message)?.[1];
-    const before = position === undefined ? undefined : text.slice(0, Number(position)).split('\n');
-    const place = before ? ` (line ${before.length}, column ${before.at(-1)!.length + 1})` : '';
-    throw new ConfigFileError(`${name} is not valid JSON${place}`);
+  } catch {
+    const before = text.slice(0, jsonErrorPosition(text)).split('\n');
+    throw new ConfigFileError(
+      `${name} is not valid JSON (line ${before.length}, column ${before.at(-1)!.length + 1})`,
+    );
   }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new ConfigFileError(`${name} must hold a JSON object`);

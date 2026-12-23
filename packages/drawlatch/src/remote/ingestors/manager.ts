@@ -116,6 +116,20 @@ export interface LifecycleOptions {
 /** What a listener was started with, to tell whether it needs a restart. */
 type StartedWith = Pick<ResolvedRoute, 'secrets' | 'secretReferences'>;
 
+/**
+ * An operation that starts listeners one after another, and what was stopped
+ * since it began. Both are a listener's key, or a prefix of keys: `''`,
+ * `caller:connection:`.
+ */
+interface StartSequence {
+  scope: string;
+  stops: string[];
+}
+
+/** Whether `scope` (see StartSequence) is, or includes, `key`. */
+const covers = (scope: string, key: string): boolean =>
+  key === scope || ((scope === '' || scope.endsWith(':')) && key.startsWith(scope));
+
 // ── Manager ────────────────────────────────────────────────────────────────
 
 export class IngestorManager {
@@ -155,11 +169,11 @@ export class IngestorManager {
    *  the names of the secrets they wait for. */
   private readonly heldForSecrets = new Map<string, string[]>();
 
-  /** The secrets each running listener was started with. */
+  /** The secrets each running listener was started with; none once it is being stopped. */
   private readonly startedWith = new WeakMap<BaseIngestor, StartedWith>();
 
-  /** Restarts in progress, between the stop and the start. */
-  private readonly restarting = new Set<{ key: string; cancelled: boolean }>();
+  /** Restarts, and starts of several listeners, in progress. */
+  private readonly sequences = new Set<StartSequence>();
 
   /** Each webhook listener key's replay store, kept across its restarts. */
   private readonly replayStores = new Map<string, ReplayStore>();
@@ -207,7 +221,7 @@ export class IngestorManager {
       ),
     );
     const held = [...this.heldForSecrets.keys()];
-    for (const [key] of restart) await this.applySecrets(key, 'restart');
+    for (const [key, ingestor] of restart) await this.applySecrets(key, 'restart', ingestor);
     for (const key of held) await this.applySecrets(key, 'start');
   }
 
@@ -243,16 +257,27 @@ export class IngestorManager {
       const [action, now] = plan(key, Object.keys(before.secrets));
       if (!before.secretReferences && !now?.secretReferences) continue;
       if (now && JSON.stringify(now.secrets) === JSON.stringify(before.secrets)) continue;
-      await this.applySecrets(key, action === 'stop' ? 'stop' : 'restart');
+      await this.applySecrets(key, action === 'stop' ? 'stop' : 'restart', ingestor);
     }
     for (const [key, missing] of [...this.heldForSecrets].filter(([k]) => mine(k))) {
       await this.applySecrets(key, plan(key, missing)[0]);
     }
   }
 
-  /** Stop, start or restart one listener because of its secrets. Never throws. */
-  private async applySecrets(key: string, action: 'stop' | 'start' | 'restart'): Promise<void> {
+  /**
+   * Stop, start or restart one listener because of its secrets. Never throws.
+   * The caller listed it before acting on others, which takes time: nothing
+   * is done unless it is still running as `ingestor`, or still held without one.
+   */
+  private async applySecrets(
+    key: string,
+    action: 'stop' | 'start' | 'restart',
+    ingestor?: BaseIngestor,
+  ): Promise<void> {
     if (this.shutDown) return;
+    if (ingestor) {
+      if (this.ingestors.get(key) !== ingestor || !this.startedWith.has(ingestor)) return;
+    } else if (!this.heldForSecrets.has(key)) return;
     const { caller, connection, instance } = parseKey(key);
     const instanceId = instance === DEFAULT_INSTANCE_ID ? undefined : instance;
     try {
@@ -320,6 +345,35 @@ export class IngestorManager {
    */
   async startAll(): Promise<void> {
     this.shutDown = false;
+    await this.inSequence('', (stopped) => this.startEach(stopped));
+  }
+
+  /** Run something that starts listeners one after another; see overtake(). */
+  private async inSequence<T>(
+    scope: string,
+    run: (stopped: (key: string) => boolean) => Promise<T>,
+  ): Promise<T> {
+    const sequence: StartSequence = { scope, stops: [] };
+    this.sequences.add(sequence);
+    try {
+      return await run((key) => sequence.stops.some((s) => covers(s, key)));
+    } finally {
+      this.sequences.delete(sequence);
+    }
+  }
+
+  /** A stop: no sequence in progress may start this one, or these, later. Whether any might have. */
+  private overtake(scope: string): boolean {
+    let any = false;
+    for (const sequence of this.sequences) {
+      if (!covers(sequence.scope, scope) && !covers(scope, sequence.scope)) continue;
+      sequence.stops.push(scope);
+      any = true;
+    }
+    return any;
+  }
+
+  private async startEach(stopped: (key: string) => boolean): Promise<void> {
     const limits = resolveListenerLimits(this.config);
     let overCap = 0;
     for (const [callerAlias, callerConfig] of Object.entries(this.config.callers)) {
@@ -395,7 +449,7 @@ export class IngestorManager {
             }
 
             const key = makeKey(callerAlias, connectionAlias, instanceId);
-            if (this.ingestors.has(key)) continue;
+            if (this.ingestors.has(key) || stopped(key)) continue;
             // A config holding more instances than the global cap (written
             // by hand, or before the cap existed) starts only up to it.
             const capped = this.globalCapRefusal(key, instanceId, limits);
@@ -421,7 +475,7 @@ export class IngestorManager {
           // Single-instance (backward compatible)
           const overrides = ownEntry(callerConfig.ingestorOverrides, connectionAlias);
           const key = makeKey(callerAlias, connectionAlias);
-          if (this.ingestors.has(key)) continue;
+          if (this.ingestors.has(key) || stopped(key)) continue;
 
           await this.startIngestor(
             key,
@@ -626,7 +680,7 @@ export class IngestorManager {
   async stopAll(): Promise<void> {
     this.shutDown = true;
     this.heldForSecrets.clear();
-    for (const restart of this.restarting) restart.cancelled = true;
+    this.overtake('');
     // Starts still in progress must not leave anything running.
     for (const attempt of this.starting.values()) attempt.cancelled = true;
     const stops = Array.from(this.ingestors.entries()).map(async ([key, ingestor]) => {
@@ -822,7 +876,7 @@ export class IngestorManager {
     callerAlias: string,
     connectionAlias: string,
     instanceId?: string,
-    options?: LifecycleOptions & { skip?: ReadonlySet<string> },
+    options?: LifecycleOptions & { stopped?: (key: string) => boolean },
   ): Promise<LifecycleResult | LifecycleResult[]> {
     // Get fresh config (from disk in production, or constructor snapshot in tests)
     // so we pick up changes made by tool handlers (e.g. set_connection_enabled,
@@ -930,26 +984,28 @@ export class IngestorManager {
     // If listenerInstances is defined, start all instances
     const instances = ownEntry(callerConfig.listenerInstances, connectionAlias);
     if (instances && Object.keys(instances).length > 0) {
-      const results: LifecycleResult[] = [];
-      for (const [instId, instOverrides] of Object.entries(instances)) {
-        if (
-          listenerDisabled(instOverrides.disabled, `${callerAlias}:${connectionAlias}:${instId}`)
-        ) {
-          continue;
+      return this.inSequence(`${callerAlias}:${connectionAlias}:`, async (stopped) => {
+        const results: LifecycleResult[] = [];
+        for (const [instId, instOverrides] of Object.entries(instances)) {
+          const key = makeKey(callerAlias, connectionAlias, instId);
+          if (listenerDisabled(instOverrides.disabled, key)) continue;
+          if (stopped(key) || options?.stopped?.(key)) continue;
+          results.push(
+            await this.startOneInstance(
+              callerAlias,
+              connectionAlias,
+              instId,
+              rawRoute,
+              // Read again for each: a 1Password value may have changed (see startEach).
+              resolvedRoute.secretReferences
+                ? resolveRoutes([rawRoute], resolveSecrets(callerConfig.env ?? {}), callerAlias)[0]
+                : resolvedRoute,
+              config,
+            ),
+          );
         }
-        if (options?.skip?.has(makeKey(callerAlias, connectionAlias, instId))) continue;
-        results.push(
-          await this.startOneInstance(
-            callerAlias,
-            connectionAlias,
-            instId,
-            rawRoute,
-            resolvedRoute,
-            config,
-          ),
-        );
-      }
-      return results;
+        return results;
+      });
     }
 
     // Single default instance
@@ -1275,28 +1331,34 @@ export class IngestorManager {
     instanceId?: string,
     options?: { permanent?: boolean },
   ): Promise<LifecycleResult | LifecycleResult[]> {
-    // A restart in progress must not undo this stop.
-    for (const restart of this.restarting) {
-      const at = parseKey(restart.key);
-      if (at.caller !== callerAlias || at.connection !== connectionAlias) continue;
-      if (!instanceId || at.instance === instanceId) restart.cancelled = true;
-    }
+    const prefix = `${callerAlias}:${connectionAlias}:`;
+    // A restart, or a start of several, must not undo this stop.
+    let unheld = this.overtake(
+      instanceId ? makeKey(callerAlias, connectionAlias, instanceId) : prefix,
+    );
+    const stopped: LifecycleResult = {
+      success: true,
+      connection: connectionAlias,
+      ...(instanceId && { instanceId }),
+      state: 'stopped',
+    };
 
     if (instanceId) {
-      return this.stopOneInstance(callerAlias, connectionAlias, instanceId, options);
+      const result = await this.stopOneInstance(callerAlias, connectionAlias, instanceId, options);
+      return unheld && !this.has(callerAlias, connectionAlias, instanceId) ? stopped : result;
     }
 
-    // Stop all instances for this connection
-    const prefix = `${callerAlias}:${connectionAlias}:`;
-    const keysToStop = Array.from(this.ingestors.keys()).filter((k) => k.startsWith(prefix));
+    // Stop all instances for this connection, those just being started too
+    const keysToStop = [...new Set([...this.ingestors.keys(), ...this.starting.keys()])].filter(
+      (k) => k.startsWith(prefix),
+    );
     // Those waiting for a 1Password value must not start when it arrives.
-    let unheld = false;
     for (const key of [...this.heldForSecrets.keys()]) {
       if (key.startsWith(prefix)) unheld = this.heldForSecrets.delete(key);
     }
 
     if (keysToStop.length === 0) {
-      if (unheld) return { success: true, connection: connectionAlias, state: 'stopped' };
+      if (unheld) return stopped;
       return {
         success: false,
         connection: connectionAlias,
@@ -1348,6 +1410,7 @@ export class IngestorManager {
     // Stopped by someone: a value arriving later must not start it.
     const held = this.heldForSecrets.delete(key);
     const ingestor = this.ingestors.get(key);
+    if (ingestor) this.startedWith.delete(ingestor);
 
     if (!ingestor) {
       if (inFlight || held) {
@@ -1420,27 +1483,21 @@ export class IngestorManager {
       ? makeKey(callerAlias, connectionAlias, instanceId)
       : `${callerAlias}:${connectionAlias}:`;
 
-    const restarts = Array.from(this.ingestors.keys())
-      .filter((key) => (instanceId ? key === prefix : key.startsWith(prefix)))
-      .map((key) => ({ key, cancelled: false }));
-    for (const restart of restarts) this.restarting.add(restart);
-    try {
-      for (const { key } of restarts) {
+    return this.inSequence(prefix, async (stopped) => {
+      const keys = [...this.ingestors.keys()].filter((key) => covers(prefix, key));
+      for (const key of keys) {
         const parsed = parseKey(key);
         const instId = parsed.instance === DEFAULT_INSTANCE_ID ? undefined : parsed.instance;
         await this.stopOneInstance(callerAlias, connectionAlias, instId);
       }
-    } finally {
-      for (const restart of restarts) this.restarting.delete(restart);
-    }
-    // Those stopped by someone meanwhile stay stopped.
-    const skip = new Set(restarts.filter((r) => r.cancelled).map((r) => r.key));
-    if (skip.size > 0 && skip.size === restarts.length) {
-      return IngestorManager.stoppedMidStart(connectionAlias, instanceId);
-    }
+      // Those stopped by someone meanwhile stay stopped.
+      if (keys.length > 0 && keys.every(stopped)) {
+        return IngestorManager.stoppedMidStart(connectionAlias, instanceId);
+      }
 
-    // Start fresh, from config re-read after the stops (and checked again).
-    return this.startOne(callerAlias, connectionAlias, instanceId, { ...options, skip });
+      // Start fresh, from config re-read after the stops (and checked again).
+      return this.startOne(callerAlias, connectionAlias, instanceId, { ...options, stopped });
+    });
   }
 
   /**

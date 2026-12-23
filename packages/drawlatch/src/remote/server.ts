@@ -1537,6 +1537,7 @@ export function main(): void {
   // Holds the tunnel stop function if a tunnel is active (set inside the
   // listen callback, read by the shutdown handler — both share this scope).
   let stopTunnel: (() => Promise<void>) | undefined;
+  let stopping = false;
 
   const server = app.listen(
     port,
@@ -1607,6 +1608,7 @@ export function main(): void {
         // Listeners need their credentials to start; those still without one
         // are started when it arrives. Nothing to wait for without references.
         await onePassword.ready(ONEPASSWORD_START_WAIT_MS);
+        if (stopping) return;
 
         // Start ingestors after tunnel (if any) is ready
         ingestorManager.startAll().catch((err: unknown) => {
@@ -1620,6 +1622,7 @@ export function main(): void {
   // close the server.
   const shutdown = () => {
     console.log('[remote] Shutting down gracefully...');
+    stopping = true;
     onePassword.stop();
 
     void gracefulShutdown(server, ingestorManager, stopTunnel).then(() => {

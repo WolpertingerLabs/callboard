@@ -76,7 +76,7 @@ describe.skipIf(!built)('drawlatch doctor', () => {
       env?: Record<string, string>;
       dotenv?: string;
       state?: unknown;
-      running?: number;
+      running?: number | null;
       shellToken?: string;
       prepare?: (dir: string) => void;
     }
@@ -87,7 +87,7 @@ describe.skipIf(!built)('drawlatch doctor', () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-doctor-'));
       const daemon = http.createServer((_req, res) => {
         res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ status: 'ok', startedAt: running }));
+        res.end(JSON.stringify({ status: 'ok', startedAt: running ?? undefined }));
       });
       let port = 1; // nothing listens here
       if (running !== undefined) {
@@ -175,6 +175,12 @@ describe.skipIf(!built)('drawlatch doctor', () => {
       expect(verdict(await lines({ running: RUN }))).toBe('FAIL');
     });
 
+    it('suggests a restart for a daemon from before this feature', async () => {
+      const out = await lines({ running: null });
+      expect(verdict(out)).toBe('FAIL');
+      expect(out).toContain('older version. Run: drawlatch restart');
+    });
+
     it('claims nothing while no daemon answers', async () => {
       const none = await lines({});
       expect(verdict(none)).toBe('unknown');
@@ -236,13 +242,48 @@ describe.skipIf(!built)('drawlatch doctor', () => {
       const readOnly = await lines({
         state: record({ state: 'ok', loadedAt: RUN }),
         running: RUN,
-        prepare: (dir) => fs.chmodSync(path.join(dir, 'data'), 0o500),
+        prepare: (dir) => {
+          fs.chmodSync(path.join(dir, 'data/onepassword.json'), 0o400);
+          fs.chmodSync(path.join(dir, 'data'), 0o500);
+        },
       });
       expect(readOnly).toMatch(/1Password lookup record.*FAIL/);
       expect(readOnly).toContain('is not writable, so the daemon makes no lookup');
+      // The daemon writes the file in place when only that is possible.
+      const inPlace = await lines({
+        state: record({ state: 'ok', loadedAt: RUN }),
+        running: RUN,
+        prepare: (dir) => fs.chmodSync(path.join(dir, 'data'), 0o500),
+      });
+      expect(inPlace).not.toContain('1Password lookup record');
       const uncreatable = await lines({ prepare: (dir) => fs.chmodSync(dir, 0o500) });
       expect(uncreatable).toContain('is not writable');
     });
+  });
+
+  it('fails a config it cannot parse, saying where and not what', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drawlatch-doctor-'));
+    try {
+      for (const name of ['remote.config.json', 'proxy.config.json']) {
+        fs.writeFileSync(path.join(dir, name), '{\n  "callers": secret-canary }');
+      }
+      const run = spawnSync(process.execPath, [path.join(repoRoot, 'bin/drawlatch.js'), 'doctor'], {
+        env: { ...process.env, MCP_CONFIG_DIR: dir },
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      for (const name of ['Remote config (remote', 'Proxy config (proxy']) {
+        const at = run.stdout.indexOf(`${name}.config.json)`);
+        expect(run.stdout.slice(at, at + 200)).toMatch(
+          /^.*FAIL\n.*not valid JSON \(line 2, column 14\)/,
+        );
+      }
+      expect(run.stdout + run.stderr).not.toContain('canary');
+      expect(run.stdout).not.toContain('Run: drawlatch start');
+      expect(run.status).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('checks the google credentials of the mode each caller selects, and dropped connections', () => {

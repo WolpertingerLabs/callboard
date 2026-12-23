@@ -43,6 +43,7 @@ import {
   type RemoteServerConfig,
   type ResolvedRoute,
   type Route,
+  agentErrorMessage,
 } from '../shared/config.js';
 import {
   callerOptionalSecrets,
@@ -1805,7 +1806,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
         success: false,
         connection,
         action,
-        error: err instanceof Error ? err.message : String(err),
+        error: agentErrorMessage(err),
       };
     }
   },

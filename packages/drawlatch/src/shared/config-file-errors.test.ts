@@ -45,8 +45,24 @@ describe('readConfigObject', () => {
     const err = read('{\n  "a": "secret-canary",\n}');
     expect(err).toBeInstanceOf(ConfigFileError);
     expect(err.message).toBe('x.json is not valid JSON (line 3, column 1)');
-    expect(read('secret-canary').message).toMatch(/^x\.json is not valid JSON( \(line 1, .*\))?$/);
     expect(read('["secret-canary"]').message).toBe('x.json must hold a JSON object');
+  });
+
+  // Node names no position for the first four.
+  it.each([
+    ['{\n  "a": secret-canary\n}', 2, 8],
+    ['secret-canary', 1, 1],
+    ['{"a": tru, "b": "secret-canary at position 3"}', 1, 10],
+    ['{"a": .5}', 1, 7],
+    ['{"a": "secret-canary"', 1, 22],
+    ['{"a": "secret-canary\n"}', 1, 21],
+    ['{"a": "\\u12zz"}', 1, 12],
+    ['{"a": 1} secret-canary', 1, 10],
+    ['', 1, 1],
+    // The message quotes this one, position and all.
+    [`@ at position 99${' '.repeat(20)}`, 1, 1],
+  ])('finds the place in %j', (text, line, column) => {
+    expect(read(text).message).toBe(`x.json is not valid JSON (line ${line}, column ${column})`);
   });
 
   it('gives the reason a file could not be read, without its directory', () => {

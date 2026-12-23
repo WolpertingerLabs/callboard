@@ -80,6 +80,7 @@ afterEach(async () => {
   for (const m of managers) await m.stopAll();
   for (const s of servers) {
     s.closeAllConnections();
+    // Calls back with an error if it is closed already.
     await new Promise((resolve) => s.close(resolve));
   }
   setReferenceLookup(undefined);
@@ -126,6 +127,28 @@ it('removes the token from the environment, and starts listeners after the first
 
   finish({ ok: true, requests: 3, signedIn: true, results: new Map([[REF, { value: 'loaded' }]]) });
   await vi.waitFor(() => expect(startAll).toHaveBeenCalledTimes(1), 5000);
+});
+
+it('starts no listener when stopped during the first lookup', async () => {
+  saveRemoteConfig({
+    host: '127.0.0.1',
+    port: 1,
+    rateLimitPerMinute: 60,
+    callers: { alice: { connections: ['github'], env: { GITHUB_TOKEN: REF } } },
+  });
+  process.env.OP_SERVICE_ACCOUNT_TOKEN = 'ops_token';
+  const startAll = spyOnStartAll();
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  fakes.lookup.mockImplementation(() => new Promise(() => undefined));
+
+  main();
+  await vi.waitFor(() => expect(fakes.lookup).toHaveBeenCalledTimes(1), 5000);
+  const [shutdown] = process
+    .listeners('SIGTERM')
+    .filter((fn) => !savedHandlers.get('SIGTERM')!.includes(fn));
+  shutdown('SIGTERM');
+  await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), 5000);
+  expect(startAll).not.toHaveBeenCalled();
 });
 
 it('its tunnel sets callback variables, but no reserved one, by either name', async () => {

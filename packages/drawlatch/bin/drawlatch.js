@@ -871,12 +871,22 @@ async function cmdDoctor() {
   // 2. Remote config
   const remoteConfigPath = getRemoteConfigPath();
   const hasRemoteConfig = existsSync(remoteConfigPath);
-  check("Remote config (remote.config.json)", hasRemoteConfig, "Run: drawlatch init");
+  // The message names the place, never the content (ConfigFileError).
+  const configProblem = (load) => {
+    try {
+      load();
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  };
+  const remoteProblem = hasRemoteConfig ? configProblem(loadRemoteConfig) : "Run: drawlatch init";
+  check("Remote config (remote.config.json)", !remoteProblem, remoteProblem);
 
   // 3. Proxy config
   const proxyConfigPath = getProxyConfigPath();
   const hasProxyConfig = existsSync(proxyConfigPath);
-  check("Proxy config (proxy.config.json)", hasProxyConfig, "Run: drawlatch init");
+  const proxyProblem = hasProxyConfig ? configProblem(loadProxyConfig) : "Run: drawlatch init";
+  check("Proxy config (proxy.config.json)", !proxyProblem, proxyProblem);
 
   // 4. Server keys
   const serverKeysPath = getServerKeysDir();
@@ -1030,7 +1040,14 @@ async function cmdDoctor() {
       const dir = dirname(stateFile);
       accessSync(existsSync(dir) ? dir : CONFIG_DIR, constants.W_OK | constants.X_OK);
     } catch {
-      recordProblem = `${dirname(stateFile)} is not writable, so the daemon makes no lookup`;
+      // Otherwise the file is written in place, if that is possible.
+      let inPlace = true;
+      try {
+        accessSync(stateFile, constants.W_OK);
+      } catch {
+        inPlace = false;
+      }
+      if (!inPlace) recordProblem = `${dirname(stateFile)} is not writable, so the daemon makes no lookup`;
     }
     if (recordProblem) check("1Password lookup record (data/onepassword.json)", false, recordProblem);
 
@@ -1049,6 +1066,8 @@ async function cmdDoctor() {
         console.log(`  ${label.padEnd(50)} unknown: no daemon answers on ${config.host}:${config.port}`);
         console.log(`    ${use.ref}`);
         if (record) console.log(`    Last time: ${record.state === "ok" ? "loaded" : why}${at("tried", record.triedAt)}`);
+      } else if (health.startedAt === undefined) {
+        check(label, false, `${use.ref}: the running daemon is an older version. Run: drawlatch restart`);
       } else if (!current || !record) {
         check(label, false, `${use.ref}: not looked up since the daemon started. If that was more than a minute ago, see: drawlatch logs`);
       } else if (record.state === "ok") {
@@ -1098,7 +1117,7 @@ async function cmdDoctor() {
       const healthy = await healthCheck(config.host, config.port);
       check(`Remote server health (${config.host}:${config.port})`, healthy, "Run: drawlatch start");
     } catch {
-      check("Remote server health", false, "Run: drawlatch start");
+      check("Remote server health", false, "Fix remote.config.json first");
     }
   }
 

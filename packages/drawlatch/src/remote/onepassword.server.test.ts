@@ -592,6 +592,174 @@ describe('listeners', () => {
     }
   });
 
+  // Listeners are restarted one after another, each waiting for the last.
+  describe('stopped while another one is being restarted', () => {
+    /** alice's `first` and `svc` use REF; `whileFirst` runs while `first` starts again. */
+    const start = async (before: () => Promise<unknown>) => {
+      process.env.ALICE_T = REF;
+      const cfg = config({ callers: { alice: { connections: ['first', 'svc'] } } });
+      cfg.connectors!.unshift({ ...cfg.connectors![0], alias: 'first' });
+      await boot(cfg);
+      await before();
+      onePassword[REF] = NEXT;
+    };
+    const during = (fn: () => unknown) => {
+      whileStarting = async () => {
+        whileStarting = undefined;
+        await fn();
+      };
+    };
+    const FIRST = ['alice:first:_default'];
+
+    it.each([
+      ['by name', undefined],
+      ['by instance', '_default'],
+    ])('stay stopped after a rotation (%s)', async (_how, instance) => {
+      await start(() => manager!.startAll());
+      during(() => manager!.stopOne('alice', 'svc', instance));
+      await manager!.secretsChanged(new Set([REF]));
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it('stay stopped when that stop takes a while', async () => {
+      await start(() => manager!.startAll());
+      let stopping: Promise<unknown> | undefined;
+      during(() => {
+        whileStopping = () => new Promise((resolve) => setTimeout(resolve, 30));
+        stopping = manager!.stopOne('alice', 'svc');
+        whileStopping = undefined;
+      });
+      await manager!.secretsChanged(new Set([REF]));
+      await stopping;
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it('stay stopped after an edit', async () => {
+      await start(() => manager!.startAll());
+      process.env.ALICE_T = 'new-token';
+      during(() => manager!.stopOne('alice', 'svc'));
+      await manager!.secretsEdited('alice');
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it.each([
+      ['a rotation', () => manager!.secretsChanged(new Set([REF]))],
+      ['an edit', () => manager!.secretsEdited('alice')],
+    ])('stay off when they were only waiting (%s)', async (_what, act) => {
+      await start(async () => {
+        setReferenceLookup(undefined);
+        await manager!.startAll();
+        setReferenceLookup(resolver!.lookup);
+      });
+      expect(running()).toEqual([]);
+      during(() => manager!.stopOne('alice', 'svc'));
+      await act();
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it('are left alone when a failed one was replaced already', async () => {
+      await start(() => manager!.startAll());
+      during(async () => {
+        listeners[1].fake.fail('down');
+        await manager!.startOne('alice', 'svc');
+      });
+      await manager!.secretsChanged(new Set([REF]));
+      expect(running()).toHaveLength(2);
+      expect(listeners).toHaveLength(4);
+    });
+
+    it('stay off when startup had not reached them', async () => {
+      await start(async () => {
+        during(() => manager!.stopOne('alice', 'svc'));
+        await manager!.startAll();
+      });
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it('stay off when a failed one was just being replaced', async () => {
+      await start(() => manager!.startAll());
+      listeners[1].fake.fail('down');
+      let result: unknown;
+      whileStopping = async () => {
+        whileStopping = undefined;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        result = await manager!.stopOne('alice', 'svc');
+      };
+      await manager!.startOne('alice', 'svc');
+      expect(result).toMatchObject({ success: true });
+      expect(running().map(([k]) => k)).toEqual(FIRST);
+    });
+
+    it('are restarted once when someone restarted them already', async () => {
+      await start(() => manager!.startAll());
+      during(() => manager!.restartOne('alice', 'svc'));
+      await manager!.secretsChanged(new Set([REF]));
+      expect(running()).toHaveLength(2);
+      expect(listeners).toHaveLength(4);
+    });
+  });
+
+  describe('of one connection, started one after another', () => {
+    const boots = async () => {
+      process.env.ALICE_T = REF;
+      const cfg = config();
+      cfg.callers = {
+        alice: { connections: ['svc'], listenerInstances: { svc: { one: {}, two: {} } } },
+      };
+      await boot(cfg);
+    };
+    it.each([
+      ['a start by hand', () => manager!.startOne('alice', 'svc')],
+      ['startup', () => manager!.startAll()],
+      ['a restart', () => manager!.restartOne('alice', 'svc')],
+    ])('all stay off when stopped during %s', async (_what, start) => {
+      await boots();
+      let result: unknown;
+      whileStarting = async () => {
+        whileStarting = undefined;
+        result = await manager!.stopOne('alice', 'svc');
+      };
+      await start();
+      expect(result).toMatchObject({ success: true });
+      expect(running()).toEqual([]);
+      expect(listeners).toHaveLength(1);
+    });
+
+    it.each([
+      ['a start by hand', () => manager!.startOne('alice', 'svc')],
+      ['startup', () => manager!.startAll()],
+    ])('one that is still to come can be stopped during %s', async (_what, start) => {
+      await boots();
+      let result: unknown;
+      whileStarting = async () => {
+        whileStarting = undefined;
+        result = await manager!.stopOne('alice', 'svc', 'two');
+      };
+      await start();
+      expect(result).toMatchObject({ success: true });
+      expect(running().map(([k]) => k)).toEqual(['alice:svc:one']);
+      // Only that start was cancelled.
+      await manager!.startOne('alice', 'svc', 'two');
+      expect(running()).toHaveLength(2);
+    });
+
+    it('each get the value current when they start', async () => {
+      await boots();
+      whileStarting = async () => {
+        whileStarting = undefined;
+        onePassword[REF] = NEXT;
+        await refresh();
+      };
+      await manager!.startOne('alice', 'svc');
+      await vi.waitFor(() => {
+        expect(running().map(([, f]) => listeners.find((l) => l.fake === f)?.secrets.T)).toEqual([
+          NEXT,
+          NEXT,
+        ]);
+      });
+    });
+  });
+
   it('restart the instances nobody stopped meanwhile', async () => {
     process.env.ALICE_T = REF;
     const cfg = config();
@@ -815,12 +983,19 @@ describe('a config that cannot be parsed', () => {
       await alice('get_listener_params', { connection: 'svc' }),
     ]);
     expect(text).toContain("can't read its configuration right now");
+    // The daemon's manager reads the config from disk.
+    vi.spyOn(manager as never, 'getConfig' as never).mockImplementation(loadRemoteConfig);
+    const control = JSON.stringify(
+      await alice('control_listener', { connection: 'svc', action: 'restart' }),
+    );
+    expect(control).toContain("can't read its configuration right now");
+    expect(control).not.toContain('remote.config.json');
     const refused = await init('alice');
     expect(refused).toContain("can't read its configuration right now");
     const all = `${text} ${refused} ${logged.join('\n')}`;
     expect(all).not.toMatch(/canary|Unexpected token/);
     expect(text).not.toContain(dir);
-    expect(logged.join('\n')).toContain('remote.config.json is not valid JSON');
+    expect(logged.join('\n')).toContain('remote.config.json is not valid JSON (line 2, column 14)');
   });
 
   it('leaves running listeners and sessions working, and new values are applied later', async () => {

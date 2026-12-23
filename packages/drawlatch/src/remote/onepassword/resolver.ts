@@ -138,7 +138,10 @@ export class OnePasswordResolver {
   private refreshAt = Infinity;
   /** No retry of a failed lookup before this. */
   private retryAt = 0;
+  /** Failed lookups since every reference was last answered. */
   private failures = 0;
+  /** A probe has succeeded since the last failure: the full lookup is next. */
+  private probed = false;
   private pausedLogged = false;
   private configFailed = false;
   /** Values the rest of the daemon hasn't been given yet. */
@@ -301,7 +304,7 @@ export class OnePasswordResolver {
     const wantedAt = Math.max(refresh ? this.refreshAt : now, this.retryAt);
     const full = lookupCost(refs.length);
     if (full > REFRESH_BUDGET) return { refs, refresh, probe: false, wantedAt, at: Infinity };
-    const probe = this.failures > 0 && refs.length > 1;
+    const probe = this.failures > 0 && !this.probed && refs.length > 1;
     const allowed = probe
       ? this.allowedAt(lookupCost(1) + full, TOTAL_BUDGET, now)
       : this.allowedAt(full, refresh ? REFRESH_BUDGET : TOTAL_BUDGET, now);
@@ -387,11 +390,16 @@ export class OnePasswordResolver {
   }
 
   private succeeded(lookup: Lookup, results: Map<string, ReferenceResult>): void {
-    this.failures = 0;
     this.retryAt = 0;
     this.pausedLogged = false;
-    this.rateLimits = 0;
     this.blockedUntil = 0;
+    // A probe says 1Password answers, not that the full lookup will work: if
+    // that fails again, the waits keep growing.
+    this.probed = lookup.probe;
+    if (!lookup.probe) {
+      this.failures = 0;
+      this.rateLimits = 0;
+    }
     const now = this.time();
     const wall = this.now();
     // After a probe, everything it stood in for is still due.
@@ -445,6 +453,7 @@ export class OnePasswordResolver {
   private failed(refs: string[], code: FailureCode, cost: number): void {
     const now = this.time();
     this.failures++;
+    this.probed = false;
     if (code === 'rate_limited') {
       const waits = RATE_LIMIT_WAITS_MS;
       // Saved, so a restart waits as well.
@@ -452,9 +461,10 @@ export class OnePasswordResolver {
       this.rateLimits++;
       this.retryAt = this.blockedUntil;
     } else if (TRANSIENT.has(code)) {
-      // Attempts that use up quota are spaced further apart.
-      const max = cost < lookupCost(1) ? RETRY_MAX_MS : 2 * RETRY_MAX_MS;
-      const wait = Math.min(RETRY_MIN_MS * 2 ** (this.failures - 1), max);
+      // The more quota an attempt used, the further apart they are, so that
+      // an hour of failing lookups doesn't use up the day.
+      const scale = Math.max(1, cost / lookupCost(1));
+      const wait = Math.min(RETRY_MIN_MS * scale * 2 ** (this.failures - 1), RETRY_MAX_MS);
       this.retryAt = now + wait * (0.5 + this.random() / 2);
     } else {
       // A refused token or a missing SDK needs the operator; look again now and then.
