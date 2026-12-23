@@ -89,7 +89,8 @@ describe('deleteCaller purges the vault', () => {
       '/api/admin',
       createAdminRouter({
         getSessionsSnapshot: () => [],
-        ingestorManager: () => ({}) as unknown as IngestorManager,
+        ingestorManager: () =>
+          ({ secretsEdited: () => Promise.resolve() }) as unknown as IngestorManager,
         loadConfig: () => loadRemoteConfig(),
         resolveRoutesForCaller: () => [],
         refreshCaller: () => undefined,

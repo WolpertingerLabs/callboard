@@ -18,7 +18,10 @@ import type { IngestorManager } from './ingestors/index.js';
 
 describe('selfManage lock on set_connection_enabled / set_secrets', () => {
   let dir: string;
-  const stub = { stopOne: () => Promise.resolve({ success: true }) } as unknown as IngestorManager;
+  const stub = {
+    stopOne: () => Promise.resolve({ success: true }),
+    secretsEdited: () => Promise.resolve(),
+  } as unknown as IngestorManager;
 
   function ctx(callerAlias: string, origin?: 'agent' | 'admin'): ToolContext {
     return {
@@ -152,7 +155,10 @@ describe('selfManage lock on set_connection_enabled / set_secrets', () => {
 
 describe('OAuth2 connections and credentials on the agent path', () => {
   let dir: string;
-  const stub = { stopOne: () => Promise.resolve({ success: true }) } as unknown as IngestorManager;
+  const stub = {
+    stopOne: () => Promise.resolve({ success: true }),
+    secretsEdited: () => Promise.resolve(),
+  } as unknown as IngestorManager;
   const ctx = (callerAlias: string, origin?: 'agent' | 'admin'): ToolContext => ({
     callerAlias,
     ingestorManager: stub,
@@ -377,7 +383,9 @@ describe('set_secrets refuses the variables behind signing credentials', () => {
   const ctx = (origin: 'agent' | 'admin'): ToolContext => ({
     callerAlias: 'open',
     origin,
-    ingestorManager: {} as IngestorManager,
+    ingestorManager: {
+      secretsEdited: () => Promise.resolve(),
+    } as unknown as IngestorManager,
     refreshRoutes: () => undefined,
   });
 
@@ -475,7 +483,10 @@ describe('set_secrets refuses the variables behind signing credentials', () => {
 
 describe('AWS SigV4 connections on the agent path', () => {
   let dir: string;
-  const stub = { stopOne: () => Promise.resolve({ success: true }) } as unknown as IngestorManager;
+  const stub = {
+    stopOne: () => Promise.resolve({ success: true }),
+    secretsEdited: () => Promise.resolve(),
+  } as unknown as IngestorManager;
   const ctx = (callerAlias: string, origin?: 'agent' | 'admin'): ToolContext => ({
     callerAlias,
     ingestorManager: stub,

@@ -36,6 +36,23 @@ describe('runLookupWorker', () => {
     await expect(runLookupWorker('ops_x', ['op://a/b/c'], entry, 1500)).resolves.toEqual({
       ok: false,
       code,
+      requests: 0,
+      signedIn: false,
+    });
+  });
+
+  it('knows what a worker did even when it dies', async () => {
+    const code = `
+      const { workerData } = require('node:worker_threads');
+      Atomics.add(workerData.use, 0, 7);
+      Atomics.store(workerData.use, 1, 1);
+      process.exit(0);`;
+    const entry = script(`import { createRequire } from 'node:module';
+      const require = createRequire('/'); ${code}`);
+    expect(await runLookupWorker('ops_x', ['r'], entry)).toMatchObject({
+      code: 'crashed',
+      requests: 7,
+      signedIn: true,
     });
   });
 
@@ -59,13 +76,20 @@ describe('runLookupWorker', () => {
 });
 
 describe('the worker', () => {
+  const use = new Int32Array(2);
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
   /** Run worker.ts in this thread against a mock SDK. */
   async function reply(sdk: () => unknown, refs = ['op://a/b/c']): Promise<WorkerReply> {
     const postMessage = vi.fn();
+    use.fill(0);
     vi.resetModules();
     vi.doMock('node:worker_threads', () => ({
       parentPort: { postMessage },
-      workerData: { token: 'ops_x', refs },
+      workerData: { token: 'ops_x', refs, use },
     }));
     vi.doMock('@1password/sdk', sdk as () => Record<string, unknown>);
     try {
@@ -134,10 +158,34 @@ describe('the worker', () => {
     });
   });
 
+  it('counts requests, and whether it got past the sign-in', async () => {
+    globalThis.fetch = vi.fn(() => Promise.reject(new Error('offline')));
+    const signIn = async () => {
+      for (let i = 0; i < 2; i++) await fetch('https://x.invalid/').catch(() => undefined);
+    };
+    await reply(() => ({
+      createClient: async () => {
+        await signIn();
+        throw new Error('error sending request');
+      },
+    }));
+    expect([...use]).toEqual([2, 0]);
+    globalThis.fetch = vi.fn(() => Promise.reject(new Error('offline')));
+    await reply(() => ({
+      createClient: async () => {
+        await signIn();
+        return { secrets: { resolveAll: () => Promise.reject(new Error('timeout')) } };
+      },
+    }));
+    expect([...use]).toEqual([2, 1]);
+  });
+
   it('loads the real SDK in a real worker', async () => {
     await expect(workerLookup('ops_!!', ['op://a/b/c'])).resolves.toEqual({
       ok: false,
       code: 'auth_failed',
+      requests: 0,
+      signedIn: false,
     });
   });
 });

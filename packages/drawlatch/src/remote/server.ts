@@ -31,6 +31,7 @@ import {
   callerCollisionProblems,
   callerEnvPrefix,
   envKeyConflictProblems,
+  agentErrorMessage,
   isEnvKeyBlockedFor,
   malformedReferenceProblems,
   referenceUses,
@@ -69,6 +70,7 @@ import { isSecretSetForCaller } from '../shared/env-utils.js';
 import { setReferenceLookup } from '../shared/op-reference.js';
 import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
 import { workerLookup } from './onepassword/client.js';
+import { RUN_STARTED_AT } from './onepassword/state.js';
 import { OnePasswordResolver, refreshIntervalMs } from './onepassword/resolver.js';
 import { beginAuditShutdown, flushQuotaMarkersWithin, resumeAuditIngest } from './audit-log.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
@@ -680,18 +682,20 @@ export function createApp(options: CreateAppOptions = {}) {
   // New 1Password values: re-resolve every live session (cheap, and only
   // when something changed), then restart the listeners that use them.
   options.onePassword?.onChange((refs) => {
+    // Throws while the config can't be read: the resolver then tries again.
+    if (!options.config) loadRemoteConfig();
     for (const alias of new Set([...sessions.values()].map((s) => s.callerAlias))) {
       try {
         refreshCallerSessions(alias);
       } catch (err) {
-        console.error(
-          `[remote] Could not refresh sessions of "${alias}":`,
-          err instanceof Error ? err.message : String(err),
-        );
+        console.error(`[remote] Could not refresh sessions of "${alias}":`, agentErrorMessage(err));
       }
     }
     void ingestorManager.secretsChanged(refs).catch((err: unknown) => {
-      console.error('[remote] Could not restart listeners with new credentials:', err);
+      console.error(
+        '[remote] Could not restart listeners with new credentials:',
+        agentErrorMessage(err),
+      );
     });
   });
 
@@ -811,7 +815,7 @@ export function createApp(options: CreateAppOptions = {}) {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('[remote] Handshake init failed:', message);
-      res.status(403).json({ error: message });
+      res.status(403).json({ error: agentErrorMessage(err) });
     }
   });
 
@@ -1011,7 +1015,7 @@ export function createApp(options: CreateAppOptions = {}) {
             type: 'proxy_response',
             id: 'error',
             success: false,
-            error: message,
+            error: agentErrorMessage(err),
             timestamp: Date.now(),
           };
           const encrypted = session.channel.encryptJSON(errorResponse);
@@ -1033,6 +1037,8 @@ export function createApp(options: CreateAppOptions = {}) {
       status: 'ok',
       activeSessions: sessions.size,
       uptime: process.uptime(),
+      // Tells doctor which records are this run's.
+      startedAt: RUN_STARTED_AT,
       // Public tunnel URL (not a secret) so `drawlatch status` and the start
       // command's tunnel-URL probe can surface it without authenticating.
       tunnelUrl: getTunnelUrl(),

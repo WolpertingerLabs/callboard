@@ -11,13 +11,19 @@
  * `secrets`). Request text, vault items and headers are never looked at.
  */
 
+/** Characters with no visible form (zero-width space, BOM, soft hyphen, …). */
+const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+/** `op://`, perhaps after blanks, control characters and quotes of any kind. */
+const REFERENCE_START = /^[\s\p{Cc}\p{Pi}\p{Pf}"'`´„‚″′＂＇]*op:\/\//iu;
+
 /**
  * Whether a configured value is meant as a reference, well-formed or not. The
  * one test for it: whatever this accepts is never used as a literal, and an
- * agent may not store it.
+ * agent may not store it. That includes a reference pasted with quotes or
+ * invisible characters, which parseReference() then refuses.
  */
 export function isReferenceLike(value: unknown): value is string {
-  return typeof value === 'string' && /^\s*op:\/\//i.test(value);
+  return typeof value === 'string' && REFERENCE_START.test(value.replace(INVISIBLE, ''));
 }
 
 export type ParsedReference = { ref: string } | { error: string };
@@ -27,7 +33,10 @@ const PART = /^[A-Za-z0-9_. -]*[A-Za-z0-9_.-][A-Za-z0-9_. -]*$/;
 
 /** Parse a value {@link isReferenceLike} accepts. Errors never quote it. */
 export function parseReference(value: string): ParsedReference {
-  const text = value.trim();
+  const text = value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  if (!/^op:\/\//i.test(text)) {
+    return { error: 'remove the quotes or invisible characters around the reference' };
+  }
   const [path, ...queries] = text.slice('op://'.length).split('?');
   const parts = path.split('/');
   if (parts.length < 3 || parts.length > 4) {
@@ -97,6 +106,16 @@ export function noteSecrets(secrets: Record<string, string>, n: SecretNotes): vo
 /** The notes on a map resolveSecrets() returned, if any reference was involved. */
 export function secretNotes(secrets: Record<string, string> | undefined): SecretNotes | undefined {
   return secrets && notes.get(secrets);
+}
+
+/**
+ * Earlier values as entries of a scrub map, whose keys are otherwise secret
+ * names. The NUL keeps them apart from every name a secret can have; the
+ * scrubber shows only what comes before it, so an earlier value of `T` is
+ * replaced by `${T}` like the current one.
+ */
+export function previousValueEntries(name: string, values: string[]): [string, string][] {
+  return values.map((value, i) => [`${name}\0${i}`, value]);
 }
 
 /** What an agent is told. Never names the reference, 1Password or the cause. */

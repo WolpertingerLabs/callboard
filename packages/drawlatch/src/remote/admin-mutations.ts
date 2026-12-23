@@ -228,10 +228,11 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
   });
 
   // DELETE /api/admin/callers/:alias
-  router.delete('/callers/:alias', (req, res) => {
+  router.delete('/callers/:alias', async (req, res) => {
     try {
       const result = deleteCaller(req.params.alias);
       deps.removePeer(req.params.alias);
+      await deps.ingestorManager().secretsEdited(req.params.alias);
       res.json({
         deleted: req.params.alias,
         ...(result.warning && { warning: result.warning }),

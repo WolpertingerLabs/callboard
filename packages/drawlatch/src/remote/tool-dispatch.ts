@@ -864,7 +864,16 @@ export async function executeProxyRequest(
     const text = await readTextCapped(resp, resolveResponseLimit(matched.maxResponseBytes));
     let rawBody: unknown;
     if (contentType.includes('application/json')) {
-      rawBody = JSON.parse(text);
+      try {
+        rawBody = JSON.parse(text);
+      } catch {
+        // Not the parser's message: it quotes the body, perhaps cutting a
+        // secret the upstream echoed, and a part of one isn't scrubbed.
+        throw new Error(
+          `Upstream answered HTTP ${resp.status} with a body that is not valid JSON, although ` +
+            'its Content-Type says it is.',
+        );
+      }
     } else if (mediaType.endsWith('+json')) {
       try {
         rawBody = JSON.parse(text);
@@ -2479,8 +2488,20 @@ export const toolHandlers: Record<string, ToolHandler> = {
 
     // Invalidate cached resolved routes so new secrets take effect immediately
     context.refreshRoutes();
-
-    return { success: true, secretsSet: status };
+    const result = { success: true, secretsSet: status };
+    // The operator may be cutting off access: listeners that use a 1Password
+    // reference get the change too. Not for an agent, which has
+    // control_listener, and may not start what the operator disabled.
+    if (context.origin !== 'admin') return result;
+    return context.ingestorManager.secretsEdited(context.callerAlias).then(
+      () => result,
+      (err: unknown) => ({
+        ...result,
+        warning:
+          'Saved, but the listeners could not be updated; restart drawlatch: ' +
+          (err instanceof Error ? err.message : String(err)),
+      }),
+    );
   },
 
   // ── Vault (see src/remote/vault/) ──────────────────────────────────────

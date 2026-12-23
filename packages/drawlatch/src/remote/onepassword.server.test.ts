@@ -40,6 +40,7 @@ import type { LookupOutcome } from './onepassword/client.js';
 import { OnePasswordResolver } from './onepassword/resolver.js';
 import { createApp, takeOnePasswordToken } from './server.js';
 import { toolHandlers, type ToolContext } from './tool-dispatch.js';
+import { TriggerRuleEngine } from './triggers/rule-engine.js';
 
 allowLoopbackUpstreams();
 
@@ -55,15 +56,24 @@ let received: string[] = [];
 /** What the upstream echoes in its body. */
 let echo = '';
 let echoHeader = '';
+let contentType = 'text/plain';
+
+/** Runs while a listener starts or stops, to do something at that moment. */
+let whileStarting: ((fake: Fake) => Promise<void>) | undefined;
+let whileStopping: ((fake: Fake) => Promise<void>) | undefined;
 
 class Fake extends BaseIngestor {
-  start(): Promise<void> {
+  async start(): Promise<void> {
+    await whileStarting?.(this);
     this.state = 'connected';
-    return Promise.resolve();
   }
-  stop(): Promise<void> {
+  async stop(): Promise<void> {
+    await whileStopping?.(this);
     this.state = 'stopped';
-    return Promise.resolve();
+  }
+  fail(message: string): void {
+    this.state = 'error';
+    this.errorMessage = message;
   }
   emitEvent(data: unknown): void {
     this.pushEvent('e', data);
@@ -84,7 +94,7 @@ beforeAll(async () => {
       received.push(
         `${req.url} ${JSON.stringify(req.headers)} ${Buffer.concat(chunks).toString()}`,
       );
-      res.setHeader('content-type', 'text/plain');
+      res.setHeader('content-type', contentType);
       if (echoHeader) res.setHeader('x-echo', echoHeader);
       res.end(`auth=${String(req.headers.authorization)} ${echo}`);
     });
@@ -113,6 +123,8 @@ beforeEach(() => {
   received = [];
   listeners = [];
   echo = echoHeader = '';
+  whileStarting = whileStopping = undefined;
+  contentType = 'text/plain';
   onePassword = { [REF]: VALUE, [REF2]: 'other-value' };
   lookups = [];
   logged = [];
@@ -182,6 +194,8 @@ async function boot(cfg = config(), wait = true) {
       lookups.push(refs);
       return Promise.resolve({
         ok: true,
+        requests: 3,
+        signedIn: true,
         results: new Map(
           refs.map((r) => [
             r,
@@ -251,7 +265,17 @@ async function boot(cfg = config(), wait = true) {
       return channel.decryptJSON<ProxyResponse>(Buffer.from(await resp.arrayBuffer()));
     };
   };
-  return { base, connect };
+  /** The reply to a well-formed handshake start, whatever it is. */
+  const init = async (who: string) => {
+    const initiator = new HandshakeInitiator(keys[who], extractPublicKeys(serverKeys));
+    const res = await fetch(`${base}/handshake/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(initiator.createInit()),
+    });
+    return res.text();
+  };
+  return { base, connect, init };
 }
 
 const get = (p: string) => ({ method: 'GET', url: `${upstreamUrl}${p}` });
@@ -495,6 +519,135 @@ describe('listeners', () => {
     expect(running()).toEqual([]);
   });
 
+  it('start once when the value arrives while an earlier one is starting', async () => {
+    process.env.ALICE_P = 'plain-token';
+    process.env.ALICE_T = REF;
+    const cfg = config({ callers: { alice: { connections: ['first', 'svc'] } } });
+    cfg.connectors!.push({ ...cfg.connectors![0], alias: 'first', secrets: { P: '${P}' } });
+    await boot(cfg, false);
+    whileStarting = async () => {
+      whileStarting = undefined;
+      resolver!.start();
+      await resolver!.ready(5000);
+      // Applied, with nothing to start yet: svc is neither running nor held.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    await manager!.startAll();
+    expect(running().map(([k]) => k)).toEqual(['alice:first:_default', 'alice:svc:_default']);
+    expect(listeners.map((l) => l.secrets)).toEqual([{ P: 'plain-token' }, { T: VALUE }]);
+  });
+
+  it('restart only where the value that changed is used', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = REF2;
+    await boot();
+    await manager!.startAll();
+    const bob = running()[1][1];
+    onePassword[REF] = NEXT;
+    await refresh();
+    await vi.waitFor(() => expect(listeners).toHaveLength(3));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(listeners).toHaveLength(3);
+    expect(running().find(([k]) => k.startsWith('bob'))?.[1]).toBe(bob);
+  });
+
+  it('stay off when the operator disabled them while they waited', async () => {
+    process.env.ALICE_T = REF;
+    process.env.BOB_T = REF;
+    const cfg = config();
+    await boot(cfg, false);
+    await manager!.startAll();
+    cfg.callers.alice.ingestorOverrides = { svc: { disabled: true } };
+    resolver!.start();
+    await resolver!.ready(5000);
+    await vi.waitFor(() => expect(running()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(running().map(([k]) => k)).toEqual(['bob:svc:_default']);
+  });
+
+  it('stay stopped when someone stops them during a restart', async () => {
+    process.env.ALICE_T = REF;
+    await boot();
+    await manager!.startAll();
+    for (const [stop, restart] of [
+      // For a rotation, by name and by instance; then for a restart by hand.
+      [() => manager!.stopOne('alice', 'svc'), () => manager!.secretsChanged(new Set([REF]))],
+      [
+        () => manager!.stopOne('alice', 'svc', '_default'),
+        () => manager!.secretsChanged(new Set([REF])),
+      ],
+      [() => manager!.stopOne('alice', 'svc'), () => manager!.restartOne('alice', 'svc')],
+    ] as const) {
+      await manager!.startOne('alice', 'svc', undefined, { operator: true });
+      expect(running().some(([k]) => k.startsWith('alice'))).toBe(true);
+      let stopping: Promise<unknown> | undefined;
+      whileStopping = async () => {
+        whileStopping = undefined;
+        stopping = stop();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      };
+      await restart();
+      await stopping;
+      expect(running().some(([k]) => k.startsWith('alice'))).toBe(false);
+    }
+  });
+
+  it('restart the instances nobody stopped meanwhile', async () => {
+    process.env.ALICE_T = REF;
+    const cfg = config();
+    cfg.callers.alice.listenerInstances = { svc: { one: {}, two: {} } };
+    await boot(cfg);
+    await manager!.startAll();
+    const mine = () =>
+      running()
+        .map(([k]) => k)
+        .filter((k) => k.startsWith('alice'));
+    expect(mine()).toEqual(['alice:svc:one', 'alice:svc:two']);
+    whileStopping = async () => {
+      whileStopping = undefined;
+      await manager!.stopOne('alice', 'svc', 'two');
+    };
+    await manager!.restartOne('alice', 'svc');
+    expect(mine()).toEqual(['alice:svc:one']);
+  });
+
+  it('are not started again by a restart the shutdown overtook', async () => {
+    process.env.ALICE_T = REF;
+    await boot();
+    await manager!.startAll();
+    let all: Promise<void> | undefined;
+    whileStopping = async () => {
+      whileStopping = undefined;
+      all = manager!.stopAll();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    await manager!.restartOne('alice', 'svc');
+    await all;
+    expect(running()).toEqual([]);
+  });
+
+  it('scrub current and earlier values from their own error text', async () => {
+    process.env.ALICE_T = REF;
+    process.env.ALICE_T_PREVIOUS_1 = 'unrelated-secret';
+    await boot(
+      config({
+        connectors: [
+          {
+            ...config().connectors![0],
+            // A secret whose name looks like an earlier value of T.
+            secrets: { T: '${T}', T_PREVIOUS_1: '${T_PREVIOUS_1}' },
+          },
+        ],
+        callers: { alice: { connections: ['svc'] } },
+      }),
+    );
+    onePassword[REF] = NEXT;
+    await refresh();
+    await manager!.startAll();
+    listeners[0].fake.fail(`login ${VALUE} ${NEXT} unrelated-secret`);
+    expect(listeners[0].fake.getStatus().error).toBe('login ${T} ${T} ${T_PREVIOUS_1}');
+  });
+
   it('refuse a start by hand while the value is missing', async () => {
     process.env.ALICE_T = REF;
     await boot(config(), false);
@@ -508,32 +661,253 @@ describe('listeners', () => {
 const setSecrets = async (...args: Parameters<(typeof toolHandlers)[string]>) =>
   toolHandlers.set_secrets(...args);
 
+describe('changing a secret reaches running listeners', () => {
+  const running = () => [...(manager as unknown as { ingestors: Map<string, Fake> }).ingestors];
+  const keys = () => running().map(([k]) => k);
+  const edit = (
+    caller: string,
+    secrets: Record<string, string>,
+    origin: 'admin' | 'agent' = 'admin',
+  ) =>
+    setSecrets({ secrets }, [], {
+      callerAlias: caller,
+      origin,
+      ingestorManager: manager!,
+      refreshRoutes: () => undefined,
+    });
+  /** alice (svc, and second with only plain secrets) and bob (svc), all running. */
+  const start = async (aliceT: string, wait = true) => {
+    process.env.ALICE_T = aliceT;
+    process.env.ALICE_P = 'plain-other';
+    process.env.BOB_T = REF;
+    const cfg = config();
+    cfg.connectors!.push({ ...cfg.connectors![0], alias: 'second', secrets: { P: '${P}' } });
+    cfg.callers.alice = { connections: ['svc', 'second'], selfManage: true };
+    await boot(cfg, wait);
+    await manager!.startAll();
+    return cfg;
+  };
+
+  it('a deleted reference stops them, and only them', async () => {
+    await start(REF);
+    expect(keys()).toHaveLength(3);
+    await edit('alice', { T: '' });
+    expect(keys()).toEqual(['alice:second:_default', 'bob:svc:_default']);
+    expect(JSON.stringify(manager!.getStatuses('alice'))).toContain('A secret it uses was deleted');
+    // A later rotation doesn't bring it back.
+    onePassword[REF] = NEXT;
+    await refresh();
+    await vi.waitFor(() => expect(listeners).toHaveLength(4));
+    expect(keys()).not.toContain('alice:svc:_default');
+  });
+
+  it.each([
+    ['a reference by a plain value', REF, 'new-token', 'new-token'],
+    ['a plain value by a reference', 'old-token', REF2, 'other-value'],
+    ['a reference by another', REF, REF2, 'other-value'],
+  ])('replacing %s restarts them with it', async (_what, before, after, value) => {
+    await start(before);
+    onePassword[REF2] = 'other-value';
+    const others = running().filter(([k]) => k !== 'alice:svc:_default');
+    await edit('alice', { T: after });
+    await vi.waitFor(() => expect(listeners).toHaveLength(4));
+    expect(listeners[3].secrets.T).toBe(value);
+    for (const [key, fake] of others) expect(new Map(running()).get(key)).toBe(fake);
+  });
+
+  it('replacing a reference by one without a value stops them until it has one', async () => {
+    await start(REF);
+    onePassword = { [REF]: VALUE };
+    await edit('alice', { T: REF2 });
+    expect(keys()).not.toContain('alice:svc:_default');
+    expect(JSON.stringify(manager!.getStatuses('alice'))).toContain('is unavailable');
+  });
+
+  it('one that waited starts with a plain value, and never once its secret is gone', async () => {
+    await start(REF, false);
+    expect(keys()).toEqual(['alice:second:_default']);
+    await edit('alice', { T: 'new-token' });
+    expect(keys()).toContain('alice:svc:_default');
+    await edit('bob', { T: '' });
+    resolver!.start();
+    await resolver!.ready(5000);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(keys()).not.toContain('bob:svc:_default');
+  });
+
+  it('leaves listeners without a reference alone', async () => {
+    await start('old-token');
+    const before = running();
+    await edit('alice', { T: 'new-token', P: '' });
+    expect(running()).toEqual(before);
+    expect(listeners).toHaveLength(3);
+  });
+
+  it('leaves them alone when nothing they use changed', async () => {
+    await start(REF);
+    await edit('alice', { UNUSED: 'x' });
+    expect(listeners).toHaveLength(3);
+  });
+
+  it('does nothing from an agent', async () => {
+    await start(REF);
+    const before = running();
+    const edited = vi.spyOn(manager!, 'secretsEdited');
+    await edit('alice', { T: 'new-token' }, 'agent');
+    await edit('alice', { T: '' }, 'agent');
+    expect(edited).not.toHaveBeenCalled();
+    expect(running()).toEqual(before);
+  });
+
+  it('a deleted caller loses its listeners', async () => {
+    const cfg = await start(REF);
+    Reflect.deleteProperty(cfg.callers, 'alice');
+    await manager!.secretsEdited('alice');
+    expect(keys()).toEqual(['alice:second:_default', 'bob:svc:_default']);
+  });
+
+  it("reaches the caller's trigger rules", async () => {
+    const setSpy = vi.spyOn(TriggerRuleEngine.prototype, 'setSecrets');
+    const cfg = config();
+    cfg.callers.alice = {
+      connections: ['plain'],
+      env: { ANTHROPIC_API_KEY: REF },
+      triggerRules: [
+        { name: 'r', source: 'svc', target: { type: 'remote_trigger', triggerId: 't' } },
+      ],
+    };
+    await boot(cfg);
+    await manager!.startAll();
+    setSpy.mockClear();
+    cfg.callers.alice.env = { ANTHROPIC_API_KEY: 'new-key' };
+    await manager!.secretsEdited('alice');
+    expect(setSpy.mock.calls).toEqual([[{ ANTHROPIC_API_KEY: 'new-key' }]]);
+    // Only plain now: as for listeners, an edit waits for a restart.
+    cfg.callers.alice.env = { ANTHROPIC_API_KEY: 'newer-key' };
+    await manager!.secretsEdited('alice');
+    expect(setSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves the change and warns when the listeners cannot be updated', async () => {
+    await start(REF);
+    vi.spyOn(manager!, 'secretsEdited').mockRejectedValue(new Error('no luck'));
+    expect(await edit('alice', { T: 'new-token' })).toMatchObject({
+      success: true,
+      warning: expect.stringContaining('no luck') as string,
+    });
+    expect(process.env.ALICE_T).toBe('new-token');
+  });
+});
+
+describe('a config that cannot be parsed', () => {
+  /** Fails near the text, as the parser's own message would quote. */
+  const breakConfig = () =>
+    fs.writeFileSync(path.join(dir, 'remote.config.json'), '{\n  "callers": config-canary }');
+
+  it('is not quoted, or located, for an agent or in the log', async () => {
+    process.env.ALICE_T = REF;
+    const { init, connect } = await boot();
+    const alice = await connect('alice');
+    breakConfig();
+    const text = JSON.stringify([
+      await alice('list_listener_configs', {}).catch(String),
+      await alice('set_connection_enabled', { connection: 'svc', enabled: true }),
+      await alice('get_listener_params', { connection: 'svc' }),
+    ]);
+    expect(text).toContain("can't read its configuration right now");
+    const refused = await init('alice');
+    expect(refused).toContain("can't read its configuration right now");
+    const all = `${text} ${refused} ${logged.join('\n')}`;
+    expect(all).not.toMatch(/canary|Unexpected token/);
+    expect(text).not.toContain(dir);
+    expect(logged.join('\n')).toContain('remote.config.json is not valid JSON');
+  });
+
+  it('leaves running listeners and sessions working, and new values are applied later', async () => {
+    process.env.ALICE_T = REF;
+    const { connect } = await boot();
+    const alice = await connect('alice');
+    await manager!.startAll();
+    const good = fs.readFileSync(path.join(dir, 'remote.config.json'));
+    breakConfig();
+    onePassword[REF] = NEXT;
+    await refresh();
+    fs.writeFileSync(path.join(dir, 'remote.config.json'), good);
+    (resolver as unknown as { due: () => void }).due();
+    await vi.waitFor(() => expect(listeners.at(-1)?.secrets.T).toBe(NEXT));
+    expect((await alice('http_request', get('/x'))).success).toBe(true);
+    expect(received.at(-1)).toContain(NEXT);
+    expect(logged.join()).not.toContain('canary');
+  });
+});
+
+it('an upstream body that is not the JSON it claims to be is not quoted', async () => {
+  process.env.ALICE_T = REF;
+  const { connect } = await boot();
+  const alice = await connect('alice');
+  contentType = 'application/json';
+  echo = 'body-canary';
+  const r = await alice('http_request', get('/x'));
+  expect(r.success).toBe(false);
+  expect(JSON.stringify(r)).toContain('answered HTTP 200 with a body that is not valid JSON');
+  expect(JSON.stringify(r)).not.toMatch(/canary|Unexpected token/);
+});
+
+it('no listener test runs without its credential, even one that sends nothing', async () => {
+  process.env.ALICE_T = 'op://Drawlatch/svc/missing';
+  process.env.ALICE_HOOK = 'hook-secret';
+  const cfg = config();
+  Object.assign(cfg.connectors![0], {
+    secrets: { T: '${T}', HOOK: '${HOOK}' },
+    testIngestor: { description: 'x', strategy: 'webhook_verify', requireSecrets: ['HOOK'] },
+  });
+  const { connect } = await boot(cfg);
+  const r = await (await connect('alice'))('test_ingestor', { connection: 'svc' });
+  expect(r.result).toMatchObject({
+    success: false,
+    error: expect.stringContaining('is unavailable') as string,
+  });
+});
+
 describe('who may add a reference', () => {
   const context = (origin: 'agent' | 'admin'): ToolContext => ({
     callerAlias: 'alice',
     origin,
-    ingestorManager: { has: () => false } as unknown as IngestorManager,
+    ingestorManager: {
+      has: () => false,
+      secretsEdited: () => Promise.resolve(),
+    } as unknown as IngestorManager,
     refreshRoutes: () => undefined,
   });
 
-  it.each([REF, ` ${REF}`, 'OP://a/b/c', 'op://bad'])(
-    'an agent may not, even self-managing: %j',
-    async (value) => {
-      saveRemoteConfig(config());
-      await expect(
-        setSecrets({ secrets: { T: value, OK: 'fine' } }, [], context('agent')),
-      ).rejects.toThrow('only the operator');
-      expect(process.env.ALICE_OK).toBeUndefined();
-      expect(fs.existsSync(getEnvFilePath())).toBe(false);
-    },
-  );
+  it.each([
+    REF,
+    ` ${REF}`,
+    'OP://a/b/c',
+    'op://bad',
+    `"${REF}"`,
+    `\u201c${REF}\u201d`,
+    `\u200b${REF}`,
+  ])('an agent may not, even self-managing: %j', async (value) => {
+    saveRemoteConfig(config());
+    await expect(
+      setSecrets({ secrets: { T: value, OK: 'fine' } }, [], context('agent')),
+    ).rejects.toThrow('only the operator');
+    expect(process.env.ALICE_OK).toBeUndefined();
+    expect(fs.existsSync(getEnvFilePath())).toBe(false);
+  });
 
   it('the operator may, if it is well-formed', async () => {
     saveRemoteConfig(config());
     await expect(
       setSecrets({ secrets: { T: 'op://bad-canary' } }, [], context('admin')),
     ).rejects.toThrow(/^(?!.*bad-canary).*invalid 1Password reference/);
-    await setSecrets({ secrets: { T: REF } }, [], context('admin'));
+    for (const pasted of [`"${REF}"`, `\u2018${REF}\u2019`, `\ufeff${REF}`]) {
+      await expect(setSecrets({ secrets: { T: pasted } }, [], context('admin'))).rejects.toThrow(
+        'remove the quotes or invisible characters',
+      );
+    }
+    await setSecrets({ secrets: { T: REF, PLAIN: '"quoted"' } }, [], context('admin'));
     expect(fs.readFileSync(getEnvFilePath(), 'utf8')).toContain(REF);
   });
 
@@ -542,6 +916,8 @@ describe('who may add a reference', () => {
     for (const [connection, params] of [
       ['reddit', { subreddit: REF }],
       ['trello', { boardId: ` ${REF}` }],
+      ['trello', { boardId: `"${REF}"` }],
+      ['reddit', { subreddit: `\u200b${REF}` }],
     ] as const) {
       const r = await toolHandlers.set_listener_params(
         { connection, params },

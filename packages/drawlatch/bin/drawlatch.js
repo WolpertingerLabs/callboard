@@ -8,7 +8,7 @@
 
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -927,6 +927,16 @@ async function cmdDoctor() {
   // 8. .env file
   check("Environment file (.env)", existsSync(ENV_FILE), "Run: drawlatch init");
 
+  // Secrets set to a 1Password reference are reported in 9a'', not as "set".
+  let opUses = [];
+  if (hasRemoteConfig) {
+    try {
+      opUses = referenceUses(loadRemoteConfig());
+    } catch { /* skip */ }
+  }
+  const usesReference = (caller, connection, secret) =>
+    opUses.some((u) => u.caller === caller && u.connection === connection && u.secret === secret);
+
   // 9. Required secrets for each caller's connections
   if (hasRemoteConfig) {
     try {
@@ -947,6 +957,7 @@ async function cmdDoctor() {
           if (!tpl) continue;
           // For google: the credentials of the auth mode this caller selects.
           for (const secret of callerRequiredSecrets(tpl, caller)) {
+            if (usesReference(callerAlias, connName, secret)) continue;
             const isSet = isSecretSetForCaller(secret, callerAlias, caller.env);
             check(`  ${callerAlias}/${connName}: ${secret}`, isSet, `Set ${secret} in ${ENV_FILE}`);
           }
@@ -987,54 +998,71 @@ async function cmdDoctor() {
 
   // 9a''. 1Password references. Offline: it reports the daemon's last lookup
   // (data/onepassword.json), so running doctor never spends a request.
-  if (hasRemoteConfig) {
+  if (opUses.length > 0) {
+    const { loadOnePasswordState, onePasswordStatePath, FAILURE_TEXT } = await import(
+      join(PKG_ROOT, "dist/remote/onepassword/state.js")
+    );
+    const config = loadRemoteConfig();
+    const token = process.env.OP_SERVICE_ACCOUNT_TOKEN?.trim();
+    check(
+      "1Password token (OP_SERVICE_ACCOUNT_TOKEN)",
+      token?.startsWith("ops_") ?? false,
+      token
+        ? "It must be a service account token (they start with ops_)"
+        : `Set it in ${ENV_FILE}, then run: drawlatch restart`,
+    );
+    let sdk = true;
     try {
-      const config = loadRemoteConfig();
-      const uses = referenceUses(config);
-      const token = process.env.OP_SERVICE_ACCOUNT_TOKEN?.trim();
-      if (uses.length > 0 || token) {
-        const { loadOnePasswordState, FAILURE_TEXT } = await import(
-          join(PKG_ROOT, "dist/remote/onepassword/state.js")
-        );
-        check(
-          "1Password token (OP_SERVICE_ACCOUNT_TOKEN)",
-          token?.startsWith("ops_") ?? false,
-          token
-            ? "It must be a service account token (they start with ops_)"
-            : `Set it in ${ENV_FILE}, then run: drawlatch restart`,
-        );
-        let sdk = true;
-        try {
-          createRequire(import.meta.url).resolve("@1password/sdk");
-        } catch {
-          sdk = false;
-        }
-        check("1Password SDK (@1password/sdk)", sdk, "Optional package missing: reinstall drawlatch without --omit=optional");
-        for (const problem of malformedReferenceProblems(config)) {
-          check("1Password reference", false, problem);
-        }
-        const loaded = loadOnePasswordState();
-        if (loaded.status === "damaged") {
-          check("1Password lookup record (data/onepassword.json)", false, "Unreadable. The daemon replaces it at its next lookup");
-        }
-        const state = loaded.status === "ok" ? loaded.state : undefined;
-        const time = (ms) => (ms === undefined ? "never" : new Date(ms).toISOString());
-        for (const use of uses) {
-          if (use.ref === null) continue;
-          const label = `  ${use.caller}/${use.connection ?? "env"}: ${use.secret}`;
-          const record = state && Object.hasOwn(state.references, use.ref) ? state.references[use.ref] : undefined;
-          if (!record) {
-            console.log(`${`  ${label}`.padEnd(52)} not looked up yet`);
-            console.log(`    ${use.ref}`);
-          } else if (check(label, record.state === "ok", `${use.ref}: ${FAILURE_TEXT[record.code] ?? "the lookup failed"} (tried ${time(record.triedAt)})` + (record.state === "stale" ? `. The daemon still uses the value read ${time(record.loadedAt)}, until it restarts` : ". This connection is unavailable"))) {
-            console.log(`    ${use.ref} (read ${time(record.loadedAt)})`);
-          }
-        }
-        if (state?.blockedUntil > Date.now()) {
-          console.log(`    1Password rate limit: no lookup before ${time(state.blockedUntil)}`);
-        }
+      createRequire(import.meta.url).resolve("@1password/sdk");
+    } catch {
+      sdk = false;
+    }
+    check("1Password SDK (@1password/sdk)", sdk, "Optional package missing: reinstall drawlatch without --omit=optional");
+    for (const problem of malformedReferenceProblems(config)) {
+      check("1Password reference", false, problem);
+    }
+
+    const stateFile = onePasswordStatePath();
+    const loaded = loadOnePasswordState();
+    let recordProblem = loaded.status === "damaged" ? "Unreadable. The daemon replaces it at its next lookup" : undefined;
+    try {
+      // Replaced by a rename, so the directory must be writable, or creatable.
+      const dir = dirname(stateFile);
+      accessSync(existsSync(dir) ? dir : CONFIG_DIR, constants.W_OK | constants.X_OK);
+    } catch {
+      recordProblem = `${dirname(stateFile)} is not writable, so the daemon makes no lookup`;
+    }
+    if (recordProblem) check("1Password lookup record (data/onepassword.json)", false, recordProblem);
+
+    // Values live in the daemon's memory only, so a record says something
+    // about this moment only if the daemon running now wrote it.
+    const state = loaded.status === "ok" ? loaded.state : undefined;
+    const health = await healthCheckFull(config.host, config.port);
+    const current = health !== null && state?.startedAt !== undefined && state.startedAt === health.startedAt;
+    const at = (verb, ms) => (ms === undefined ? "" : ` (${verb} ${new Date(ms).toISOString()})`);
+    for (const use of opUses) {
+      if (use.ref === null) continue;
+      const label = `  ${use.caller}/${use.connection ?? "env"}: ${use.secret}`;
+      const record = state && Object.hasOwn(state.references, use.ref) ? state.references[use.ref] : undefined;
+      const why = record && (FAILURE_TEXT[record.code] ?? "the lookup failed");
+      if (!health) {
+        console.log(`  ${label.padEnd(50)} unknown: no daemon answers on ${config.host}:${config.port}`);
+        console.log(`    ${use.ref}`);
+        if (record) console.log(`    Last time: ${record.state === "ok" ? "loaded" : why}${at("tried", record.triedAt)}`);
+      } else if (!current || !record) {
+        check(label, false, `${use.ref}: not looked up since the daemon started. If that was more than a minute ago, see: drawlatch logs`);
+      } else if (record.state === "ok") {
+        check(label, true);
+        console.log(`    ${use.ref}${at("read", record.loadedAt)}`);
+      } else {
+        const effect = record.state === "stale"
+          ? `The daemon still uses the earlier value${at("read", record.loadedAt)} until it restarts`
+          : "This connection is unavailable";
+        check(label, false, `${use.ref}: ${why}${at("tried", record.triedAt)}. ${effect}`);
       }
-    } catch { /* skip */ }
+    }
+    const resumes = Math.max(state?.blockedUntil ?? 0, state?.resumesAt ?? 0);
+    if (resumes > Date.now()) console.log(`    1Password lookups resume at ${new Date(resumes).toISOString()}`);
   }
 
   // 9b. Custom connectors affected by secret withholding (header secrets

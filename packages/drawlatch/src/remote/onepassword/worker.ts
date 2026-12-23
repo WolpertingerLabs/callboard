@@ -81,6 +81,7 @@ async function lookup(token: string, refs: string[]): Promise<WorkerReply> {
       integrationName: 'drawlatch',
       integrationVersion: 'v1',
     });
+    Atomics.store(use, 1, 1);
     const { individualResponses } = await client.secrets.resolveAll(refs);
     const results = refs.map((ref): [string, ReferenceResult] => {
       const r = Object.hasOwn(individualResponses, ref) ? individualResponses[ref] : undefined;
@@ -97,5 +98,14 @@ async function lookup(token: string, refs: string[]): Promise<WorkerReply> {
   }
 }
 
-const { token, refs } = workerData as { token: string; refs: string[] };
+const { token, refs, use } = workerData as { token: string; refs: string[]; use: Int32Array };
+
+// The SDK sends its requests with the global fetch. Counting them tells the
+// resolver what a failed lookup really cost.
+const send = globalThis.fetch;
+globalThis.fetch = (...args) => {
+  Atomics.add(use, 0, 1);
+  return send(...args);
+};
+
 parentPort?.postMessage(await lookup(token, refs));

@@ -28,6 +28,7 @@ import {
   lookupReference,
   noteSecrets,
   parseReference,
+  previousValueEntries,
   secretNotes,
   type SecretNotes,
 } from './op-reference.js';
@@ -1139,8 +1140,7 @@ export function loadProxyConfig(): ProxyConfig {
   let config: ProxyConfig;
 
   if (fs.existsSync(getProxyConfigPath())) {
-    const raw = JSON.parse(fs.readFileSync(getProxyConfigPath(), 'utf-8'));
-    config = { ...def, ...raw };
+    config = { ...def, ...readConfigObject(getProxyConfigPath()) };
   } else {
     config = def;
   }
@@ -1598,12 +1598,56 @@ export function loadRemoteConfig(): RemoteServerConfig {
   return config;
 }
 
+/**
+ * A config file that can't be used. The message names the file and, when
+ * known, the place, never its directory or its content: the parser's own
+ * message quotes the text around the error, which may be a secret, and this
+ * one reaches logs, tool results and the dashboard.
+ */
+export class ConfigFileError extends Error {}
+
+/** Read a config file that holds a JSON object. Throws {@link ConfigFileError}. */
+export function readConfigObject(file: string): Record<string, unknown> {
+  const name = path.basename(file);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? 'unknown error';
+    throw new ConfigFileError(`${name} could not be read (${code})`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    const position = /at position (\d+)/.exec((err as Error).message)?.[1];
+    const before = position === undefined ? undefined : text.slice(0, Number(position)).split('\n');
+    const place = before ? ` (line ${before.length}, column ${before.at(-1)!.length + 1})` : '';
+    throw new ConfigFileError(`${name} is not valid JSON${place}`);
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ConfigFileError(`${name} must hold a JSON object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+/** What an agent is told about an error: never a path, or the operator's config. */
+export function agentErrorMessage(err: unknown): string {
+  if (err instanceof ConfigFileError) {
+    return "drawlatch can't read its configuration right now. Ask the operator to check it.";
+  }
+  const { code, path: file } = (err ?? {}) as { code?: unknown; path?: unknown };
+  if (typeof code === 'string' && typeof file === 'string') {
+    return `drawlatch couldn't access one of its own files (${code}). Ask the operator.`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** remote.config.json merged over the defaults, without recording it as current. */
 function readRemoteConfigFile(): RemoteServerConfig {
   const def = remoteDefaults();
   if (!fs.existsSync(getRemoteConfigPath())) return def;
-  const raw = JSON.parse(fs.readFileSync(getRemoteConfigPath(), 'utf-8'));
-  return { ...def, ...raw };
+  return { ...def, ...readConfigObject(getRemoteConfigPath()) };
 }
 
 // ── Split config saving ─────────────────────────────────────────────────────
@@ -2155,7 +2199,9 @@ export function compileSecretScrubber(secrets: Record<string, string>): SecretSc
     }
   }
   forms.sort(([, a], [, b]) => b.length - a.length);
-  const replacements = forms.map(([name, form]) => [form, `\${${name}}`] as const);
+  const replacements = forms.map(
+    ([name, form]) => [form, `\${${name.split('\0', 1)[0]}}`] as const,
+  );
   if (replacements.length === 0) return (text) => text;
 
   return (text) => {
@@ -2282,7 +2328,7 @@ export function previousSecretValues(
   for (const name of route.withheldSecrets ?? []) withheld.add(name);
   for (const [name, values] of Object.entries(route.previousSecrets ?? {})) {
     if (which === 'withheld' && !withheld.has(name)) continue;
-    values.forEach((value, i) => (out[`${name}_PREVIOUS${i === 0 ? '' : `_${i + 1}`}`] = value));
+    Object.assign(out, Object.fromEntries(previousValueEntries(name, values)));
   }
   return out;
 }

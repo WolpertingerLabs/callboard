@@ -125,6 +125,12 @@ const RESERVED = new Set([
   'USER',
   'USERPROFILE',
   'WINDIR',
+  'XDG_CONFIG_HOME',
+  'XDG_RUNTIME_DIR',
+
+  // The ws package
+  'WS_NO_BUFFER_UTIL',
+  'WS_NO_UTF_8_VALIDATE',
 ]);
 
 const RESERVED_NAMESPACES = [

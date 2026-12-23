@@ -13,9 +13,16 @@ import { FAILURE_CODES, type FailureCode } from './state.js';
 
 export type ReferenceResult = { value: string } | { code: FailureCode };
 
-export type LookupOutcome =
-  | { ok: true; results: Map<string, ReferenceResult> }
-  | { ok: false; code: FailureCode };
+/** What the lookup did at 1Password, known even when the worker died. */
+export interface LookupUse {
+  /** HTTP requests made (counted when started, so an unsent one counts too). */
+  requests: number;
+  /** Whether it got past the sign-in and asked for the references. */
+  signedIn: boolean;
+}
+
+export type LookupOutcome = LookupUse &
+  ({ ok: true; results: Map<string, ReferenceResult> } | { ok: false; code: FailureCode });
 
 /** Looks references up. Never rejects; never reports 1Password's own text. */
 export type LookupClient = (token: string, refs: string[]) => Promise<LookupOutcome>;
@@ -66,17 +73,21 @@ export function runLookupWorker(
     let worker: Worker | undefined;
     const timer = setTimeout(() => finish({ ok: false, code: 'timeout' }), timeoutMs);
     let done = false;
-    const finish = (outcome: LookupOutcome): void => {
+    // Written by the worker, readable whatever becomes of it (see worker.ts).
+    const use = new Int32Array(new SharedArrayBuffer(8));
+    const finish = (outcome: WorkerReply): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve(outcome);
+      const spent = { requests: Atomics.load(use, 0), signedIn: Atomics.load(use, 1) === 1 };
+      if (outcome.ok) resolve({ ...spent, ok: true, results: new Map(outcome.results) });
+      else resolve({ ...spent, ok: false, code: outcome.code });
       void worker?.terminate().catch(() => undefined);
     };
     try {
       worker = new Worker(entry, {
         name: 'drawlatch-1password',
-        workerData: { token, refs },
+        workerData: { token, refs, use },
         env: workerEnv(),
         // Its output is the SDK's, which may quote anything: discarded.
         stdout: true,
@@ -91,8 +102,8 @@ export function runLookupWorker(
     // Neither a shutdown nor a CLI exit waits for a lookup.
     worker.unref();
     worker.on('message', (reply: WorkerReply) => {
-      if (!reply.ok) finish({ ok: false, code: isCode(reply.code) ? reply.code : 'unknown' });
-      else finish({ ok: true, results: new Map(reply.results) });
+      if (reply.ok || isCode(reply.code)) finish(reply);
+      else finish({ ok: false, code: 'unknown' });
     });
     // The error's text is dropped: it is the SDK's.
     worker.on('error', () => finish({ ok: false, code: 'crashed' }));

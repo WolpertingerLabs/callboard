@@ -245,6 +245,14 @@ describe('EncryptedChannel', () => {
       expect(decrypted).toEqual(obj);
     });
 
+    it('does not quote a message that is not JSON', () => {
+      const { initiatorKeys, responderKeys } = createKeyPair();
+      const packet = new EncryptedChannel(initiatorKeys).encrypt(Buffer.from('text-canary'));
+      expect(() => new EncryptedChannel(responderKeys).decryptJSON(packet)).toThrow(
+        /^The decrypted message is not valid JSON$/,
+      );
+    });
+
     it('should handle string values', () => {
       const { initiatorKeys, responderKeys } = createKeyPair();
       const initiator = new EncryptedChannel(initiatorKeys);

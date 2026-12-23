@@ -44,6 +44,46 @@ describe('what counts as a reference', () => {
     },
   );
 
+  // Quotes and invisible characters come along when a reference is pasted.
+  it.each([
+    '"op://v/i/f"',
+    "'op://v/i/f'",
+    '`op://v/i/f`',
+    '\u201cop://v/i/f\u201d',
+    '\u2018op://v/i/f\u2019',
+    '\u00abop://v/i/f\u00bb',
+    '\u200bop://v/i/f',
+    '\ufeffop://v/i/f',
+    '\u00adop://v/i/f',
+    '\u2060 "\u200dop://v/i/f"',
+    'o\u200bp://v/i/f',
+    '\u0000op://v/i/f',
+    '\u00a0op://v/i/f',
+  ])('%j is one, and malformed', (text) => {
+    expect(isReferenceLike(text)).toBe(true);
+    expect(parseReference(text)).toEqual({
+      error: 'remove the quotes or invisible characters around the reference',
+    });
+    const lookup = vi.fn();
+    setReferenceLookup(lookup);
+    const secrets = resolveSecrets({ T: text });
+    expect(secrets).toEqual({});
+    expect(secretNotes(secrets)?.unavailable).toEqual(new Set(['T']));
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '"quoted"',
+    '\u200bsecret',
+    '\ufeff{"a":1}',
+    "'",
+    ' "x op://a/b/c"',
+    '\u201ctoken\u201d',
+  ])('the plain secret %j is used as it is', (text) => {
+    expect(isReferenceLike(text)).toBe(false);
+    expect(resolveSecrets({ T: text })).toEqual({ T: text });
+  });
+
   it.each([
     ['op://v/i/f', 'op://v/i/f'],
     [' op://My Vault/i.x/sec tion/f-1 ', 'op://My Vault/i.x/sec tion/f-1'],

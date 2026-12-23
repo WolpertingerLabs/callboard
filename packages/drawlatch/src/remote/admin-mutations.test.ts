@@ -325,11 +325,17 @@ describe('mutating admin API', () => {
   let dir: string;
   const SECRET_VALUE = 'token-must-not-leak-abcdef0123456789';
 
+  /** Callers whose listeners were told of changed secrets. */
+  let edited: string[] = [];
   const ingestorStub = {
     getAllStatuses: () => [] as (IngestorStatus & { callerAlias: string })[],
     getStatuses: () => [] as IngestorStatus[],
     getAllEvents: () => [],
     stopOne: () => Promise.resolve({ success: true }),
+    secretsEdited: (caller: string) => {
+      edited.push(caller);
+      return Promise.resolve();
+    },
     has: () => false,
   } as unknown as IngestorManager;
 
@@ -469,9 +475,11 @@ describe('mutating admin API', () => {
 
   it('deletes a caller (200) and blocks deleting default (400)', async () => {
     await req('POST', '/api/admin/callers', { alias: 'temp' });
+    edited = [];
     const del = await req('DELETE', '/api/admin/callers/temp');
     expect(del.status).toBe(200);
     expect('temp' in loadRemoteConfig().callers).toBe(false);
+    expect(edited).toEqual(['temp']);
 
     const blocked = await req('DELETE', '/api/admin/callers/default');
     expect(blocked.status).toBe(400);

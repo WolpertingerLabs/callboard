@@ -20,7 +20,7 @@ import {
   TRIGGER_DISPATCH_TIMEOUT_MS,
   scrubSecrets,
 } from '../../shared/config.js';
-import { secretNotes } from '../../shared/op-reference.js';
+import { previousValueEntries, secretNotes } from '../../shared/op-reference.js';
 import { createLogger } from '../../shared/logger.js';
 import { readErrorText, safeFetch, sameOriginAs } from '../safe-fetch.js';
 
@@ -94,12 +94,17 @@ export class TriggerRuleEngine {
     this.secrets = secrets;
   }
 
+  /** Whether a 1Password reference is among the secrets. */
+  usesReferences(): boolean {
+    return secretNotes(this.secrets) !== undefined;
+  }
+
   /** The secrets, and any earlier value of one that was rotated. */
   private scrubValues(): Record<string, string> {
     const previous = secretNotes(this.secrets)?.previous ?? [];
     const out = { ...this.secrets };
     for (const [name, values] of previous) {
-      values.forEach((value, i) => (out[`${name}_PREVIOUS_${i + 1}`] = value));
+      Object.assign(out, Object.fromEntries(previousValueEntries(name, values)));
     }
     return out;
   }

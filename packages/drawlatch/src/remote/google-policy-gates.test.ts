@@ -35,7 +35,10 @@ vi.mock('../shared/connections.js', async (importOriginal) => {
 
 describe('the composed google connection on the agent path', () => {
   let dir: string;
-  const stub = { stopOne: () => Promise.resolve({ success: true }) } as unknown as IngestorManager;
+  const stub = {
+    stopOne: () => Promise.resolve({ success: true }),
+    secretsEdited: () => Promise.resolve(),
+  } as unknown as IngestorManager;
   const ctx = (callerAlias: string, origin?: 'agent' | 'admin'): ToolContext => ({
     callerAlias,
     ingestorManager: stub,

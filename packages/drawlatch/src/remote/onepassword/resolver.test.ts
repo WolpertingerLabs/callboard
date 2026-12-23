@@ -6,10 +6,13 @@ import path from 'node:path';
 import type { LookupOutcome, ReferenceResult } from './client.js';
 import {
   BURST_GAP_MS,
-  DAILY_BUDGET,
+  DAMAGED_SPEND,
   lookupCost,
   OnePasswordResolver,
+  MAX_TIMER_MS,
   PREVIOUS_VALUE_MS,
+  REFRESH_BUDGET,
+  TOTAL_BUDGET,
   refreshIntervalMs,
   type ResolverOptions,
 } from './resolver.js';
@@ -33,6 +36,7 @@ beforeEach(() => {
   process.env.MCP_CONFIG_DIR = dir;
   logged = [];
   live = [];
+  use = { requests: 1, signedIn: false };
   for (const level of ['log', 'warn', 'error'] as const) {
     vi.spyOn(console, level).mockImplementation((...a: unknown[]) => {
       logged.push(a.map(String).join(' '));
@@ -50,6 +54,9 @@ afterEach(() => {
 
 type Answer = Record<string, ReferenceResult> | Extract<LookupOutcome, { ok: false }>['code'];
 
+/** How far the fake client's failures get: by default, no further than one request. */
+let use = { requests: 1, signedIn: false };
+
 /** A client that gives these answers in turn, repeating the last. */
 function client(...answers: Answer[]) {
   let i = 0;
@@ -57,8 +64,8 @@ function client(...answers: Answer[]) {
     const a = answers[Math.min(i++, answers.length - 1)];
     return Promise.resolve(
       typeof a === 'string'
-        ? { ok: false, code: a }
-        : { ok: true, results: new Map(Object.entries(a)) },
+        ? { ok: false, code: a, requests: use.requests, signedIn: use.signedIn }
+        : { ok: true, results: new Map(Object.entries(a)), requests: 3, signedIn: true },
     );
   });
 }
@@ -198,7 +205,7 @@ describe('looking up', () => {
     expect(ready).toBe(false);
     await run(200);
     expect(ready).toBe(true);
-    answer({ ok: true, results: new Map([[A, { value: 'aaaa' }]]) });
+    answer({ ok: true, results: new Map([[A, { value: 'aaaa' }]]), requests: 3, signedIn: true });
     await run(0);
     expect(r.lookup(A)?.value).toBe('aaaa');
   });
@@ -211,7 +218,7 @@ describe('looking up', () => {
     r.start();
     await run(1000);
     r.stop();
-    answer({ ok: true, results: new Map([[A, { value: 'aaaa' }]]) });
+    answer({ ok: true, results: new Map([[A, { value: 'aaaa' }]]), requests: 3, signedIn: true });
     await run(24 * HOUR);
     expect(changed).not.toHaveBeenCalled();
   });
@@ -348,7 +355,7 @@ describe('the budget', () => {
   it('reports no pause when the clock ticks while it decides', async () => {
     let tick = 0;
     const c = client({ [A]: { value: 'aaaa' } });
-    resolver(c, { now: () => Date.now() + tick++ }).start();
+    resolver(c, { now: () => Date.now() + (tick += 1) }).start();
     await run(6 * HOUR + 1000);
     expect(c).toHaveBeenCalledTimes(2);
     expect(logged.join()).not.toContain('held back');
@@ -375,23 +382,154 @@ describe('the budget', () => {
     expect(r.lookup(A)?.value).toBe('aaaa');
   });
 
-  it('never exceeds the daily estimate, however often it fails', async () => {
-    const c = client('unreachable');
-    resolver(c, { inUse: () => [A, B], random: () => 0 }).start();
-    await run(24 * HOUR);
-    expect(c.mock.calls.length * lookupCost(2)).toBeLessThanOrEqual(DAILY_BUDGET);
-    expect(c.mock.calls.length).toBeGreaterThan(10);
-  });
-
   it('waits for spent requests to expire', async () => {
     const now = Date.now();
-    write({ lookups: [{ at: now - 23 * HOUR, cost: DAILY_BUDGET }] });
+    write({ lookups: [{ at: now - 23 * HOUR, cost: TOTAL_BUDGET }] });
     const c = client({ [A]: { value: 'aaaa' } });
     resolver(c).start();
     await run(59 * MIN);
     expect(c).not.toHaveBeenCalled();
+    expect(saved().resumesAt).toBe(now + HOUR);
     await run(2 * MIN);
     expect(c).toHaveBeenCalledTimes(1);
+    expect(saved().resumesAt).toBeUndefined();
+  });
+
+  it('keeps a part of the day for references without a value', async () => {
+    write({ lookups: [{ at: Date.now() - HOUR, cost: REFRESH_BUDGET }] });
+    const c = client({ [A]: { value: 'aaaa' } });
+    resolver(c, { refreshMs: HOUR }).start();
+    await run(MIN);
+    expect(c).toHaveBeenCalledTimes(1);
+    await run(20 * HOUR);
+    expect(c).toHaveBeenCalledTimes(1);
+  });
+
+  it('charges a failure what it sent, unless it got as far as asking', async () => {
+    const c = client('unreachable');
+    resolver(c, { inUse: () => [A, B] }).start();
+    use = { requests: 2, signedIn: false };
+    await run(1000);
+    expect(saved().lookups.map((l) => l.cost)).toEqual([2]);
+    use = { requests: 0, signedIn: false };
+    await run(31_000);
+    expect(saved().lookups.map((l) => l.cost)).toEqual([2, 1]);
+    use = { requests: 4, signedIn: true };
+    await run(61_000);
+    // A probe: one reference.
+    expect(c.mock.calls[2][1]).toEqual([A]);
+    expect(saved().lookups.map((l) => l.cost)).toEqual([2, 1, lookupCost(1)]);
+    use = { requests: 50, signedIn: true };
+    await run(10 * MIN);
+    expect(saved().lookups[3].cost).toBe(50);
+  });
+
+  it('after a failure asks for one reference, then for the rest', async () => {
+    const both = { [A]: { value: 'aaaa' }, [B]: { value: 'bbbb' } };
+    const c = client('unreachable', both);
+    const r = resolver(c, { inUse: () => [A, B] });
+    r.start();
+    await run(35_000);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A, B], [A], [B]]);
+    expect(r.lookup(B)?.value).toBe('bbbb');
+    // The same for a refresh: every reference still gets its turn.
+    c.mockResolvedValueOnce({ ok: false, code: 'timeout', requests: 1, signedIn: false });
+    c.mockClear();
+    await run(6 * HOUR + MIN);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A, B], [A], [A, B]]);
+  });
+
+  it('starts with one reference when the last run ended in an outage', async () => {
+    resolver(client('unreachable'), { inUse: () => [A, B] }).start();
+    await run(1000);
+    live[0].stop();
+    const c = client({ [A]: { value: 'aaaa' }, [B]: { value: 'bbbb' } });
+    resolver(c, { inUse: () => [A, B] }).start();
+    await run(1000);
+    expect(c.mock.calls.map(([, refs]) => refs)).toEqual([[A], [B]]);
+  });
+
+  it('probes only when the full lookup would still fit', async () => {
+    const refs = Array.from({ length: 40 }, (_, i) => `op://v/i/f${i}`);
+    // Room for a probe, or for the full lookup, but not for both.
+    write({
+      lookups: [{ at: Date.now() - 23 * HOUR, cost: TOTAL_BUDGET - lookupCost(refs.length) - 1 }],
+      references: { [refs[0]]: { state: 'failed', code: 'unreachable' } },
+    });
+    const c = client(Object.fromEntries(refs.map((r) => [r, { value: 'aaaa' }])));
+    resolver(c, { inUse: () => refs }).start();
+    await run(50 * MIN);
+    expect(c).not.toHaveBeenCalled();
+    await run(11 * MIN);
+    expect(c.mock.calls.map(([, asked]) => asked.length)).toEqual([1, 39]);
+  });
+
+  // The two kinds of outage: nothing answers (one request per attempt), and
+  // 1Password signs us in but doesn't answer the question (the full estimate).
+  describe.each([
+    ['unreachable', false],
+    ['timing out after the sign-in', true],
+  ])('an outage: %s', (_kind, signedIn) => {
+    const outages = [12 * MIN, HOUR, 8 * HOUR, 24 * HOUR];
+    it.each(
+      [1, 10, 20, 35].flatMap((n) =>
+        outages.flatMap((ms) => [
+          [n, ms / MIN, 'a cold start', ms] as const,
+          [n, ms / MIN, 'a cold start and restarts', ms] as const,
+          [n, ms / MIN, 'a running daemon restarted at the end', ms] as const,
+        ]),
+      ),
+    )('%i references, %i minutes, %s: loads soon after it ends', async (n, _min, how, ms) => {
+      const refs = Array.from({ length: n }, (_, i) => `op://v/i/f${i}`);
+      let down = how !== 'a running daemon restarted at the end';
+      const spent: { at: number; cost: number }[] = [];
+      const c: ResolverOptions['client'] = (_t, asked) => {
+        const failing = down;
+        const cost = failing && !signedIn ? 1 : lookupCost(asked.length);
+        spent.push({ at: Date.now(), cost });
+        return Promise.resolve(
+          failing
+            ? { ok: false, code: 'timeout', requests: 1, signedIn }
+            : {
+                ok: true,
+                results: new Map(asked.map((x) => [x, { value: 'aaaa' }])),
+                requests: 3,
+                signedIn: true,
+              },
+        );
+      };
+      // The shortest waits, so the most attempts.
+      const boot = () => {
+        const r = resolver(c, { inUse: () => refs, random: () => 0 });
+        r.start();
+        return r;
+      };
+      let r = boot();
+      if (!down) {
+        await run(24 * HOUR + 1000); // a day of ordinary refreshes first
+        down = true;
+      }
+      if (how === 'a cold start and restarts') {
+        for (let i = 0; i < 4; i++) {
+          await run(ms / 4);
+          r.stop();
+          r = boot();
+        }
+      } else await run(ms);
+      if (how === 'a running daemon restarted at the end') {
+        r.stop();
+        r = boot();
+        await run(1000);
+      }
+      down = false;
+      // The longest wait between attempts, and the gap after a burst.
+      await run(HOUR + BURST_GAP_MS + MIN);
+      for (const ref of refs) expect(r.lookup(ref)?.value).toBe('aaaa');
+      for (const { at } of spent) {
+        const day = spent.filter((s) => s.at >= at && s.at < at + 24 * HOUR);
+        expect(day.reduce((sum, s) => sum + s.cost, 0)).toBeLessThanOrEqual(TOTAL_BUDGET);
+      }
+    });
   });
 
   it('makes no lookup too big for a day', async () => {
@@ -405,10 +543,24 @@ describe('the budget', () => {
     expect(logged.join()).toContain('too many references');
   });
 
+  it('recovers without a restart once there are few enough references', async () => {
+    let refs = Array.from({ length: 200 }, (_, i) => `op://v/i/f${i}`);
+    const kept = refs[0];
+    const c = client({ [kept]: { value: 'aaaa' } });
+    const r = resolver(c, { inUse: () => refs });
+    r.start();
+    await run(HOUR);
+    expect(saved().references['op://v/i/f0'].code).toBe('too_many_references');
+    refs = [kept];
+    await run(MAX_TIMER_MS + 1000);
+    expect(c.mock.calls.map(([, asked]) => asked)).toEqual([[kept]]);
+    expect(r.lookup(kept)?.value).toBe('aaaa');
+  });
+
   it('treats a time in the future as now, not as free or as forever', async () => {
     const now = Date.now();
     write({
-      lookups: [{ at: now + 1000 * HOUR, cost: DAILY_BUDGET }],
+      lookups: [{ at: now + 1000 * HOUR, cost: TOTAL_BUDGET }],
       blockedUntil: now + 1000 * HOUR,
     });
     const c = client({ [A]: { value: 'aaaa' } });
@@ -417,6 +569,99 @@ describe('the budget', () => {
     expect(c).not.toHaveBeenCalled();
     await run(2 * HOUR);
     expect(c).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the clock', () => {
+  /** Move the wall clock only, as a correction does. */
+  const correct = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+  it.each([-30 * 24 * HOUR, -8 * HOUR])('set back by %i ms does not delay a retry', async (ms) => {
+    const c = client('unreachable', { [A]: { value: 'aaaa' } });
+    const r = resolver(c);
+    r.start();
+    await run(1000);
+    correct(ms);
+    await run(31_000);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+    correct(ms);
+    await run(6 * HOUR + 1000);
+    expect(c).toHaveBeenCalledTimes(3);
+  });
+
+  it('that ran on while the machine slept makes a refresh due soon after', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    resolver(c).start();
+    await run(1000);
+    // Asleep: neither timers nor the monotonic clock moved.
+    correct(8 * HOUR);
+    await run(MAX_TIMER_MS + 1000);
+    expect(c).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes wall-clock times to the record', async () => {
+    resolver(client({ [A]: { value: 'aaaa' } })).start();
+    await run(1000);
+    correct(-8 * HOUR);
+    await run(6 * HOUR);
+    const { lookups, references } = saved();
+    expect(Math.abs(lookups[1].at - Date.now())).toBeLessThan(5000);
+    expect(Math.abs(references[A].loadedAt! - Date.now())).toBeLessThan(5000);
+  });
+});
+
+describe('a config that cannot be read', () => {
+  it('keeps the references and values, says so once, and recovers', async () => {
+    let refs: string[] | undefined = [A, B];
+    const c = client({ [A]: { value: 'aaaa' }, [B]: { value: 'bbbb' } });
+    const r = resolver(c, {
+      inUse: () => {
+        if (!refs) throw new SyntaxError('Unexpected token, "config-canary" is not valid JSON');
+        return refs;
+      },
+    });
+    r.start();
+    await run(1000);
+    refs = undefined;
+    await run(18 * HOUR + 1000);
+    expect(c).toHaveBeenCalledTimes(4);
+    expect(r.lookup(B)?.value).toBe('bbbb');
+    expect(logged.filter((l) => l.includes('Keeping the current'))).toHaveLength(1);
+    expect(logged.join()).not.toContain('config-canary');
+    refs = [A];
+    await run(6 * HOUR);
+    expect(c.mock.calls.at(-1)![1]).toEqual([A]);
+  });
+
+  it('at start is not fatal', async () => {
+    const c = client({ [A]: { value: 'aaaa' } });
+    const r = resolver(c, {
+      inUse: () => {
+        throw new Error('broken');
+      },
+    });
+    r.start();
+    r.lookup(A);
+    await run(1000);
+    expect(r.lookup(A)?.value).toBe('aaaa');
+  });
+
+  it('applies new values once it can', async () => {
+    const r = resolver(client({ [A]: { value: 'aaaa' } }));
+    let broken = true;
+    const applied: string[][] = [];
+    r.onChange((refs) => {
+      if (broken) throw new Error('apply-canary');
+      applied.push([...refs]);
+    });
+    r.start();
+    await run(1000);
+    expect(applied).toEqual([]);
+    broken = false;
+    await run(MAX_TIMER_MS);
+    await run(HOUR);
+    expect(applied).toEqual([[A]]);
+    expect(logged.join()).not.toContain('apply-canary');
   });
 });
 
@@ -456,8 +701,22 @@ describe('the state file', () => {
     await run(2000);
     expect(c).toHaveBeenCalledTimes(1);
     const spent = saved().lookups.reduce((sum, l) => sum + l.cost, 0);
-    expect(spent).toBeGreaterThanOrEqual(DAILY_BUDGET / 2);
+    expect(spent).toBeGreaterThanOrEqual(DAMAGED_SPEND);
     expect(logged.join()).not.toContain('canary');
+  });
+
+  // 800 may have been spent before the damage; 1Password's limit is 1,000.
+  it.each([
+    [65, 1],
+    [66, 0],
+  ])('damaged: leaves 200 for the next day (%i references)', async (count, times) => {
+    write({});
+    fs.writeFileSync(onePasswordStatePath(), '');
+    const refs = Array.from({ length: count }, (_, i) => `op://v/i/f${i}`);
+    const c = client(Object.fromEntries(refs.map((r) => [r, { value: 'aaaa' }])));
+    resolver(c, { inUse: () => refs }).start();
+    await run(23 * HOUR);
+    expect(c).toHaveBeenCalledTimes(times);
   });
 
   it('is damaged, not missing, when it cannot be read', () => {

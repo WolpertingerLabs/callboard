@@ -24,6 +24,7 @@ export const FAILURE_CODES = [
   'sdk_unavailable',
   'state_unwritable',
   'budget_paused',
+  'too_many_references',
   'not_found',
   'ambiguous',
   'invalid_reference',
@@ -47,6 +48,7 @@ export const FAILURE_TEXT: Record<FailureCode, string> = {
   sdk_unavailable: 'the optional package @1password/sdk is not installed or could not be loaded',
   state_unwritable: 'could not record the lookup in data/onepassword.json, so none was made',
   budget_paused: "held back by drawlatch's own limit on 1Password requests",
+  too_many_references: 'too many references for the daily request limit (165 at most)',
   not_found: 'no such vault, item or field, or the service account cannot see it',
   ambiguous: 'more than one vault, item or field matches; use IDs',
   invalid_reference: '1Password could not read the reference',
@@ -60,7 +62,7 @@ export const FAILURE_TEXT: Record<FailureCode, string> = {
 export interface LookupRecord {
   /** Epoch ms. */
   at: number;
-  /** Estimated 1Password requests. */
+  /** 1Password requests it may have used. */
   cost: number;
 }
 
@@ -74,12 +76,20 @@ export interface ReferenceRecord {
   triedAt?: number;
 }
 
+/** Identifies this run of the daemon, in the record and on /health, so that
+ *  doctor can tell what the running daemon knows from what an earlier one did. */
+export const RUN_STARTED_AT = Date.now();
+
 export interface LookupState {
   version: 1;
+  /** RUN_STARTED_AT of the daemon that wrote this. */
+  startedAt?: number;
   /** Lookups in the last 24 hours, oldest first. */
   lookups: LookupRecord[];
   /** Set by a rate limit: no lookup before this. */
   blockedUntil?: number;
+  /** When lookups held back by the request budget resume. */
+  resumesAt?: number;
   /** Consecutive rate limits, for the growing wait. */
   rateLimits: number;
   references: Record<string, ReferenceRecord>;
@@ -101,7 +111,7 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 function parseState(raw: unknown): LookupState | undefined {
   if (!isObject(raw) || raw.version !== 1) return undefined;
-  const { lookups, blockedUntil, rateLimits, references } = raw;
+  const { lookups, blockedUntil, resumesAt, startedAt, rateLimits, references } = raw;
   if (!Array.isArray(lookups) || !isTime(rateLimits) || !isObject(references)) return undefined;
   if (blockedUntil !== undefined && !isTime(blockedUntil)) return undefined;
   if (!lookups.every((l) => isObject(l) && isTime(l.at) && isTime(l.cost))) return undefined;
@@ -118,7 +128,9 @@ function parseState(raw: unknown): LookupState | undefined {
   return {
     version: 1,
     lookups: (lookups as LookupRecord[]).map(({ at, cost }) => ({ at, cost })),
+    ...(isTime(startedAt) && { startedAt }),
     ...(blockedUntil !== undefined && { blockedUntil }),
+    ...(isTime(resumesAt) && { resumesAt }),
     rateLimits,
     references: refs,
   };
