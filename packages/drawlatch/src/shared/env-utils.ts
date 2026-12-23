@@ -19,6 +19,7 @@ import {
   type RemoteServerConfig,
   type CallerConfig,
 } from './config.js';
+import { isReservedEnvKey } from './reserved-env-keys.js';
 
 // ── Caller prefix helpers ────────────────────────────────────────────────────
 
@@ -317,13 +318,21 @@ export function setCallerSecrets(
     if (value !== '') assertEnvValueStorable(`Secret "${secretName}"`, value);
   }
 
-  // Never create, change or delete an env var another caller could own:
+  // Never create, change or delete a reserved env var (reserved-env-keys.ts),
+  // or one another caller could own:
   // one in a namespace shared with an overlapping alias, or one another
   // caller claims (see "Caller alias collisions" and "Env key claims" in
   // shared/config.ts). The other caller isn't named: the agent path gets here.
   const { owners } = envKeyOwnership(config);
   for (const secretName of Object.keys(secrets)) {
     const key = prefixedEnvVar(callerAlias, secretName);
+    if (isReservedEnvKey(key)) {
+      throw new Error(
+        `Secret "${secretName}" can't be set or deleted for caller "${callerAlias}": its env ` +
+          `var would be ${key}, which is reserved for drawlatch or the system. Nothing was ` +
+          'changed. Use another secret name, or ask the operator to give the caller another alias.',
+      );
+    }
     if (envKeyBlockedFor(config, callerAlias, key, owners)) {
       throw new Error(
         `Secret "${secretName}" can't be set or deleted for caller "${callerAlias}": its env ` +

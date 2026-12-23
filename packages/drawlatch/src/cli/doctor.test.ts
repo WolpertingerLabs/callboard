@@ -108,6 +108,24 @@ describe.skipIf(!built)('drawlatch doctor', () => {
     expect(run.status).toBe(1);
   });
 
+  it('reports a secret whose env var is reserved', () => {
+    const run = doctor({
+      host: '127.0.0.1',
+      port: 1,
+      rateLimitPerMinute: 60,
+      callers: { log: { connections: ['levels'] } },
+      connectors: [
+        {
+          alias: 'levels',
+          secrets: { LEVEL: '${LEVEL}' },
+          allowedEndpoints: ['https://api.example.com/**'],
+        },
+      ],
+    });
+    expect(run.stdout).toMatch(/Reserved env var\s+FAIL/);
+    expect(run.stdout).toContain('Caller "log": its secret LEVEL would be the env var LOG_LEVEL');
+  });
+
   it('config shows a dropped google, and an unknown name as unknown, not as a custom connector', () => {
     const run = doctor(
       {
