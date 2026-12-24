@@ -30,7 +30,8 @@
  * Mirrors the cache shape of {@link ./sdk-info.ts}.
  */
 import type { OpenRouterModelInfo } from "shared/types/index.js";
-import { plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { ListingError, listingErrorForLog, originForLog, plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { waitForList, type FetchState, type ListWaitOptions } from "./openrouter-list-wait.js";
 import { parseOpenRouterModels } from "./openrouter-model-parse.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
 import type { AnthropicRoleModels } from "./anthropic-role-models.js";
@@ -108,11 +109,11 @@ async function fetchOpenRouterModels(endpoint?: string, previous: OpenRouterMode
     // this function is contracted never to reject, since callers treat its
     // promise as the cache itself.
     const url = endpoint ?? resolveOpenRouterApiUrl("/models", resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
-    log.info(`Fetching OpenRouter models from ${url}...`);
+    log.info(`Fetching OpenRouter models from ${originForLog(url)}...`);
 
     const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      throw new ListingError(`HTTP ${res.status} ${res.statusText}`);
     }
     const body = (await res.json()) as { data?: unknown[] };
     const raw = Array.isArray(body.data) ? body.data : [];
@@ -125,12 +126,7 @@ async function fetchOpenRouterModels(endpoint?: string, previous: OpenRouterMode
   } catch (err) {
     // Carry the last known-good list forward. A transient refresh failure must
     // not be indistinguishable from "OpenRouter offers no tool-calling models".
-    //
-    // `err` is narrowed rather than assumed to be an Error: this catch is the
-    // last thing standing between a fetch failure and a rejected promise, and a
-    // rejection here would strand `fetchPromise` non-null forever — the exact
-    // never-refreshes bug this module exists to prevent.
-    const message = err instanceof Error ? err.message : String(err);
+    const message = listingErrorForLog(err);
     const kept = previous?.models ?? [];
     log.error(`Failed to fetch OpenRouter models: ${message}${kept.length > 0 ? ` (keeping ${kept.length} cached)` : ""}`);
     return { models: kept, fetchedAt: Date.now(), ok: false, ...(kept.length > 0 && previous?.okAt !== undefined && { okAt: previous.okAt }) };
@@ -276,7 +272,7 @@ export function stopOpenRouterModelsRefresh(): void {
  * Get cached OpenRouter models, waiting for a fetch if the cache is cold or has
  * aged past {@link OPENROUTER_MODELS_TTL_MS}.
  */
-interface EndpointCatalog {
+interface EndpointCatalog extends FetchState {
   cache?: OpenRouterModelsCache;
   inFlight?: Promise<OpenRouterModelsCache>;
 }
@@ -302,27 +298,56 @@ function endpointModelsUrl(executionApiBaseUrl: string): string | null {
   return base === null ? null : `${base}/models`;
 }
 
+/** This endpoint's entry. It takes the utility catalog's fresh answer when that is the same URL: one list, one fetch. */
+function endpointEntry(endpoint: string): EndpointCatalog {
+  let entry = endpointCatalogs.get(endpoint);
+  if (!entry) endpointCatalogs.set(endpoint, (entry = { startedAt: 0 }));
+  if (endpoint === cacheEndpoint && cache?.ok && isFresh(cache) && !(entry.cache && isFresh(entry.cache))) {
+    entry.cache = cache;
+    entry.gaveUp = false;
+  }
+  return entry;
+}
+
+function loadEndpoint(entry: EndpointCatalog, endpoint: string): Promise<OpenRouterModelsCache> {
+  if (entry.inFlight) return entry.inFlight;
+  entry.startedAt = Date.now();
+  entry.inFlight = fetchOpenRouterModels(endpoint, entry.cache ?? null)
+    .then((result) => {
+      entry.cache = result;
+      if (result.ok) entry.gaveUp = false;
+      return result;
+    })
+    .finally(() => {
+      entry.inFlight = undefined;
+    });
+  return entry.inFlight;
+}
+
 async function ensureEndpointCatalog(executionApiBaseUrl: string, opts?: { force?: boolean }): Promise<OpenRouterModelsCache | null> {
   const endpoint = endpointModelsUrl(executionApiBaseUrl);
   if (!endpoint) return null;
-  let entry = endpointCatalogs.get(endpoint);
-  if (!entry) {
-    entry = {};
-    endpointCatalogs.set(endpoint, entry);
+  const entry = endpointEntry(endpoint);
+  return !opts?.force && entry.cache && isFresh(entry.cache) ? entry.cache : loadEndpoint(entry, endpoint);
+}
+
+/**
+ * An execution endpoint's public catalog after a bounded chance to load
+ * ({@link ./openrouter-list-wait.ts}); the fetch goes on past it. Nothing loaded
+ * yet reads as empty and failed. Never rejects.
+ */
+export async function awaitOpenRouterCatalog(
+  executionApiBaseUrl: string,
+  opts?: ListWaitOptions,
+): Promise<{ models: OpenRouterModelInfo[] } & OpenRouterCatalogStatus> {
+  const endpoint = endpointModelsUrl(executionApiBaseUrl);
+  if (!endpoint) return { models: [], refreshFailed: true };
+  const entry = endpointEntry(endpoint);
+  if (!entry.cache || !isFresh(entry.cache)) {
+    void loadEndpoint(entry, endpoint);
+    await waitForList(entry, { known: entry.cache?.okAt !== undefined, failed: entry.cache?.ok === false }, opts);
   }
-  if (!opts?.force && entry.cache && isFresh(entry.cache)) return entry.cache;
-  if (!entry.inFlight) {
-    const ownedEntry = entry;
-    ownedEntry.inFlight = fetchOpenRouterModels(endpoint, ownedEntry.cache ?? null)
-      .then((result) => {
-        ownedEntry.cache = result;
-        return result;
-      })
-      .finally(() => {
-        ownedEntry.inFlight = undefined;
-      });
-  }
-  return entry.inFlight!;
+  return entry.cache ? { models: entry.cache.models, ...statusOf(entry.cache) } : { models: [], refreshFailed: true };
 }
 
 function statusOf(entry: OpenRouterModelsCache | null | undefined): OpenRouterCatalogStatus {
@@ -392,10 +417,11 @@ export function openRouterUtilityModelsUrl(): string | null {
  */
 export function getOpenRouterModelsSnapshot(executionApiBaseUrl?: string): OpenRouterModelInfo[] {
   if (executionApiBaseUrl !== undefined) {
-    const endpoint = `${executionApiBaseUrl.trim().replace(/\/+$/, "")}/models`;
-    const entry = endpointCatalogs.get(endpoint);
-    if (!entry?.cache || !isFresh(entry.cache)) void getOpenRouterModelsAsync(executionApiBaseUrl);
-    return entry?.cache?.models ?? [];
+    const endpoint = endpointModelsUrl(executionApiBaseUrl);
+    if (!endpoint) return [];
+    const entry = endpointEntry(endpoint);
+    if (!entry.cache || !isFresh(entry.cache)) void loadEndpoint(entry, endpoint);
+    return entry.cache?.models ?? [];
   }
   checkCacheEndpoint();
   if (!cache || !isFresh(cache)) void ensureOpenRouterModels();
@@ -420,8 +446,8 @@ function compareVersions(a: string, b: string): number {
  * `-image`) and the legacy `claude-3-haiku` naming are intentionally excluded
  * so the result is always a clean base model. Returns the role keys that have a
  * match; absent when the catalog is empty/unwarmed. The Claude-Code-via-
- * OpenRouter role defaults pass the list of the key in use, and use the public
- * list only when that one isn't known: see openrouter-surface-models.ts.
+ * OpenRouter role defaults always pass a list, the key's or its own host's
+ * public one: see openrouter-surface-models.ts.
  */
 export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): AnthropicRoleModels {
   const list = models ?? getOpenRouterModelsSnapshot();

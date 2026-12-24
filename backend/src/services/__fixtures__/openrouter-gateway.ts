@@ -36,6 +36,10 @@ export class FakeGateway {
   keys: Record<string, Record<string, Record<string, unknown>[]>> = {};
   /** Answers `/models/user` instead of {@link keys}. */
   onUser?: GatewayHandler;
+  /** Answers the public `/models` instead. */
+  onPublic?: GatewayHandler;
+  /** Answers `/audio/speech/models` instead of {@link speech}. */
+  onSpeech?: GatewayHandler;
   /** `/audio/speech/models`. */
   speech: Record<string, unknown>[] = [];
 
@@ -63,7 +67,7 @@ export class FakeGateway {
     this.publicByQuery = {};
     this.keys = {};
     this.speech = [];
-    this.onUser = undefined;
+    this.onUser = this.onPublic = this.onSpeech = undefined;
   }
 
   stop(): void {
@@ -74,7 +78,9 @@ export class FakeGateway {
   private handle(req: IncomingMessage, res: ServerResponse): void {
     const url = new URL(req.url!, this.origin);
     this.log.push({ host: this.name, path: url.pathname + url.search, authorization: req.headers.authorization });
+    if (url.pathname === "/api/v1/models" && this.onPublic) return this.onPublic(req, res);
     if (url.pathname === "/api/v1/models") return json(res, 200, { data: this.publicByQuery[url.search] ?? this.publicModels });
+    if (url.pathname === "/api/v1/audio/speech/models" && this.onSpeech) return this.onSpeech(req, res);
     if (url.pathname === "/api/v1/audio/speech/models") return json(res, 200, { data: this.speech });
     if (url.pathname === "/api/v1/models/user") {
       if (this.onUser) return this.onUser(req, res);

@@ -21,8 +21,8 @@
  * an older tab reads it. Cross-harness aliases live in Settings → Model Aliases.
  */
 import { Router } from "express";
-import { getOpenRouterCatalogAsync } from "../services/openrouter-models.js";
-import { claudeRoleDefaultsFor, getSurfaceCatalog } from "../services/openrouter-surface-models.js";
+import { getLatestAnthropicRoleModels, getOpenRouterCatalogAsync } from "../services/openrouter-models.js";
+import { getSurfaceCatalog } from "../services/openrouter-surface-models.js";
 import { listStatusFields, modelListScope } from "./model-list-scope.js";
 
 export const openRouterRouter = Router();
@@ -46,7 +46,8 @@ openRouterRouter.get("/models", async (req, res) => {
       const scope = modelListScope(provider, apiProfile);
       if (!("source" in scope)) return res.status(scope.status).json(scope.body);
       const { models, ...status } = await getSurfaceCatalog(scope.source);
-      const roleDefaults = provider === "claude-code" && scope.source ? claudeRoleDefaultsFor(scope.source) : undefined;
+      // From the very list answered, which is the one the env builder reads.
+      const roleDefaults = provider === "claude-code" && scope.source ? (scope.source.apiKey ? getLatestAnthropicRoleModels(models) : {}) : undefined;
       return res.json({ models, aliases: [], ...listStatusFields(status), ...(roleDefaults && { roleDefaults }) });
     }
     const { models, fetchedAt, refreshFailed } = await getOpenRouterCatalogAsync();

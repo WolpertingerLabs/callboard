@@ -7,8 +7,10 @@
  * | 200, even with no usable model  | the key's list                |                |
  * | temporary failure, had a list   | that key's last good list     | (refreshFailed)|
  * | temporary failure, had none     | public                        | `unavailable`  |
+ * | 404 / 405, or not a model list: |                               |                |
+ * | - once it has given this key one| as a temporary failure        |                |
+ * | - never has                     | public                        | `unsupported`  |
  * | 401 / 403, or not a possible key| public                        | `key-rejected` |
- * | 404 / 405, or not a model list  | public                        | `unsupported`  |
  * | (callboard holds no key)        | public                        | `no-key`       |
  *
  * "Public" is always the same host's `/models`, fetched without the key. These
@@ -21,11 +23,13 @@ import { provideAnthropicRoleModels, type AnthropicRoleModels } from "./anthropi
 import type { EffectiveSettings } from "./effective-settings.js";
 import { KEY_MODELS, awaitKeyList, getKeyList, peekKeyList, type KeyListResult } from "./openrouter-key-models.js";
 import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
+import type { ListWaitOptions } from "./openrouter-list-wait.js";
 import {
+  awaitOpenRouterCatalog,
   forceRefreshOpenRouterModels,
   getLatestAnthropicRoleModels,
-  getOpenRouterCatalogAsync,
   getOpenRouterCatalogStatus,
+  getOpenRouterModelsSnapshot,
   type OpenRouterCatalogStatus,
 } from "./openrouter-models.js";
 
@@ -48,16 +52,27 @@ export function publicStatus(status: OpenRouterCatalogStatus, listReason: OpenRo
   return { ...status, refreshFailed: status.refreshFailed || listReason === "unavailable", list: "public", listReason };
 }
 
-/** `source`'s models (see the table above). `null` ⇒ the settings couldn't be read. Never rejects. */
-export async function getSurfaceCatalog(source: OpenRouterModelSource | null): Promise<SurfaceCatalog> {
+/**
+ * `source`'s models (see the table above), waiting for a list that isn't fresh
+ * only as {@link ./openrouter-list-wait.ts} allows; a list that doesn't make it
+ * in time reads as `unavailable`. `null` ⇒ the settings couldn't be read. Never
+ * rejects.
+ *
+ * The public list loads alongside a key's list that isn't known yet, not after
+ * it, so both fit in one wait.
+ */
+export async function getSurfaceCatalog(source: OpenRouterModelSource | null, opts: ListWaitOptions = { picker: true }): Promise<SurfaceCatalog> {
   if (!source) return { models: [], ...UNKNOWN_HOST };
+  let publicList: ReturnType<typeof awaitOpenRouterCatalog> | undefined;
   let listReason: OpenRouterListInfo["listReason"] = "no-key";
   if (source.apiKey) {
-    const outcome = keyListOutcome(await getKeyList({ ...source, apiKey: source.apiKey }, KEY_MODELS));
+    const keyed = { ...source, apiKey: source.apiKey };
+    if (!peekKeyList(keyed, KEY_MODELS)?.ok) publicList = awaitOpenRouterCatalog(source.baseUrl, opts);
+    const outcome = keyListOutcome(await awaitKeyList(keyed, KEY_MODELS, opts));
     if ("items" in outcome) return { models: outcome.items, ...outcome.status };
     listReason = outcome.listReason;
   }
-  const { models, ...status } = await getOpenRouterCatalogAsync(source.baseUrl);
+  const { models, ...status } = await (publicList ?? awaitOpenRouterCatalog(source.baseUrl, opts));
   return { models, ...publicStatus(status, listReason) };
 }
 
@@ -73,7 +88,11 @@ export function getSurfaceStatus(source: OpenRouterModelSource | null): SurfaceC
   return publicStatus(getOpenRouterCatalogStatus(source.baseUrl), listReason);
 }
 
-/** Re-fetch now what {@link getSurfaceCatalog} would offer. */
+/**
+ * Re-fetch now what {@link getSurfaceCatalog} would offer. With a rejected key
+ * that is the public list, so a refresh that got it succeeded; the reason it is
+ * the public one is in the list response, not here.
+ */
 export async function forceRefreshSurface(source: OpenRouterModelSource | null): Promise<SurfaceCatalogStatus> {
   if (!source) return UNKNOWN_HOST;
   let listReason: OpenRouterListInfo["listReason"] = "no-key";
@@ -91,29 +110,29 @@ export async function forceRefreshSurface(source: OpenRouterModelSource | null):
  * What the env builder puts in Claude Code's blank `ANTHROPIC_DEFAULT_*_MODEL`
  * variables: the newest model per role *this key* can use. A role the key
  * allows no model for stays unset, since the public list's pick is one it can't
- * use either. While the key's list isn't known, the public list's picks.
+ * use either. While the key's list isn't known, the picks of the public list of
+ * the same host.
  */
 export function claudeRoleDefaults(settings: EffectiveSettings): AnthropicRoleModels {
   return claudeRoleDefaultsFor(openRouterModelSource(settings, "claude-code"));
 }
 
-/** {@link claudeRoleDefaults} for an already resolved Claude Code source; the model-list route reports these to Settings. */
-export function claudeRoleDefaultsFor({ apiKey, baseUrl }: OpenRouterModelSource): AnthropicRoleModels {
+function claudeRoleDefaultsFor({ apiKey, baseUrl }: OpenRouterModelSource): AnthropicRoleModels {
   if (!apiKey) return {};
   const known = peekKeyList({ baseUrl, apiKey }, KEY_MODELS, { revalidate: true });
-  return known?.ok ? getLatestAnthropicRoleModels(known.items) : getLatestAnthropicRoleModels();
+  return getLatestAnthropicRoleModels(known?.ok ? known.items : getOpenRouterModelsSnapshot(baseUrl));
 }
 
 /**
- * Await, briefly, the list {@link claudeRoleDefaults} reads. For callers about
+ * Await, briefly, the lists {@link claudeRoleDefaults} reads. For callers about
  * to run Claude Code with content: the env builder is synchronous, so on a cold
- * or aged-out entry it would otherwise use the public list's picks. Returns at
- * once when Claude Code isn't on its OpenRouter key, when the user filled in
- * every role, or when the entry is fresh. See {@link awaitKeyList} for the bound.
+ * or aged-out entry it would otherwise use older or public picks. Returns at
+ * once when Claude Code isn't on its OpenRouter key or when the user filled in
+ * every role.
  */
 export async function warmClaudeRoleDefaults(settings: EffectiveSettings, signal?: AbortSignal): Promise<void> {
-  const { apiKey, baseUrl } = openRouterModelSource(settings, "claude-code");
-  if (!apiKey) return;
+  const source = openRouterModelSource(settings, "claude-code");
+  if (!source.apiKey) return;
   const roles = [
     settings.claudeCodeOpenRouterOpusModel,
     settings.claudeCodeOpenRouterSonnetModel,
@@ -121,7 +140,7 @@ export async function warmClaudeRoleDefaults(settings: EffectiveSettings, signal
     settings.claudeCodeOpenRouterSubagentModel,
   ];
   if (roles.every(Boolean)) return;
-  await awaitKeyList({ baseUrl, apiKey }, KEY_MODELS, signal);
+  await getSurfaceCatalog(source, { signal });
 }
 
 // The settings store reads the role defaults through the leaf module, not this one — see anthropic-role-models.ts.

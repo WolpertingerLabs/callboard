@@ -33,7 +33,8 @@ const { apiProfilesRouter } = await import("./api-profiles.js");
 const { buildCallboardToolsSpec } = await import("../services/callboard-tools.js");
 const { resolveEffectiveSettings } = await import("../services/effective-settings.js");
 const { getApiEnvOverrides } = await import("../services/agent-settings.js");
-const { resetKeyListsForTesting, setKeyListTimingForTesting } = await import("../services/openrouter-key-models.js");
+const { resetKeyListsForTesting, setKeyListFetchMsForTesting } = await import("../services/openrouter-key-models.js");
+const { setListWaitForTesting } = await import("../services/openrouter-list-wait.js");
 const { resetOpenRouterModelsCacheForTesting } = await import("../services/openrouter-models.js");
 const { resetVoiceModelsCacheForTesting } = await import("../services/openrouter-voice-models.js");
 const { resetSpeechModelsCacheForTesting } = await import("../services/openrouter-speech-models.js");
@@ -250,7 +251,8 @@ describe("when the key's list can't be had", () => {
   });
 
   it("pi's picker doesn't wait past the bound, and falls back to pi's catalog plus the public list", async () => {
-    setKeyListTimingForTesting({ waitMs: 100, fetchMs: 5000 });
+    setListWaitForTesting({ coldMs: 100 });
+    setKeyListFetchMsForTesting(5000);
     gw.pi.onUser = () => {};
     const { body } = await call("/pi/models?providerId=openrouter&apiProfile=");
     expect(body).toMatchObject({ list: "public", listReason: "unavailable", refreshFailed: true });

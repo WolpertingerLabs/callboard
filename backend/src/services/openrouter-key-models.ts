@@ -22,13 +22,15 @@
  *
  * Kept for {@link KEY_LIST_RETRY_MS}, a success for {@link KEY_LIST_TTL_MS}.
  * A temporary failure (`unavailable`) keeps this key's last good list; a
- * rejected key or an endpoint without the listing drops it.
+ * rejected key drops it. `unsupported` is only said of an endpoint that never
+ * gave this key a list: one that has is just answering oddly for now.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import type { OpenRouterListReason, OpenRouterModelInfo } from "shared/types/index.js";
 import { createLogger } from "../utils/logger.js";
 import { plainApiBase } from "./openrouter-endpoint.js";
 import { parseOpenRouterModels } from "./openrouter-model-parse.js";
+import { setListWaitForTesting, waitForList, type FetchState, type ListWaitOptions } from "./openrouter-list-wait.js";
 import type { OpenRouterModelSource } from "./openrouter-model-source.js";
 
 const log = createLogger("openrouter-key-models");
@@ -42,13 +44,9 @@ export const MAX_KEY_LISTS = 16;
 /** Pages followed before a listing is given up on. */
 const MAX_PAGES = 10;
 
-const DEFAULT_TIMING = {
-  /** Ceiling on one listing, every page included. */
-  fetchMs: 15_000,
-  /** The longest a turn or pi's picker waits, measured from when the *fetch* started. */
-  waitMs: 5_000,
-};
-let timing = { ...DEFAULT_TIMING };
+/** Ceiling on one listing, every page included. */
+const DEFAULT_FETCH_MS = 15_000;
+let fetchMs = DEFAULT_FETCH_MS;
 
 /** One of the listings `/models/user` offers. */
 export interface KeyListing<T> {
@@ -68,7 +66,7 @@ export type KeyListResult<T> =
   /** `refreshFailed`: the latest attempt failed for now; these are the last good items. */
   { ok: true; items: T[]; fetchedAt: number; refreshFailed: boolean } | { ok: false; reason: FailureReason };
 
-interface Entry {
+interface Entry extends FetchState {
   items?: unknown[];
   /** When `items` were fetched. */
   okAt: number;
@@ -76,8 +74,6 @@ interface Entry {
   attemptedAt: number;
   failure?: FailureReason;
   inFlight?: Promise<void>;
-  /** When the fetch in flight started. */
-  startedAt: number;
 }
 
 const entries = new Map<string, Entry>();
@@ -147,7 +143,7 @@ function parseJson(text: string): unknown {
 }
 
 async function fetchAll(firstUrl: string, apiKey: string): Promise<unknown[]> {
-  const signal = AbortSignal.timeout(timing.fetchMs);
+  const signal = AbortSignal.timeout(fetchMs);
   const raw: unknown[] = [];
   let url: string | null = firstUrl;
   for (let page = 0; url !== null; page++) {
@@ -166,7 +162,12 @@ async function fetchAll(firstUrl: string, apiKey: string): Promise<unknown[]> {
     raw.push(...(body.data as unknown[]));
     url = nextPage(body.links, url);
   }
-  return raw;
+  // Pages can overlap when the list changes between them.
+  const seen = new Set<unknown>();
+  return raw.filter((m) => {
+    const id = (m as { id?: unknown } | null)?.id;
+    return typeof id !== "string" || (!seen.has(id) && Boolean(seen.add(id)));
+  });
 }
 
 /** Start (or join) `entry`'s fetch. Never rejects. */
@@ -178,13 +179,15 @@ function load(entry: Entry, url: string, apiKey: string, listing: KeyListing<unk
       entry.items = listing.parse(raw);
       entry.okAt = Date.now();
       entry.failure = undefined;
+      entry.gaveUp = false;
       log.info(`OpenRouter ${listing.label} for the configured key: ${entry.items.length} (of ${raw.length} listed)`);
     })
     .catch((err: unknown) => {
       // The error itself is never used: see "Credential safety" above.
-      const { reason, detail } = err instanceof ListingFailure ? err : { reason: "unavailable" as const, detail: "network error or timeout" };
+      const { reason: said, detail } = err instanceof ListingFailure ? err : { reason: "unavailable" as const, detail: "network error or timeout" };
+      const reason = said === "unsupported" && entry.okAt > 0 ? "unavailable" : said;
       entry.failure = reason;
-      if (reason !== "unavailable") entry.items = undefined;
+      if (reason === "key-rejected") entry.items = undefined;
       log.warn(`OpenRouter ${listing.label} for the configured key: ${reason} (${detail})${entry.items ? `; keeping ${entry.items.length} cached` : ""}`);
     })
     .finally(() => {
@@ -200,7 +203,12 @@ function resultOf<T>(entry: Entry): KeyListResult<T> | null {
   return entry.failure ? { ok: false, reason: entry.failure } : null;
 }
 
-/** What `source`'s key can use, fetching first when stale. Concurrent readers share one fetch. Never rejects. */
+/**
+ * What `source`'s key can use, fetching first when stale (or `force`d) for as
+ * long as the fetch takes. Concurrent readers share one fetch; a forced one also
+ * joins a fetch already running, whose answer can predate it by a few seconds,
+ * as the public catalog does. Never rejects.
+ */
 export async function getKeyList<T>(source: KeyedSource, listing: KeyListing<T>, opts: { force?: boolean } = {}): Promise<KeyListResult<T>> {
   const to = target(source, listing as KeyListing<unknown>);
   if (typeof to === "string") return { ok: false, reason: to };
@@ -224,33 +232,17 @@ export function peekKeyList<T>(source: KeyedSource, listing: KeyListing<T>, opts
 }
 
 /**
- * Give a stale or missing entry a bounded chance to load before work that wants
- * it, then return whatever is known. A fresh entry returns at once.
- *
- * The bound runs from when the fetch started, not from this call. So while a
- * gateway stalls, only callers that arrive within the first `waitMs` wait at
- * all; later ones go straight through until the fetch settles, and its failure
- * then keeps the entry quiet for {@link KEY_LIST_RETRY_MS}. Ends early on `signal`.
+ * Give a stale or missing entry a bounded chance to load (how long is
+ * {@link ./openrouter-list-wait.ts}'s rule), then return whatever is known. A
+ * fresh entry returns at once. Never rejects.
  */
-export async function awaitKeyList<T>(source: KeyedSource, listing: KeyListing<T>, signal?: AbortSignal): Promise<KeyListResult<T> | null> {
+export async function awaitKeyList<T>(source: KeyedSource, listing: KeyListing<T>, opts?: ListWaitOptions): Promise<KeyListResult<T> | null> {
   const to = target(source, listing as KeyListing<unknown>);
   if (typeof to === "string") return { ok: false, reason: to };
   const entry = entryFor(to.id);
   if (!isFresh(entry)) {
-    const loading = load(entry, to.url, source.apiKey, listing as KeyListing<unknown>);
-    const remaining = entry.startedAt + timing.waitMs - Date.now();
-    if (remaining > 0 && !signal?.aborted) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      const bound = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, remaining);
-        onAbort = () => resolve();
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-      await Promise.race([loading, bound]);
-      clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
-    }
+    void load(entry, to.url, source.apiKey, listing as KeyListing<unknown>);
+    await waitForList(entry, { known: entry.items !== undefined, failed: entry.failure !== undefined }, opts);
   }
   return resultOf<T>(entry);
 }
@@ -265,12 +257,13 @@ export function keyListIdentity(source: OpenRouterModelSource): string {
 /** Test-only: forget every listing. */
 export function resetKeyListsForTesting(): void {
   entries.clear();
-  timing = { ...DEFAULT_TIMING };
+  fetchMs = DEFAULT_FETCH_MS;
+  setListWaitForTesting();
 }
 
-/** Test-only: shorten the fetch and wait bounds. */
-export function setKeyListTimingForTesting(next: Partial<typeof DEFAULT_TIMING>): void {
-  timing = { ...timing, ...next };
+/** Test-only: shorten the ceiling on one listing. */
+export function setKeyListFetchMsForTesting(ms: number): void {
+  fetchMs = ms;
 }
 
 /** Test-only: what the cache holds, to assert nothing readable identifies a key. */
