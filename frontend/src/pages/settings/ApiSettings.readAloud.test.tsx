@@ -160,11 +160,12 @@ describe("Settings → API → Read aloud", () => {
     expect(Array.from(modelSelect().options).find((o) => o.value === "someone/custom-tts")?.textContent).toMatch(/custom/);
   });
 
-  it("still renders the defaults when the list cannot be fetched", async () => {
+  it("still renders both fields, naming no default, when the list cannot be fetched", async () => {
     h.getReadAloudModels.mockRejectedValue(new Error("offline"));
     await renderPickers({ openRouterApiKey: "sk-or-test" }, { loaded: false });
-    expect(modelSelect().options[0].textContent).toBe("Default (hexgrad/kokoro-82m)");
-    expect((voiceField() as HTMLSelectElement).options[0].textContent).toBe("Default (af_heart)");
+    await screen.findByText("Couldn't load the models.");
+    expect(modelSelect().options[0].textContent).toBe("Default");
+    expect((voiceField() as HTMLSelectElement).options[0].textContent).toBe("Default");
   });
 
   it("sends the chosen model and voice on Save", async () => {

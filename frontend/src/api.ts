@@ -2785,7 +2785,29 @@ let systemInfoStaleThrough = 0;
  */
 function markSystemInfoStale(): void {
   systemInfoStaleThrough = systemInfoRequestSeq;
-  for (const listener of systemInfoStaleListeners) listener();
+  if (settingsWriteBatches > 0) staleDuringBatch = true;
+  else for (const listener of systemInfoStaleListeners) listener();
+}
+
+let settingsWriteBatches = 0;
+let staleDuringBatch = false;
+
+/**
+ * Run several settings writes that make up one save, telling
+ * {@link onSystemInfoStale}'s listeners once at the end (also when a write
+ * fails after an earlier one went through) rather than after each: every
+ * notice makes the open model pickers fetch their lists again.
+ */
+export async function asOneSettingsSave<T>(writes: () => Promise<T>): Promise<T> {
+  settingsWriteBatches++;
+  try {
+    return await writes();
+  } finally {
+    if (--settingsWriteBatches === 0 && staleDuringBatch) {
+      staleDuringBatch = false;
+      markSystemInfoStale();
+    }
+  }
 }
 
 const systemInfoStaleListeners = new Set<() => void>();

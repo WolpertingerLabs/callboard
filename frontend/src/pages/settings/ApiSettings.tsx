@@ -1,5 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { refreshOpenModelCatalogs, useOpenRouterModelCatalog, useReadAloudModelCatalog, useVoiceModelCatalog } from "../../hooks/useModelCatalog";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  refreshOpenModelCatalogs,
+  useOpenRouterModelCatalog,
+  useReadAloudModelCatalog,
+  useVoiceModelCatalog,
+  type ModelCatalog,
+  type ModelCatalogSnapshot,
+} from "../../hooks/useModelCatalog";
 import {
   Key,
   Globe,
@@ -31,6 +38,7 @@ import {
   getApiProfiles,
   loadApiProfiles,
   updateApiProfile,
+  asOneSettingsSave,
 } from "../../api";
 import ApiProfileBar from "./apiProfiles/ApiProfileBar";
 import {
@@ -66,9 +74,9 @@ import ProtectedFoldersPanel from "./ProtectedFoldersPanel";
 import ChatRetentionSection from "./ChatRetentionSection";
 import TrustedFoldersList from "./TrustedFoldersList";
 import type { EngineRecheckOutcome } from "./EngineStatusCard";
-import type { AgentSettings, AgentSettingsResponse, ApiProfileProvider, ApiProfilesListing, OpenRouterListInfo } from "shared/types/index.js";
-import { DEFAULT_VOICE_MODEL, type VoiceModelInfo } from "shared/types/voice.js";
-import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo } from "shared/types/readAloud.js";
+import type { AgentSettings, AgentSettingsResponse, ApiProfileProvider, ApiProfilesListing } from "shared/types/index.js";
+import type { VoiceModelInfo } from "shared/types/voice.js";
+import { DEFAULT_READ_ALOUD_MODEL, type ReadAloudModelInfo, type ReadAloudModelsResponse } from "shared/types/readAloud.js";
 import type { SystemInfo, EngineStatus, EngineBinaryCheckResponse, OpenRouterListScope } from "../../api";
 import OpenRouterModelSelector from "../../components/OpenRouterModelSelector";
 import { listLabel } from "../../components/ModelListFooter";
@@ -833,9 +841,6 @@ function SubscriptionViaOpenRouterCheckbox({
   );
 }
 
-const NO_VOICE_MODELS: VoiceModelInfo[] = [];
-const NO_SPEECH_MODELS: ReadAloudModelInfo[] = [];
-
 /**
  * One of Claude Code's OpenRouter role models. Left blank, the daemon picks one
  * per role (`roleDefaults`), so the placeholder shows exactly what will be set
@@ -856,7 +861,7 @@ function ClaudeRoleModelSelector({
   // The selector's own list (one shared request).
   const { data, list } = useOpenRouterModelCatalog(scope);
   const defaults = data?.roleDefaults;
-  const placeholder = !defaults ? "(default)" : (defaults[role] ?? (list === "key" ? `(not set: this key can use no ${role} model)` : "(not set)"));
+  const placeholder = !defaults ? "(default)" : (defaults[role] ?? (list === "key" ? `(unset: no ${role} for this key)` : "(not set)"));
   return <OpenRouterModelSelector {...field} scope={scope} priorityPrefix="anthropic/" placeholder={placeholder} />;
 }
 
@@ -966,12 +971,9 @@ export default function ApiSettings() {
   // Voice-input and read-aloud picker options, for the OpenRouter profile being
   // edited. Best effort: the Default options work without them.
   const voiceCatalog = useVoiceModelCatalog(profileTargets.openrouter);
-  const voiceModels = voiceCatalog.data?.models ?? NO_VOICE_MODELS;
-  const defaultVoiceModel = voiceCatalog.data?.defaultModel ?? DEFAULT_VOICE_MODEL;
   const speechCatalog = useReadAloudModelCatalog(profileTargets.openrouter);
-  const speechModels = speechCatalog.data?.models ?? NO_SPEECH_MODELS;
-  const defaultSpeechModel = speechCatalog.data?.defaultModel ?? DEFAULT_READ_ALOUD_MODEL;
-  const defaultSpeechVoice = speechCatalog.data?.defaultVoice ?? DEFAULT_READ_ALOUD_VOICE;
+  const savedTtsVoice = useMemo(() => (settings ? formForTargets(settings, profileTargets).openRouterTtsVoice.trim() : ""), [settings, profileTargets]);
+  const speechDefaults = readAloudDefaults(speechCatalog.data, { saved: savedTtsVoice, current: openRouterTtsVoice.trim() });
   const [piProviders, setPiProviders] = useState<string[]>([]);
 
   const loadAll = async () => {
@@ -1081,8 +1083,10 @@ export default function ApiSettings() {
       // A named profile is sent only the fields changed since its slice was
       // loaded for it (splitSave), so nothing blank it never loaded is written.
       const { flat, profiles } = splitSave(form, profileTargets, baselinesRef.current);
-      for (const p of profiles) await updateApiProfile(p.provider, p.id, { fields: p.fields });
-      const updated = await updateAgentSettings(flat);
+      const updated = await asOneSettingsSave(async () => {
+        for (const p of profiles) await updateApiProfile(p.provider, p.id, { fields: p.fields });
+        return updateAgentSettings(flat);
+      });
       setSettings(updated);
       // Reload every slice from what the server now holds: a key just typed
       // comes back as its mask, and the form, the baselines and "unsaved
@@ -2239,12 +2243,20 @@ export default function ApiSettings() {
               <VoiceModelSelect
                 value={openRouterVoiceModel}
                 onChange={bind("openRouterVoiceModel")}
-                models={voiceModels}
-                defaultModel={defaultVoiceModel}
+                models={voiceCatalog.data?.models}
+                defaultLabel={defaultOption(voiceCatalog, voiceCatalog.data?.defaultModel)}
                 disabled={!openRouterApiKey.trim()}
                 describedBy="openRouterVoiceModelList"
               />
-              <ListLabel id="openRouterVoiceModelList" catalog={voiceCatalog} />
+              <ListLabel
+                id="openRouterVoiceModelList"
+                catalog={voiceCatalog}
+                note={
+                  !openRouterVoiceModel.trim() && voiceCatalog.data && !defaultIsListed(voiceCatalog, voiceCatalog.data.defaultModel)
+                    ? "This key has no model that can transcribe, so voice input will probably fail."
+                    : undefined
+                }
+              />
               {!openRouterApiKey.trim() ? (
                 <div style={{ ...helpStyle, color: "var(--warning)" }}>Add an API key above to enable voice input.</div>
               ) : (
@@ -2272,12 +2284,22 @@ export default function ApiSettings() {
                 value={openRouterTtsModel}
                 // Voices are model-specific: a new model starts on its own default.
                 onChange={(value) => setForm((prev) => ({ ...prev, openRouterTtsModel: value, openRouterTtsVoice: "" }))}
-                models={speechModels}
-                defaultModel={defaultSpeechModel}
+                models={speechCatalog.data?.models}
+                defaultLabel={defaultOption(speechCatalog, speechDefaults.namedModel)}
                 disabled={!openRouterApiKey.trim()}
                 describedBy="openRouterTtsModelList"
               />
-              <ListLabel id="openRouterTtsModelList" catalog={speechCatalog} />
+              <ListLabel
+                id="openRouterTtsModelList"
+                catalog={speechCatalog}
+                note={
+                  !openRouterTtsModel.trim() && speechDefaults.namedModel && !defaultIsListed(speechCatalog, speechDefaults.namedModel)
+                    ? speechCatalog.data?.models.some((m) => m.mp3)
+                      ? `This key can't use the default model, and none of its models lists the voice “${savedTtsVoice}”. Choose a model, or clear the voice.`
+                      : "This key has no model that read aloud can use, so read aloud will probably fail."
+                    : undefined
+                }
+              />
             </div>
 
             <div style={fieldWrap}>
@@ -2287,10 +2309,10 @@ export default function ApiSettings() {
               <ReadAloudVoiceSelect
                 value={openRouterTtsVoice}
                 onChange={bind("openRouterTtsVoice")}
-                model={openRouterTtsModel.trim() || defaultSpeechModel}
-                models={speechModels}
-                defaultModel={defaultSpeechModel}
-                defaultVoice={defaultSpeechVoice}
+                model={openRouterTtsModel.trim() || undefined}
+                models={speechCatalog.data?.models}
+                defaultModel={speechCatalog.data?.defaultModel}
+                defaultVoice={speechDefaults.namedVoice}
                 disabled={!openRouterApiKey.trim()}
               />
               {!openRouterApiKey.trim() ? (
@@ -2827,12 +2849,55 @@ export default function ApiSettings() {
   );
 }
 
-/** Under a select whose options come from an OpenRouter list: whose list it is. */
-function ListLabel({ id, catalog }: { id: string; catalog: OpenRouterListInfo }) {
-  const label = listLabel(catalog);
+/** False when the list is one key's and `model` isn't in it. */
+function defaultIsListed({ data, list }: ModelCatalogSnapshot<{ models: { id: string }[] }>, model: string): boolean {
+  return list !== "key" || !data || data.models.some((m) => m.id === model);
+}
+
+/** The Default option's text. `model` is undefined while what a blank setting uses isn't known. */
+function defaultOption(catalog: ModelCatalogSnapshot<{ models: { id: string }[] }>, model: string | undefined): string {
+  if (!model) return "Default";
+  return defaultIsListed(catalog, model) ? `Default (${model})` : `Default (${model}, not available to this key)`;
+}
+
+/**
+ * The model and voice a blank read-aloud setting uses, as far as they can be
+ * named. When the key can't use the fixed default, the daemon picks another one
+ * by the *saved* voice, so its answer stops holding once the voice in the form
+ * differs, and says nothing about what a blank voice would mean while one is saved.
+ */
+function readAloudDefaults(data: ReadAloudModelsResponse | null, voice: { saved: string; current: string }): { namedModel?: string; namedVoice?: string } {
+  if (!data) return {};
+  const byVoice = data.list === "key" && !data.models.some((m) => m.id === DEFAULT_READ_ALOUD_MODEL);
+  return {
+    namedModel: byVoice && voice.current !== voice.saved ? undefined : data.defaultModel,
+    namedVoice: byVoice && voice.saved ? undefined : data.defaultVoice,
+  };
+}
+
+/** Under a select whose options come from an OpenRouter list: whose list it is, or that it is loading or couldn't be had. */
+function ListLabel({ id, catalog, note }: { id: string; catalog: ModelCatalog<unknown>; note?: string }) {
+  const failed = catalog.data === null ? catalog.loadFailed : undefined;
+  const label = catalog.data === null && !failed ? "Loading models…" : listLabel(catalog);
   return (
-    <div id={id} style={label ? helpStyle : undefined}>
-      {label}
+    <div style={label || failed ? helpStyle : undefined}>
+      <span id={id}>
+        {label}
+        {note && <span style={{ display: "block", color: "var(--warning)" }}>{note}</span>}
+        {/* Always there, so that a failure is announced when it is filled in. */}
+        <span role="status" style={{ color: "var(--warning)" }}>
+          {failed && (failed === "profile-gone" ? "This API profile no longer exists." : "Couldn't load the models.")}
+        </span>
+      </span>
+      {failed && (
+        <button
+          type="button"
+          onClick={() => void catalog.refresh()}
+          style={{ marginLeft: 6, padding: 0, border: "none", background: "none", color: "var(--accent-text)", font: "inherit", cursor: "pointer" }}
+        >
+          Retry
+        </button>
+      )}
     </div>
   );
 }
@@ -2847,15 +2912,16 @@ function ListLabel({ id, catalog }: { id: string; catalog: OpenRouterListInfo })
 function VoiceModelSelect({
   value,
   onChange,
-  models,
-  defaultModel,
+  models = [],
+  defaultLabel,
   disabled,
   describedBy,
 }: {
   value: string;
   onChange: (value: string) => void;
-  models: VoiceModelInfo[];
-  defaultModel: string;
+  /** Undefined until the list is known. */
+  models: VoiceModelInfo[] | undefined;
+  defaultLabel: string;
   disabled: boolean;
   describedBy: string;
 }) {
@@ -2871,8 +2937,8 @@ function VoiceModelSelect({
       aria-describedby={describedBy}
       style={inputStyle}
     >
-      <option value="">Default ({defaultModel})</option>
-      {!known && <option value={value}>{value} (custom)</option>}
+      <option value="">{defaultLabel}</option>
+      {!known && <option value={value}>{models.length > 0 ? `${value} (custom)` : value}</option>}
       {transcription.length > 0 && (
         <optgroup label="Speech-to-text">
           {transcription.map((m) => (
@@ -2909,15 +2975,16 @@ function formatCharPrice(perMillion: number): string {
 function ReadAloudModelSelect({
   value,
   onChange,
-  models,
-  defaultModel,
+  models = [],
+  defaultLabel,
   disabled,
   describedBy,
 }: {
   value: string;
   onChange: (value: string) => void;
-  models: ReadAloudModelInfo[];
-  defaultModel: string;
+  /** Undefined until the list is known. */
+  models: ReadAloudModelInfo[] | undefined;
+  defaultLabel: string;
   disabled: boolean;
   describedBy: string;
 }) {
@@ -2933,8 +3000,8 @@ function ReadAloudModelSelect({
       aria-describedby={describedBy}
       style={inputStyle}
     >
-      <option value="">Default ({defaultModel})</option>
-      {!known && <option value={value}>{value} (custom)</option>}
+      <option value="">{defaultLabel}</option>
+      {!known && <option value={value}>{models.length > 0 ? `${value} (custom)` : value}</option>}
       {mp3.length > 0 && (
         <optgroup label="Speech models">
           {mp3.map((m) => (
@@ -2968,23 +3035,25 @@ function ReadAloudVoiceSelect({
   value,
   onChange,
   model,
-  models,
+  models = [],
   defaultModel,
   defaultVoice,
   disabled,
 }: {
   value: string;
   onChange: (value: string) => void;
-  model: string;
-  models: ReadAloudModelInfo[];
-  defaultModel: string;
-  defaultVoice: string;
+  /** The chosen model; undefined for the default one. */
+  model: string | undefined;
+  models: ReadAloudModelInfo[] | undefined;
+  /** What a blank model setting uses, and the voice sent with it when it can be named. */
+  defaultModel: string | undefined;
+  defaultVoice: string | undefined;
   disabled: boolean;
 }) {
-  const info = models.find((m) => m.id === model);
-  const isDefault = model === defaultModel;
-  // The default model's voice is known without the list; any other model's
-  // voices are only known from it.
+  const isDefault = model === undefined || model === defaultModel;
+  const info = models.find((m) => m.id === (model ?? defaultModel));
+  // Voices are only known from the list. Without the default model in it there
+  // is still the default voice, and the saved one, to choose between.
   const voices = info ? info.voices : isDefault ? [] : null;
   if (voices === null) {
     return (
@@ -2999,12 +3068,12 @@ function ReadAloudVoiceSelect({
       />
     );
   }
-  const fallback = info ? info.defaultVoice : defaultVoice;
+  const fallback = model === undefined || !info ? defaultVoice : info.defaultVoice;
   const known = value === "" || voices.includes(value);
   return (
     <select id="openRouterTtsVoice" value={value} onChange={(e) => onChange(e.target.value)} disabled={disabled} style={inputStyle}>
-      <option value="">{fallback ? `Default (${fallback})` : "Default (provider's choice)"}</option>
-      {!known && <option value={value}>{value} (custom)</option>}
+      <option value="">{fallback ? `Default (${fallback})` : fallback === undefined ? "Default" : "Default (provider's choice)"}</option>
+      {!known && <option value={value}>{info ? `${value} (custom)` : value}</option>}
       {voices.map((v) => (
         <option key={v} value={v}>
           {v}
