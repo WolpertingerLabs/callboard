@@ -32,6 +32,7 @@ import { z } from "zod";
 import { tmpdir } from "os";
 import { createLogger } from "../utils/logger.js";
 import { getApiEnvOverrides } from "./agent-settings.js";
+import { warmClaudeRoleDefaults } from "./openrouter-surface-models.js";
 import { effectiveProvenance, type EffectiveSettings } from "./effective-settings.js";
 import { ChatModelCompletionError, runChatModelCompletion } from "./chat-model-completion.js";
 import { PiModelRefusalError } from "../agents/adapters/pi/errors.js";
@@ -251,6 +252,7 @@ export async function quickCompletion(opts: QuickCompletionOptions): Promise<Qui
 
   try {
     const claudeExecutable = await getClaudeCodeExecutablePath();
+    await warmClaudeRoleDefaults(settings, signal);
 
     const conversation = agentProvider.query({
       prompt: promptGenerator,

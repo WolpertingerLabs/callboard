@@ -11,7 +11,7 @@
  *
  * The subsequence matcher itself is NOT tested here. It is untouched by the
  * fold — and, for the record, untested at any layer: nothing in the repo
- * exercises searchCodexModels, searchOpenRouterModels or isSubsequence
+ * exercises searchCodexModels, filterOpenRouterModels or isSubsequence
  * (codex-models.test.ts covers parseCodexModelsCatalog; openrouter-models.test.ts
  * covers the cache, not the search). That gap is pre-existing and out of scope
  * here. These tests assert the routing instead: which branch runs, and what
@@ -43,7 +43,7 @@ const OPENROUTER_CATALOG = Array.from({ length: 120 }, (_, i) => ({
 }));
 
 const searchCodex = vi.fn(async (_query: string, limit = 50) => CODEX_CATALOG.slice(0, Math.max(1, limit)));
-const searchOpenRouter = vi.fn(async (_query: string, limit = 50) => OPENROUTER_CATALOG.slice(0, Math.max(1, limit)));
+const searchOpenRouter = vi.fn((_query: string, limit = 50) => OPENROUTER_CATALOG.slice(0, Math.max(1, limit)));
 
 vi.mock("./codex-models.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./codex-models.js")>()),
@@ -53,9 +53,10 @@ vi.mock("./codex-models.js", async (importOriginal) => ({
 
 vi.mock("./openrouter-models.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./openrouter-models.js")>()),
-  getOpenRouterModelsAsync: async () => OPENROUTER_CATALOG,
-  searchOpenRouterModels: (query: string, limit?: number) => searchOpenRouter(query, limit),
+  filterOpenRouterModels: (_models: unknown, query: string, limit?: number) => searchOpenRouter(query, limit),
 }));
+
+vi.mock("./openrouter-surface-models.js", () => ({ getSurfaceCatalog: async () => ({ models: OPENROUTER_CATALOG, refreshFailed: false, list: "key" }) }));
 
 const { buildCallboardToolsSpec } = await import("./callboard-tools.js");
 

@@ -32,9 +32,14 @@ import {
   type AgentSettings,
   type ApiProfile,
   type ApiProfileProvider,
+  type ApiProfileSummary,
+  type ApiProfilesListing,
+  type HarnessApiProfileProvider,
 } from "shared/types/index.js";
 import { requireSessionAuth } from "../auth.js";
-import { getAgentSettings } from "../services/agent-settings.js";
+import { getAgentSettings, isClaudeCodeRoutedThroughOpenRouter } from "../services/agent-settings.js";
+import { isCodexRoutedThroughOpenRouter } from "../agents/adapters/codex/codexAuth.js";
+import { resolveEffectiveSettings } from "../services/effective-settings.js";
 import {
   ApiProfileWriteError,
   apiProfilesListing,
@@ -153,6 +158,38 @@ export function normalizeProfileFields(
   return { fields };
 }
 
+/**
+ * The listing plus, per harness profile, which kind of model list its chats
+ * need. A picker for a chat on any profile reads it from here; `/system-info`
+ * only describes the active one. A named profile that is switched to OpenRouter
+ * but has no key yet can't run, and still counts: OpenRouter models are what the
+ * user is setting it up with.
+ */
+function listingWithRoutes(settings: AgentSettings): ApiProfilesListing {
+  const listing = apiProfilesListing(settings);
+  const annotate = (provider: HarnessApiProfileProvider, row: ApiProfileSummary): ApiProfileSummary => {
+    const fields = findApiProfile(settings, provider, row.id)?.fields as Partial<AgentSettings> | undefined;
+    const pi = (id: string | undefined) => ({
+      ...row,
+      usesOpenRouter: (id?.trim() || "openrouter") === "openrouter",
+      piProviderId: id?.trim() || "openrouter",
+    });
+    if (fields && provider === "pi") return pi(fields.piProviderId);
+    if (fields) return { ...row, usesOpenRouter: Boolean(provider === "codex" ? fields.codexUseOpenRouter : fields.claudeCodeUseOpenRouter) };
+    try {
+      // Default can also be routed by the daemon's environment: ask the predicates the session uses.
+      const s = resolveEffectiveSettings({ kind: "new-chat", provider, profile: DEFAULT_API_PROFILE_ID }, settings);
+      if (provider === "pi") return pi(s.piProviderId);
+      return { ...row, usesOpenRouter: provider === "codex" ? isCodexRoutedThroughOpenRouter(s) : isClaudeCodeRoutedThroughOpenRouter(s) };
+    } catch {
+      return row; // unreadable settings: unknown
+    }
+  };
+  const profiles = { ...listing.profiles };
+  for (const provider of ["claude-code", "codex", "pi"] as const) profiles[provider] = profiles[provider].map((row) => annotate(provider, row));
+  return { ...listing, profiles };
+}
+
 function providerParam(req: Request, res: Response): ApiProfileProvider | undefined {
   const provider = req.params.provider;
   if (isApiProfileProvider(provider)) return provider;
@@ -186,9 +223,9 @@ function refreshAfter(provider: ApiProfileProvider, before: AgentSettings, after
 apiProfilesRouter.get("/", (_req: Request, res: Response): void => {
   // #swagger.tags = ['Agent Settings']
   // #swagger.summary = 'List API profiles'
-  // #swagger.description = 'Every provider’s API profiles (Default first) and which one is active. Names and ids only — never a credential.'
+  // #swagger.description = 'Every provider’s API profiles (Default first) and which one is active. Harness rows also say whether the profile runs on OpenRouter models (usesOpenRouter) and, for pi, its piProviderId. Names and ids only — never a credential.'
   try {
-    res.json(apiProfilesListing(getAgentSettings()));
+    res.json(listingWithRoutes(getAgentSettings()));
   } catch (err: any) {
     log.error(`Error listing API profiles: ${err.message}`);
     res.status(500).json({ error: "Failed to list API profiles" });
@@ -234,7 +271,7 @@ apiProfilesRouter.put("/:provider/active", requireSessionAuth, (req: Request<{ p
     setActiveApiProfile(provider, id);
     const after = getAgentSettings();
     refreshAfter(provider, before, after);
-    res.json(apiProfilesListing(after));
+    res.json(listingWithRoutes(after));
   } catch (err) {
     sendWriteError(res, err, "change the active API profile");
   }
@@ -248,7 +285,7 @@ apiProfilesRouter.put("/:provider/default-label", requireSessionAuth, (req: Requ
   if (!provider) return;
   try {
     setDefaultApiProfileLabel(provider, req.body?.label);
-    res.json(apiProfilesListing(getAgentSettings()));
+    res.json(listingWithRoutes(getAgentSettings()));
   } catch (err) {
     sendWriteError(res, err, "rename the Default profile");
   }
@@ -335,7 +372,7 @@ apiProfilesRouter.delete("/:provider/:id", requireSessionAuth, (req: Request<{ p
     const { wasActive } = deleteApiProfile(provider, req.params.id);
     const after = getAgentSettings();
     refreshAfter(provider, before, after);
-    res.json({ status: "deleted", wasActive, ...apiProfilesListing(after) });
+    res.json({ status: "deleted", wasActive, ...listingWithRoutes(after) });
   } catch (err) {
     sendWriteError(res, err, "delete the API profile");
   }

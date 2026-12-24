@@ -20,7 +20,9 @@ import { sessionRegistry } from "./session-registry.js";
 import { getActiveSession } from "./claude.js";
 import { readChatSessionMessages, findChat } from "../utils/chat-lookup.js";
 import { resolveBranch } from "../utils/git.js";
-import { getOpenRouterModelsAsync, searchOpenRouterModels, formatOpenRouterPrice } from "./openrouter-models.js";
+import { filterOpenRouterModels, formatOpenRouterPrice } from "./openrouter-models.js";
+import { openRouterModelSource, resolveOpenRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
+import { getSurfaceCatalog } from "./openrouter-surface-models.js";
 import { cachedCodexCatalogWarning, getVisibleCodexModelsAsync, searchCodexModels } from "./codex-models.js";
 import { getSdkInfoAsync } from "./sdk-info.js";
 import { getUserContact } from "./user-contact.js";
@@ -56,7 +58,15 @@ import {
   type ContentSource,
 } from "./api-profile-choice.js";
 import { currentApiProfilesListing } from "./api-profiles.js";
-import { DEFAULT_API_PROFILE_ID, type ApiProfileRef, type ChatTreeNode } from "shared/types/index.js";
+import { apiProfileRefusal, resolveEffectiveSettings } from "./effective-settings.js";
+import {
+  DEFAULT_API_PROFILE_ID,
+  OPENROUTER_SURFACES,
+  apiProfileProviderForHarness,
+  type ApiProfileRef,
+  type ChatTreeNode,
+  type OpenRouterSurface,
+} from "shared/types/index.js";
 
 const log = createLogger("callboard-tools");
 
@@ -221,6 +231,29 @@ const NOTIFY_CHANNELS: Record<NotifyChannelKey, { label: string; connection: str
       `Use mcp__mcp-proxy__list_routes to find the agentmail endpoints, then mcp__mcp-proxy__secure_request to send the email.`,
   },
 };
+
+/**
+ * Whose list `list_openrouter_models` returns. An explicit provider or profile
+ * wins. Else the calling chat's own engine and profile, when those run on an
+ * OpenRouter key; else the utility key *that chat* uses, which for a named
+ * profile is the one it links (possibly none), never the account's by default.
+ */
+function openRouterListSource(
+  provider: OpenRouterSurface | undefined,
+  apiProfile: string | undefined,
+  callerProvider: string | undefined,
+  callerProfileId: string | undefined,
+): OpenRouterModelSource | null {
+  apiProfile = apiProfile?.trim() || undefined; // blank is omitted, never "the active one": that would switch profiles
+  const caller = apiProfileProviderForHarness(callerProvider);
+  const surface = provider ?? (apiProfile ? caller : undefined);
+  if (surface) return resolveOpenRouterModelSource(surface, apiProfile ?? (surface === caller ? callerProfileId : undefined));
+  if (!caller) return resolveOpenRouterModelSource("openrouter", apiProfile);
+  const own = resolveOpenRouterModelSource(caller, callerProfileId);
+  if (!own || own.apiKey) return own;
+  const settings = resolveEffectiveSettings({ kind: "new-chat", provider: caller, ...(callerProfileId && { profile: callerProfileId }) });
+  return openRouterModelSource(settings, "openrouter");
+}
 
 export function buildCallboardToolsSpec(
   getChatId?: () => string,
@@ -1042,22 +1075,32 @@ export function buildCallboardToolsSpec(
 
       defineTool(
         "list_openrouter_models",
-        "List OpenRouter models that support tool calling, with their input/output pricing (per 1M tokens), optionally filtered by a search query. Use the returned slug wherever an OpenRouter model id is configured — the Claude Code / Codex / pi harnesses can each be pointed at OpenRouter credentials in Settings → API. The list is cached and refreshed on app start. Use list_model_aliases for cross-harness aliases.",
+        "List OpenRouter models that support tool calling, with their input/output pricing (per 1M tokens), optionally filtered by a search query. Use the returned slug wherever an OpenRouter model id is configured — the Claude Code / Codex / pi harnesses can each be pointed at OpenRouter credentials in Settings → API. By default it lists what the API key this chat runs on can use (or, when this chat doesn't run through OpenRouter, the account-wide OpenRouter key); pass `provider` and `apiProfile` to list for another engine or profile. `list` says which list came back: `key` is only what that key can use, `public` is everything OpenRouter offers, with `listReason` saying why it could not be filtered. `refreshFailed` means the latest fetch failed, so the list may be old or empty. Use list_model_aliases for cross-harness aliases.",
         {
           query: z
             .string()
             .optional()
             .describe("Filter to models whose slug matches this text as a subsequence (characters in order, e.g. 'claop' matches 'anthropic/claude-opus')."),
           limit: z.number().optional().describe("Max models to return (default: all, or 50 when `query` is given)."),
+          provider: z
+            .enum(OPENROUTER_SURFACES)
+            .optional()
+            .describe('Whose OpenRouter key to list for: an engine, or "openrouter" for the account-wide key. Default: this chat\'s.'),
+          apiProfile: z
+            .string()
+            .optional()
+            .describe("API profile name or id of that provider (list_api_profiles names them). Default: this chat's, else the active one."),
         },
         async (args) => {
           try {
-            const models = await getOpenRouterModelsAsync();
+            const { models, list, listReason, refreshFailed } = await getSurfaceCatalog(
+              openRouterListSource(args.provider, args.apiProfile, opts?.provider, opts?.apiProfileId),
+            );
             // Two defaults on purpose: an unfiltered listing is a catalog and
             // returns everything, a query is a lookup and stops at 50.
             const limited =
               args.query !== undefined
-                ? await searchOpenRouterModels(args.query, args.limit ?? 50)
+                ? filterOpenRouterModels(models, args.query, args.limit ?? 50)
                 : typeof args.limit === "number"
                   ? models.slice(0, Math.max(1, args.limit))
                   : models;
@@ -1070,10 +1113,15 @@ export function buildCallboardToolsSpec(
               ...(args.query !== undefined && { query: args.query }),
               count: rows.length,
               total: models.length,
+              ...(list && { list }),
+              ...(listReason && { listReason }),
+              ...(refreshFailed && { refreshFailed }),
               pricingUnit: "per 1M tokens",
               models: rows,
             });
           } catch (err: any) {
+            const refusal = apiProfileRefusal(err);
+            if (refusal) return textResult(`Error: ${refusal.message}`);
             log.error(`list_openrouter_models failed: ${err.message}`);
             return textResult(`Error listing models: ${err.message}`);
           }

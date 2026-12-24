@@ -31,3 +31,41 @@ export function resolveOpenRouterApiUrl(path: string, settings: EffectiveSetting
   const base = (configured || OPENROUTER_DEFAULT_BASE_URL).replace(/\/+$/, "");
   return `${base}${path}`;
 }
+
+/**
+ * `value` as an API root we are willing to fetch from (trailing slashes
+ * trimmed), or null: http(s) only, with no credentials, query or fragment, none
+ * of which could be told apart from a mistake or a secret in the wrong field.
+ * A bare trailing `?` or `#` counts: appending a path to it lands elsewhere.
+ */
+export function plainApiBase(value: string): string | null {
+  const base = value.trim().replace(/\/+$/, "");
+  if (/[?#]/.test(base)) return null;
+  try {
+    const url = new URL(base);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+  } catch {
+    return null;
+  }
+  return base;
+}
+
+/** A URL for a log line: its origin only. A gateway may carry a token in the path. */
+export function originForLog(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "an invalid URL";
+  }
+}
+
+/** A listing failure described in our own words, or an HTTP status line: safe to log. */
+export class ListingError extends Error {}
+
+/** A listing failure for a log line. `fetch` quotes the URL in some errors, and a parse error the body, so only their kind is given. */
+export function listingErrorForLog(err: unknown): string {
+  if (err instanceof ListingError) return err.message;
+  const { name, cause } = (err ?? {}) as { name?: string; cause?: { code?: unknown } };
+  const code = typeof cause?.code === "string" ? cause.code : undefined;
+  return [name ?? "error", code].filter(Boolean).join(" ");
+}

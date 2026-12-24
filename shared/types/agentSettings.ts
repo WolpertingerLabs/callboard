@@ -972,6 +972,14 @@ export interface ApiProfileSummary {
   contentPolicy?: ApiProfileContentPolicy;
   /** Harness profiles only, with `"contained"`: the profiles its content may be handed to. */
   allowedHandoffProfiles?: ApiProfileRef[];
+  /**
+   * Harness profiles, from `/api/agent-settings/profiles` only: whether chats on
+   * this profile run on OpenRouter models, so a picker offers OpenRouter's list
+   * rather than the engine's own. Absent on an older daemon.
+   */
+  usesOpenRouter?: boolean;
+  /** pi profiles, likewise: the pi provider the profile runs on. */
+  piProviderId?: string;
 }
 
 /** `GET /api/agent-settings/profiles`: what the new-chat picker and `list_api_profiles` read. No secrets. */

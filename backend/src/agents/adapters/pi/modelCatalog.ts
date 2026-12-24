@@ -55,7 +55,12 @@ import { openRouterBaseSlug, type OpenRouterModelInfo } from "shared";
  */
 import { join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { getOpenRouterModelsAsync, getOpenRouterModelsSnapshot } from "../../../services/openrouter-models.js";
+import { awaitOpenRouterCatalog, getOpenRouterCatalogStatus, getOpenRouterModelsSnapshot } from "../../../services/openrouter-models.js";
+import { KEY_MODELS, awaitKeyList } from "../../../services/openrouter-key-models.js";
+import { originForLog } from "../../../services/openrouter-endpoint.js";
+import { optionalWaitMs } from "../../../services/openrouter-list-wait.js";
+import type { OpenRouterModelSource } from "../../../services/openrouter-model-source.js";
+import { keyListOutcome, publicStatus, type SurfaceCatalogStatus } from "../../../services/openrouter-surface-models.js";
 import { resolvePiAgentDir } from "./optionsAdapter.js";
 import { createLogger } from "../../../utils/logger.js";
 import { PiModelRefusalError } from "./errors.js";
@@ -398,15 +403,13 @@ function overlayOpenRouterModels(options: PiModelOption[], baseUrl = "https://op
   const orModels = getOpenRouterModelsSnapshot(baseUrl);
   if (orModels.length === 0) return options;
   const piIds = new Set(options.map((o) => o.value));
-  const extras = orModels
-    .filter((m) => !piIds.has(m.id))
-    .map((m) => ({
-      value: m.id,
-      displayName: m.name || m.id,
-      description: "",
-    }));
+  const extras = orModels.filter((m) => !piIds.has(m.id)).map(overlayOption);
   if (extras.length === 0) return options;
   return [...options, ...extras].sort((a, b) => a.value.localeCompare(b.value));
+}
+
+function overlayOption(m: OpenRouterModelInfo): PiModelOption {
+  return { value: m.id, displayName: m.name || m.id, description: "" };
 }
 
 /**
@@ -424,6 +427,87 @@ function overlayOpenRouterModels(options: PiModelOption[], baseUrl = "https://op
  * pi.dev's catalog. See {@link overlayOpenRouterModels}.
  */
 export async function getPiModels(providerId: string, baseUrl = "https://openrouter.ai/api/v1"): Promise<PiModelOption[]> {
+  const options = await piCatalogOptions(providerId);
+  if (!options) return [];
+  return providerId.trim() === "openrouter" ? overlayOpenRouterModels(options, baseUrl) : options;
+}
+
+/**
+ * The `openrouter` provider's models for one pi API profile's key, plus which
+ * list that is.
+ *
+ * - **The key's list is known**: exactly its models, described by pi's entry
+ *   where the package bundles one.
+ * - **It isn't**: pi's bundled models plus the public list, labelled public.
+ *
+ * "Bundled" is the package's own list ({@link bundledOpenRouterOptions}), not
+ * the catalog runtime's: that one may have been narrowed to another key.
+ *
+ * Unlike {@link getPiModels} this may wait for the key's list, bounded; past
+ * that the answer is the labelled public list, and the fetch goes on for the
+ * next read. `null` ⇒ the settings can't be read, so only the bundled list is
+ * offered and nothing is fetched.
+ */
+export async function getPiModelsForKey(source: OpenRouterModelSource | null): Promise<{ models: PiModelOption[] } & SurfaceCatalogStatus> {
+  if (!source) return { models: await bundledOpenRouterOptions(), refreshFailed: true };
+  const [bundled, known] = await Promise.all([
+    bundledOpenRouterOptions(),
+    source.apiKey ? awaitKeyList({ ...source, apiKey: source.apiKey }, KEY_MODELS, { picker: true }) : undefined,
+  ]);
+  const outcome = known === undefined ? { listReason: "no-key" as const } : keyListOutcome(known);
+  if ("items" in outcome) {
+    const byId = new Map(bundled.map((o) => [o.value, o]));
+    const models = outcome.items.map((m) => byId.get(m.id) ?? overlayOption(m));
+    return { models, ...outcome.status };
+  }
+  const models = overlayOpenRouterModels(bundled, source.baseUrl);
+  return { models, ...publicStatus(getOpenRouterCatalogStatus(source.baseUrl), outcome.listReason) };
+}
+
+let _bundledOpenRouter: Promise<PiModelOption[]> | null = null;
+
+/**
+ * The `openrouter` models the package ships, from a runtime with a store of its
+ * own that is never written. The shared `models-store.json` holds whatever the
+ * last keyed refresh narrowed it to (a turn's key, or one in the daemon's
+ * environment), so nothing read from it can be shown as another key's or as
+ * public. Empty when pi's catalog can't be read.
+ */
+function bundledOpenRouterOptions(): Promise<PiModelOption[]> {
+  if (!_bundledOpenRouter) {
+    const agentDir = resolvePiAgentDir();
+    const job = ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"),
+      modelsPath: join(agentDir, "models.json"),
+      modelsStore: { read: async () => undefined, write: async () => {}, delete: async () => {} },
+      allowModelNetwork: false,
+    }).then(
+      (runtime) => runtimeOptions(runtime, "openrouter"),
+      (err: unknown) => {
+        if (_bundledOpenRouter === job) _bundledOpenRouter = null; // retry on the next read
+        log.warn(`could not load pi's bundled models: ${err instanceof Error ? err.message : String(err)}`);
+        return [];
+      },
+    );
+    _bundledOpenRouter = job;
+  }
+  return _bundledOpenRouter;
+}
+
+function runtimeOptions(runtime: ModelRuntime, providerId: string): PiModelOption[] {
+  return runtime
+    .getModels(providerId)
+    .map((model) => ({
+      value: model.id,
+      displayName: model.name || model.id,
+      description: describeModel(model),
+      reasoningEfforts: piModelReasoningEfforts(model),
+    }))
+    .sort((a, b) => a.value.localeCompare(b.value));
+}
+
+/** pi's own list for one provider, cached, without the OpenRouter overlay. Null when pi's catalog can't be read. */
+async function piCatalogOptions(providerId: string): Promise<PiModelOption[] | null> {
   const id = providerId.trim();
   if (!id) return [];
 
@@ -442,22 +526,14 @@ export async function getPiModels(providerId: string, baseUrl = "https://openrou
     revalidateIfStale();
 
     const cached = _cache.get(id);
-    if (cached) return id === "openrouter" ? overlayOpenRouterModels(cached, baseUrl) : cached;
+    if (cached) return cached;
 
-    const options = runtime
-      .getModels(id)
-      .map((model) => ({
-        value: model.id,
-        displayName: model.name || model.id,
-        description: describeModel(model),
-        reasoningEfforts: piModelReasoningEfforts(model),
-      }))
-      .sort((a, b) => a.value.localeCompare(b.value));
+    const options = runtimeOptions(runtime, id);
     if (options.length > 0) _cache.set(id, options);
-    return id === "openrouter" ? overlayOpenRouterModels(options, baseUrl) : options;
+    return options;
   } catch (err) {
     log.warn(`could not list models for pi provider "${id}": ${err instanceof Error ? err.message : String(err)}`);
-    return [];
+    return null;
   }
 }
 
@@ -734,14 +810,6 @@ export function findPiModel(
 }
 
 /**
- * How long a turn will wait for the OpenRouter catalog before synthesizing a
- * model without prices. Short on purpose: a healthy `/models` answers in about
- * a second, and the fetch outlives the wait (it is bounded at 30s on its own),
- * so giving up here still warms the entry for the next turn.
- */
-export const PI_RUN_CATALOG_WAIT_MS = 5_000;
-
-/**
  * {@link findPiModel} for a turn that is about to run, with the OpenRouter
  * metadata fetched rather than merely peeked at.
  *
@@ -761,7 +829,7 @@ export const PI_RUN_CATALOG_WAIT_MS = 5_000;
  * The picker's reason for never waiting (see {@link overlayOpenRouterModels}) is
  * that a model list is not worth a network stall. That does not transfer: this
  * turn is about to make a network call to the same host regardless, and the
- * wait is bounded by {@link PI_RUN_CATALOG_WAIT_MS}.
+ * wait is bounded ({@link ../../../services/openrouter-list-wait.ts}).
  *
  * It is paid only when it can buy something: a bundled model never consults the
  * catalog, and a snapshot that already carries the slug — even a stale one,
@@ -769,12 +837,9 @@ export const PI_RUN_CATALOG_WAIT_MS = 5_000;
  * answers without waiting. What remains is an endpoint entry that is cold, aged
  * out, or does not carry the slug. While the endpoint is healthy that is about
  * once per process per endpoint per hour, plus a slug the catalog genuinely
- * lacks, which a fresh entry answers instantly. While it is *not*, it is more:
- * a failed fetch is cached for only `OPENROUTER_MODELS_RETRY_MS` (60s), so an
- * endpoint that accepts connections and then stalls costs every turn on an
- * unbundled slug the full wait, roughly once a minute or more. That is
- * accepted: the wait is bounded, stop interrupts it (`opts.signal`), and such a
- * turn is talking to the same stalled host anyway.
+ * lacks, which a fresh entry answers instantly. While it is *not*, the first
+ * turn waits once and later ones go straight through, synthesizing at $0 with a
+ * warning, until a background retry gets the list.
  *
  * ## Why not borrow the warm utility catalog instead
  *
@@ -793,6 +858,11 @@ export const PI_RUN_CATALOG_WAIT_MS = 5_000;
  * prices are zero, and says so at `warn`. A $0 cost against real tokens should
  * be explicable from the log, not discovered in a usage report.
  *
+ * With `opts.apiKey` (the turn's own key, for `baseUrl`), the price is the one
+ * in that key's list when it has the model: OpenRouter routes a restricted key
+ * to different providers, at different prices. The public entry is the fallback,
+ * so a model the key's list lacks is still described.
+ *
  * A stop during the wait (`opts.signal`) ends it at once and resolves
  * `undefined` without the warning: the caller is abandoning the turn, so there
  * is no cost to explain.
@@ -802,7 +872,7 @@ export async function resolvePiModelForRun(
   providerId: string,
   modelId: string,
   baseUrl: string,
-  opts: { catalogWaitMs?: number; signal?: AbortSignal } = {},
+  opts: { catalogWaitMs?: number; signal?: AbortSignal; apiKey?: string } = {},
 ): Promise<ReturnType<ModelRegistry["find"]>> {
   const provider = providerId.trim();
   const model = modelId.trim();
@@ -815,39 +885,22 @@ export async function resolvePiModelForRun(
   // names none, so there is nothing to wait for.
   const catalogId = openRouterBaseSlug(model);
   let info = catalogId ? (getOpenRouterModelsSnapshot(baseUrl).find((m) => m.id === catalogId) ?? null) : null;
-  if (!info && catalogId) info = await waitForOpenRouterModel(baseUrl, catalogId, opts.catalogWaitMs ?? PI_RUN_CATALOG_WAIT_MS, opts.signal);
+  if (catalogId) {
+    const { signal } = opts;
+    const capMs = opts.catalogWaitMs ?? Infinity;
+    // Started before the key's list is awaited, so both waits run at once.
+    const listed = info ? undefined : awaitOpenRouterCatalog(baseUrl, { signal, capMs });
+    const apiKey = opts.apiKey?.trim();
+    // The key's own entry first. With a public one in hand it only refines the price, so it gets little time.
+    const known = apiKey ? await awaitKeyList({ baseUrl, apiKey }, KEY_MODELS, { signal, capMs: info ? Math.min(capMs, optionalWaitMs()) : capMs }) : null;
+    info = (known?.ok && known.items.find((m) => m.id === catalogId)) || info || (await listed)?.models.find((m) => m.id === catalogId) || null;
+  }
   if (opts.signal?.aborted) return undefined;
   if (!info || hasUnusablePrice(info)) {
     const why = info ? "OpenRouter lists a variable or invalid price" : "catalog unavailable, slow, or missing the slug";
-    log.warn(`no usable OpenRouter pricing for pi model "${model}" at ${baseUrl} (${why}) — its unpriced rates will be recorded as $0`);
+    log.warn(`no usable OpenRouter pricing for pi model "${model}" at ${originForLog(baseUrl)} (${why}) — its unpriced rates will be recorded as $0`);
   }
   return findPiModel(runtime, provider, model, info);
-}
-
-/** The endpoint catalog's entry for `modelId`, or null once `waitMs` passes or `signal` aborts. Never rejects. */
-async function waitForOpenRouterModel(baseUrl: string, modelId: string, waitMs: number, signal?: AbortSignal): Promise<OpenRouterModelInfo | null> {
-  if (signal?.aborted) return null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), waitMs);
-    onAbort = () => resolve(null);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-  // The accessor is contracted never to reject. The catch is belt and braces so
-  // a catalog bug degrades to the warned $0 rather than failing the turn — and
-  // it hangs off `lookup` itself, not the race, because a rejection landing
-  // after the timeout has won would otherwise be unhandled.
-  const lookup = getOpenRouterModelsAsync(baseUrl).then(
-    (models) => models.find((m) => m.id === modelId) ?? null,
-    () => null,
-  );
-  try {
-    return await Promise.race([lookup, timeout]);
-  } finally {
-    clearTimeout(timer);
-    if (onAbort) signal?.removeEventListener("abort", onAbort);
-  }
 }
 
 /**
@@ -873,6 +926,7 @@ export function clearPiModelCacheForTesting(): void {
   _generation++;
   _cache.clear();
   _catalogRuntime = null;
+  _bundledOpenRouter = null;
   _refreshedAt = 0;
   _lastRefreshOk = true;
   _lastOkAt = 0;

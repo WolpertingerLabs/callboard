@@ -18,7 +18,11 @@
  * resolves it). A refresh therefore re-runs the very fetch that populated the
  * cache, with the same scope: it reads no settings the cache did not already
  * read, caches nothing new, and no profile's credentials reach another's fetch.
- * If a catalog ever becomes per-profile, the refresh must take the profile too.
+ *
+ * The exception is a list for one OpenRouter key (`openrouter-key-models.ts`):
+ * the route resolves the engine and profile the picker names and passes that
+ * source as `list`. Its throttle is per key and URL, so two profiles sharing a
+ * key share it, and one profile's press never throttles another's.
  *
  * ## Cost controls
  *
@@ -41,6 +45,9 @@
 import { forceRefreshSdkInfo, getSdkInfoAsync, getSdkInfoSnapshot, type SdkInfoCache } from "./sdk-info.js";
 import { forceRefreshCodexModels, getCodexCatalogStatus } from "./codex-models.js";
 import { forceRefreshOpenRouterModels, getOpenRouterCatalogStatus, isOpenRouterInUse, openRouterUtilityModelsUrl } from "./openrouter-models.js";
+import { keyListIdentity } from "./openrouter-key-models.js";
+import type { OpenRouterModelSource } from "./openrouter-model-source.js";
+import { forceRefreshSurface, getSurfaceStatus } from "./openrouter-surface-models.js";
 import { forceRevalidatePiCatalog, getPiCatalogStatus } from "../agents/adapters/pi/modelCatalog.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
 import { onEngineRecheck } from "./engine-status.js";
@@ -85,6 +92,11 @@ export interface RefreshOptions {
    * the OpenRouter overlay — no other pi provider shows it. Validated by the route.
    */
   piProviderId?: string;
+  /**
+   * For `openrouter` and for `pi` on openrouter: the key and host whose list to
+   * refresh (`null` ⇒ the settings can't be read). Omitted ⇒ the public list.
+   */
+  list?: OpenRouterModelSource | null;
 }
 
 /**
@@ -92,12 +104,13 @@ export interface RefreshOptions {
  * an `anthropic` pi picker refreshes no overlay, and must not throttle a press
  * on an `openrouter` one that would.
  */
-type RefreshKey = ModelCatalogProvider | "pi+overlay";
+type RefreshKey = string; // a ModelCatalogProvider, "pi+overlay", or `${provider}|<list identity>`; never logged
 
 const lastRefreshAt = new Map<RefreshKey, number>();
 const inFlight = new Map<RefreshKey, Promise<CatalogStatus>>();
 
 function keyFor(provider: ModelCatalogProvider, opts: RefreshOptions): RefreshKey {
+  if (opts.list !== undefined) return `${provider}|${opts.list ? keyListIdentity(opts.list) : "unknown"}`;
   return provider === "pi" && opts.piProviderId === "openrouter" ? "pi+overlay" : provider;
 }
 
@@ -145,8 +158,14 @@ function piStatus(piProviderId?: string): CatalogStatus {
   return { ...pi, refreshFailed: pi.refreshFailed || overlay.refreshFailed };
 }
 
+/** A key's list status, with pi's own catalog's when pi shows it. */
+function listStatus(provider: ModelCatalogProvider, { fetchedAt, refreshFailed }: CatalogStatus): CatalogStatus {
+  return { ...(fetchedAt !== undefined && { fetchedAt }), refreshFailed: refreshFailed || (provider === "pi" && getPiCatalogStatus().refreshFailed) };
+}
+
 /** The status each provider's model-list response reports, without fetching. */
 export function currentCatalogStatus(provider: ModelCatalogProvider, opts: RefreshOptions = {}): CatalogStatus {
+  if (opts.list !== undefined) return listStatus(provider, getSurfaceStatus(opts.list));
   switch (provider) {
     case "claude-code":
       return claudeStatus();
@@ -160,6 +179,13 @@ export function currentCatalogStatus(provider: ModelCatalogProvider, opts: Refre
 }
 
 async function runRefresh(provider: ModelCatalogProvider, opts: RefreshOptions): Promise<CatalogStatus> {
+  if (opts.list !== undefined) {
+    if (provider !== "pi") return forceRefreshSurface(opts.list);
+    // pi's picker shows the same list as OpenRouter's for this key and host: one
+    // fetch, through that throttle, as the public overlay does below.
+    const [shared] = await Promise.all([refreshModelCatalog("openrouter", { list: opts.list }), forceRevalidatePiCatalog()]);
+    return listStatus(provider, { fetchedAt: shared.fetchedAt, refreshFailed: !shared.ok });
+  }
   switch (provider) {
     case "claude-code":
       await forceRefreshSdkInfo();
@@ -220,6 +246,8 @@ export async function refreshModelCatalog(provider: ModelCatalogProvider, opts: 
     };
   }
 
+  // Keys can name a (key, host) pair, so drop the ones past their window rather than keep one per key ever used.
+  for (const [old, at] of lastRefreshAt) if (now - at >= MIN_MODEL_REFRESH_INTERVAL_MS) lastRefreshAt.delete(old);
   lastRefreshAt.set(key, now);
   const run = withTimeout(
     provider,
@@ -284,6 +312,11 @@ onEngineRecheck(() => {
     log.warn(`model catalog refresh after Recheck failed: ${err instanceof Error ? err.message : String(err)}`),
   );
 });
+
+/** Test seam: how many refreshes the interval still remembers. */
+export function throttleEntriesForTesting(): number {
+  return lastRefreshAt.size;
+}
 
 /** Test seam: forget the interval and any in-flight refreshes. */
 export function resetModelCatalogRefreshForTesting(): void {

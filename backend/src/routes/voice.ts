@@ -30,9 +30,10 @@ import {
   type VoiceModelsResponse,
 } from "shared";
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
-import { getVoiceModelsAsync } from "../services/openrouter-voice-models.js";
+import { modelListScope } from "./model-list-scope.js";
+import { getVoiceModelCatalog, getVoiceModelsAsync } from "../services/openrouter-voice-models.js";
 import { VoiceNotConfiguredError, VoiceUpstreamError, transcribeAudio } from "../services/voice-transcription.js";
-import { getReadAloudModelsAsync } from "../services/openrouter-speech-models.js";
+import { getReadAloudModelCatalog, getReadAloudModelsAsync } from "../services/openrouter-speech-models.js";
 import {
   ReadAloudNotConfiguredError,
   ReadAloudUnsupportedModelError,
@@ -148,13 +149,20 @@ export function isPcm16Wav(buf: Buffer): boolean {
   return false;
 }
 
-voiceRouter.get("/models", async (_req, res) => {
+voiceRouter.get("/models", async (req, res) => {
   // #swagger.tags = ['Voice']
   // #swagger.summary = 'List voice input models'
-  // #swagger.description = 'Models usable for composer voice input: OpenRouter dedicated speech-to-text models (kind "transcription") first, then audio-input chat models (kind "chat"), each sorted by id. OpenRouter routers are excluded. Works without an OpenRouter key; the catalog is public.'
-  /* #swagger.responses[200] = { description: "{ models: { id, name, kind }[], defaultModel }" } */
+  // #swagger.description = 'Models usable for composer voice input: OpenRouter dedicated speech-to-text models (kind "transcription") first, then audio-input chat models (kind "chat"), each sorted by id. OpenRouter routers are excluded. Works without an OpenRouter key; the catalog is public. With apiProfile, only the models that OpenRouter profile's key can use, when that can be determined.'
+  /* #swagger.parameters['apiProfile'] = { in: 'query', type: 'string', description: 'An OpenRouter API profile id; blank means the active one. Omit for the public list.' } */
+  /* #swagger.responses[200] = { description: "{ models: { id, name, kind }[], defaultModel, list?, listReason? }" } */
+  if (req.query.apiProfile !== undefined) {
+    const scope = modelListScope("openrouter", req.query.apiProfile);
+    if (!("source" in scope)) return res.status(scope.status).json(scope.body);
+    const scoped: VoiceModelsResponse = await getVoiceModelCatalog(scope.source);
+    return res.json(scoped);
+  }
   const body: VoiceModelsResponse = { models: await getVoiceModelsAsync(), defaultModel: DEFAULT_VOICE_MODEL };
-  res.json(body);
+  return res.json(body);
 });
 
 voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
@@ -256,17 +264,24 @@ export function headerSafe(value: string): string {
   });
 }
 
-voiceRouter.get("/speech/models", async (_req, res) => {
+voiceRouter.get("/speech/models", async (req, res) => {
   // #swagger.tags = ['Voice']
   // #swagger.summary = 'List read-aloud models'
   // #swagger.description = 'OpenRouter text-to-speech models for message read-aloud, sorted by id, with their voices (null = free-text voice id), the voice the server sends when none is configured, output formats, whether mp3 is supported (false = PCM only, not supported yet), and per-character pricing where OpenRouter bills by character. Works without an OpenRouter key; the catalog is public. Answers an empty list when the listing cannot be fetched.'
   /* #swagger.responses[200] = { description: "{ models: { id, name, voices, defaultVoice, formats, mp3, pricePerMillionChars? }[], defaultModel, defaultVoice }" } */
+  /* #swagger.parameters['apiProfile'] = { in: 'query', type: 'string', description: 'An OpenRouter API profile id (blank means the active one): list only what its key can use, when that can be determined, and add list / listReason. Omit for the public list.' } */
+  if (req.query.apiProfile !== undefined) {
+    const scope = modelListScope("openrouter", req.query.apiProfile);
+    if (!("source" in scope)) return res.status(scope.status).json(scope.body);
+    const scoped: ReadAloudModelsResponse = await getReadAloudModelCatalog(scope.source, scope.settings?.openRouterTtsVoice);
+    return res.json(scoped);
+  }
   const body: ReadAloudModelsResponse = {
     models: await getReadAloudModelsAsync(),
     defaultModel: DEFAULT_READ_ALOUD_MODEL,
     defaultVoice: DEFAULT_READ_ALOUD_VOICE,
   };
-  res.json(body);
+  return res.json(body);
 });
 
 voiceRouter.post("/speech", async (req, res) => {

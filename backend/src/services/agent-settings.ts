@@ -937,17 +937,17 @@ export function getApiEnvOverrides(settings: EffectiveSettings, opts: ApiEnvOpti
     // Role-model defaults. Through OpenRouter, Claude Code's built-in bare model
     // ids (e.g. "claude-opus-4-x") may not resolve — the gateway expects fully
     // qualified `anthropic/*` slugs. So when a role field is blank, fall back to
-    // the newest matching anthropic slug from the OpenRouter catalog. This read
-    // is synchronous, so it reports the last *completed* refresh rather than
-    // fetching — an hourly timer is what keeps that within an hour of current,
-    // so a model released after this daemon booted still shows up here without a
-    // restart. Subagent inherits the sonnet default. Each only fills when the
-    // user left it empty (the block just above already set any explicit value).
+    // the newest matching anthropic slug this key can use. This read is
+    // synchronous, so it reports the last *completed* fetch; callers about to
+    // run content await `warmClaudeRoleDefaults` first, which is what keeps it
+    // current. A role the key allows no model for stays unset. Subagent inherits
+    // the sonnet default. Each only fills when the user left it empty (the block
+    // just above already set any explicit value), so a saved model always stands.
     //
     // Skipped when the credentials came from the environment: that setup already
     // works, and its own ANTHROPIC_DEFAULT_*_MODEL vars are not ours to replace
     // with catalog picks the user never asked for.
-    const roleDefaults: { opus?: string; sonnet?: string; haiku?: string } = claudeCodeOpenRouterKey ? latestAnthropicRoleModels() : {};
+    const roleDefaults: { opus?: string; sonnet?: string; haiku?: string } = claudeCodeOpenRouterKey ? latestAnthropicRoleModels(s) : {};
     if (!s.claudeCodeOpenRouterOpusModel && roleDefaults.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = roleDefaults.opus;
     if (!s.claudeCodeOpenRouterSonnetModel && roleDefaults.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = roleDefaults.sonnet;
     if (!s.claudeCodeOpenRouterHaikuModel && roleDefaults.haiku) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = roleDefaults.haiku;
@@ -1215,7 +1215,7 @@ function isolatedProfileEnv(s: EffectiveSettings, harness: HarnessApiProfileProv
       env.ANTHROPIC_AUTH_TOKEN = s.claudeCodeOpenRouterApiKey!.trim();
       // The login is not what authenticates here: an ambient OAuth token must not either.
       for (const name of CLAUDE_LOGIN_VARS) env[name] = "";
-      const roles = latestAnthropicRoleModels();
+      const roles = latestAnthropicRoleModels(s);
       const set = (name: string, value: string | undefined) => value && (env[name] = value);
       set("ANTHROPIC_MODEL", s.claudeCodeOpenRouterModel);
       set("ANTHROPIC_DEFAULT_OPUS_MODEL", s.claudeCodeOpenRouterOpusModel || roles.opus);

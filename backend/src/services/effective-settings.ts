@@ -125,8 +125,11 @@ export type SettingsScope =
    * `ifUnreadable` (default `"refuse"`): `"defaults"` lets work that sends no
    * content to a provider (a status card, a model listing) run on the store's
    * defaults when the settings file cannot be read, instead of throwing.
+   * `openRouterProfile` (an id or a name) takes the OpenRouter fields from that
+   * profile rather than the active one: Settings listing models for the profile
+   * being edited. One that does not exist throws {@link ApiProfileMissingError}.
    */
-  | { kind: "background"; ifUnreadable?: "refuse" | "defaults" }
+  | { kind: "background"; ifUnreadable?: "refuse" | "defaults"; openRouterProfile?: string }
   /**
    * A chat about to be created on `provider` (undefined ⇒ claude-code), or an
    * automation definition (cron action, trigger, job step) that will create one.
@@ -205,6 +208,8 @@ export function resolveApiProfileSelection(scope: SettingsScope, base: AgentSett
     ) {
       openRouterProfileId = OPENROUTER_LINK_NONE;
     }
+  } else if (scope.kind === "background" && scope.openRouterProfile?.trim()) {
+    openRouterProfileId = resolveApiProfileRef(base, "openrouter", scope.openRouterProfile);
   } else {
     openRouterProfileId = activeApiProfileId(base, "openrouter");
     if (openRouterProfileId !== DEFAULT_API_PROFILE_ID && !findApiProfile(base, "openrouter", openRouterProfileId))

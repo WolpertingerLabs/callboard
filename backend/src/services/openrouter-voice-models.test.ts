@@ -186,13 +186,17 @@ describe("cache lifetime", () => {
 });
 
 describe("resolveVoiceModel", () => {
-  it("uses the configured slug, trimmed", () => {
-    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "  openai/whisper-1 " }))).toBe("openai/whisper-1");
+  it("uses the configured slug, trimmed", async () => {
+    expect(await resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "  openai/whisper-1 " }))).toMatchObject({
+      model: "openai/whisper-1",
+    });
   });
 
-  it("falls back to the default when blank or absent", () => {
-    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local" }))).toBe(DEFAULT_VOICE_MODEL);
-    expect(resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "   " }))).toBe(DEFAULT_VOICE_MODEL);
+  it("falls back to the default when blank or absent, without a key to ask with", async () => {
+    const fallback = { model: DEFAULT_VOICE_MODEL, kind: "transcription" };
+    expect(await resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local" }))).toEqual(fallback);
+    expect(await resolveVoiceModel(effectiveSettingsForTest({ proxyMode: "local", openRouterVoiceModel: "   " }))).toEqual(fallback);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

@@ -236,6 +236,8 @@ export class PiAgentQuery implements AgentQuery {
     const providerId = pi.providerId?.trim() || DEFAULT_PI_PROVIDER_ID;
     const model = await resolvePiModelForRun(runtime, providerId, pi.model ?? "", pi.baseUrl?.trim() || "https://openrouter.ai/api/v1", {
       signal: this.abort.signal,
+      // This turn's key with this turn's base URL; read only for the openrouter provider.
+      ...(pi.apiKey && { apiKey: pi.apiKey }),
     });
     if (this.closed) return;
 
