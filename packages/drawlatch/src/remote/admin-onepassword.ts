@@ -64,6 +64,9 @@ const ADVICE: Partial<Record<FailureCode, string>> = {
 const DASHBOARD_TEXT: Partial<Record<FailureCode, string>> = {
   no_token: 'No 1Password token is set',
   invalid_token: 'The 1Password token is not a service account token',
+  spaced_out:
+    'Several lookups were made in the last few minutes, so this one waits a little. ' +
+    'Refresh now skips the wait',
   budget_paused: "Held back by Drawlatch's own daily limit on 1Password requests",
 };
 
@@ -72,6 +75,9 @@ function reasonFor(code: FailureCode | undefined): string {
   const advice = code && ADVICE[code];
   return `${text[0].toUpperCase()}${text.slice(1)}.${advice ? ` ${advice}` : ''}`;
 }
+
+/** Added to the config by hand while the daemon runs. */
+const UNREAD = 'Read when its caller connects, or with Refresh now.';
 
 const REFUSED: Record<RefreshRefusal, string> = {
   no_token: 'No usable 1Password token is set.',
@@ -114,7 +120,10 @@ export function mountAdminOnePassword(router: express.Router, deps: AdminOnePass
       budget: { spent, refreshLimit: REFRESH_BUDGET, limit: TOTAL_BUDGET },
       references: [...byRef].map(([ref, users]) => {
         const record = references.get(ref);
-        if (!record) return { ref, state: 'waiting', uses: users };
+        if (!record) {
+          const reason = resolver.knows(ref) ? {} : { reason: UNREAD };
+          return { ref, state: 'waiting', ...reason, uses: users };
+        }
         const { state, code, ...times } = record;
         return {
           ref,

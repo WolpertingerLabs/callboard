@@ -67,7 +67,7 @@ import { IngestorManager } from './ingestors/index.js';
 import { callerRequiredSecrets, listConnectionTemplates } from '../shared/connections.js';
 import { googleBootNotes } from '../shared/google.js';
 import { isSecretSetForCaller } from '../shared/env-utils.js';
-import { lookupReference, setReferenceLookup } from '../shared/op-reference.js';
+import { lookupReference, parseReference, setReferenceLookup } from '../shared/op-reference.js';
 import { isReservedEnvKey } from '../shared/reserved-env-keys.js';
 import { workerLookup } from './onepassword/client.js';
 import { RUN_STARTED_AT } from './onepassword/state.js';
@@ -1169,17 +1169,18 @@ export function createApp(options: CreateAppOptions = {}) {
   // locked state (the daemon must never exit just because it is unconfigured).
 
   /** Resolve the live routes (with secrets) for a caller, for tool dispatch. */
-  const resolveRoutesForCaller = (alias: string): ResolvedRoute[] => {
+  const resolveRoutesForCaller = (alias: string, quiet = false): ResolvedRoute[] => {
     const freshConfig = options.config ?? loadRemoteConfig();
     const caller = freshConfig.callers[alias] as CallerConfig | undefined;
     if (!caller) return [];
     const callerRoutes = resolveCallerRoutes(freshConfig, alias);
-    const callerEnvResolved = resolveSecrets(caller.env ?? {});
-    return resolveRoutes(callerRoutes, callerEnvResolved, alias);
+    const callerEnvResolved = resolveSecrets(caller.env ?? {}, undefined, undefined, quiet);
+    return resolveRoutes(callerRoutes, callerEnvResolved, alias, quiet);
   };
 
   /** Register or refresh the authorized peer for a (possibly new) caller. */
   const reloadPeer = (alias: string): void => {
+    options.onePassword?.configChanged();
     const freshConfig = options.config ?? loadRemoteConfig();
     const callerConfig = freshConfig.callers[alias] as CallerConfig | undefined;
     if (!callerConfig) return;
@@ -1225,7 +1226,12 @@ export function createApp(options: CreateAppOptions = {}) {
       ingestorManager: () => app.locals.ingestorManager as IngestorManager,
       loadConfig: () => options.config ?? loadRemoteConfig(),
       resolveRoutesForCaller,
-      refreshCaller: refreshCallerSessions,
+      refreshCaller: (alias, saved = []) => {
+        // First: the operator made this change, not an agent.
+        const refs = saved.map(parseReference).flatMap((p) => ('ref' in p ? [p.ref] : []));
+        options.onePassword?.configChanged(refs);
+        refreshCallerSessions(alias);
+      },
       reloadPeer,
       removePeer,
       audit: (action, details) => auditLog('admin', action, details ?? {}),

@@ -1314,7 +1314,7 @@ describe('the dashboard', () => {
     const { view } = await (await signIn(base))('GET');
     const [held] = view!.references;
     expect(held).toMatchObject({ state: 'failed' });
-    expect(held.reason).toMatch(/^Several lookups were made/);
+    expect(held.reason).toMatch(/^Several lookups were made.*Refresh now/);
     expect(held.reason).not.toContain('daily');
     expect(held.retryAt! - Date.now()).toBeGreaterThan(3 * 60_000);
     expect(held.retryAt! - Date.now()).toBeLessThan(5 * 60_000);
@@ -1354,9 +1354,129 @@ describe('the dashboard', () => {
       unavailable: true,
     });
     expect(JSON.stringify(await refs('bob'))).not.toContain('unavailable');
-    // Asking about a connection that is off doesn't look its reference up.
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    expect(lookups.flat()).not.toContain('op://Drawlatch/svc/unused');
+  });
+
+  it('never causes a lookup by being looked at', async () => {
+    const DROPPED = 'op://Drawlatch/svc/dropped';
+    process.env.ALICE_T = REF;
+    // Enabled, but dropped for a problem in its config; and one that is off.
+    process.env.ALICE_GOOGLE_OAUTH_REFRESH_TOKEN = DROPPED;
+    process.env.ALICE_OPENAI_API_KEY = 'op://Drawlatch/svc/off';
+    const cfg = config();
+    cfg.callers.alice.connections = ['svc', 'google'];
+    const { base } = await boot(cfg);
+    const cookie = await cookieOf(base);
+    const look = async () => {
+      for (const sub of [
+        '/1password',
+        '/secrets',
+        '/callers',
+        '/connections',
+        '/ingestors',
+        '/callers/alice/connection-status',
+        '/callers/alice/connections',
+        '/callers/alice/ingestors',
+        '/callers/alice/listener-configs',
+        '/callers/alice/connections/svc/listener/params',
+        '/callers/alice/connections/svc/listener/instances',
+        '/callers/alice/google',
+      ]) {
+        const res = await fetch(`${base}/api/admin${sub}`, { headers: { cookie } });
+        expect([sub, res.status]).not.toEqual([sub, 404]);
+        const text = await res.text();
+        if (sub.endsWith('connection-status')) expect(text).toContain('"problem"');
+      }
+    };
+    await look();
+    await refresh();
+    expect(lookups).toEqual([[REF], [REF]]);
+    // Not in use yet as far as the daemon knows: the file was edited by hand.
+    process.env.ALICE_OPEN = REF2;
+    cfg.callers.alice.env = { FREE: 'op://Drawlatch/svc/env' };
+    saveRemoteConfig(cfg);
+    await look();
+    const { references } = JSON.parse(
+      await (await fetch(`${base}/api/admin/1password`, { headers: { cookie } })).text(),
+    ) as AdminOnePassword;
+    // Says so, which also tells the page that there is nothing to poll for.
+    expect(references.filter((r) => r.state === 'waiting').map((r) => r.reason)).toEqual(
+      Array(2).fill('Read when its caller connects, or with Refresh now.'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    expect(lookups).toEqual([[REF], [REF]]);
+  });
+
+  it('what the operator enables is looked up at once, what an agent enables is spaced out', async () => {
+    process.env.ALICE_ONE = REF;
+    process.env.ALICE_TWO = REF2;
+    const cfg = config();
+    for (const name of ['one', 'two']) {
+      cfg.connectors!.push({
+        alias: name,
+        secrets: { [name.toUpperCase()]: `\${${name.toUpperCase()}}` },
+        allowedEndpoints: [],
+      });
+    }
+    cfg.callers.alice.selfManage = true;
+    const file = path.join(dir, 'data', 'onepassword.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lookup = { at: Date.now() - 60_000, cost: 8 };
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        lookups: [lookup, lookup, lookup],
+        rateLimits: 0,
+        references: {},
+      }),
+    );
+    const { base, connect } = await boot(cfg);
+    const call = await connect('alice');
+    const cookie = await cookieOf(base);
+    expect(
+      (await call('set_connection_enabled', { connection: 'one', enabled: true })).success,
+    ).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    expect(lookups).toEqual([]);
+    expect(resolver!.status().pause).toMatchObject({ reason: 'spacing' });
+    const res = await fetch(`${base}/api/admin/callers/alice/connections/two`, {
+      method: 'POST',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(lookups).toEqual([[REF2]]), 3000);
+    // Saving what the agent brought in makes it the operator's.
+    const save = await fetch(`${base}/api/admin/callers/alice/connections/one/secrets`, {
+      method: 'PUT',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secrets: { ONE: REF } }),
+    });
+    expect(save.status).toBe(200);
+    await vi.waitFor(() => expect(lookups).toEqual([[REF2], [REF]]), 3000);
+  });
+
+  it('a reference that is about to be read has no such note', async () => {
+    process.env.ALICE_T = REF;
+    const { base } = await boot(config(), true, { token: undefined });
+    const { view } = await (await signIn(base))('PUT', '/token', { token: TOKEN });
+    expect(view!.references).toEqual([
+      { ref: REF, state: 'waiting', uses: [expect.anything() as unknown] },
+    ]);
+  });
+
+  it('what a new caller uses is looked up at once', async () => {
+    const cfg = config();
+    cfg.connectors!.push({ alias: 'own', secrets: { T: REF2 }, allowedEndpoints: [] });
+    const { base } = await boot(cfg);
+    const cookie = await cookieOf(base);
+    const res = await fetch(`${base}/api/admin/callers`, {
+      method: 'POST',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alias: 'carol', connections: ['own'] }),
+    });
+    expect(res.status).toBe(201);
+    await vi.waitFor(() => expect(lookups).toEqual([[REF2]]), 3000);
   });
 
   it('changes nothing when the .env file cannot be written', async () => {

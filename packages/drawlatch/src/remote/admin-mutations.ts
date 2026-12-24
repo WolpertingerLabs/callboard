@@ -30,9 +30,10 @@ export interface AdminMutationDeps {
   ingestorManager: () => IngestorManager;
   loadConfig: () => RemoteServerConfig;
   /** Resolve the live routes for a caller (with secrets) for tool dispatch. */
-  resolveRoutesForCaller: (alias: string) => ResolvedRoute[];
+  resolveRoutesForCaller: (alias: string, quiet?: boolean) => ResolvedRoute[];
   /** Re-resolve routes for all active sessions of a caller (live reload). */
-  refreshCaller: (alias: string) => void;
+  /** `saved`: the secret values the operator just set, if that is what changed. */
+  refreshCaller: (alias: string, saved?: string[]) => void;
   /** Register/refresh the authorized peer for a newly-created caller. */
   reloadPeer: (alias: string) => void;
   /** Drop the authorized peer + active sessions for a deleted caller. */
@@ -65,13 +66,13 @@ function errorStatus(message: string): number {
  */
 export function mountAdminMutations(router: express.Router, deps: AdminMutationDeps): void {
   /** Build a ToolContext for a caller, wired to live reload on mutation. */
-  function ctx(alias: string): ToolContext {
+  function ctx(alias: string, saved?: string[]): ToolContext {
     return {
       callerAlias: alias,
       // The operator acting through the dashboard: not subject to selfManage.
       origin: 'admin',
       ingestorManager: deps.ingestorManager(),
-      refreshRoutes: () => deps.refreshCaller(alias),
+      refreshRoutes: () => deps.refreshCaller(alias, saved),
     };
   }
 
@@ -87,6 +88,7 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
     alias: string,
     tool: string,
     input: Record<string, unknown>,
+    saved?: string[],
   ): Promise<void> {
     if (!callerExists(alias)) {
       res.status(404).json({ error: `Unknown caller: ${alias}` });
@@ -96,8 +98,9 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
       const result = await dispatchTool(
         tool,
         input,
-        deps.resolveRoutesForCaller(alias),
-        ctx(alias),
+        // A page that is only being read must not cause a 1Password lookup.
+        deps.resolveRoutesForCaller(alias, res.req.method === 'GET'),
+        ctx(alias, saved),
       );
       res.json(result);
     } catch (err) {
@@ -318,7 +321,8 @@ export function mountAdminMutations(router: express.Router, deps: AdminMutationD
       res.status(400).json({ error: `secrets.${nonString} must be a string` });
       return;
     }
-    await runTool(res, req.params.alias, 'set_secrets', { secrets });
+    const saved = Object.values(secrets) as string[];
+    await runTool(res, req.params.alias, 'set_secrets', { secrets }, saved);
   });
 
   // POST /api/admin/callers/:alias/connections/:connection/test

@@ -426,7 +426,8 @@ export interface AdminOnePasswordReference {
   ref: string;
   /** `stale`: an earlier value is still in use; `waiting`: not looked up yet. */
   state: 'ok' | 'stale' | 'failed' | 'waiting';
-  /** Why it is `stale` or `failed`, and what to do about it. */
+  /** Why it is `stale` or `failed`, and what to do about it. On `waiting`:
+   *  nothing is going to read it by itself, and what would. */
   reason?: string;
   /** Epoch ms: when the value in use was read, and when it was last tried. */
   loadedAt?: number;
