@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 const renderControls = (onAsk = vi.fn(async (): Promise<AskAsideResult> => "started")) => {
-  render(<AskAsideControls chatProvider="claude-code" busy={false} onAsk={onAsk} />);
+  render(<AskAsideControls chatApiProfile="default" chatProvider="claude-code" busy={false} onAsk={onAsk} />);
   return onAsk;
 };
 const readOnly = () => screen.getByRole("button", { name: "Read only" });
@@ -113,13 +113,13 @@ describe("AskAsideControls", () => {
     fireEvent.change(harness(), { target: { value: "codex" } });
     expect(readOnly().title).toMatch(/read-only sandbox.*commands inside it run without asking/);
     cleanup();
-    render(<AskAsideControls chatProvider="codex" busy={false} onAsk={vi.fn()} />);
+    render(<AskAsideControls chatApiProfile="default" chatProvider="codex" busy={false} onAsk={vi.fn()} />);
     expect(readOnly().title).toBe(readOnlyTooltip("codex"));
   });
 
   it("is disabled with the reason while blocked", () => {
     const onAsk = vi.fn();
-    render(<AskAsideControls chatProvider="claude-code" busy={false} blockedReason="no commands" onAsk={onAsk} />);
+    render(<AskAsideControls chatApiProfile="default" chatProvider="claude-code" busy={false} blockedReason="no commands" onAsk={onAsk} />);
     expect(screen.getByRole("button", { name: "Ask as aside" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("status").textContent).toBe("no commands");
     ask();
@@ -152,7 +152,7 @@ describe("AskAsideControls", () => {
   });
 
   it("disables the button while busy and shows the error", () => {
-    render(<AskAsideControls chatProvider="codex" busy error="nope" onAsk={vi.fn()} />);
+    render(<AskAsideControls chatApiProfile="default" chatProvider="codex" busy error="nope" onAsk={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Asking…" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("alert").textContent).toBe("nope");
   });

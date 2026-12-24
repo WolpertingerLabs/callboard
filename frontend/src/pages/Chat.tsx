@@ -1572,6 +1572,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   // composer's model picker to OpenRouter's catalog. Sourced from /system-info.
   const claudeCodeUseOpenRouter = Boolean(systemInfo?.claudeCodeUseOpenRouter);
   const codexUseOpenRouter = Boolean(systemInfo?.codexUseOpenRouter);
+  // The profile whose models the pickers offer: unknown until the profile
+  // listing and, for an existing chat, the chat (its stamp) have loaded.
+  const settledChatProfile = profilesStatus === "loading" || (id && chat?.id !== id) ? null : currentApiProfile;
   // For effort we need a tri-state: `null` = no change pending,
   // `undefined` = user explicitly cleared (revert to model default),
   // an EffortLevel = user picked a new level.
@@ -6072,6 +6075,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 piModel={pendingModel ?? currentModel}
                 onPiModelChange={(v) => setPendingModel(v === currentModel ? null : v)}
                 codexConfigured={true}
+                apiProfile={pendingApiProfile ?? settledChatProfile}
+                profileListing={profileListing}
                 claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
                 codexUseOpenRouter={codexUseOpenRouter}
                 onOpenApiSettings={() => navigate("/settings/api")}
@@ -6228,6 +6233,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     blockedReason={composerLeadsWithCommand ? ASIDE_COMMAND_BLOCKED : (deletedProfileBlockedReason ?? undefined)}
                     sameEngineBlockedReason={profileSwitchBlockedReason}
                     profileListing={profileListing}
+                    chatApiProfile={settledChatProfile}
+                    activeRoutes={{ claudeCodeUseOpenRouter, codexUseOpenRouter }}
                     sourceProfileName={sourceProfileName}
                     onTargetChange={(target) => setTrayAsideProvider(target?.provider ?? null)}
                     onAsk={handleAskAside}
@@ -6364,6 +6371,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         target={pendingHandoff?.provider ?? null}
         from={forkSourceProvider}
         profileListing={profileListing}
+        activeRoutes={{ claudeCodeUseOpenRouter, codexUseOpenRouter }}
         sourceProfileName={sourceProfileName}
         onCancel={() => setPendingHandoff(null)}
         onConfirm={({ model, apiProfile }) => {

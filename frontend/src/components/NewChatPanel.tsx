@@ -387,6 +387,9 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     profileTouchedRef.current.add(provider);
     setProfileChoices((prev) => ({ ...prev, [provider]: { id } }));
   };
+  // The profile the picker below shows, and so the one whose models are offered.
+  const shownApiProfile = profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default";
+  const modelListProfile = profilesSettled ? shownApiProfile : null;
   const profilePicker =
     profilesStatus === "failed" ? (
       <div role="alert" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--warning)", marginBottom: 12 }}>
@@ -415,7 +418,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
       <ApiProfilePicker
         listing={profileListing}
         provider={provider}
-        value={profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default"}
+        value={shownApiProfile}
         onChange={userSetApiProfile}
         notice={profileChoices[provider]?.notice}
         hint="Which Settings → API profile this chat runs on: its endpoint, key and prompt caching. Kept for every later message."
@@ -689,6 +692,8 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexModel={codexModel}
               onCodexModelChange={userSetCodexModel}
               codexConfigured={codexConfigured}
+              apiProfile={modelListProfile}
+              profileListing={profileListing}
               claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
               codexUseOpenRouter={codexUseOpenRouter}
               onOpenApiSettings={openApiSettings}
@@ -917,6 +922,8 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexModel={codexModel}
               onCodexModelChange={userSetCodexModel}
               codexConfigured={codexConfigured}
+              apiProfile={modelListProfile}
+              profileListing={profileListing}
               claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
               codexUseOpenRouter={codexUseOpenRouter}
               onOpenApiSettings={openApiSettings}

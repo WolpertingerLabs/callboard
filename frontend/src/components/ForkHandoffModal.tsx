@@ -1,8 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import ModalOverlay from "./ModalOverlay";
-import ClaudeModelSelector from "./ClaudeModelSelector";
-import CodexModelSelector from "./CodexModelSelector";
-import PiModelSelector from "./PiModelSelector";
+import HarnessModelSelector from "./HarnessModelSelector";
+import type { ActiveProfileRoutes } from "../utils/modelPickerSource";
 import type { ForkProvider } from "../api";
 import type { ApiProfilesListing } from "shared/types/index.js";
 import ApiProfilePicker from "./ApiProfilePicker";
@@ -19,6 +18,8 @@ interface Props {
   from: ForkProvider | null;
   /** The API profiles, to pick the target engine's (null: none listed — an older daemon). */
   profileListing?: ApiProfilesListing | null;
+  /** The active profiles' OpenRouter routing, for a daemon whose listing doesn't say. */
+  activeRoutes?: ActiveProfileRoutes;
   /**
    * The name of the named API profile the source chat is on (or is switching
    * to), if it is on one. Its content then never goes to another engine on a
@@ -50,7 +51,7 @@ const LABELS: Record<ForkProvider, string> = {
  * on the target harness — a different target remounts it, so a slug typed for
  * one harness can't leak into a handoff to another where it means nothing.
  */
-export default function ForkHandoffModal({ target, from, profileListing = null, sourceProfileName, onCancel, onConfirm }: Props) {
+export default function ForkHandoffModal({ target, from, profileListing = null, activeRoutes = {}, sourceProfileName, onCancel, onConfirm }: Props) {
   const [model, setModel] = useState("");
   const titleId = useId();
   const noteId = useId();
@@ -109,9 +110,17 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
           Model <span style={{ color: "var(--text-muted)" }}>— optional</span>
         </label>
         <div style={{ marginBottom: 24 }}>
-          {target === "claude-code" && <ClaudeModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
-          {target === "codex" && <CodexModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
-          {target === "pi" && <PiModelSelector id="fork-handoff-model" value={model} onChange={setModel} placeholder="Default model" />}
+          <HarnessModelSelector
+            id="fork-handoff-model"
+            value={model}
+            onChange={setModel}
+            placeholder={mustPick && !apiProfile ? "Default model (choose a profile to list models)" : "Default model"}
+            provider={target}
+            listing={profileListing}
+            // Nothing picked yet: whose models to list isn't known either.
+            apiProfile={mustPick && !apiProfile ? null : (apiProfile ?? "")}
+            fallback={activeRoutes}
+          />
         </div>
         {mustPick && (
           <p id={noteId} role="note" style={{ margin: "0 0 12px 0", fontSize: 13, color: "var(--warning)", lineHeight: 1.5 }}>

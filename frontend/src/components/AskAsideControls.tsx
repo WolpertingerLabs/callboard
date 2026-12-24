@@ -16,9 +16,8 @@
  */
 import { useEffect, useId, useRef, useState } from "react";
 import { History, Lock, MessageSquareQuote } from "lucide-react";
-import ClaudeModelSelector from "./ClaudeModelSelector";
-import CodexModelSelector from "./CodexModelSelector";
-import PiModelSelector from "./PiModelSelector";
+import HarnessModelSelector from "./HarnessModelSelector";
+import { modelPickerSource, type ActiveProfileRoutes } from "../utils/modelPickerSource";
 import { getAgentSettings, type ForkProvider } from "../api";
 import { useIsMobile } from "../hooks/useIsMobile";
 import type { ApiProfilesListing } from "shared/types/index.js";
@@ -57,6 +56,10 @@ interface Props {
   sameEngineBlockedReason?: string;
   /** The API profiles, for an aside on another engine (null: none listed). */
   profileListing?: ApiProfilesListing | null;
+  /** The chat's own API profile, which an aside on the chat's engine runs on; `null` while not known. */
+  chatApiProfile: string | null;
+  /** The active profiles' OpenRouter routing, for a daemon whose listing doesn't say. */
+  activeRoutes?: ActiveProfileRoutes;
   /**
    * The named API profile the chat is on (or switching to), if any. An aside on
    * another engine then preselects nothing: its profile is named and must be
@@ -93,7 +96,7 @@ export function readOnlyTooltip(harness: ForkProvider): string {
   return "Read only: the aside asks you before writing files or running code (no model reviewer answers for you) and never controls the computer.";
 }
 
-/** The configured pi provider, fetched once and only when pi is picked for an aside. */
+/** The configured pi provider, for a daemon whose profile listing doesn't say: fetched once and only when pi is picked for an aside. */
 let piProviderIdPromise: Promise<string> | null = null;
 function configuredPiProviderId(): Promise<string> {
   piProviderIdPromise ??= getAgentSettings()
@@ -135,6 +138,8 @@ export default function AskAsideControls({
   blockedReason: baseBlockedReason,
   sameEngineBlockedReason,
   profileListing = null,
+  chatApiProfile,
+  activeRoutes = {},
   sourceProfileName,
   onTargetChange,
   onAsk,
@@ -205,7 +210,10 @@ export default function AskAsideControls({
   };
 
   const [piProviderId, setPiProviderId] = useState<string | undefined>(undefined);
-  const wantsPi = target?.provider === "pi";
+  // Whose models to list: this chat's profile, or the one picked for another engine.
+  const modelProfile = !otherEngine ? chatApiProfile : mustPick && !targetProfile ? null : (targetProfile ?? "");
+  const wantsPi =
+    target?.provider === "pi" && !modelPickerSource({ listing: profileListing, provider: "pi", apiProfile: modelProfile, fallback: activeRoutes }).piProviderId;
   useEffect(() => {
     if (!wantsPi) return;
     let live = true;
@@ -216,13 +224,6 @@ export default function AskAsideControls({
       live = false;
     };
   }, [wantsPi]);
-
-  const selectorProps = {
-    id: modelId,
-    value: target?.model ?? "",
-    onChange: (model: string) => setTarget((t) => t && { ...t, model }),
-    placeholder: "Default model",
-  };
 
   return (
     <div role="group" aria-label="Ask as aside" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, flexBasis: "100%", minWidth: 0 }}>
@@ -257,9 +258,17 @@ export default function AskAsideControls({
           <label htmlFor={modelId} style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>
             Aside model
           </label>
-          {target.provider === "claude-code" && <ClaudeModelSelector {...selectorProps} />}
-          {target.provider === "codex" && <CodexModelSelector {...selectorProps} />}
-          {target.provider === "pi" && <PiModelSelector {...selectorProps} providerId={piProviderId} />}
+          <HarnessModelSelector
+            id={modelId}
+            value={target.model ?? ""}
+            onChange={(model) => setTarget((t) => t && { ...t, model })}
+            placeholder="Default model"
+            provider={target.provider}
+            listing={profileListing}
+            apiProfile={modelProfile}
+            fallback={activeRoutes}
+            fallbackPiProviderId={piProviderId}
+          />
         </div>
       )}
       {otherEngine && (mustPick || targetProfile) && (

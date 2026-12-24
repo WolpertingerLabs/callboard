@@ -283,6 +283,27 @@ describe("a staged profile switch", () => {
     expect(posts("/api/chats/original/message")[0]).toMatchObject({ prompt: "PHI-1", apiProfile: "prof_hipaa" });
   });
 
+  it("is whose models the Model menu lists; before it, the chat's own profile's, not the active one's", async () => {
+    const asked = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.map(([url]) => String(url))
+        .filter((url) => url.startsWith("/api/openrouter/models"));
+    const { fetchApiProfiles } = await import("../api");
+    vi.mocked(fetchApiProfiles).mockResolvedValueOnce({
+      listing: {
+        ...LISTING,
+        profiles: { ...LISTING.profiles, "claude-code": LISTING.profiles["claude-code"].map((p) => ({ ...p, usesOpenRouter: true })) },
+        active: { ...LISTING.active, "claude-code": "prof_hipaa" },
+      },
+    });
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+    await waitFor(() => expect(asked()).toEqual(["/api/openrouter/models?provider=claude-code&apiProfile=default"]));
+    fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "prof_hipaa" } });
+    await waitFor(() => expect(asked().at(-1)).toBe("/api/openrouter/models?provider=claude-code&apiProfile=prof_hipaa"));
+  });
+
   it("is what voice uses: the staged engine and profile, not the chat id", async () => {
     await open();
     // An existing chat: by id, with the profile this tab shows as the guard.
