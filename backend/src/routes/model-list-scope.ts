@@ -4,16 +4,18 @@
  * The client never sends a key; the daemon looks up the one that profile holds.
  */
 import type { OpenRouterListInfo, OpenRouterSurface } from "shared/types/index.js";
-import { apiProfileRefusal } from "../services/effective-settings.js";
-import { resolveOpenRouterModelSource, type OpenRouterModelSource } from "../services/openrouter-model-source.js";
+import { apiProfileRefusal, type EffectiveSettings } from "../services/effective-settings.js";
+import { resolveOpenRouterModelScope, type OpenRouterModelSource } from "../services/openrouter-model-source.js";
 
-export type ModelListScope = { source: OpenRouterModelSource | null } | { status: 400 | 409; body: { error: string; code?: string } };
+export type ModelListScope =
+  | { source: OpenRouterModelSource | null; settings?: EffectiveSettings }
+  | { status: 400 | 409; body: { error: string; code?: string } };
 
 /** Resolve a request's scope, or the refusal to answer with. `source: null` ⇒ the settings can't be read. */
 export function modelListScope(surface: OpenRouterSurface, apiProfile: unknown): ModelListScope {
   if (apiProfile !== undefined && typeof apiProfile !== "string") return { status: 400, body: { error: "apiProfile must be a string" } };
   try {
-    return { source: resolveOpenRouterModelSource(surface, apiProfile?.trim() || undefined) };
+    return resolveOpenRouterModelScope(surface, apiProfile?.trim() || undefined);
   } catch (err) {
     // A profile that doesn't exist: never answered with another profile's list.
     const refusal = apiProfileRefusal(err);

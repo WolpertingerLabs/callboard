@@ -68,17 +68,27 @@ export function openRouterModelSource(settings: EffectiveSettings, surface: Open
  * - Unreadable settings ⇒ null: the configured host is unknown, so nothing is fetched.
  * - A profile that doesn't exist throws `ApiProfileMissingError`; it is never
  *   answered with another profile's list.
+ *
+ * `settings` are the ones the source was read from, when it was.
  */
-export function resolveOpenRouterModelSource(surface: OpenRouterSurface, apiProfile?: string): OpenRouterModelSource | null {
+export function resolveOpenRouterModelScope(
+  surface: OpenRouterSurface,
+  apiProfile?: string,
+): { source: OpenRouterModelSource | null; settings?: EffectiveSettings } {
   try {
     const settings =
       surface === "openrouter"
         ? resolveEffectiveSettings({ kind: "background", ...(apiProfile && { openRouterProfile: apiProfile }) })
         : resolveEffectiveSettings({ kind: "new-chat", provider: surface, ...(apiProfile && { profile: apiProfile }) });
-    return openRouterModelSource(settings, surface);
+    return { source: openRouterModelSource(settings, surface), settings };
   } catch (err) {
-    if (err instanceof ApiProfileConfigError) return { baseUrl: OPENROUTER_DEFAULT_BASE_URL };
-    if (err instanceof SettingsUnreadableError) return null;
+    if (err instanceof ApiProfileConfigError) return { source: { baseUrl: OPENROUTER_DEFAULT_BASE_URL } };
+    if (err instanceof SettingsUnreadableError) return { source: null };
     throw err;
   }
+}
+
+/** {@link resolveOpenRouterModelScope}'s source alone. */
+export function resolveOpenRouterModelSource(surface: OpenRouterSurface, apiProfile?: string): OpenRouterModelSource | null {
+  return resolveOpenRouterModelScope(surface, apiProfile).source;
 }

@@ -102,7 +102,7 @@ export interface ReadAloudModelsResponse extends OpenRouterListInfo {
   models: ReadAloudModelInfo[];
   /**
    * What a blank setting uses, so the client need not hardcode it: {@link DEFAULT_READ_ALOUD_MODEL},
-   * or with `list: "key"` another one when the key can't use that.
+   * or with `list: "key"` another one when the key can't use that. With a voice saved, only one that has that voice.
    */
   defaultModel: string;
   /** The voice sent with `defaultModel` when none is configured; `""` when none is sent. */

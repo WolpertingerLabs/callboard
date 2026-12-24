@@ -273,7 +273,7 @@ voiceRouter.get("/speech/models", async (req, res) => {
   if (req.query.apiProfile !== undefined) {
     const scope = modelListScope("openrouter", req.query.apiProfile);
     if (!("source" in scope)) return res.status(scope.status).json(scope.body);
-    const scoped: ReadAloudModelsResponse = await getReadAloudModelCatalog(scope.source);
+    const scoped: ReadAloudModelsResponse = await getReadAloudModelCatalog(scope.source, scope.settings?.openRouterTtsVoice);
     return res.json(scoped);
   }
   const body: ReadAloudModelsResponse = {

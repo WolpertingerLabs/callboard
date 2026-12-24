@@ -23,7 +23,7 @@ import { provideAnthropicRoleModels, type AnthropicRoleModels } from "./anthropi
 import type { EffectiveSettings } from "./effective-settings.js";
 import { KEY_MODELS, awaitKeyList, getKeyList, peekKeyList, type KeyListResult } from "./openrouter-key-models.js";
 import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
-import type { ListWaitOptions } from "./openrouter-list-wait.js";
+import { sharedWait, type ListWaitOptions } from "./openrouter-list-wait.js";
 import {
   awaitOpenRouterCatalog,
   forceRefreshOpenRouterModels,
@@ -59,20 +59,21 @@ export function publicStatus(status: OpenRouterCatalogStatus, listReason: OpenRo
  * rejects.
  *
  * The public list loads alongside a key's list that isn't known yet, not after
- * it, so both fit in one wait.
+ * it, and one that has to be asked for afterwards gets what is left of the wait.
  */
 export async function getSurfaceCatalog(source: OpenRouterModelSource | null, opts: ListWaitOptions = { picker: true }): Promise<SurfaceCatalog> {
   if (!source) return { models: [], ...UNKNOWN_HOST };
+  const wait = sharedWait(opts);
   let publicList: ReturnType<typeof awaitOpenRouterCatalog> | undefined;
   let listReason: OpenRouterListInfo["listReason"] = "no-key";
   if (source.apiKey) {
     const keyed = { ...source, apiKey: source.apiKey };
-    if (!peekKeyList(keyed, KEY_MODELS)?.ok) publicList = awaitOpenRouterCatalog(source.baseUrl, opts);
-    const outcome = keyListOutcome(await awaitKeyList(keyed, KEY_MODELS, opts));
+    if (!peekKeyList(keyed, KEY_MODELS)?.ok) publicList = awaitOpenRouterCatalog(source.baseUrl, wait());
+    const outcome = keyListOutcome(await awaitKeyList(keyed, KEY_MODELS, wait()));
     if ("items" in outcome) return { models: outcome.items, ...outcome.status };
     listReason = outcome.listReason;
   }
-  const { models, ...status } = await (publicList ?? awaitOpenRouterCatalog(source.baseUrl, opts));
+  const { models, ...status } = await (publicList ?? awaitOpenRouterCatalog(source.baseUrl, wait()));
   return { models, ...publicStatus(status, listReason) };
 }
 

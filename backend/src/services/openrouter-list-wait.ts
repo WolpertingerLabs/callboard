@@ -62,6 +62,15 @@ export async function waitForList(state: FetchState, { known, failed }: { known:
   if (timedOut && state.inFlight === loading) state.gaveUp = true;
 }
 
+/**
+ * One total bound for lists waited on one after the other (a key's, then the
+ * public one that stands in for it): call the result for each wait's options.
+ */
+export function sharedWait(opts: ListWaitOptions): () => ListWaitOptions {
+  const end = Date.now() + Math.min(wait.coldMs, opts.capMs ?? Infinity);
+  return () => ({ ...opts, capMs: Math.max(0, end - Date.now()) });
+}
+
 /** Test-only: shorten the waits; no argument restores them. */
 export function setListWaitForTesting(next: Partial<typeof DEFAULT_WAIT> = DEFAULT_WAIT): void {
   wait = { ...wait, ...next };
