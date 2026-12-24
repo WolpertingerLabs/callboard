@@ -17,10 +17,12 @@
  * interval. Nothing synchronous reads it, and the only readers (Settings → API
  * and a transcription request) can wait.
  */
-import { DEFAULT_VOICE_MODEL, type VoiceModelInfo, type VoiceModelKind } from "shared";
+import { DEFAULT_VOICE_MODEL, type OpenRouterListInfo, type OpenRouterModelInfo, type VoiceModelInfo, type VoiceModelKind } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS, getOpenRouterModelsAsync } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
+import { KEY_MODELS, getKeyList, type KeyListing } from "./openrouter-key-models.js";
+import type { OpenRouterModelSource } from "./openrouter-model-source.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
 
 /** How long a successful transcription listing is served before re-fetching. */
@@ -29,29 +31,59 @@ export const VOICE_MODELS_TTL_MS = OPENROUTER_MODELS_TTL_MS;
 /** How long a failed listing is served before a read tries again. */
 export const VOICE_MODELS_RETRY_MS = OPENROUTER_MODELS_RETRY_MS;
 
+function parseTranscriptionModels(raw: readonly unknown[]): VoiceModelInfo[] {
+  return raw
+    .filter((m): m is Record<string, unknown> => m !== null && typeof m === "object")
+    .filter((m): m is Record<string, unknown> & { id: string } => typeof m.id === "string" && m.id.length > 0)
+    .map((m): VoiceModelInfo => ({ id: m.id, name: typeof m.name === "string" && m.name ? m.name : m.id, kind: "transcription" }));
+}
+
 const transcriptionListing = createOpenRouterListingCache<VoiceModelInfo>({
   path: "/models?output_modalities=transcription",
   label: "transcription models",
-  parse: (raw) =>
-    raw
-      .filter((m): m is Record<string, unknown> & { id: string } => typeof m.id === "string" && m.id.length > 0)
-      .map((m): VoiceModelInfo => ({ id: m.id, name: typeof m.name === "string" && m.name ? m.name : m.id, kind: "transcription" })),
+  parse: parseTranscriptionModels,
 });
+
+/** The transcription models one key can use. */
+const KEY_TRANSCRIPTION: KeyListing<VoiceModelInfo> = {
+  query: "?output_modalities=transcription",
+  label: "transcription models",
+  parse: parseTranscriptionModels,
+};
 
 /**
  * Every model voice input can use: transcription models first, then
  * audio-input chat models, each group sorted by id. A model listed by both
  * sources is kept once, as `transcription` — the dedicated endpoint is the one
- * built for the job. Never rejects.
+ * built for the job. Public lists; `baseUrl` as in the listing cache. Never rejects.
  */
-export async function getVoiceModelsAsync(): Promise<VoiceModelInfo[]> {
-  const [transcription, catalog] = await Promise.all([transcriptionListing.get(), getOpenRouterModelsAsync().catch(() => [])]);
-  const seen = new Set(transcription.items.map((m) => m.id));
+export async function getVoiceModelsAsync(baseUrl?: string): Promise<VoiceModelInfo[]> {
+  const [transcription, catalog] = await Promise.all([transcriptionListing.get(baseUrl), getOpenRouterModelsAsync(baseUrl).catch(() => [])]);
+  return mergeVoiceModels(transcription.items, catalog);
+}
+
+/**
+ * The voice models `source`'s key can use, else the public ones, labelled. Both
+ * halves come from the key's lists or neither does: half-filtered would read as
+ * filtered. `null` ⇒ the settings couldn't be read.
+ */
+export async function getVoiceModelCatalog(source: OpenRouterModelSource | null): Promise<{ models: VoiceModelInfo[] } & OpenRouterListInfo> {
+  if (!source) return { models: [] };
+  if (!source.apiKey) return { models: await getVoiceModelsAsync(source.baseUrl), list: "public", listReason: "no-key" };
+  const keyed = { ...source, apiKey: source.apiKey };
+  const [transcription, chat] = await Promise.all([getKeyList(keyed, KEY_TRANSCRIPTION), getKeyList(keyed, KEY_MODELS)]);
+  if (transcription.ok && chat.ok) return { models: mergeVoiceModels(transcription.items, chat.items), list: "key" };
+  const listReason = !transcription.ok ? transcription.reason : !chat.ok ? chat.reason : undefined;
+  return { models: await getVoiceModelsAsync(source.baseUrl), list: "public", listReason };
+}
+
+function mergeVoiceModels(transcription: VoiceModelInfo[], catalog: OpenRouterModelInfo[]): VoiceModelInfo[] {
+  const seen = new Set(transcription.map((m) => m.id));
   const chat = catalog
     .filter((m) => m.inputModalities?.includes("audio") && !m.id.startsWith("openrouter/") && !seen.has(m.id))
     .map((m): VoiceModelInfo => ({ id: m.id, name: m.name || m.id, kind: "chat" }));
   const byId = (a: VoiceModelInfo, b: VoiceModelInfo) => a.id.localeCompare(b.id);
-  return [...[...transcription.items].sort(byId), ...chat.sort(byId)];
+  return [...[...transcription].sort(byId), ...chat.sort(byId)];
 }
 
 /** The configured voice model slug, else {@link DEFAULT_VOICE_MODEL}. */

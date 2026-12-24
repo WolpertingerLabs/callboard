@@ -11,7 +11,7 @@ import { Router } from "express";
 import { getVisibleCodexCatalogAsync } from "../services/codex-models.js";
 
 import { resolveReasoningCapability } from "../services/reasoning-capabilities.js";
-import { resolveEffectiveSettings } from "../services/effective-settings.js";
+import { apiProfileRefusal, resolveEffectiveSettings } from "../services/effective-settings.js";
 
 export const codexRouter = Router();
 
@@ -26,16 +26,23 @@ codexRouter.get("/models", async (_req, res) => {
 
 codexRouter.get("/reasoning", async (req, res) => {
   try {
-    res.json(
+    return res.json(
       await resolveReasoningCapability({
         cwd: typeof req.query.cwd === "string" ? req.query.cwd : undefined,
         provider: typeof req.query.provider === "string" ? req.query.provider : undefined,
         model: typeof req.query.model === "string" ? req.query.model : undefined,
         // The picker describes a chat about to be started on this provider.
-        settings: resolveEffectiveSettings({ kind: "new-chat", provider: typeof req.query.provider === "string" ? req.query.provider : undefined }),
+        settings: resolveEffectiveSettings({
+          kind: "new-chat",
+          provider: typeof req.query.provider === "string" ? req.query.provider : undefined,
+          // The profile picked for it; omitted ⇒ the active one.
+          ...(typeof req.query.apiProfile === "string" && req.query.apiProfile.trim() && { profile: req.query.apiProfile }),
+        }),
       }),
     );
   } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : "Failed to resolve reasoning capabilities" });
+    const refusal = apiProfileRefusal(err);
+    if (refusal) return res.status(409).json({ error: refusal.message, code: refusal.code });
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to resolve reasoning capabilities" });
   }
 });

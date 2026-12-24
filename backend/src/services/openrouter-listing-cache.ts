@@ -14,7 +14,7 @@
  * Lazy only: no boot warm-up and no interval. Every consumer is a reader that
  * can wait (a Settings picker, a request about to call OpenRouter anyway).
  */
-import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { createLogger } from "../utils/logger.js";
@@ -32,8 +32,12 @@ export interface OpenRouterListing<T> {
 }
 
 export interface OpenRouterListingCache<T> {
-  /** The current listing, fetching first when stale or cold. Never rejects. */
-  get(): Promise<OpenRouterListing<T>>;
+  /**
+   * The current listing, fetching first when stale or cold. Never rejects.
+   * `baseUrl` names the host (Settings showing another profile's); omitted ⇒ the
+   * configured one. Always fetched without a key.
+   */
+  get(baseUrl?: string): Promise<OpenRouterListing<T>>;
   /** Drop the cached listing and any in-flight fetch (tests). */
   reset(): void;
 }
@@ -54,10 +58,17 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   /** Bumped on invalidation so a fetch for the previous host cannot overwrite the new one. */
   let generation = 0;
 
+  function urlFor(baseUrl?: string): string {
+    if (baseUrl === undefined) return resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
+    const base = plainApiBase(baseUrl);
+    if (base === null) throw new Error("not a plain http(s) URL");
+    return `${base}${opts.path}`;
+  }
+
   /** Never rejects: a failure resolves to the last known-good items. */
-  async function load(previous: T[]): Promise<OpenRouterListing<T>> {
+  async function load(previous: T[], baseUrl?: string): Promise<OpenRouterListing<T>> {
     try {
-      const url = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
+      const url = urlFor(baseUrl);
       const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
       const body = (await res.json()) as { data?: unknown };
@@ -77,10 +88,10 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   }
 
   /** Drop the cache when the resolved endpoint changes: it describes another host. */
-  function checkCacheEndpoint(): void {
+  function checkCacheEndpoint(baseUrl?: string): void {
     let endpoint: string;
     try {
-      endpoint = resolveOpenRouterApiUrl(opts.path, resolveEffectiveSettings({ kind: "background", ifUnreadable: "defaults" }));
+      endpoint = urlFor(baseUrl);
     } catch {
       endpoint = "invalid-endpoint";
     }
@@ -93,12 +104,12 @@ export function createOpenRouterListingCache<T>(opts: OpenRouterListingCacheOpti
   }
 
   return {
-    get() {
-      checkCacheEndpoint();
+    get(baseUrl) {
+      checkCacheEndpoint(baseUrl);
       if (cache && isFresh(cache)) return Promise.resolve(cache);
       if (!fetchPromise) {
         const gen = generation;
-        fetchPromise = load(cache?.items ?? [])
+        fetchPromise = load(cache?.items ?? [], baseUrl)
           .then((result) => {
             if (gen === generation) cache = result;
             return result;

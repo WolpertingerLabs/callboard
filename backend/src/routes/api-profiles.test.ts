@@ -123,9 +123,9 @@ describe("reading", () => {
     expect(status).toBe(200);
     // Default is always open; a named profile with no stored policy reads as contained.
     expect(body.profiles["claude-code"]).toEqual([
-      { id: "default", name: "Default", contentPolicy: "open" },
-      { id: "prof_a", name: "Alpha", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [] },
-      { id: "prof_b", name: "Beta", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [] },
+      { id: "default", name: "Default", contentPolicy: "open", usesOpenRouter: false },
+      { id: "prof_a", name: "Alpha", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [], usesOpenRouter: false },
+      { id: "prof_b", name: "Beta", openRouterProfileId: "none", contentPolicy: "contained", allowedHandoffProfiles: [], usesOpenRouter: false },
     ]);
     expect(body.profiles.openrouter[0]).toEqual({ id: "default", name: "Default" });
     expect(body.active).toEqual({ "claude-code": "default", codex: "default", pi: "default", openrouter: "default" });
@@ -316,7 +316,7 @@ describe("active, rename, delete and usage", () => {
 
   it("renames Default without changing its id, and frees the name again when cleared", async () => {
     const { body } = await call("PUT", "/profiles/claude-code/default-label", { label: "Regular" });
-    expect(body.profiles["claude-code"][0]).toEqual({ id: "default", name: "Regular", contentPolicy: "open" });
+    expect(body.profiles["claude-code"][0]).toEqual({ id: "default", name: "Regular", contentPolicy: "open", usesOpenRouter: false });
     expect((await call("POST", "/profiles/claude-code", { name: "regular" })).status).toBe(409);
     await call("PUT", "/profiles/claude-code/default-label", { label: "" });
     expect(onDisk().defaultApiProfileLabels).toBeUndefined();

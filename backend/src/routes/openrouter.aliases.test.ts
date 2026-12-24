@@ -52,7 +52,7 @@ function getModels(): Promise<{ code: number; body: any }> {
         return this;
       },
     };
-    void handler({} as Request, res as unknown as Response);
+    void handler({ query: {} } as Request, res as unknown as Response);
   });
 }
 

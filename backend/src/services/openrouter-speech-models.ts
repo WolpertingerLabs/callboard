@@ -18,10 +18,12 @@
  * rate is documented nowhere), so a model whose formats exclude mp3 is listed
  * with `mp3: false` and refused before anything is billed.
  */
-import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo } from "shared";
+import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type OpenRouterListInfo, type ReadAloudModelInfo } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
+import { getKeyList, type KeyListing } from "./openrouter-key-models.js";
+import type { OpenRouterModelSource } from "./openrouter-model-source.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
 
 /** How long a successful listing is served before re-fetching. */
@@ -95,6 +97,19 @@ const pricingListing = createOpenRouterListingCache({
   parse: parsePricing,
 });
 
+/** The speech models one key can use, with that key's per-character price where there is one. */
+const KEY_SPEECH: KeyListing<{ id: string; pricePerMillionChars?: number }> = {
+  query: "?output_modalities=speech",
+  label: "speech models",
+  parse: (raw) => {
+    const entries = raw.map(asObject).filter((m): m is Record<string, unknown> => m !== undefined);
+    const prices = new Map(parsePricing(entries).map((p) => [p.id, p.pricePerMillionChars]));
+    return entries
+      .filter((m): m is Record<string, unknown> & { id: string } => typeof m.id === "string" && m.id.length > 0)
+      .map((m) => ({ id: m.id, ...(prices.has(m.id) && { pricePerMillionChars: prices.get(m.id) }) }));
+  },
+};
+
 /** What the server sends as `voice` when none is configured; `null` = omit it. */
 function defaultVoiceFor(id: string, voices: string[] | null): string | null {
   if (!voices || voices.length === 0) return null;
@@ -106,8 +121,8 @@ function defaultVoiceFor(id: string, voices: string[] | null): string | null {
  * Every speech model OpenRouter lists, sorted by id — PCM-only ones included
  * (`mp3: false`) so Settings can show them as unsupported. Never rejects.
  */
-export async function getReadAloudModelsAsync(): Promise<ReadAloudModelInfo[]> {
-  const [models, prices] = await Promise.all([speechListing.get(), pricingListing.get()]);
+export async function getReadAloudModelsAsync(baseUrl?: string): Promise<ReadAloudModelInfo[]> {
+  const [models, prices] = await Promise.all([speechListing.get(baseUrl), pricingListing.get(baseUrl)]);
   const priceById = new Map(prices.items.map((p) => [p.id, p.pricePerMillionChars]));
   return models.items
     .map((m): ReadAloudModelInfo => {
@@ -115,6 +130,32 @@ export async function getReadAloudModelsAsync(): Promise<ReadAloudModelInfo[]> {
       return { ...m, defaultVoice: defaultVoiceFor(m.id, m.voices), ...(price !== undefined ? { pricePerMillionChars: price } : {}) };
     })
     .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * The speech models `source`'s key can use, at that key's prices, else the public
+ * ones, labelled. OpenRouter has no per-key version of the listing that carries
+ * voices and formats, so those come from the public one, matched by id. `null` ⇒
+ * the settings couldn't be read.
+ */
+export async function getReadAloudModelCatalog(source: OpenRouterModelSource | null): Promise<{ models: ReadAloudModelInfo[] } & OpenRouterListInfo> {
+  if (!source) return { models: [] };
+  const [all, keyed] = await Promise.all([
+    getReadAloudModelsAsync(source.baseUrl),
+    source.apiKey ? getKeyList({ ...source, apiKey: source.apiKey }, KEY_SPEECH) : undefined,
+  ]);
+  if (!keyed) return { models: all, list: "public", listReason: "no-key" };
+  if (!keyed.ok) return { models: all, list: "public", listReason: keyed.reason };
+  const allowed = new Map(keyed.items.map((m) => [m.id, m.pricePerMillionChars]));
+  return {
+    models: all
+      .filter((m) => allowed.has(m.id))
+      .map(({ pricePerMillionChars: _public, ...m }) => {
+        const price = allowed.get(m.id);
+        return { ...m, ...(price !== undefined && { pricePerMillionChars: price }) };
+      }),
+    list: "key",
+  };
 }
 
 /** The configured read-aloud model slug, else {@link DEFAULT_READ_ALOUD_MODEL}. */
