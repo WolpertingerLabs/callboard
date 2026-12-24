@@ -96,25 +96,44 @@ optional `openRouterProfile`; an unknown id throws `ApiProfileMissingError`.
 
 ### Fetch rules
 
-- Refuse a base URL that isn't http(s) or carries credentials, query or hash
-  (the existing check). Refuse a key with control or non-ASCII characters.
+- Refuse a base URL that isn't http(s) or carries credentials, a query or a hash,
+  a bare trailing `?` or `#` included: the path would become part of it. Refuse a key with control or non-ASCII characters.
 - `redirect: "manual"`: any redirect is a failure, never followed with a key.
 - Pagination: follow `links.next` only on the same origin and path, at most 10
   pages. If a page fails, the whole listing fails: a partial list would look
   like a filter.
-- Logs carry only surface, reason and HTTP status.
+- Logs carry only surface, reason, HTTP status and the host's origin, for public
+  fetches too: a gateway's path can hold a token.
+- An id on two pages is kept once.
+
+### How long anything waits: `openrouter-list-wait.ts`
+
+One rule for every list (a key's, a host's public one, speech voices) and every
+run path (Claude, pi, voice, read aloud):
+
+| The list | A turn waits |
+|---|---|
+| Fresh | Not at all |
+| Latest attempt failed, or a wait for it timed out | Not at all |
+| Aged out, latest attempt succeeded | At most 1 s, then uses the old one |
+| Never fetched | At most 5 s |
+
+The fetch goes on in the background and is retried when due, but only a success
+makes turns wait again, so one outage costs one wait per list. Waits are measured
+from when the fetch started. Lists needed together load at the same time, so they
+share one wait. A picker waits at most 5 s for anything that isn't fresh.
 
 ### Claude role defaults
 
 `latestAnthropicRoleModels` takes the settings and reads that key's list. The env
 builder is synchronous, so the three callers that send content (`claude.ts`,
-`quick-completion.ts`, `chat-model-completion.ts`) first await a warm-up of at
-most 5 s, only when routed with a stored key, a role field is blank, and the
-entry is stale or missing.
+`quick-completion.ts`, `chat-model-completion.ts`) first await a warm-up under the
+rule above, only when routed with a stored key and with a role field blank.
 
 - Key's list known: newest model it allows for the role. If it allows none, set
   nothing, because a public pick would name a model the key can't use.
-- Key's list unknown (any fallback in section 4): public pick, as today.
+- Key's list unknown (any fallback in section 4): the pick from the public list of
+  the *same host*, never the account-wide host's. The warm-up loads it alongside.
 
 Rejected: using `~anthropic/claude-opus-latest`, which OpenRouter resolves per
 key. Claude Code infers model features from the name, so that is a riskier change.
@@ -123,9 +142,33 @@ key. Claude Code infers model features from the name, so that is a riskier chang
 
 - Key's list known: exactly those ids, using pi's name, description and efforts
   where pi has the model. pi-only ids are dropped.
-- Otherwise: pi's list plus the public overlay, as today.
-- A keyed picker read waits at most 5 s, then answers with the labelled public
-  list; the fetch continues and the next open is filtered.
+- Otherwise: pi's list plus the public overlay.
+- For a request that names a profile, "pi's list" is the one its package ships, not
+  the shared `models-store.json`, which holds what the last keyed turn narrowed it
+  to: another key's models and descriptions.
+- A run waits for the key's list only when pi doesn't know the model itself, and at
+  most 1 s when the public entry is in hand: the key's only refines the price.
+
+### Voice and read-aloud defaults
+
+A blank model setting means today's fixed default if the key can use it, or if the
+key's list is empty or unknown. Otherwise:
+
+- Voice: the first model of the key's list as shown (transcription models by id,
+  then chat models by id).
+- Read aloud: the first by id that answers mp3 and names its voices, with its first
+  voice; else the first that answers mp3, with no voice sent. A saved voice is kept
+  if that model has it.
+
+Scoped responses report this as `defaultModel` / `defaultVoice`, from the function
+the run uses. A saved model is never changed.
+
+### Two things left as they are
+
+- A forced refresh joins a fetch already running, as the public catalog does. Its
+  answer can predate the press by a few seconds.
+- `POST /api/models/refresh` says `ok: true` with a rejected key: what the picker
+  will show, the public list, was fetched. The list response carries the reason.
 
 ## 4. Fallback rules
 
@@ -135,8 +178,9 @@ key. Claude Code infers model features from the name, so that is a riskier chang
 |---|---|---|---|
 | No key (or only an environment one) | Public | `no-key` | Pickers must work before setup |
 | 401 / 403, or malformed key | Public; this key's old list is dropped | `key-rejected` | The old list no longer describes what it can use |
-| 404 / 405, or 200 without a `data` array | Public | `unsupported` | The gateway has no such endpoint; not an error |
-| 429, 5xx, timeout, network, redirect | This key's last good list, `refreshFailed`; if none, public | none / `unavailable` | Temporary; the last list is still the best answer |
+| 404 / 405, or 200 without a `data` array; never had a list | Public | `unsupported` | The gateway has no such endpoint; not an error |
+| The same, after a list for this key | Last good list, `refreshFailed` | none | The endpoint exists, so this is temporary |
+| 429, 5xx, timeout, network, redirect, or the public voices listing (read aloud) failing | This key's last good list, `refreshFailed`; if none, public | none / `unavailable` | Temporary; the last list is still the best answer |
 | 200 with no tool-calling models | Empty list | filtered | True answer; showing public would hide it |
 | Settings unreadable | Empty, `refreshFailed` | none | The configured host is unknown (current rule) |
 | Named profile missing | 409 with the existing code | n/a | Never another profile's list |
@@ -167,12 +211,12 @@ All optional; nothing existing changes meaning. `stream.ts` isn't touched.
 | `GET /api/openrouter/models` | Query `provider` (`claude-code`, `codex`, `openrouter`), `apiProfile` |
 | `GET /api/pi/models` | Query `apiProfile` |
 | `GET /api/voice/models`, `/voice/speech/models` | Query `apiProfile` (an OpenRouter profile) |
-| Those four responses | `list?: "key" \| "public"`, `listReason?` |
+| Those four responses | `list?: "key" \| "public"`, `listReason?`. With an `apiProfile`, the voice ones' `defaultModel` / `defaultVoice` follow the key's list (`defaultVoice` is `""` when none is sent) |
 | `GET /api/openrouter/models?provider=claude-code` | `roleDefaults?: { opus?, sonnet?, haiku? }` |
 | `POST /api/models/refresh` | Body `surface?`, `apiProfile?`; throttled per cache entry |
 | `GET /api/codex/reasoning` | Query `apiProfile` |
 | `GET /api/agent-settings/profiles` rows | `usesOpenRouter?`, `piProviderId?` |
-| MCP `list_openrouter_models` | Inputs `provider?`, `apiProfile?`; output `list`, `listReason?` |
+| MCP `list_openrouter_models` | Inputs `provider?`, `apiProfile?`; output `list`, `listReason?`, `refreshFailed?` |
 
 A request without the new parameters gets today's public list. That matters for
 old tabs: they use one list for every picker, so filtering it by any single key
@@ -217,7 +261,8 @@ and one live `/models/user` check through mcp-proxy.
 - Retrying a gateway's plain `/models` with the key when `/models/user` is missing.
 - Filtering by a key typed but not saved.
 - Persisting lists to disk, or a background timer for keyed lists.
-- pi's own shared `models-store.json`.
+- Changing what pi writes to its shared `models-store.json`; pickers for a profile
+  just don't read it.
 
 ## 10. Decisions
 
@@ -235,8 +280,7 @@ and one live `/models/user` check through mcp-proxy.
 Added on approval:
 
 - The warm-up wait is measured from when the *fetch* started, not when the turn
-  did. Turns that arrive after that deadline go straight through, and the failed
-  fetch then keeps the entry quiet for the 60 s retry window.
+  did (since round 1 of review, under the rule in section 3).
 - `GET /api/openrouter/models?provider=claude-code` also returns `roleDefaults?`,
   computed by the function the env builder uses, so Settings (PR 2) can show
   exactly what will be set instead of computing its own.
