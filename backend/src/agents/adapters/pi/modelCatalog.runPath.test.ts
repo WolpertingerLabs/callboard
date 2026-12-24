@@ -192,34 +192,43 @@ describe("resolvePiModelForRun", () => {
       expect(model).toMatchObject({ cost: { input: 0 } });
     });
 
-    it("waits no more than the optional second for the key's price when the public one is in hand, and once per outage", async () => {
-      setListWaitForTesting({ coldMs: 2000, staleMs: 100 });
-      setKeyListFetchMsForTesting(150);
-      await getOpenRouterModelsAsync(DEFAULT_ROOT);
-      fetchMock.mockImplementation((url: string, init?: RequestInit) =>
-        String(url).endsWith("/models/user")
-          ? new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("timeout"))))
-          : Promise.resolve(catalogResponse()),
-      );
-      let now = Date.now();
-      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-      try {
-        const waits: number[] = [];
-        for (let turn = 0; turn < 3; turn++) {
-          const started = performance.now();
-          const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
-          waits.push(performance.now() - started);
-          expect(model?.cost.input).toBeCloseTo(2, 10);
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          now += 2 * 60_000;
+    it.each([true, false])(
+      "waits no more than the optional second for the key's price when the public one is in hand, and once per outage (an earlier good list: %s)",
+      async (hadList) => {
+        setListWaitForTesting({ coldMs: 2000, staleMs: 100 });
+        setKeyListFetchMsForTesting(150);
+        await getOpenRouterModelsAsync(DEFAULT_ROOT);
+        let now = Date.now();
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        if (hadList) {
+          answer(() => Response.json({ data: [entry("0.000007")] }));
+          await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
+          now += 61 * 60_000;
+          await getOpenRouterModelsAsync(DEFAULT_ROOT);
         }
-        expect(waits[0]).toBeGreaterThanOrEqual(90);
-        expect(waits[0]).toBeLessThan(500);
-        expect(Math.max(...waits.slice(1))).toBeLessThan(75);
-      } finally {
-        clock.mockRestore();
-      }
-    });
+        fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+          String(url).endsWith("/models/user")
+            ? new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("timeout"))))
+            : Promise.resolve(catalogResponse()),
+        );
+        try {
+          const waits: number[] = [];
+          for (let turn = 0; turn < 3; turn++) {
+            const started = performance.now();
+            const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
+            waits.push(performance.now() - started);
+            expect(model?.cost.input).toBeCloseTo(hadList ? 7 : 2, 10);
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            now += 2 * 60_000;
+          }
+          expect(waits[0]).toBeGreaterThanOrEqual(90);
+          expect(waits[0]).toBeLessThan(500);
+          expect(Math.max(...waits.slice(1))).toBeLessThan(75);
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
 
     it("waits once, not every turn, when neither list can be had", async () => {
       setListWaitForTesting({ coldMs: 150 });
