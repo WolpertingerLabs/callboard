@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { OpenRouterListScope, OpenRouterModelInfo, OpenRouterModelAliasInfo } from "../api";
 import { useOpenRouterModelCatalog } from "../hooks/useModelCatalog";
 import { useFitDropdown } from "../hooks/useFitDropdown";
-import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useModelListFooter } from "./ModelListFooter";
+import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useListHighlight, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -78,7 +78,6 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
   const models = catalog.data?.models ?? NO_MODELS;
   const aliases = catalog.data?.aliases ?? NO_ALIASES;
   const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const footer = useModelListFooter(catalog, open);
   const listId = useId();
@@ -114,8 +113,10 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
     return entries.slice(0, MAX_RESULTS);
   }, [models, aliases, value, priorityPrefix]);
 
+  const [highlight, setHighlight] = useListHighlight(catalog.key, matches.length);
+
   // Keep the dropdown (and its footer) inside whatever box clips it.
-  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? ""}`);
+  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? catalog.loadFailed ?? ""}`);
 
   const select = (entry: Entry) => {
     onChange(entry.kind === "alias" ? entry.alias.alias : entry.model.id);
@@ -165,7 +166,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
         aria-autocomplete="list"
         aria-expanded={open && catalog.key !== null}
         aria-controls={`${listId}-list`}
-        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open)}
+        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open && catalog.key !== null)}
         aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle}
       />

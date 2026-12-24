@@ -53,6 +53,12 @@ export interface ModelCatalogSnapshot<T> extends OpenRouterListInfo {
   refreshFailed: boolean;
   refreshing: boolean;
   /**
+   * Why there is no list: the last read failed, or the API profile it was asked
+   * for doesn't exist (`profile-gone`). Only set while `data` is null and no
+   * read is running, so a null `data` without it means "still loading".
+   */
+  loadFailed?: "failed" | "profile-gone";
+  /**
    * The last explicit refresh's result: `checked` when the daemon answered from
    * a refresh that had just run (throttled or joined), so the picker can say
    * "checked moments ago" rather than claim a fetch it did not make.
@@ -119,14 +125,15 @@ const entries = new Map<ModelCatalogKey, Entry>();
  */
 let refreshUnsupported = false;
 
-let subscribedToSettings = false;
+/** Set once subscribed to settings saves; undoes it. */
+let unsubscribeFromSettings: (() => void) | null = null;
 
 /** Subscribe to settings/profile saves the first time a catalog is used (lazily, so modules that mock the api stay importable). */
 function subscribeToSettingsSaves(): void {
-  if (subscribedToSettings) return;
-  subscribedToSettings = true;
+  if (unsubscribeFromSettings) return;
+  unsubscribeFromSettings = () => {};
   try {
-    onSystemInfoStale(() => invalidateModelCatalogs("settings"));
+    unsubscribeFromSettings = onSystemInfoStale(() => invalidateModelCatalogs("settings"));
   } catch {
     // An api module without the hook (a test double): no invalidation to wire.
   }
@@ -151,6 +158,7 @@ function update(entry: Entry, patch: Partial<ModelCatalogSnapshot<unknown>>): vo
 function applyLoaded(loaded: Loaded<unknown>): Partial<ModelCatalogSnapshot<unknown>> {
   return {
     data: loaded.data,
+    loadFailed: undefined,
     fetchedAt: loaded.fetchedAt,
     refreshFailed: loaded.refreshFailed === true,
     list: loaded.list,
@@ -158,10 +166,16 @@ function applyLoaded(loaded: Loaded<unknown>): Partial<ModelCatalogSnapshot<unkn
   };
 }
 
-/** What a failed read changes: a per-key list whose API profile no longer exists (409) is nobody's, so it goes. */
-function dropIfProfileGone(entry: Entry, err: unknown): Partial<ModelCatalogSnapshot<unknown>> | null {
-  if (!entry.spec.perKey || (err as { status?: unknown } | null)?.status !== 409) return null;
-  return { data: null, fetchedAt: undefined, list: undefined, listReason: undefined };
+/**
+ * What a failed read changes. A list already shown stays, except a per-key one
+ * whose API profile no longer exists (409): it is nobody's, so it goes. With no
+ * list to show, the failure is recorded, so the picker doesn't look as if it
+ * were still loading.
+ */
+function afterFailedRead(entry: Entry, err: unknown): Partial<ModelCatalogSnapshot<unknown>> | null {
+  if (entry.spec.perKey && (err as { status?: unknown } | null)?.status === 409)
+    return { data: null, loadFailed: "profile-gone", fetchedAt: undefined, list: undefined, listReason: undefined };
+  return entry.snapshot.data === null ? { loadFailed: "failed" } : null;
 }
 
 /**
@@ -182,6 +196,7 @@ function revalidate(entry: Entry, force = false): Promise<void> {
   const owed = entry.fresh;
   const fresh = owed || entry.snapshot.data !== null;
   entry.fresh = false;
+  if (entry.snapshot.loadFailed) update(entry, { loadFailed: undefined }); // trying again
   const run = entry.spec
     .load(fresh)
     .then((loaded) => {
@@ -191,8 +206,8 @@ function revalidate(entry: Entry, force = false): Promise<void> {
     })
     .catch((err: unknown) => {
       if (owed) entry.fresh = true; // still owed a fresh read (after a save or Recheck)
-      const dropped = seq === entry.seq ? dropIfProfileGone(entry, err) : null;
-      if (dropped) update(entry, dropped);
+      const patch = seq === entry.seq ? afterFailedRead(entry, err) : null;
+      if (patch) update(entry, patch);
     })
     .finally(() => {
       if (entry.loading === run) entry.loading = null;
@@ -205,7 +220,7 @@ async function refreshEntry(entry: Entry): Promise<void> {
   if (entry.snapshot.refreshing) return;
   const seq = ++entry.seq;
   entry.refreshSeq = seq;
-  update(entry, { refreshing: true });
+  update(entry, { refreshing: true, loadFailed: undefined });
   let result: Awaited<ReturnType<typeof refreshModelCatalog>> | null = null;
   try {
     if (entry.spec.refresh && !refreshUnsupported) {
@@ -231,8 +246,7 @@ async function refreshEntry(entry: Entry): Promise<void> {
   } catch (err) {
     // Network error: keep the list, say it failed. No error text is shown — it
     // says nothing actionable here.
-    if (seq === entry.seq)
-      update(entry, { ...dropIfProfileGone(entry, err), refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
+    if (seq === entry.seq) update(entry, { ...afterFailedRead(entry, err), refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
   } finally {
     if (seq !== entry.seq && seq === entry.refreshSeq && entry.snapshot.refreshing) update(entry, { refreshing: false });
   }
@@ -285,7 +299,8 @@ export function refreshOpenModelCatalogs(): void {
 export function resetModelCatalogsForTesting(): void {
   entries.clear();
   refreshUnsupported = false;
-  subscribedToSettings = false;
+  unsubscribeFromSettings?.();
+  unsubscribeFromSettings = null;
 }
 
 export interface ModelCatalog<T> extends ModelCatalogSnapshot<T> {

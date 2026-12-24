@@ -34,7 +34,8 @@ export default function HarnessModelSelector({ provider, listing, apiProfile, fa
   if (provider === "pi") {
     return <PiModelSelector {...field} providerId={source.piProviderId ?? fallbackPiProviderId} apiProfile={apiProfile} compact={compact} />;
   }
-  if (openRouter ?? source.openRouter) {
+  // Not known yet: just the field. The engine's own list would be a guess too.
+  if (apiProfile === null || (openRouter ?? source.openRouter)) {
     const scope = apiProfile === null ? null : { surface: provider, apiProfile };
     return <OpenRouterModelSelector {...field} scope={scope} priorityPrefix={provider === "codex" ? "openai/" : "anthropic/"} />;
   }

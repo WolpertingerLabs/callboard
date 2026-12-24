@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useEffect, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type SetStateAction } from "react";
 import type { OpenRouterListInfo } from "shared/types/index.js";
 import type { ModelCatalog, ModelCatalogSnapshot } from "../hooks/useModelCatalog";
 import { visuallyHidden } from "../utils/visuallyHidden";
@@ -62,6 +62,18 @@ export function listLabel({ list, listReason }: OpenRouterListInfo): string | un
   return reason ? `All OpenRouter models (${reason})` : "All OpenRouter models";
 }
 
+const PROFILE_GONE = "This API profile no longer exists";
+
+/** Whose list it is, or that the profile it was asked for is gone: the line above the refresh row. */
+function listStatus(catalog: ModelCatalogSnapshot<unknown>): string | undefined {
+  return catalog.loadFailed === "profile-gone" ? PROFILE_GONE : listLabel(catalog);
+}
+
+/** What a screen reader hears for a list that couldn't be had at all. */
+function loadFailedText({ loadFailed }: ModelCatalogSnapshot<unknown>): string {
+  return `${loadFailed === "profile-gone" ? `${PROFILE_GONE}. ` : ""}Couldn't load the model list.`;
+}
+
 /**
  * What to say in place of rows when a labelled list shows none, so that a
  * short per-key list doesn't read as a broken picker: the field is free text,
@@ -70,7 +82,7 @@ export function listLabel({ list, listReason }: OpenRouterListInfo): string | un
 export function emptyListNote(catalog: ModelCatalogSnapshot<unknown>, count: number, query: string): string | undefined {
   if (count > 0 || !listLabel(catalog)) return undefined;
   const typed = query.trim();
-  if (typed) return `“${typed}” isn't in this list. It will be used as typed.`;
+  if (typed) return `“${typed}” isn't in this list. You can still use it.`;
   return catalog.list === "key"
     ? "This key has no models that support tool calling. You can still type a model ID."
     : "Nothing listed. You can still type a model ID.";
@@ -92,6 +104,10 @@ export interface FooterText {
 
 /** What the footer says for a catalog state. Pure, so every state is testable. */
 export function footerText(catalog: ModelCatalogSnapshot<unknown>, now: number, compact = false): FooterText {
+  if (catalog.data === null) {
+    if (!catalog.loadFailed) return { action: "Loading…", tone: "busy", spoken: "Loading the model list…" };
+    return { action: compact ? "Failed" : "Couldn't load", retry: true, tone: "failed", spoken: `${loadFailedText(catalog)} Press Enter to retry.` };
+  }
   if (catalog.refreshing) return { action: "Refreshing…", tone: "busy", spoken: "Refreshing the model list…" };
   const label = listLabel(catalog);
   const whose = label ? `${label}. ` : "";
@@ -112,8 +128,6 @@ export function footerText(catalog: ModelCatalogSnapshot<unknown>, now: number, 
     detail = compact ? "checked" : "checked moments ago";
   } else if (age) {
     detail = compact ? age : `updated ${age}`;
-  } else if (catalog.data === null) {
-    detail = compact ? undefined : "not loaded yet";
   }
   return { action, detail, tone: "normal", spoken: `${whose}Refresh the model list${detail ? `, ${detail}` : ""}. Press Enter to refresh.` };
 }
@@ -208,6 +222,7 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     const ours = startedAt !== null && catalog.outcomeAt !== undefined && catalog.outcomeAt >= startedAt;
     const outcomeIsLatest = ours && (activeAt === null || catalog.outcomeAt! >= activeAt);
     if (catalog.refreshing && startedAt !== null) announcement = OUTCOME_ANNOUNCEMENT.refreshing;
+    else if (catalog.loadFailed && (activeAt === null || outcomeIsLatest)) announcement = loadFailedText(catalog);
     else if (catalog.outcome && outcomeIsLatest) announcement = [OUTCOME_ANNOUNCEMENT[catalog.outcome], listLabel(catalog)].filter(Boolean).join(" ");
     else if (activeAt !== null) announcement = footerText(catalog, activeAt).spoken;
   }
@@ -281,9 +296,16 @@ interface FooterProps {
   query?: string;
 }
 
-/** The DOM id of the footer's label and note, for the combobox's `aria-describedby`; undefined when there is nothing to describe. */
+/** The footer's label or status, and note, as one text for the combobox's description. */
+function listInfo(catalog: ModelCatalogSnapshot<unknown>, note?: string): string | undefined {
+  if (catalog.data === null) return catalog.loadFailed ? loadFailedText(catalog) : "Loading the model list…";
+  const label = listLabel(catalog);
+  return label && [label, note].filter(Boolean).join(". ");
+}
+
+/** The DOM id of {@link listInfo}'s text, for the combobox's `aria-describedby`; undefined when there is nothing to describe. */
 export function listInfoId(footerId: string, catalog: ModelCatalogSnapshot<unknown>, open: boolean): string | undefined {
-  return open && listLabel(catalog) ? `${footerId}-info` : undefined;
+  return open && listInfo(catalog) ? `${footerId}-info` : undefined;
 }
 
 const toneColor: Record<FooterTone, string> = {
@@ -295,8 +317,9 @@ const toneColor: Record<FooterTone, string> = {
 /** The footer: whose list this is, then the refresh row. Lives inside the dropdown, after (not inside) the listbox. */
 export function ModelListFooter({ id, catalog, state, compact = false, count = 0, query = "" }: FooterProps) {
   const text = footerText(catalog, state.now, compact);
-  const label = listLabel(catalog);
+  const label = listStatus(catalog);
   const note = emptyListNote(catalog, count, query);
+  const info = listInfo(catalog, note);
   const style: CSSProperties = {
     display: "flex",
     alignItems: "center",
@@ -367,9 +390,9 @@ export function ModelListFooter({ id, catalog, state, compact = false, count = 0
           )}
         </button>
       </div>
-      {label && (
+      {info && (
         <div id={`${id}-info`} hidden>
-          {[label, note].filter(Boolean).join(". ")}
+          {info}
         </div>
       )}
     </>
@@ -396,4 +419,22 @@ function Spinner() {
 /** DOM id of the listbox option at `index`, for `aria-activedescendant`. */
 export function optionId(listId: string, index: number): string {
   return `${listId}-opt-${index}`;
+}
+
+/**
+ * The picker's highlighted row. Back to the first when the list is another
+ * scope's (`listKey`) or no longer has that row: a highlight past the end shows
+ * nothing, makes Enter do nothing, and sends the next ↓ to the footer.
+ */
+export function useListHighlight(listKey: string | null, count: number): [number, Dispatch<SetStateAction<number>>] {
+  const [highlight, setHighlight] = useState(0);
+  const [prevKey, setPrevKey] = useState(listKey);
+  // Adjusted during render, so no frame shows (or acts on) the stale row.
+  if (prevKey !== listKey) {
+    setPrevKey(listKey);
+    setHighlight(0);
+  } else if (count > 0 && highlight >= count) {
+    setHighlight(0);
+  }
+  return [highlight, setHighlight];
 }

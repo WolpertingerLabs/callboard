@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { usePiModelCatalog } from "../hooks/useModelCatalog";
 import { useFitDropdown } from "../hooks/useFitDropdown";
-import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useModelListFooter } from "./ModelListFooter";
+import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useListHighlight, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -102,7 +102,6 @@ const rowLabelStyle: React.CSSProperties = {
  */
 export default function PiModelSelector({ id, value, onChange, placeholder, providerId, apiProfile, compact = false }: Props) {
   const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const effectiveProviderId = providerId?.trim() || DEFAULT_PROVIDER_ID;
@@ -132,8 +131,10 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
     return { matches: filtered.slice(0, MAX_RESULTS), totalMatched: filtered.length };
   }, [models, value]);
 
+  const [highlight, setHighlight] = useListHighlight(catalog.key, matches.length);
+
   // Keep the dropdown (and its footer) inside whatever box clips it.
-  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? ""}`);
+  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? catalog.loadFailed ?? ""}`);
 
   const select = (model: PiModelOption) => {
     onChange(model.value);
@@ -183,7 +184,7 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
         aria-autocomplete="list"
         aria-expanded={open && catalog.key !== null}
         aria-controls={`${listId}-list`}
-        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open)}
+        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open && catalog.key !== null)}
         aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle(compact)}
       />

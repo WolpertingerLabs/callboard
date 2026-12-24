@@ -31,6 +31,11 @@ export function modelPickerSource(input: {
   const provider = apiProfileProviderOf(input.provider);
   const id = input.apiProfile || listing?.active[provider];
   const row = listing?.profiles[provider]?.find((p) => p.id === id);
+  // A deleted profile, on a daemon that says how each one is routed: ask for its
+  // OpenRouter list, which the daemon refuses by saying the profile is gone,
+  // rather than show the active profile's kind of list for it.
+  const rows = listing?.profiles[provider];
+  if (id && !row && rows?.some((p) => p.usesOpenRouter !== undefined)) return { openRouter: true, ...(provider === "pi" && { piProviderId: "openrouter" }) };
   const activeRoute = provider === "codex" ? fallback.codexUseOpenRouter : provider === "claude-code" ? fallback.claudeCodeUseOpenRouter : undefined;
   return { openRouter: row?.usesOpenRouter ?? Boolean(activeRoute), ...(row?.piProviderId && { piProviderId: row.piProviderId }) };
 }

@@ -91,8 +91,17 @@ describe("footerText", () => {
     expect(footerText(checked, NOW + 2 * MIN).detail).toBe("updated 2 min ago");
   });
 
-  it("not loaded yet, and plain 'Refresh list' against an older daemon that sends no time", () => {
-    expect(footerText({ ...base, data: null }, NOW).detail).toBe("not loaded yet");
+  it("no list yet: loading, a failed load and a deleted profile each say so, on screen and spoken", () => {
+    const say = (loadFailed?: "failed" | "profile-gone") => {
+      const t = footerText({ ...base, data: null, loadFailed }, NOW);
+      return [t.action, t.retry, t.tone, t.spoken];
+    };
+    expect(say()).toEqual(["Loading…", undefined, "busy", "Loading the model list…"]);
+    expect(say("failed")).toEqual(["Couldn't load", true, "failed", "Couldn't load the model list. Press Enter to retry."]);
+    expect(say("profile-gone")[3]).toBe("This API profile no longer exists. Couldn't load the model list. Press Enter to retry.");
+  });
+
+  it("plain 'Refresh list' against an older daemon that sends no time", () => {
     expect(footerText(base, NOW).detail).toBeUndefined();
   });
 
