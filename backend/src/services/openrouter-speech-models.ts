@@ -120,10 +120,11 @@ function defaultVoiceFor(id: string, voices: string[] | null): string | null {
 
 /**
  * Every speech model OpenRouter lists, sorted by id — PCM-only ones included
- * (`mp3: false`) so Settings can show them as unsupported. Never rejects.
+ * (`mp3: false`) so Settings can show them as unsupported. `baseUrl` names the
+ * host; omitted ⇒ the account-wide one. Never rejects.
  */
-export async function getReadAloudModelsAsync(): Promise<ReadAloudModelInfo[]> {
-  const [models, prices] = await Promise.all([speechListing.get(), pricingListing.get()]);
+export async function getReadAloudModelsAsync(baseUrl?: string): Promise<ReadAloudModelInfo[]> {
+  const [models, prices] = await Promise.all([speechListing.get(baseUrl), pricingListing.get(baseUrl)]);
   return withPrices(models.items, prices.items);
 }
 
@@ -212,7 +213,7 @@ export async function resolveReadAloudChoice(
   }
   // The default is known to be mp3-capable with a fixed voice; anything else
   // is looked up (capped) so a PCM-only model is refused before it is billed.
-  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, signal);
+  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, baseUrl, signal);
   return { model, info, voice: await resolveReadAloudVoice(model, settings, signal, info) };
 }
 
@@ -223,12 +224,12 @@ export function resolveReadAloudModel(settings: EffectiveSettings): string {
 }
 
 /**
- * `id`'s listing entry, or `null` when the listing cannot place it — a custom
+ * `id`'s entry in the public listing of the host it will be sent to, or `null` when the listing cannot place it — a custom
  * slug, or a listing that has not loaded within
  * {@link SPEECH_MODEL_LOOKUP_TIMEOUT_MS}. Rejects with an `AbortError` as soon
  * as `signal` aborts; the listing fetch itself carries on and warms the cache.
  */
-export async function lookupReadAloudModel(id: string, signal?: AbortSignal): Promise<ReadAloudModelInfo | null> {
+export async function lookupReadAloudModel(id: string, baseUrl: string, signal?: AbortSignal): Promise<ReadAloudModelInfo | null> {
   if (signal?.aborted) throw new OpenRouterAbortError("Speech model lookup cancelled by the caller", "caller");
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -239,7 +240,7 @@ export async function lookupReadAloudModel(id: string, signal?: AbortSignal): Pr
     signal?.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    const models = await Promise.race([getReadAloudModelsAsync(), capped]);
+    const models = await Promise.race([getReadAloudModelsAsync(baseUrl), capped]);
     return models?.find((m) => m.id === id) ?? null;
   } finally {
     clearTimeout(timer);
@@ -267,7 +268,7 @@ export async function resolveReadAloudVoice(
   const configured = typeof settings.openRouterTtsVoice === "string" ? settings.openRouterTtsVoice.trim() : "";
   if (configured) return configured;
   if (model === DEFAULT_READ_ALOUD_MODEL) return DEFAULT_READ_ALOUD_VOICE;
-  const entry = info !== undefined ? info : await lookupReadAloudModel(model, signal);
+  const entry = info !== undefined ? info : await lookupReadAloudModel(model, openRouterModelSource(settings, "openrouter").baseUrl, signal);
   return entry?.defaultVoice ?? null;
 }
 

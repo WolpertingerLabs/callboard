@@ -27,6 +27,7 @@ import {
   resolveReadAloudVoice,
 } from "./openrouter-speech-models.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { OPENROUTER_DEFAULT_BASE_URL } from "./openrouter-endpoint.js";
 import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const mockResolveUrl = vi.mocked(resolveOpenRouterApiUrl);
@@ -216,14 +217,14 @@ describe("resolveReadAloudModel", () => {
 
 describe("lookupReadAloudModel", () => {
   it("answers the listing entry, or null for a slug it does not have", async () => {
-    expect((await lookupReadAloudModel("google/gemini-3.8-flash-tts"))?.mp3).toBe(false);
-    expect(await lookupReadAloudModel("someone/custom")).toBeNull();
+    expect((await lookupReadAloudModel("google/gemini-3.8-flash-tts", OPENROUTER_DEFAULT_BASE_URL))?.mp3).toBe(false);
+    expect(await lookupReadAloudModel("someone/custom", OPENROUTER_DEFAULT_BASE_URL)).toBeNull();
   });
 
   it("gives up on a slow listing after the cap and answers null", async () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     let settled: unknown = "pending";
-    void lookupReadAloudModel("deepgram/aura-2").then((v) => (settled = v));
+    void lookupReadAloudModel("deepgram/aura-2", OPENROUTER_DEFAULT_BASE_URL).then((v) => (settled = v));
     await vi.advanceTimersByTimeAsync(SPEECH_MODEL_LOOKUP_TIMEOUT_MS - 1);
     expect(settled).toBe("pending");
     await vi.advanceTimersByTimeAsync(1);
@@ -233,10 +234,10 @@ describe("lookupReadAloudModel", () => {
   it("rejects with an AbortError when the caller aborts", async () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     const controller = new AbortController();
-    const pending = lookupReadAloudModel("deepgram/aura-2", controller.signal);
+    const pending = lookupReadAloudModel("deepgram/aura-2", OPENROUTER_DEFAULT_BASE_URL, controller.signal);
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-    await expect(lookupReadAloudModel("deepgram/aura-2", AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+    await expect(lookupReadAloudModel("deepgram/aura-2", OPENROUTER_DEFAULT_BASE_URL, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 

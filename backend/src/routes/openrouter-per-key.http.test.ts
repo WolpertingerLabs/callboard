@@ -476,6 +476,44 @@ describe("two OpenRouter profiles on different hosts", () => {
     onlyFor(p);
   });
 
+  /** Save the same model in both profiles. */
+  const saveModel = (fields: object) =>
+    save({
+      apiProfiles: {
+        "claude-code": profiles.map((p) => ({ ...named(p.chat, { apiKey: "sk-ant-x" }), openRouterProfileId: p.id })),
+        openrouter: profiles.map((p) => ({ id: p.id, name: p.id, fields: { openRouterApiKey: p.key, openRouterBaseUrl: gw[p.host].v1, ...fields } })),
+      },
+    });
+
+  it.each(profiles)("asks $id's own host, without the key, how to call a saved voice model", async (p) => {
+    saveModel({ openRouterVoiceModel: "mine/stt" });
+    gw[p.host].publicByQuery["?output_modalities=transcription"] = [{ id: "mine/stt" }];
+    const form = new FormData();
+    form.append("audio", new Blob([wav()], { type: "audio/wav" }), "a.wav");
+    form.append("provider", "claude-code");
+    form.append("apiProfile", p.chat);
+    expect((await realFetch(`${base}/voice/transcribe`, { method: "POST", body: form })).status).toBe(200);
+    expect(gw[p.host].posts.map((r) => r.path)).toEqual(["/api/v1/audio/transcriptions"]);
+    onlyFor(p);
+    expect(keyed().map((r) => r.path)).toEqual(["/api/v1/audio/transcriptions"]);
+  });
+
+  it.each(profiles)("asks $id's own host, without the key, about a saved read-aloud model", async (p) => {
+    saveModel({ openRouterTtsModel: "mine/tts" });
+    const mine = { ...speech(p.tts), id: "mine/tts" };
+    gw[p.host].speech = [mine];
+    const speak = () =>
+      realFetch(`${base}/voice/speech`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: `Saved model on ${p.id}.`, provider: "claude-code", apiProfile: p.chat }),
+      });
+    expect((await speak()).status).toBe(200);
+    expect(gw[p.host].posts.map((r) => r.body)).toEqual([expect.objectContaining({ model: "mine/tts", voice: `voice-of-${p.tts}` })]);
+    onlyFor(p);
+    expect(keyed().map((r) => r.path)).toEqual(["/api/v1/audio/speech"]);
+  });
+
   it.each(profiles)("lists $id's voices and public models from its own host", async (p) => {
     expect((await call(`/voice/speech/models?apiProfile=${p.id}`)).body).toMatchObject({ list: "key", models: [{ id: p.tts }] });
     resetKeyListsForTesting();

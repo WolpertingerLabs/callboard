@@ -56,10 +56,11 @@ const KEY_TRANSCRIPTION: KeyListing<VoiceModelInfo> = {
  * Every model voice input can use: transcription models first, then
  * audio-input chat models, each group sorted by id. A model listed by both
  * sources is kept once, as `transcription` — the dedicated endpoint is the one
- * built for the job. The configured host's public lists. Never rejects.
+ * built for the job. The public lists of `baseUrl`'s host; omitted ⇒ the
+ * account-wide one's. Never rejects.
  */
-export async function getVoiceModelsAsync(): Promise<VoiceModelInfo[]> {
-  const [transcription, catalog] = await Promise.all([transcriptionListing.get(), getOpenRouterModelsAsync().catch(() => [])]);
+export async function getVoiceModelsAsync(baseUrl?: string): Promise<VoiceModelInfo[]> {
+  const [transcription, catalog] = await Promise.all([transcriptionListing.get(baseUrl), getOpenRouterModelsAsync(baseUrl).catch(() => [])]);
   return mergeVoiceModels(transcription.items, catalog);
 }
 
@@ -118,8 +119,8 @@ function mergeVoiceModels(transcription: VoiceModelInfo[], catalog: OpenRouterMo
  */
 export async function resolveVoiceModel(settings: EffectiveSettings, signal?: AbortSignal): Promise<{ model: string; kind: VoiceModelKind | null }> {
   const configured = typeof settings.openRouterVoiceModel === "string" ? settings.openRouterVoiceModel.trim() : "";
-  if (configured) return { model: configured, kind: await resolveVoiceModelKind(configured, signal) };
   const { baseUrl, apiKey } = openRouterModelSource(settings, "openrouter");
+  if (configured) return { model: configured, kind: await resolveVoiceModelKind(configured, baseUrl, signal) };
   const { id, kind } = defaultVoiceModel(apiKey ? await keyVoiceModels({ baseUrl, apiKey }, { signal }) : { ok: false, reason: "unavailable" });
   return { model: id, kind };
 }
@@ -132,7 +133,8 @@ export async function resolveVoiceModel(settings: EffectiveSettings, signal?: Ab
 export const VOICE_KIND_LOOKUP_TIMEOUT_MS = 5_000;
 
 /**
- * How to call `model`: its kind from the voice-model list, or `null` when the
+ * How to call `model`: its kind from the public voice-model list of the host it
+ * will be sent to (fetched without a key), or `null` when the
  * list cannot place it — a custom slug, or a listing that has not loaded within
  * {@link VOICE_KIND_LOOKUP_TIMEOUT_MS}. The caller decides what unknown means
  * (see voice-transcription.ts).
@@ -143,7 +145,7 @@ export const VOICE_KIND_LOOKUP_TIMEOUT_MS = 5_000;
  * Rejects with an `AbortError` as soon as `signal` aborts. The listing fetch
  * itself carries on and warms the cache for the next caller.
  */
-export async function resolveVoiceModelKind(model: string, signal?: AbortSignal): Promise<VoiceModelKind | null> {
+export async function resolveVoiceModelKind(model: string, baseUrl: string, signal?: AbortSignal): Promise<VoiceModelKind | null> {
   if (model === DEFAULT_VOICE_MODEL) return "transcription";
   if (signal?.aborted) throw new OpenRouterAbortError("Voice model lookup cancelled by the caller", "caller");
 
@@ -155,7 +157,7 @@ export async function resolveVoiceModelKind(model: string, signal?: AbortSignal)
     signal?.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    const models = await Promise.race([getVoiceModelsAsync(), capped]);
+    const models = await Promise.race([getVoiceModelsAsync(baseUrl), capped]);
     return models?.find((m) => m.id === model)?.kind ?? null;
   } finally {
     clearTimeout(timer);
