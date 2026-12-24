@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { usePiModelCatalog } from "../hooks/useModelCatalog";
 import { useFitDropdown } from "../hooks/useFitDropdown";
-import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
+import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -10,6 +10,8 @@ interface Props {
   placeholder?: string;
   /** Which pi provider's catalog to offer. Empty falls back to `openrouter`. */
   providerId?: string;
+  /** The pi API profile whose key's OpenRouter models to list; `""` is the active one, `null` not known yet (no list). */
+  apiProfile: string | null;
   /** Smaller metrics for the inline (sidebar) placement. */
   compact?: boolean;
 }
@@ -98,17 +100,17 @@ const rowLabelStyle: React.CSSProperties = {
  * there is nothing to synthesize a transport from, so an unknown slug still
  * degrades to pi's own default rather than failing the turn.
  */
-export default function PiModelSelector({ id, value, onChange, placeholder, providerId, compact = false }: Props) {
+export default function PiModelSelector({ id, value, onChange, placeholder, providerId, apiProfile, compact = false }: Props) {
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const effectiveProviderId = providerId?.trim() || DEFAULT_PROVIDER_ID;
 
-  // Keyed by provider: switching providers reads (and loads) that provider's
-  // catalog. An unreachable server leaves it empty — the field still works as
+  // Keyed by provider and, for OpenRouter, by profile: switching either reads
+  // (and loads) that one's catalog. An unreachable server leaves it empty — the field still works as
   // free text, the same contract the other model pickers keep.
-  const catalog = usePiModelCatalog(effectiveProviderId);
+  const catalog = usePiModelCatalog(effectiveProviderId, apiProfile);
   const models: PiModelOption[] = catalog.data ?? NO_MODELS;
   const footer = useModelListFooter(catalog, open);
   const listId = useId();
@@ -131,7 +133,7 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
   }, [models, value]);
 
   // Keep the dropdown (and its footer) inside whatever box clips it.
-  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? ""}`);
 
   const select = (model: PiModelOption) => {
     onChange(model.value);
@@ -179,13 +181,14 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
         spellCheck={false}
         role="combobox"
         aria-autocomplete="list"
-        aria-expanded={open}
+        aria-expanded={open && catalog.key !== null}
         aria-controls={`${listId}-list`}
+        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open)}
         aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle(compact)}
       />
       {open && <ModelListAnnouncer message={footer.announcement} />}
-      {open && (
+      {open && catalog.key !== null && (
         <div
           ref={popupRef}
           style={{
@@ -265,7 +268,7 @@ export default function PiModelSelector({ id, value, onChange, placeholder, prov
               </div>
             ))}
           </div>
-          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} compact={compact} />
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} count={matches.length} query={value} compact={compact} />
         </div>
       )}
     </div>

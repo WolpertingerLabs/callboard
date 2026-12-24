@@ -6,6 +6,8 @@ import type { EffortLevel } from "../utils/localStorage";
 
 const base = {
   provider: "codex" as const,
+  apiProfile: "",
+  profileListing: null,
   onProviderChange: vi.fn(),
   effort: undefined,
   onEffortChange: vi.fn(),
@@ -127,7 +129,10 @@ describe("model-aware reasoning picker", () => {
     // the server validates fail-closed on /new/message regardless.
     const onEffortValidityChange = vi.fn();
     let resolveFetch!: (data: unknown) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => (resolveFetch = resolve))));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise((resolve) => (resolveFetch = resolve))),
+    );
     render(<ProviderConfigPicker {...base} effort="high" cwd="/typing" onEffortValidityChange={onEffortValidityChange} />);
     expect(screen.getByRole("option", { name: /checking/ })).toBeTruthy();
     expect(onEffortValidityChange).toHaveBeenCalledWith(false);

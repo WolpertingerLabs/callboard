@@ -103,13 +103,14 @@ describe("footerText", () => {
   });
 });
 
+const OR_SCOPE = { surface: "openrouter" as const, apiProfile: "default" };
 type Selector = ComponentType<{ value: string; onChange: (v: string) => void; compact?: boolean }>;
 const SELECTORS: Array<[string, Selector, string, string]> = [
   ["Codex", CodexModelSelector as Selector, "gpt-a", "codex"],
   // The CLI aliases are pinned above the SDK's list.
   ["Claude", ClaudeModelSelector as Selector, "opus", "claude-code"],
-  ["OpenRouter", OpenRouterModelSelector as Selector, "vendor/m", "openrouter"],
-  ["pi (compact)", ((p) => <PiModelSelector {...p} compact />) as Selector, "vendor/p", "pi"],
+  ["OpenRouter", ((p) => <OpenRouterModelSelector scope={OR_SCOPE} {...p} />) as Selector, "vendor/m", "openrouter"],
+  ["pi (compact)", ((p) => <PiModelSelector apiProfile="" {...p} compact />) as Selector, "vendor/p", "pi"],
 ];
 
 async function openWith(Component: Selector, value = "", onChange = vi.fn()) {
@@ -265,10 +266,10 @@ describe("refresh states", () => {
   });
 
   it("pi refreshes with its provider id", async () => {
-    render(<PiModelSelector value="" onChange={vi.fn()} providerId="anthropic" />);
+    render(<PiModelSelector apiProfile="" value="" onChange={vi.fn()} providerId="anthropic" />);
     fireEvent.focus(screen.getByRole("combobox"));
     fireEvent.mouseDown(await screen.findByTestId("model-list-refresh"));
-    await waitFor(() => expect(api.refreshModelCatalog).toHaveBeenCalledWith("pi", "anthropic"));
+    await waitFor(() => expect(api.refreshModelCatalog).toHaveBeenCalledWith("pi", { piProviderId: "anthropic" }));
   });
 });
 
@@ -465,8 +466,8 @@ describe("Claude options", () => {
 const KEYBOARD_TABLE: Array<[string, Selector, { query: string; lastMatch: string; firstMatch: string }]> = [
   ["Codex", CodexModelSelector as Selector, { query: "gpt", lastMatch: "gpt-b", firstMatch: "gpt-a" }],
   ["Claude", ClaudeModelSelector as Selector, { query: "son", lastMatch: "sonnet", firstMatch: "sonnet" }],
-  ["OpenRouter", OpenRouterModelSelector as Selector, { query: "vend", lastMatch: "vendor/m", firstMatch: "vendor/m" }],
-  ["pi (compact)", ((p) => <PiModelSelector {...p} compact />) as Selector, { query: "vend", lastMatch: "vendor/p", firstMatch: "vendor/p" }],
+  ["OpenRouter", ((p) => <OpenRouterModelSelector scope={OR_SCOPE} {...p} />) as Selector, { query: "vend", lastMatch: "vendor/m", firstMatch: "vendor/m" }],
+  ["pi (compact)", ((p) => <PiModelSelector apiProfile="" {...p} compact />) as Selector, { query: "vend", lastMatch: "vendor/p", firstMatch: "vendor/p" }],
 ];
 
 /** A host that owns the value, as every real one does; `initial` is what the field already holds. */

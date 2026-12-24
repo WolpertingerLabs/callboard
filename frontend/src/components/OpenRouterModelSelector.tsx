@@ -1,8 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { OpenRouterModelInfo, OpenRouterModelAliasInfo } from "../api";
+import type { OpenRouterListScope, OpenRouterModelInfo, OpenRouterModelAliasInfo } from "../api";
 import { useOpenRouterModelCatalog } from "../hooks/useModelCatalog";
 import { useFitDropdown } from "../hooks/useFitDropdown";
-import { ModelListAnnouncer, ModelListFooter, optionId, useModelListFooter } from "./ModelListFooter";
+import { ModelListAnnouncer, ModelListFooter, listInfoId, listLabel, optionId, useModelListFooter } from "./ModelListFooter";
 
 interface Props {
   id?: string;
@@ -15,6 +15,8 @@ interface Props {
    * still listing every model. Stable — relative order is otherwise preserved.
    */
   priorityPrefix?: string;
+  /** Whose key's models to list. `null` while that isn't known yet: no list, just the field. */
+  scope: OpenRouterListScope | null;
 }
 
 const MAX_RESULTS = 50;
@@ -70,9 +72,9 @@ const rowLabelStyle: React.CSSProperties = {
   whiteSpace: "nowrap",
 };
 
-export default function OpenRouterModelSelector({ id, value, onChange, placeholder, priorityPrefix }: Props) {
+export default function OpenRouterModelSelector({ id, value, onChange, placeholder, priorityPrefix, scope }: Props) {
   // Offline / not configured — empty, and the field still works as free text entry.
-  const catalog = useOpenRouterModelCatalog();
+  const catalog = useOpenRouterModelCatalog(scope);
   const models = catalog.data?.models ?? NO_MODELS;
   const aliases = catalog.data?.aliases ?? NO_ALIASES;
   const [open, setOpen] = useState(false);
@@ -113,7 +115,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
   }, [models, aliases, value, priorityPrefix]);
 
   // Keep the dropdown (and its footer) inside whatever box clips it.
-  const popupRef = useFitDropdown<HTMLDivElement>(open, matches.length);
+  const popupRef = useFitDropdown<HTMLDivElement>(open, `${catalog.key}:${matches.length}:${listLabel(catalog) ?? ""}`);
 
   const select = (entry: Entry) => {
     onChange(entry.kind === "alias" ? entry.alias.alias : entry.model.id);
@@ -161,13 +163,14 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
         spellCheck={false}
         role="combobox"
         aria-autocomplete="list"
-        aria-expanded={open}
+        aria-expanded={open && catalog.key !== null}
         aria-controls={`${listId}-list`}
+        aria-describedby={listInfoId(`${listId}-refresh`, catalog, open)}
         aria-activedescendant={open && !footer.footerActive && matches[highlight] ? optionId(listId, highlight) : undefined}
         style={inputStyle}
       />
       {open && <ModelListAnnouncer message={footer.announcement} />}
-      {open && (
+      {open && catalog.key !== null && (
         <div
           ref={popupRef}
           style={{
@@ -246,7 +249,7 @@ export default function OpenRouterModelSelector({ id, value, onChange, placehold
               in / out per 1M tokens
             </div>
           )}
-          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} />
+          <ModelListFooter id={`${listId}-refresh`} catalog={catalog} state={footer} count={matches.length} query={value} />
         </div>
       )}
     </div>
