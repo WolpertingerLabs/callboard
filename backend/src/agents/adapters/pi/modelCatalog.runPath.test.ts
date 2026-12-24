@@ -31,6 +31,7 @@ const { resolvePiModelForRun } = await import("./modelCatalog.js");
 const { buildPiSessionOptions } = await import("./optionsAdapter.js");
 const { PiModelRefusalError } = await import("./errors.js");
 const { getOpenRouterModelsAsync, resetOpenRouterModelsCacheForTesting } = await import("../../../services/openrouter-models.js");
+const { resetKeyListsForTesting, setKeyListTimingForTesting } = await import("../../../services/openrouter-key-models.js");
 
 const DEFAULT_ROOT = "https://openrouter.ai/api/v1";
 /**
@@ -152,6 +153,47 @@ describe("resolvePiModelForRun", () => {
     const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT);
     expect(model?.cost.input).toBeCloseTo(2, 10);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("with the turn's key", () => {
+    const KEY = "sk-or-run-path";
+    const entry = (prompt: string) => ({ id: NEW_MODEL, name: NEW_MODEL, supported_parameters: ["tools"], pricing: { prompt, completion: prompt } });
+    /** `/models/user` as given; the public list as ever. */
+    const answer = (user: () => Promise<Response> | Response) =>
+      fetchMock.mockImplementation(async (url: string) => (String(url).endsWith("/models/user") ? user() : catalogResponse()));
+    const authorizations = () => fetchMock.mock.calls.map(([url, init]) => [url, init?.headers?.authorization]).sort();
+    beforeEach(() => resetKeyListsForTesting());
+
+    it("prices the model at what that key pays, and sends the key only to /models/user", async () => {
+      answer(() => Response.json({ data: [entry("0.000007")] }));
+      const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
+      expect(model?.cost.input).toBeCloseTo(7, 10);
+      expect(authorizations()).toEqual([
+        [`${DEFAULT_ROOT}/models`, undefined],
+        [`${DEFAULT_ROOT}/models/user`, `Bearer ${KEY}`],
+      ]);
+    });
+
+    it("still runs and prices a model the key's list lacks, from the public entry", async () => {
+      answer(() => Response.json({ data: [] }));
+      const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
+      expect(model).toMatchObject({ id: NEW_MODEL });
+      expect(model?.cost.input).toBeCloseTo(2, 10);
+    });
+
+    it("spends one bound on both lists, not one each", async () => {
+      setKeyListTimingForTesting({ waitMs: 300 });
+      fetchMock.mockImplementation(() => new Promise(() => {}));
+      const started = performance.now();
+      const model = await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY, catalogWaitMs: 300 });
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(model).toMatchObject({ cost: { input: 0 } });
+    });
+
+    it("is never used for another pi provider", async () => {
+      await resolvePiModelForRun(runtime, "anthropic", "claude-callboard-test", DEFAULT_ROOT, { apiKey: "sk-ant" });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 
   it("never consults the catalog for a model pi bundles", async () => {
