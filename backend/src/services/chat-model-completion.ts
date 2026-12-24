@@ -60,6 +60,7 @@ import { getAgentProvider, getSessionProvider } from "../agents/factory.js";
 import type { InternalProviderKind } from "../agents/ports/AgentProvider.js";
 import { sanitizeInheritedAgentEnv } from "../agents/agentEnvPolicy.js";
 import { getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { warmClaudeRoleDefaults } from "./openrouter-surface-models.js";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { getClaudeCodeExecutablePath } from "./claude-binary.js";
 import { claudeExecutableOptions } from "./claude-executable-options.js";
@@ -119,6 +120,10 @@ export async function runChatModelCompletion(opts: ChatModelCompletionOptions): 
   if (opts.signal?.aborted) throw new ChatModelCompletionError("Cancelled before it started", "cancelled");
 
   const agentSettings = opts.settings;
+  if (provider === "claude-code") {
+    await warmClaudeRoleDefaults(agentSettings, opts.signal);
+    if (opts.signal?.aborted) throw new ChatModelCompletionError("Cancelled before it started", "cancelled");
+  }
   const workDir = mkdtempSync(join(tmpdir(), "callboard-chat-completion-"));
   const abortController = new AbortController();
   const onAbort = () => abortController.abort();

@@ -64,6 +64,7 @@ import { describeDeniedTurnEnd, isRethrownTurnEndDiagnostic, isTurnEndDiagnostic
 import { buildProxyToolsSpec } from "./proxy-tools.js";
 import { ensureCallerEnrolled, fetchProxyRoutes } from "./proxy-singleton.js";
 import { getAgentSettings, resolveAgentKeyAlias, resolveDefaultCaller, getApiEnvOverrides, resolveModelAlias } from "./agent-settings.js";
+import { warmClaudeRoleDefaults } from "./openrouter-surface-models.js";
 import { effectiveProvenance, resolveApiProfileSelection, resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 import { resumeProxyCaller, stampNewChatIdentity } from "./session-caller.js";
 import { NO_CALLER_ALIAS } from "@wolpertingerlabs/drawlatch/remote/caller-bootstrap";
@@ -2377,6 +2378,10 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
   }
 
   const claudeExecutable = await getClaudeCodeExecutablePath();
+  // The env below is built synchronously and fills blank role models from the
+  // list this chat's OpenRouter key can use: give a cold one a bounded chance to
+  // load. Nothing to wait for on any other setup, or when the list is fresh.
+  if (providerKind === "claude-code") await warmClaudeRoleDefaults(agentSettings, abortController.signal);
 
   // When explicit completion is required, tell the agent up front via the
   // system prompt — the nudge loop below is the enforcement, this is the
