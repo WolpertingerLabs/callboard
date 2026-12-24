@@ -230,6 +230,15 @@ describe("resolvePiModelForRun", () => {
       },
     );
 
+    it("gives the key's list the optional second, not five, when the public price is in hand", async () => {
+      setListWaitForTesting({ coldMs: 3000, staleMs: 60 });
+      await getOpenRouterModelsAsync(DEFAULT_ROOT);
+      answer(() => new Promise<Response>(() => {}));
+      const started = performance.now();
+      await resolvePiModelForRun(runtime, "openrouter", NEW_MODEL, DEFAULT_ROOT, { apiKey: KEY });
+      expect(performance.now() - started).toBeLessThan(1000);
+    });
+
     it("waits once, not every turn, when neither list can be had", async () => {
       setListWaitForTesting({ coldMs: 150 });
       setKeyListFetchMsForTesting(200);

@@ -312,11 +312,12 @@ function endpointEntry(endpoint: string): EndpointCatalog {
 function loadEndpoint(entry: EndpointCatalog, endpoint: string): Promise<OpenRouterModelsCache> {
   if (entry.inFlight) return entry.inFlight;
   entry.startedAt = Date.now();
-  entry.inFlight = fetchOpenRouterModels(endpoint, entry.cache ?? null)
+  const before = entry.cache;
+  entry.inFlight = fetchOpenRouterModels(endpoint, before ?? null)
     .then((result) => {
-      entry.cache = result;
       if (result.ok) entry.gaveUp = false;
-      return result;
+      // A failure doesn't replace a good answer endpointEntry copied in meanwhile.
+      return (entry.cache = !result.ok && entry.cache && entry.cache !== before ? entry.cache : result);
     })
     .finally(() => {
       entry.inFlight = undefined;

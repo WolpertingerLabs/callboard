@@ -40,6 +40,8 @@ export class FakeGateway {
   onPublic?: GatewayHandler;
   /** Answers `/audio/speech/models` instead of {@link speech}. */
   onSpeech?: GatewayHandler;
+  /** The voice requests received, with their parsed bodies. Speech answers mp3, the rest a transcript. */
+  posts: { path: string; authorization: string | undefined; body: Record<string, unknown> }[] = [];
   /** `/audio/speech/models`. */
   speech: Record<string, unknown>[] = [];
 
@@ -67,6 +69,7 @@ export class FakeGateway {
     this.publicByQuery = {};
     this.keys = {};
     this.speech = [];
+    this.posts = [];
     this.onUser = this.onPublic = this.onSpeech = undefined;
   }
 
@@ -78,6 +81,16 @@ export class FakeGateway {
   private handle(req: IncomingMessage, res: ServerResponse): void {
     const url = new URL(req.url!, this.origin);
     this.log.push({ host: this.name, path: url.pathname + url.search, authorization: req.headers.authorization });
+    if (req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        this.posts.push({ path: url.pathname, authorization: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        if (url.pathname.endsWith("/speech")) res.writeHead(200, { "content-type": "audio/mpeg" }).end("ID3 sound");
+        else json(res, 200, { text: "hello" });
+      });
+      return;
+    }
     if (url.pathname === "/api/v1/models" && this.onPublic) return this.onPublic(req, res);
     if (url.pathname === "/api/v1/models") return json(res, 200, { data: this.publicByQuery[url.search] ?? this.publicModels });
     if (url.pathname === "/api/v1/audio/speech/models" && this.onSpeech) return this.onSpeech(req, res);

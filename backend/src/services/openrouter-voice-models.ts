@@ -23,7 +23,7 @@ import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS, awaitOpenRouterCa
 import { OpenRouterAbortError } from "./openrouter-completion.js";
 import { KEY_MODELS, awaitKeyList, peekKeyList, type KeyListResult, type KeyListing } from "./openrouter-key-models.js";
 import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
-import type { ListWaitOptions } from "./openrouter-list-wait.js";
+import { sharedWait, type ListWaitOptions } from "./openrouter-list-wait.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
 
 /** How long a successful transcription listing is served before re-fetching. */
@@ -85,13 +85,13 @@ function defaultVoiceModel(known: KeyListResult<VoiceModelInfo>): Pick<VoiceMode
 /** The voice models `source`'s key can use, else its host's public ones, labelled, and the default. `null` ⇒ the settings couldn't be read. */
 export async function getVoiceModelCatalog(source: OpenRouterModelSource | null): Promise<VoiceModelsResponse> {
   if (!source) return { models: [], defaultModel: DEFAULT_VOICE_MODEL };
-  const wait = { picker: true };
-  const listPublic = () => Promise.all([transcriptionListing.await(source.baseUrl, wait), awaitOpenRouterCatalog(source.baseUrl, wait)]);
+  const wait = sharedWait({ picker: true });
+  const listPublic = () => Promise.all([transcriptionListing.await(source.baseUrl, wait()), awaitOpenRouterCatalog(source.baseUrl, wait())]);
   const keyed = source.apiKey ? { ...source, apiKey: source.apiKey } : undefined;
   const cached = keyed && peekKeyList(keyed, KEY_TRANSCRIPTION)?.ok && peekKeyList(keyed, KEY_MODELS)?.ok;
   // Alongside key lists that aren't known yet, not after them, so that both fit in one wait.
   const listed = cached ? undefined : listPublic();
-  const known = keyed && (await keyVoiceModels(keyed, wait));
+  const known = keyed && (await keyVoiceModels(keyed, wait()));
   if (known?.ok) return { models: known.items, defaultModel: defaultVoiceModel(known).id, list: "key" };
   const [transcription, catalog] = await (listed ?? listPublic());
   return {
