@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import ModalOverlay from "./ModalOverlay";
 import HarnessModelSelector from "./HarnessModelSelector";
-import type { ActiveProfileRoutes } from "../utils/modelPickerSource";
+import { settledApiProfile, type ActiveProfileRoutes } from "../utils/modelPickerSource";
 import type { ForkProvider } from "../api";
 import type { ApiProfilesListing } from "shared/types/index.js";
 import ApiProfilePicker from "./ApiProfilePicker";
@@ -18,7 +18,7 @@ interface Props {
   from: ForkProvider | null;
   /** The API profiles, to pick the target engine's (null: none listed — an older daemon). */
   profileListing?: ApiProfilesListing | null;
-  /** The listing hasn't been answered yet: the target's profile isn't known, so no models are listed. */
+  /** The listing hasn't been answered yet, so the target's profile may not be known (see `settledApiProfile`). */
   profilesLoading?: boolean;
   /** The active profiles' OpenRouter routing, for a daemon whose listing doesn't say. */
   activeRoutes?: ActiveProfileRoutes;
@@ -128,8 +128,12 @@ export default function ForkHandoffModal({
             placeholder={mustPick && !apiProfile ? "Default model (choose a profile to list models)" : "Default model"}
             provider={target}
             listing={profileListing}
-            // Nothing picked, or no profiles loaded yet: whose models to list isn't known either.
-            apiProfile={profilesLoading || (mustPick && !apiProfile) ? null : (apiProfile ?? "")}
+            apiProfile={
+              mustPick && !apiProfile
+                ? null
+                : settledApiProfile(profilesLoading ? "loading" : "ready", apiProfile ?? getDefaultApiProfiles()[target] ?? "", target, activeRoutes)
+            }
+            choosesProfile={mustPick && !apiProfile}
             fallback={activeRoutes}
           />
         </div>

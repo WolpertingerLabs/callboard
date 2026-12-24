@@ -17,7 +17,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { History, Lock, MessageSquareQuote } from "lucide-react";
 import HarnessModelSelector from "./HarnessModelSelector";
-import { modelPickerSource, type ActiveProfileRoutes } from "../utils/modelPickerSource";
+import { modelPickerSource, settledApiProfile, type ActiveProfileRoutes } from "../utils/modelPickerSource";
 import { getAgentSettings, type ForkProvider } from "../api";
 import { useIsMobile } from "../hooks/useIsMobile";
 import type { ApiProfilesListing } from "shared/types/index.js";
@@ -214,7 +214,17 @@ export default function AskAsideControls({
 
   const [piProviderId, setPiProviderId] = useState<string | undefined>(undefined);
   // Whose models to list: this chat's profile, or the one picked for another engine.
-  const modelProfile = !otherEngine ? chatApiProfile : profilesLoading || (mustPick && !targetProfile) ? null : (targetProfile ?? "");
+  const choosesProfile = mustPick && !targetProfile;
+  const modelProfile = !otherEngine
+    ? chatApiProfile
+    : choosesProfile
+      ? null
+      : settledApiProfile(
+          profilesLoading ? "loading" : "ready",
+          targetProfile ?? getDefaultApiProfiles()[target!.provider] ?? "",
+          target!.provider,
+          activeRoutes,
+        );
   const wantsPi =
     target?.provider === "pi" &&
     modelProfile !== null &&
@@ -273,6 +283,7 @@ export default function AskAsideControls({
             apiProfile={modelProfile}
             fallback={activeRoutes}
             fallbackPiProviderId={piProviderId}
+            choosesProfile={choosesProfile}
           />
         </div>
       )}

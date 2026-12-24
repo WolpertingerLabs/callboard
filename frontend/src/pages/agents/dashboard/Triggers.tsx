@@ -4,7 +4,7 @@ import { Plus, Zap, Play, Pause, Trash2, X, Search, ChevronDown, ChevronRight, I
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
 import ApiProfilePicker from "../../../components/ApiProfilePicker";
 import { useApiProfilesState } from "../../../hooks/useApiProfiles";
-import { settledApiProfile } from "../../../utils/modelPickerSource";
+import { activeProfileRoutes, settledApiProfile } from "../../../utils/modelPickerSource";
 import type { AgentProviderKind, EffortLevel } from "../../../utils/localStorage";
 import ModalOverlay from "../../../components/ModalOverlay";
 import { useIsMobile } from "../../../hooks/useIsMobile";
@@ -565,10 +565,9 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
             piModel={formModels.pi ?? ""}
             onPiModelChange={(model) => changeModel("pi", model)}
             codexConfigured={systemInfo?.codexConfigured}
-            apiProfile={settledApiProfile(profilesStatus, formApiProfiles[formProvider] ?? "")}
+            apiProfile={settledApiProfile(profilesStatus, formApiProfiles[formProvider] ?? "", formProvider, activeProfileRoutes(systemInfo))}
             profileListing={profileListing}
-            codexUseOpenRouter={Boolean(systemInfo?.codexUseOpenRouter)}
-            claudeCodeUseOpenRouter={Boolean(systemInfo?.claudeCodeUseOpenRouter)}
+            {...activeProfileRoutes(systemInfo)}
             onOpenApiSettings={() => {
               window.location.href = "/settings/api";
             }}

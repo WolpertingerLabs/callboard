@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { Route, Plus, Trash2, Save, Check } from "lucide-react";
-import { getAgentSettings, updateAgentSettings } from "../../api";
+import { getAgentSettings, updateAgentSettings, type ForkProvider } from "../../api";
 import { validateModelAliases } from "shared/types/index.js";
 import HarnessModelSelector from "../../components/HarnessModelSelector";
 import { useApiProfilesState } from "../../hooks/useApiProfiles";
 import { useSystemInfo } from "../../hooks/useSystemInfo";
-import { settledApiProfile } from "../../utils/modelPickerSource";
+import { activeProfileRoutes, settledApiProfile } from "../../utils/modelPickerSource";
 import { emptyRow, toRows, toAliases, hasEditableTarget, hasRetiredTarget, onlyRetiredTargets, RETIRED_ALIAS_TARGETS, type AliasRow } from "./modelAliasRows";
 import { errorMessage } from "../../utils/errorMessage";
 import { sectionStyle } from "./styles";
@@ -44,11 +44,13 @@ export default function ModelAliasesSettings() {
   // its engine's active one. Any other model can still be typed.
   const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
   const { info: systemInfo } = useSystemInfo();
-  const activeProfile = {
+  const routes = activeProfileRoutes(systemInfo);
+  const activeProfileOf = (provider: ForkProvider) => ({
+    provider,
     listing: profileListing,
-    apiProfile: settledApiProfile(profilesStatus, ""),
-    fallback: { claudeCodeUseOpenRouter: systemInfo?.claudeCodeUseOpenRouter, codexUseOpenRouter: systemInfo?.codexUseOpenRouter },
-  };
+    apiProfile: settledApiProfile(profilesStatus, "", provider, routes),
+    fallback: routes,
+  });
   const [rows, setRows] = useState<AliasRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -182,8 +184,7 @@ export default function ModelAliasesSettings() {
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>Claude Code</label>
                   <HarnessModelSelector
-                    {...activeProfile}
-                    provider="claude-code"
+                    {...activeProfileOf("claude-code")}
                     value={row.claudeCode}
                     onChange={(v) => update(i, { claudeCode: v })}
                     placeholder="opus / claude-sonnet-4-6"
@@ -191,19 +192,12 @@ export default function ModelAliasesSettings() {
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>Codex</label>
-                  <HarnessModelSelector
-                    {...activeProfile}
-                    provider="codex"
-                    value={row.codex}
-                    onChange={(v) => update(i, { codex: v })}
-                    placeholder="gpt-6.2-sol"
-                  />
+                  <HarnessModelSelector {...activeProfileOf("codex")} value={row.codex} onChange={(v) => update(i, { codex: v })} placeholder="gpt-6.2-sol" />
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>pi</label>
                   <HarnessModelSelector
-                    {...activeProfile}
-                    provider="pi"
+                    {...activeProfileOf("pi")}
                     value={row.pi}
                     onChange={(v) => update(i, { pi: v })}
                     placeholder="google/gemini-3.6-flash"
