@@ -8,6 +8,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState, type ComponentProps } from "react";
 import { fakeModelDaemon, scopedModel } from "../testing/fakeModelDaemon";
 import { resetModelCatalogsForTesting } from "../hooks/useModelCatalog";
+import { saveDefaultApiProfile } from "../utils/localStorage";
 import { resetSystemInfoCache, updateAgentSettings, type OpenRouterListScope } from "../api";
 import OpenRouterModelSelector from "./OpenRouterModelSelector";
 import PiModelSelector from "./PiModelSelector";
@@ -146,6 +147,97 @@ describe.each([
     await waitFor(() => expect(shown()).toEqual([]));
   });
 
+  it("a first load that fails stops saying Loading, offers a retry, and the retry loads the list", async () => {
+    const first = deferred();
+    daemon.answers.set(url, { wait: first.promise, status: 500, body: {} });
+    render(picker("prof_a"));
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    const row = () => screen.getByTestId("model-list-refresh");
+    const described = () => document.getElementById(input.getAttribute("aria-describedby") ?? "none")?.textContent;
+    expect(row().textContent).toMatch(/Loading…/);
+    expect(described()).toBe("Loading the model list…");
+    expect(screen.getByTestId("model-list-announcer").textContent).toBe("");
+    await act(async () => first.resolve());
+    await waitFor(() => expect(row().textContent).toMatch(/Couldn't load.*Retry/));
+    expect(described()).toBe("Couldn't load the model list.");
+    expect(screen.getByTestId("model-list-announcer").textContent).toBe("Couldn't load the model list.");
+    daemon.answers.delete(url);
+    fireEvent.mouseDown(row());
+    await waitFor(() => expect(shown()).toEqual([scopedModel(surface, "prof_a")]));
+    expect(row().textContent).toMatch(/Refresh list/);
+  });
+
+  it("a deleted profile (409) says so from the first load on", async () => {
+    daemon.answers.set(url, { status: 409, body: { error: "gone" } });
+    render(picker("prof_gone"));
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    expect((await screen.findByTestId("model-list-label")).textContent).toBe("This API profile no longer exists");
+    expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toMatch(/^This API profile no longer exists\./);
+  });
+
+  it("the highlight starts over on another profile's list: Enter picks its first model, ↓ doesn't jump to the footer", async () => {
+    const models = (ids: string[]) =>
+      surface === "pi"
+        ? ids.map((value) => ({ value, displayName: "Name", description: "" }))
+        : ids.map((id) => ({ id, name: id, promptPrice: "0", completionPrice: "0" }));
+    daemon.answers.set(`${url}prof_a`, { body: { models: models(["a/1", "a/2", "a/3", "a/4", "a/5", "a/6"]), list: "key" } });
+    daemon.answers.set(`${url}prof_b`, { body: { models: models(["b/1", "b/2", "b/3", "b/4", "b/5", "b/6"]), list: "key" } });
+    const onChange = vi.fn();
+    const view = render(picker("prof_a", "", onChange));
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    await waitFor(() => expect(options()).toHaveLength(6));
+    for (let i = 0; i < 5; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Escape" });
+    view.rerender(picker("prof_b", "", onChange));
+    fireEvent.focus(input);
+    await waitFor(() => expect(options()[0]).toContain("b/1"));
+    expect(screen.getAllByRole("option")[0].getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onChange.mock.calls).toEqual([["b/2"]]);
+    expect(daemon.requests.filter((r) => r.method === "POST")).toEqual([]);
+  });
+
+  it("the highlight comes back into a list that got shorter", async () => {
+    const list = (n: number) => ({
+      body: {
+        list: "key",
+        models: Array.from({ length: n }, (_, i) =>
+          surface === "pi" ? { value: `m/${i}`, displayName: "Name", description: "" } : { id: `m/${i}`, name: "", promptPrice: "0", completionPrice: "0" },
+        ),
+      },
+    });
+    daemon.answers.set(url, list(5));
+    render(picker("prof_a"));
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    await waitFor(() => expect(options()).toHaveLength(5));
+    for (let i = 0; i < 4; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    daemon.answers.set(url, list(2));
+    await act(async () => void (await updateAgentSettings({})));
+    await waitFor(() => expect(options()).toHaveLength(2));
+    expect(screen.getAllByRole("option")[0].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("switching profile leaves the footer and forgets the other list's refresh", async () => {
+    const view = render(picker("prof_a", "zzz-nothing"));
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    await screen.findByTestId("model-list-label");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByTestId("model-list-announcer").textContent).toMatch(/^Model list refreshed\./));
+    daemon.requests.length = 0;
+    view.rerender(picker("prof_b", "zzz-nothing"));
+    await screen.findByTestId("model-list-label");
+    expect(screen.getByTestId("model-list-announcer").textContent).toBe("");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(daemon.requests.filter((r) => r.method === "POST")).toEqual([]);
+  });
+
   it("Refresh list refreshes the profile on screen, and re-reads only that list", async () => {
     const view = render(picker("prof_a"));
     fireEvent.focus(screen.getByRole("combobox"));
@@ -214,7 +306,8 @@ describe.each([
     expect((await screen.findAllByText(/This key has no models that support tool calling\. You can still type a model ID\./)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Couldn't/)).toBeNull();
     fireEvent.change(input, { target: { value: "planner" } });
-    expect(screen.getByText("“planner” isn't in this list. It will be used as typed.")).toBeTruthy();
+    expect(screen.getByText("“planner” isn't in this list. You can still use it.")).toBeTruthy();
+    expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toMatch(/^Models this key can use\. “planner” isn't in this list/);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(input.value).toBe("planner");
     expect(saved.mock.calls).toEqual([["planner"]]);
@@ -232,6 +325,19 @@ describe.each([
 });
 
 describe("a pi profile on another provider", () => {
+  it("a refresh overtaken by a settings save doesn't stay Refreshing", async () => {
+    render(<PiModelSelector providerId="anthropic" apiProfile="prof_ant" value="" onChange={vi.fn()} />);
+    fireEvent.focus(screen.getByRole("combobox"));
+    await screen.findAllByText("anthropic-native");
+    const press = deferred();
+    daemon.answers.set("/api/models/refresh", { wait: press.promise });
+    fireEvent.mouseDown(screen.getByTestId("model-list-refresh"));
+    expect(screen.getByTestId("model-list-refresh").textContent).toMatch(/Refreshing/);
+    await act(async () => void (await updateAgentSettings({})));
+    await act(async () => press.resolve());
+    await waitFor(() => expect(screen.getByTestId("model-list-refresh").textContent).toMatch(/Refresh list/));
+  });
+
   it("asks for that provider's list, without a profile, and refreshes it the same way", async () => {
     render(<PiModelSelector providerId="anthropic" apiProfile="prof_ant" value="" onChange={vi.fn()} />);
     fireEvent.focus(screen.getByRole("combobox"));
@@ -313,6 +419,22 @@ describe("ProviderConfigPicker follows the selected profile", () => {
     expect(await screen.findByRole("option", { name: "on-prof_b" })).toBeTruthy();
   });
 
+  it("while the profile isn't known: no reasoning request, and no list, not even the engine's own", async () => {
+    render(configPicker({ provider: "codex", apiProfile: null }));
+    fireEvent.focus(screen.getByLabelText("Model"));
+    await act(async () => {});
+    expect(options()).toEqual(["(default)"]); // the effort select's
+    expect(daemon.requests).toEqual([]);
+  });
+
+  it.each(["claude-code", "codex", "pi"] as const)("%s: a profile missing from the listing says it's gone, not the active one's list", async (provider) => {
+    daemon.answers.set("apiProfile=prof_gone", { status: 409, body: { error: "gone" } });
+    render(configPicker({ provider, apiProfile: "prof_gone" }));
+    fireEvent.focus(screen.getByLabelText("Model"));
+    expect((await screen.findByTestId("model-list-label")).textContent).toBe("This API profile no longer exists");
+    expect(options().filter((o) => /native|opus/.test(o))).toEqual([]);
+  });
+
   it("pi lists the provider its profile runs on", async () => {
     render(configPicker({ provider: "pi", apiProfile: "prof_ant" }));
     fireEvent.focus(screen.getByLabelText("Model"));
@@ -344,7 +466,54 @@ describe("fork hand-off", () => {
   });
 });
 
+describe("before the profile listing has loaded", () => {
+  it.each(["claude-code", "codex", "pi"] as const)("hand-off to %s lists nothing, then the remembered profile's models", async (target) => {
+    saveDefaultApiProfile(target, "prof_a");
+    const props = { target, from: target === "pi" ? ("codex" as const) : ("pi" as const), onCancel: vi.fn(), onConfirm: vi.fn() };
+    const view = render(<ForkHandoffModal {...props} profileListing={null} profilesLoading />);
+    fireEvent.focus(screen.getByRole("combobox", { name: /Model/ }));
+    await act(async () => {});
+    expect(daemon.requests).toEqual([]);
+    view.rerender(<ForkHandoffModal {...props} profileListing={daemon.listing} />);
+    fireEvent.focus(screen.getByRole("combobox", { name: /Model/ }));
+    await waitFor(() => expect(shown()).toEqual([scopedModel(target, "prof_a")]));
+  });
+
+  it("an aside on another engine lists nothing, then the remembered profile's models", async () => {
+    saveDefaultApiProfile("pi", "prof_a");
+    const props = { chatProvider: "claude-code" as const, chatApiProfile: null, busy: false, onAsk: vi.fn() };
+    const view = render(<AskAsideControls {...props} profileListing={null} profilesLoading />);
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "pi" } });
+    fireEvent.focus(screen.getByLabelText("Aside model"));
+    await act(async () => {});
+    expect(daemon.requests).toEqual([]);
+    view.rerender(<AskAsideControls {...props} profileListing={daemon.listing} />);
+    fireEvent.focus(screen.getByLabelText("Aside model"));
+    await waitFor(() => expect(shown()).toEqual([scopedModel("pi", "prof_a")]));
+  });
+});
+
 describe("ask aside", () => {
+  it("out of a named profile, another engine lists nothing until its profile is picked", async () => {
+    daemon.listing!.active.codex = "prof_b";
+    render(
+      <AskAsideControls
+        chatProvider="claude-code"
+        chatApiProfile="prof_a"
+        sourceProfileName="HIPAA"
+        busy={false}
+        profileListing={daemon.listing}
+        onAsk={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "codex" } });
+    fireEvent.focus(screen.getByLabelText("Aside model"));
+    await act(async () => {});
+    expect(daemon.requests).toEqual([]);
+    fireEvent.change(screen.getByLabelText("Aside API profile"), { target: { value: "prof_a" } });
+    await waitFor(() => expect(shown()).toEqual([scopedModel("codex", "prof_a")]));
+  });
+
   it("on the chat's own engine lists the chat's profile's models; on another, the picked one's", async () => {
     render(<AskAsideControls chatProvider="claude-code" chatApiProfile="prof_b" busy={false} profileListing={daemon.listing} onAsk={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Aside harness"), { target: { value: "claude-code" } });
@@ -358,6 +527,52 @@ describe("ask aside", () => {
 });
 
 describe("Settings → Model aliases", () => {
+  const PLACEHOLDER = { "claude-code": "opus / claude-sonnet-4-6", codex: "gpt-6.2-sol", pi: "google/gemini-3.6-flash" };
+  async function column(provider: keyof typeof PLACEHOLDER) {
+    daemon.answers.set("/api/agent-settings/profiles", { body: daemon.listing });
+    daemon.answers.set("/api/agent-settings", {
+      body: { modelAliases: [{ name: "planner", targets: { "claude-code": "opus-saved", codex: "codex-saved", pi: "pi-saved" } }] },
+    });
+    render(<ModelAliasesSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: /Add alias/ }));
+    await waitFor(() => expect(daemon.requests.some((r) => r.url === "/api/agent-settings/profiles")).toBe(true));
+    await act(async () => {});
+    const fields = screen.getAllByPlaceholderText(PLACEHOLDER[provider]) as HTMLInputElement[];
+    fireEvent.focus(fields[fields.length - 1]);
+    return fields;
+  }
+
+  it.each(["claude-code", "codex"] as const)("the %s column lists the active profile's OpenRouter models when it runs on them", async (provider) => {
+    daemon.listing!.active[provider] = "prof_a";
+    const fields = await column(provider);
+    await waitFor(() => expect(options()).toEqual([expect.stringContaining(scopedModel(provider, ""))]));
+    expect(screen.getByTestId("model-list-label").textContent).toBe("Models this key can use");
+    expect(fields).toHaveLength(2);
+    expect(fields[0].value).toBe(provider === "codex" ? "codex-saved" : "opus-saved");
+  });
+
+  it.each(["claude-code", "codex"] as const)("the %s column keeps the engine's own list on a native profile", async (provider) => {
+    const fields = await column(provider);
+    await waitFor(() => expect(options().some((o) => o.includes(provider === "codex" ? "codex-native" : "claude-native"))).toBe(true));
+    expect(gets("/api/openrouter/models")).toEqual([]);
+    expect(screen.queryByTestId("model-list-label")).toBeNull();
+    expect(fields[0].value).toBe(provider === "codex" ? "codex-saved" : "opus-saved");
+  });
+
+  it("an older daemon's routing comes from /system-info", async () => {
+    for (const rows of Object.values(daemon.listing!.profiles)) for (const row of rows) delete row.usesOpenRouter;
+    daemon.systemInfo = { claudeCodeUseOpenRouter: true };
+    await column("claude-code");
+    await waitFor(() => expect(shown()).toEqual([scopedModel("claude-code", "")]));
+  });
+
+  it("the pi column lists the provider the active pi profile runs on", async () => {
+    daemon.listing!.active.pi = "prof_ant";
+    await column("pi");
+    await screen.findAllByText("anthropic-native");
+    expect(gets("/api/pi/models")).toEqual(["/api/pi/models?providerId=anthropic"]);
+  });
+
   it("the pi column lists the active pi profile's models", async () => {
     daemon.answers.set("/api/agent-settings/profiles", { body: daemon.listing });
     daemon.answers.set("/api/agent-settings", { body: { modelAliases: [{ name: "planner", targets: { pi: "x/y" } }] } });

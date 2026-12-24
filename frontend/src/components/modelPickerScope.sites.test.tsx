@@ -74,6 +74,17 @@ describe.each([
   ["cron", CronJobs, "New Job"],
   ["trigger", Triggers, "New Trigger"],
 ] as const)("%s editor", (_name, Page, button) => {
+  it("lists nothing while the profiles load, though the active one is routed", async () => {
+    daemon.systemInfo = { claudeCodeUseOpenRouter: true };
+    daemon.answers.set("/agent-settings/profiles", { wait: new Promise(() => {}) });
+    render(<Page agent={agent} />);
+    fireEvent.click(await screen.findByRole("button", { name: button }));
+    await act(async () => {});
+    fireEvent.focus(screen.getByLabelText("Model"));
+    await act(async () => {});
+    expect(scopesAsked()).toEqual([]);
+  });
+
   it("lists the active profile's models until one is pinned, then that one's", async () => {
     daemon.listing!.active["claude-code"] = "prof_b";
     render(<Page agent={agent} />);

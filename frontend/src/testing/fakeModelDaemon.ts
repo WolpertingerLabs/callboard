@@ -56,11 +56,15 @@ export function fakeModelDaemon() {
         return { providerId: provider, models: [{ value: id, displayName: "Name", description: "" }], ...(provider === "openrouter" && key) };
       }
       case "/api/voice/models":
-        return { models: [{ id: scopedModel("voice", profile ?? "none"), name: "V", kind: "transcription" }], defaultModel: "d/voice", list: "key" };
+        return {
+          models: [{ id: scopedModel("voice", profile ?? "none"), name: "V", kind: "transcription" }],
+          defaultModel: scopedModel("voice", profile ?? "none"),
+          list: "key",
+        };
       case "/api/voice/speech/models":
         return {
           models: [{ id: scopedModel("speech", profile ?? "none"), name: "S", voices: ["v"], defaultVoice: "v", formats: ["mp3"], mp3: true }],
-          defaultModel: "d/speech",
+          defaultModel: scopedModel("speech", profile ?? "none"),
           defaultVoice: "v",
           list: "key",
         };
