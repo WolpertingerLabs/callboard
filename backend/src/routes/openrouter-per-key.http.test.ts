@@ -288,6 +288,29 @@ describe("when the key's list can't be had", () => {
     },
   );
 
+  it.each([
+    ["/openrouter/models?provider=openrouter", { id: "vendor/public" }],
+    ["/voice/models?apiProfile=", { id: "stt/public" }],
+    // Its voices load with the key's list in any case; the prices only with the public one.
+    ["/voice/speech/models?apiProfile=", { id: "tts/public", pricePerMillionChars: 3 }],
+  ])("a stalled key list still leaves the public one, loaded alongside it: %s", async (path, expected) => {
+    setListWaitForTesting({ coldMs: 400 });
+    gw.utility.onUser = () => {};
+    const slowly = (data: unknown[]) => (_req: unknown, res: Parameters<typeof json>[0]) => void setTimeout(() => json(res, 200, { data }), 60);
+    gw.utility.onSpeech = slowly([{ id: "tts/public" }]);
+    gw.utility.onPublic = (req, res) =>
+      slowly(
+        req.url!.includes("speech")
+          ? [rawModel("tts/public", { pricing: { prompt: "0.000003" } })]
+          : req.url!.includes("transcription")
+            ? [{ id: "stt/public" }]
+            : [rawModel("vendor/public")],
+      )(req, res);
+    const { body } = await call(path);
+    expect(body).toMatchObject({ list: "public", listReason: "unavailable" });
+    expect(body.models).toEqual([expect.objectContaining(expected)]);
+  });
+
   it("logs a configured host's origin and nothing after it", async () => {
     save({ codexOpenRouterBaseUrl: `${gw.codex.origin}/tenant-secret/v1`, openRouterBaseUrl: `${gw.utility.origin}/tenant-secret/v1` });
     await call("/openrouter/models?provider=codex");
@@ -474,6 +497,52 @@ describe("two OpenRouter profiles on different hosts", () => {
       { path: "/api/v1/audio/transcriptions", authorization: `Bearer ${p.key}`, body: expect.objectContaining({ model: p.stt }) },
     ]);
     onlyFor(p);
+  });
+
+  /** Save the same model in both profiles. */
+  const saveModel = (fields: object) =>
+    save({
+      apiProfiles: {
+        "claude-code": profiles.map((p) => ({ ...named(p.chat, { apiKey: "sk-ant-x" }), openRouterProfileId: p.id })),
+        openrouter: profiles.map((p) => ({ id: p.id, name: p.id, fields: { openRouterApiKey: p.key, openRouterBaseUrl: gw[p.host].v1, ...fields } })),
+      },
+    });
+
+  it.each(profiles)("asks $id's own host, without the key, how to call a saved voice model", async (p) => {
+    saveModel({ openRouterVoiceModel: "mine/stt" });
+    gw[p.host].publicByQuery["?output_modalities=transcription"] = [{ id: "mine/stt" }];
+    const form = new FormData();
+    form.append("audio", new Blob([wav()], { type: "audio/wav" }), "a.wav");
+    form.append("provider", "claude-code");
+    form.append("apiProfile", p.chat);
+    expect((await realFetch(`${base}/voice/transcribe`, { method: "POST", body: form })).status).toBe(200);
+    expect(gw[p.host].posts.map((r) => r.path)).toEqual(["/api/v1/audio/transcriptions"]);
+    onlyFor(p);
+    expect(keyed().map((r) => r.path)).toEqual(["/api/v1/audio/transcriptions"]);
+  });
+
+  it("still looks a saved model up, on the account-wide host as before, when the base URL has a query", async () => {
+    save({ openRouterVoiceModel: "mine/stt", openRouterBaseUrl: `${gw.utility.v1}?token=x` });
+    // Such a base puts every path into its query: a gateway that routes on it.
+    gw.utility.onRequest = (req, res) => json(res, 200, { data: req.url!.includes("transcription") ? [{ id: "mine/stt" }] : [] });
+    expect(await resolveVoiceModel(background())).toEqual({ model: "mine/stt", kind: "transcription" });
+    expect(keyed()).toEqual([]);
+  });
+
+  it.each(profiles)("asks $id's own host, without the key, about a saved read-aloud model", async (p) => {
+    saveModel({ openRouterTtsModel: "mine/tts" });
+    const mine = { ...speech(p.tts), id: "mine/tts" };
+    gw[p.host].speech = [mine];
+    const speak = () =>
+      realFetch(`${base}/voice/speech`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: `Saved model on ${p.id}.`, provider: "claude-code", apiProfile: p.chat }),
+      });
+    expect((await speak()).status).toBe(200);
+    expect(gw[p.host].posts.map((r) => r.body)).toEqual([expect.objectContaining({ model: "mine/tts", voice: `voice-of-${p.tts}` })]);
+    onlyFor(p);
+    expect(keyed().map((r) => r.path)).toEqual(["/api/v1/audio/speech"]);
   });
 
   it.each(profiles)("lists $id's voices and public models from its own host", async (p) => {

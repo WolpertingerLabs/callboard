@@ -50,6 +50,11 @@ export function plainApiBase(value: string): string | null {
   return base;
 }
 
+/** Whether `key` could be an API key: printable ASCII only. `fetch` refuses anything else (a pasted line break) with an error quoting it. */
+export function isPossibleApiKey(key: string): boolean {
+  return /^[\x21-\x7e]+$/.test(key);
+}
+
 /** A URL for a log line: its origin only. A gateway may carry a token in the path. */
 export function originForLog(url: string): string {
   try {
@@ -64,7 +69,11 @@ export class ListingError extends Error {}
 
 /** A listing failure for a log line. `fetch` quotes the URL in some errors, and a parse error the body, so only their kind is given. */
 export function listingErrorForLog(err: unknown): string {
-  if (err instanceof ListingError) return err.message;
+  return err instanceof ListingError ? err.message : errorKind(err);
+}
+
+/** An error's name and, when it has one, its cause's code (`TypeError ECONNREFUSED`): nothing it could quote. */
+export function errorKind(err: unknown): string {
   const { name, cause } = (err ?? {}) as { name?: string; cause?: { code?: unknown } };
   const code = typeof cause?.code === "string" ? cause.code : undefined;
   return [name ?? "error", code].filter(Boolean).join(" ");

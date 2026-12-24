@@ -32,15 +32,10 @@ import {
 import { MULTIPART_FIELD_LIMITS, withUploadErrors } from "../utils/multipart-limits.js";
 import { modelListScope } from "./model-list-scope.js";
 import { getVoiceModelCatalog, getVoiceModelsAsync } from "../services/openrouter-voice-models.js";
-import { VoiceNotConfiguredError, VoiceUpstreamError, transcribeAudio } from "../services/voice-transcription.js";
+import { VoiceNotConfiguredError, transcribeAudio } from "../services/voice-transcription.js";
 import { getReadAloudModelCatalog, getReadAloudModelsAsync } from "../services/openrouter-speech-models.js";
-import {
-  ReadAloudNotConfiguredError,
-  ReadAloudUnsupportedModelError,
-  ReadAloudUpstreamError,
-  normalizeSpeechInput,
-  synthesizeSpeech,
-} from "../services/read-aloud.js";
+import { ReadAloudNotConfiguredError, ReadAloudUnsupportedModelError, normalizeSpeechInput, synthesizeSpeech } from "../services/read-aloud.js";
+import { openRouterErrorText } from "../services/openrouter-request.js";
 import { createLogger } from "../utils/logger.js";
 import { chatFileService } from "../services/chat-file-service.js";
 import { parseChatMetadata } from "../utils/chat-metadata.js";
@@ -241,7 +236,7 @@ voiceRouter.post("/transcribe", parseAudio, async (req, res) => {
       res.status(504).json({ error: "Transcription timed out", code: VOICE_ERROR_CODES.timeout });
       return;
     }
-    const message = err instanceof VoiceUpstreamError ? err.message : err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300);
+    const message = openRouterErrorText(err);
     log.warn(`Transcription failed: ${message}`);
     res.status(502).json({ error: `Transcription failed: ${message}`, code: VOICE_ERROR_CODES.failed });
   }
@@ -353,7 +348,7 @@ voiceRouter.post("/speech", async (req, res) => {
       res.status(504).json({ error: "Read aloud timed out", code: VOICE_ERROR_CODES.speechTimeout });
       return;
     }
-    const message = err instanceof ReadAloudUpstreamError ? err.message : err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300);
+    const message = openRouterErrorText(err);
     log.warn(`Read aloud failed: ${message}`);
     res.status(502).json({ error: `Read aloud failed: ${message}`, code: VOICE_ERROR_CODES.speechFailed });
   }

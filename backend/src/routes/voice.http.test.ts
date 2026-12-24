@@ -227,11 +227,11 @@ describe("POST /api/voice/transcribe", () => {
     expect(res.body).toEqual({ error: "Transcription failed: Unsupported audio format", code: "TRANSCRIPTION_FAILED" });
   });
 
-  it("is a 502 for an unexpected failure too", async () => {
+  it("is a 502 for an unexpected failure too, whose text is not repeated", async () => {
     mockTranscribe.mockRejectedValue(new Error("ECONNRESET"));
     const res = await transcribe(formWith(wav()));
     expect(res.status).toBe(502);
-    expect(res.body.code).toBe("TRANSCRIPTION_FAILED");
+    expect(res.body).toEqual({ error: "Transcription failed: Error", code: "TRANSCRIPTION_FAILED" });
   });
 
   it("is a 504 when the upstream call times out", async () => {
@@ -414,7 +414,7 @@ describe("POST /api/voice/speech", () => {
     expect(await res.json()).toEqual({ error: "Read aloud failed: Invalid voice", code: "SPEECH_FAILED" });
 
     mockSynthesize.mockRejectedValue(new Error("ECONNRESET"));
-    expect(((await (await speak({ text: "Hi." })).json()) as Body).code).toBe("SPEECH_FAILED");
+    expect(await (await speak({ text: "Hi." })).json()).toEqual({ error: "Read aloud failed: Error", code: "SPEECH_FAILED" });
   });
 
   it("is a 504 SPEECH_TIMEOUT when synthesis times out", async () => {

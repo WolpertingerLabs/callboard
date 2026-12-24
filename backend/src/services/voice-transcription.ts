@@ -18,7 +18,7 @@
  * backoff; a 4xx, a timeout or a caller cancellation does not.
  */
 import type { EffectiveSettings } from "./effective-settings.js";
-import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterSendUrl } from "./openrouter-request.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable, withUserRequestParams } from "./openrouter-completion.js";
 import { resolveVoiceModel } from "./openrouter-voice-models.js";
 import { createLogger } from "../utils/logger.js";
@@ -82,7 +82,7 @@ export class VoiceNotConfiguredError extends Error {
  * there was one, which is what decides whether it is retried. `retryable:
  * false` overrides that — for a request that may already have been billed.
  */
-export class VoiceUpstreamError extends Error {
+export class VoiceUpstreamError extends OpenRouterRequestError {
   constructor(
     message: string,
     readonly status?: number,
@@ -130,6 +130,8 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new VoiceNotConfiguredError();
+  const urlFor = (path: string) => openRouterSendUrl(path, settings, apiKey);
+  urlFor(""); // refuse unusable settings before anything is looked up
 
   // `null`: the list could not place this slug (a custom one, or the listing
   // has not loaded). Chat completions is tried first; a 4xx there that is not
@@ -139,7 +141,7 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   let kind: VoiceModelKind = known ?? "chat";
   let canFallBack = known === null;
   const request = () => ({
-    url: resolveOpenRouterApiUrl(kind === "transcription" ? "/audio/transcriptions" : "/chat/completions", settings),
+    url: urlFor(kind === "transcription" ? "/audio/transcriptions" : "/chat/completions"),
     // The user's OpenRouter request parameters apply to the chat-completions route only: `/audio/transcriptions` is a different schema.
     body: JSON.stringify(kind === "chat" ? withUserRequestParams(buildBody(kind, model, req), settings, "voice transcription") : buildBody(kind, model, req)),
   });
@@ -163,7 +165,7 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
       }
       if (!shouldRetry(err) || attempt >= MAX_ATTEMPTS) throw err;
       const wait = RETRY_DELAYS_MS[attempt - 1];
-      log.warn(`Transcription attempt ${attempt} of ${MAX_ATTEMPTS} failed (${(err as Error)?.message}) — retrying in ${wait}ms`);
+      log.warn(`Transcription attempt ${attempt} of ${MAX_ATTEMPTS} failed (${openRouterErrorText(err)}) — retrying in ${wait}ms`);
       await delay(wait);
     }
   }
@@ -222,7 +224,7 @@ async function send(opts: {
   kind: VoiceModelKind;
   signal: AbortSignal;
 }): Promise<{ text: string; costUsd?: number }> {
-  const res = await fetch(opts.url, {
+  const res = await openRouterFetch(opts.url, {
     method: "POST",
     headers: { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json", "X-Title": "callboard" },
     body: opts.body,

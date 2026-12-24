@@ -18,7 +18,7 @@
  * names, themes) do not care which backend ran.
  */
 import type { EffectiveSettings } from "./effective-settings.js";
-import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { OpenRouterRequestError, openRouterFetch, openRouterSendUrl, withoutFetchText } from "./openrouter-request.js";
 import { createLogger } from "../utils/logger.js";
 import { applyOpenRouterRequestParams, resolveOpenRouterRequestParams, type AgentSettings } from "shared";
 
@@ -153,7 +153,7 @@ export function isRetryable(err: unknown): boolean {
 }
 
 /** An HTTP error carrying the status so {@link isRetryable} can read it. */
-export class OpenRouterHttpError extends Error {
+export class OpenRouterHttpError extends OpenRouterRequestError {
   constructor(
     message: string,
     readonly status: number,
@@ -164,7 +164,7 @@ export class OpenRouterHttpError extends Error {
 }
 
 /** A 200 whose body is an `error` object: a provider failure routed through OpenRouter. Retried like a network error. */
-export class OpenRouterInBandError extends Error {
+export class OpenRouterInBandError extends OpenRouterRequestError {
   override readonly name = "OpenRouterInBandError";
 }
 
@@ -202,7 +202,7 @@ export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest):
     throw new Error("OpenRouter is selected for utility completions but no API key is configured in Settings → API.");
   }
 
-  const url = resolveOpenRouterApiUrl("/chat/completions", settings);
+  const url = openRouterSendUrl("/chat/completions", settings, apiKey);
   const effort = req.effort ?? "low";
   const body = JSON.stringify(
     withUserRequestParams(
@@ -277,7 +277,7 @@ async function sendCompletion(opts: {
   signal: AbortSignal;
   startedAt: number;
 }): Promise<OpenRouterCompletionResult> {
-  const res = await fetch(opts.url, {
+  const res = await openRouterFetch(opts.url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${opts.apiKey}`,
@@ -297,7 +297,9 @@ async function sendCompletion(opts: {
     throw new OpenRouterHttpError(`OpenRouter HTTP ${res.status} ${res.statusText}${detail ? ` — ${detail.slice(0, 300)}` : ""}`, res.status);
   }
 
-  const json = (await res.json()) as RawCompletionResponse;
+  const json = (await res.json().catch((err: unknown) => {
+    throw withoutFetchText(err, "OpenRouter returned an unreadable response");
+  })) as RawCompletionResponse;
   // A 200 with an `error` object happens on provider-side failures routed
   // through OR. Surface it as an error rather than as an empty title.
   if (json.error?.message) throw new OpenRouterInBandError(`OpenRouter returned an error: ${json.error.message}`);

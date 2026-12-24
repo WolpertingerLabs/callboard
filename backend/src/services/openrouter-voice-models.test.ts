@@ -33,6 +33,7 @@ import {
 } from "./openrouter-voice-models.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { getOpenRouterModelsAsync } from "./openrouter-models.js";
+import { OPENROUTER_DEFAULT_BASE_URL } from "./openrouter-endpoint.js";
 import { effectiveSettingsForTest } from "./effective-settings.js";
 
 const mockResolveUrl = vi.mocked(resolveOpenRouterApiUrl);
@@ -204,27 +205,27 @@ describe("resolveVoiceModelKind", () => {
   it("answers from the list when the model is in it", async () => {
     fetchMock.mockResolvedValue(sttBody("deepgram/nova-3"));
     mockChatCatalog.mockResolvedValue([chatModel("google/gemini-3.5-flash", ["audio"])]);
-    expect(await resolveVoiceModelKind("deepgram/nova-3")).toBe("transcription");
-    expect(await resolveVoiceModelKind("google/gemini-3.5-flash")).toBe("chat");
+    expect(await resolveVoiceModelKind("deepgram/nova-3", OPENROUTER_DEFAULT_BASE_URL)).toBe("transcription");
+    expect(await resolveVoiceModelKind("google/gemini-3.5-flash", OPENROUTER_DEFAULT_BASE_URL)).toBe("chat");
   });
 
   it("answers the default as speech-to-text without looking anything up", async () => {
-    expect(await resolveVoiceModelKind(DEFAULT_VOICE_MODEL)).toBe("transcription");
+    expect(await resolveVoiceModelKind(DEFAULT_VOICE_MODEL, OPENROUTER_DEFAULT_BASE_URL)).toBe("transcription");
     expect(fetchMock).not.toHaveBeenCalled();
     expect(mockChatCatalog).not.toHaveBeenCalled();
   });
 
   it("answers null (unknown) for a slug the list does not have, or when the list is unavailable", async () => {
     fetchMock.mockRejectedValue(new Error("offline"));
-    expect(await resolveVoiceModelKind("some/custom-model")).toBeNull();
+    expect(await resolveVoiceModelKind("some/custom-model", OPENROUTER_DEFAULT_BASE_URL)).toBeNull();
     resetVoiceModelsCacheForTesting();
     fetchMock.mockResolvedValue(sttBody("deepgram/nova-3"));
-    expect(await resolveVoiceModelKind("some/custom-model")).toBeNull();
+    expect(await resolveVoiceModelKind("some/custom-model", OPENROUTER_DEFAULT_BASE_URL)).toBeNull();
   });
 
   it("gives up on a slow listing after the lookup cap and answers unknown", async () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
-    const pending = resolveVoiceModelKind("deepgram/nova-3");
+    const pending = resolveVoiceModelKind("deepgram/nova-3", OPENROUTER_DEFAULT_BASE_URL);
     let settled: unknown = "pending";
     void pending.then((v) => (settled = v));
     await vi.advanceTimersByTimeAsync(VOICE_KIND_LOOKUP_TIMEOUT_MS - 1);
@@ -236,12 +237,12 @@ describe("resolveVoiceModelKind", () => {
   it("stops waiting as soon as the caller aborts, with an AbortError", async () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     const controller = new AbortController();
-    const pending = resolveVoiceModelKind("deepgram/nova-3", controller.signal);
+    const pending = resolveVoiceModelKind("deepgram/nova-3", OPENROUTER_DEFAULT_BASE_URL, controller.signal);
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("rejects straight away for an already-aborted signal", async () => {
-    await expect(resolveVoiceModelKind("deepgram/nova-3", AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+    await expect(resolveVoiceModelKind("deepgram/nova-3", OPENROUTER_DEFAULT_BASE_URL, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
   });
 });
