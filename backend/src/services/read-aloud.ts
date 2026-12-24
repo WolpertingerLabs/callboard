@@ -33,17 +33,11 @@
  * request's {@link READ_ALOUD_SERVER_BUDGET_MS} deadline.
  */
 import { createHash } from "node:crypto";
-import {
-  DEFAULT_READ_ALOUD_MODEL,
-  MAX_READ_ALOUD_CHARS,
-  READ_ALOUD_NOT_CONFIGURED_MESSAGE,
-  READ_ALOUD_SERVER_BUDGET_MS,
-  type ReadAloudCacheStatus,
-} from "shared";
+import { MAX_READ_ALOUD_CHARS, READ_ALOUD_NOT_CONFIGURED_MESSAGE, READ_ALOUD_SERVER_BUDGET_MS, type ReadAloudCacheStatus } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
-import { lookupReadAloudModel, resolveReadAloudModel, resolveReadAloudVoice } from "./openrouter-speech-models.js";
+import { resolveReadAloudChoice } from "./openrouter-speech-models.js";
 import { joinMp3 } from "../utils/mp3.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -315,12 +309,9 @@ export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<Sy
   const normalized = normalizeSpeechInput(req.text);
   if (!normalized) throw new Error("No text to read aloud");
 
-  const model = resolveReadAloudModel(settings);
-  // The default is known to be mp3-capable with a fixed voice; anything else
-  // is looked up (capped) so a PCM-only model is refused before it is billed.
-  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, req.signal);
+  const { model, info, voice } = await resolveReadAloudChoice(settings, req.signal);
   if (info && !info.mp3) throw new ReadAloudUnsupportedModelError(model);
-  const voice = await resolveReadAloudVoice(model, settings, req.signal, info);
+  if (req.signal?.aborted) throw callerAbort();
 
   const { text, truncated } = truncateSpeechText(normalized);
   const chunks = chunkSpeechText(text);

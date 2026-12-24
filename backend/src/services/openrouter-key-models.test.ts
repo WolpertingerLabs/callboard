@@ -4,6 +4,7 @@
  * from it reaches a log line or a result.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ServerResponse } from "node:http";
 import { FakeGateway, json, loopbackOnlyFetch, rawModel, type GatewayRequest } from "./__fixtures__/openrouter-gateway.js";
 
 const { logged } = vi.hoisted(() => ({ logged: [] as string[] }));
@@ -22,8 +23,9 @@ const {
   keyListIdsForTesting,
   peekKeyList,
   resetKeyListsForTesting,
-  setKeyListTimingForTesting,
+  setKeyListFetchMsForTesting,
 } = await import("./openrouter-key-models.js");
+const { setListWaitForTesting } = await import("./openrouter-list-wait.js");
 
 const KEY = "sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER = "sk-or-v1-bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -92,6 +94,21 @@ describe("the request", () => {
     expect(requests).toEqual([]);
   });
 
+  it.each(["?", "#", "?x=1"])("is not made to a base URL ending in %s, which would send the key to another path", async (tail) => {
+    expect(await list(source(KEY, gw.v1 + tail))).toEqual({ ok: false, reason: "unavailable" });
+    expect(requests).toEqual([]);
+  });
+
+  it("a peek starts one only when asked to revalidate, and answers with the old list meanwhile", async () => {
+    await list();
+    at(Date.now() + KEY_LIST_TTL_MS + 1);
+    gw.keys[KEY] = { "": [rawModel("vendor/new")] };
+    expect(ids(peekKeyList(source(), KEY_MODELS))).toEqual(["vendor/a", "vendor/b"]);
+    expect(requests).toHaveLength(1);
+    expect(ids(peekKeyList(source(), KEY_MODELS, { revalidate: true }))).toEqual(["vendor/a", "vendor/b"]);
+    await vi.waitFor(() => expect(ids(peekKeyList(source(), KEY_MODELS))).toEqual(["vendor/new"]));
+  });
+
   it("is not made to a base URL carrying credentials", async () => {
     expect(await list(source(KEY, gw.v1.replace("http://", "http://user:pass@")))).toEqual({ ok: false, reason: "unavailable" });
     expect(requests).toEqual([]);
@@ -157,6 +174,14 @@ describe("pages", () => {
     expect(requests.map((r) => r.authorization)).toEqual(Array(3).fill(`Bearer ${KEY}`));
   });
 
+  it("keeps an id listed on two pages once", async () => {
+    gw.onUser = (req, res) =>
+      req.url!.includes("offset")
+        ? json(res, 200, { data: [rawModel("vendor/a"), rawModel("vendor/b")] })
+        : json(res, 200, { data: [rawModel("vendor/a")], links: { next: "?offset=1" } });
+    expect(ids(await list())).toEqual(["vendor/a", "vendor/b"]);
+  });
+
   it("returns no partial list when a later page fails", async () => {
     pages(3, 1);
     expect(await list()).toEqual({ ok: false, reason: "unavailable" });
@@ -210,6 +235,27 @@ describe("answers", () => {
     expect(await list(source(), true)).toEqual({ ok: false, reason: "key-rejected" });
   });
 
+  it.each([
+    ["404", (res: ServerResponse) => json(res, 404, {})],
+    ["405", (res: ServerResponse) => json(res, 405, {})],
+    ["a 200 error body", (res: ServerResponse) => json(res, 200, { error: { code: 502 } })],
+    ["a 200 web page", (res: ServerResponse) => void res.writeHead(200).end("<html></html>")],
+  ])("reads %s as temporary once the endpoint has given this key a list", async (_what, answer) => {
+    await list();
+    gw.onUser = (_req, res) => answer(res);
+    const after = await list(source(), true);
+    expect(ids(after)).toEqual(["vendor/a", "vendor/b"]);
+    expect(after).toMatchObject({ refreshFailed: true });
+  });
+
+  it("doesn't call the endpoint unsupported once it has given this key a list, even after a rejection dropped it", async () => {
+    await list();
+    gw.onUser = (_req, res) => json(res, 401, {});
+    expect(await list(source(), true)).toEqual({ ok: false, reason: "key-rejected" });
+    gw.onUser = (_req, res) => json(res, 404, {});
+    expect(await list(source(), true)).toEqual({ ok: false, reason: "unavailable" });
+  });
+
   it("retries a failure after the retry window, not before", async () => {
     gw.onUser = (_req, res) => json(res, 500, {});
     await list();
@@ -242,7 +288,16 @@ describe("another key", () => {
     expect(ids(peekKeyList(source(OTHER), KEY_MODELS))).toEqual(["vendor/other"]);
   });
 
-  it("evicts the least recently used list past the limit", async () => {
+  it("evicts the least recently used list past the limit, not the oldest", async () => {
+    gw.onUser = (_req, res) => json(res, 200, { data: [] });
+    for (let i = 0; i < MAX_KEY_LISTS; i++) await list(source(`sk-or-${i}`));
+    await list(source("sk-or-0"));
+    await list();
+    expect(peekKeyList(source("sk-or-0"), KEY_MODELS)).toMatchObject({ ok: true });
+    expect(peekKeyList(source("sk-or-1"), KEY_MODELS)).toBeNull();
+  });
+
+  it("holds no more lists than the limit", async () => {
     gw.onUser = (_req, res) => json(res, 200, { data: [] });
     await list();
     for (let i = 0; i < MAX_KEY_LISTS; i++) await list(source(`sk-or-${i}`));
@@ -268,7 +323,8 @@ describe("awaitKeyList: the wait before a turn", () => {
   });
 
   it("waits once for a stalled gateway; later turns go straight through until the retry window passes", async () => {
-    setKeyListTimingForTesting({ waitMs: 200, fetchMs: 600 });
+    setListWaitForTesting({ coldMs: 200 });
+    setKeyListFetchMsForTesting(600);
     gw.onUser = () => {}; // accepts, never answers
     const timed = async () => {
       const started = performance.now();
@@ -282,13 +338,71 @@ describe("awaitKeyList: the wait before a turn", () => {
     expect(requests).toHaveLength(1);
     at(Date.now() + KEY_LIST_RETRY_MS + 1);
     gw.onUser = undefined;
+    expect(await timed()).toBeLessThan(50); // due again: refreshed in the background
+    await vi.waitFor(() => expect(ids(peekKeyList(source(), KEY_MODELS))).toEqual(["vendor/a", "vendor/b"]));
+  });
+
+  it("waits a second, not five, for a list that aged out, then uses the old one", async () => {
+    setListWaitForTesting({ coldMs: 5000, staleMs: 100 });
+    await list();
+    at(Date.now() + KEY_LIST_TTL_MS + 1);
+    gw.onUser = () => {};
+    const started = performance.now();
+    expect(ids(await awaitKeyList(source(), KEY_MODELS))).toEqual(["vendor/a", "vendor/b"]);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(90);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it.each([true, false])("doesn't wait after a quick failure, even if the retry stalls (an earlier good list: %s)", async (hadList) => {
+    setListWaitForTesting({ coldMs: 300, staleMs: 300 });
+    if (hadList) await list();
+    gw.onUser = (_req, res) => json(res, 500, {});
+    await list(source(), true);
+    at(Date.now() + KEY_LIST_RETRY_MS + 1);
+    gw.onUser = () => {};
+    const started = performance.now();
+    await awaitKeyList(source(), KEY_MODELS);
+    expect(performance.now() - started).toBeLessThan(100);
+    await vi.waitFor(() => expect(requests).toHaveLength(hadList ? 3 : 2));
+  });
+
+  it("counts a wait cut short by its caller as the one wait", async () => {
+    setListWaitForTesting({ coldMs: 500 });
+    gw.onUser = () => {};
+    await awaitKeyList(source(), KEY_MODELS, { capMs: 30 });
+    const started = performance.now();
+    await awaitKeyList(source(), KEY_MODELS);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("is measured from the fetch's start, so a turn joining late waits only the rest", async () => {
+    setListWaitForTesting({ coldMs: 400 });
+    gw.onUser = () => {};
+    const first = awaitKeyList(source(), KEY_MODELS);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const started = performance.now();
+    await awaitKeyList(source(), KEY_MODELS);
+    expect(performance.now() - started).toBeLessThan(300);
+    await first;
+  });
+
+  it("waits again once a fetch has succeeded", async () => {
+    setListWaitForTesting({ coldMs: 60, staleMs: 60 });
+    let answer = () => {};
+    gw.onUser = (_req, res) => void (answer = () => json(res, 200, { data: [rawModel("vendor/late")] }));
+    expect(await awaitKeyList(source(), KEY_MODELS)).toBeNull();
+    answer();
+    await vi.waitFor(() => expect(ids(peekKeyList(source(), KEY_MODELS))).toEqual(["vendor/late"]));
+    at(Date.now() + KEY_LIST_TTL_MS + 1);
+    gw.onUser = undefined;
+    setListWaitForTesting({ staleMs: 2000 });
     expect(ids(await awaitKeyList(source(), KEY_MODELS))).toEqual(["vendor/a", "vendor/b"]);
   });
 
   it("ends at once when the turn is stopped", async () => {
     gw.onUser = () => {};
     const stop = new AbortController();
-    const waiting = awaitKeyList(source(), KEY_MODELS, stop.signal);
+    const waiting = awaitKeyList(source(), KEY_MODELS, { signal: stop.signal });
     stop.abort();
     expect(await waiting).toBeNull();
   });

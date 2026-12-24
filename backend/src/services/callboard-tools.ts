@@ -244,6 +244,7 @@ function openRouterListSource(
   callerProvider: string | undefined,
   callerProfileId: string | undefined,
 ): OpenRouterModelSource | null {
+  apiProfile = apiProfile?.trim() || undefined; // blank is omitted, never "the active one": that would switch profiles
   const caller = apiProfileProviderForHarness(callerProvider);
   const surface = provider ?? (apiProfile ? caller : undefined);
   if (surface) return resolveOpenRouterModelSource(surface, apiProfile ?? (surface === caller ? callerProfileId : undefined));
@@ -1074,7 +1075,7 @@ export function buildCallboardToolsSpec(
 
       defineTool(
         "list_openrouter_models",
-        "List OpenRouter models that support tool calling, with their input/output pricing (per 1M tokens), optionally filtered by a search query. Use the returned slug wherever an OpenRouter model id is configured — the Claude Code / Codex / pi harnesses can each be pointed at OpenRouter credentials in Settings → API. By default it lists what the API key this chat runs on can use (or, when this chat doesn't run through OpenRouter, the account-wide OpenRouter key); pass `provider` and `apiProfile` to list for another engine or profile. `list` says which list came back: `key` is only what that key can use, `public` is everything OpenRouter offers, with `listReason` saying why it could not be filtered. Use list_model_aliases for cross-harness aliases.",
+        "List OpenRouter models that support tool calling, with their input/output pricing (per 1M tokens), optionally filtered by a search query. Use the returned slug wherever an OpenRouter model id is configured — the Claude Code / Codex / pi harnesses can each be pointed at OpenRouter credentials in Settings → API. By default it lists what the API key this chat runs on can use (or, when this chat doesn't run through OpenRouter, the account-wide OpenRouter key); pass `provider` and `apiProfile` to list for another engine or profile. `list` says which list came back: `key` is only what that key can use, `public` is everything OpenRouter offers, with `listReason` saying why it could not be filtered. `refreshFailed` means the latest fetch failed, so the list may be old or empty. Use list_model_aliases for cross-harness aliases.",
         {
           query: z
             .string()
@@ -1092,7 +1093,7 @@ export function buildCallboardToolsSpec(
         },
         async (args) => {
           try {
-            const { models, list, listReason } = await getSurfaceCatalog(
+            const { models, list, listReason, refreshFailed } = await getSurfaceCatalog(
               openRouterListSource(args.provider, args.apiProfile, opts?.provider, opts?.apiProfileId),
             );
             // Two defaults on purpose: an unfiltered listing is a catalog and
@@ -1114,6 +1115,7 @@ export function buildCallboardToolsSpec(
               total: models.length,
               ...(list && { list }),
               ...(listReason && { listReason }),
+              ...(refreshFailed && { refreshFailed }),
               pricingUnit: "per 1M tokens",
               models: rows,
             });

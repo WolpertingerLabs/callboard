@@ -169,14 +169,17 @@ function listingWithRoutes(settings: AgentSettings): ApiProfilesListing {
   const listing = apiProfilesListing(settings);
   const annotate = (provider: HarnessApiProfileProvider, row: ApiProfileSummary): ApiProfileSummary => {
     const fields = findApiProfile(settings, provider, row.id)?.fields as Partial<AgentSettings> | undefined;
-    if (provider === "pi") {
-      const piProviderId = (fields ?? settings).piProviderId?.trim() || "openrouter";
-      return { ...row, usesOpenRouter: piProviderId === "openrouter", piProviderId };
-    }
+    const pi = (id: string | undefined) => ({
+      ...row,
+      usesOpenRouter: (id?.trim() || "openrouter") === "openrouter",
+      piProviderId: id?.trim() || "openrouter",
+    });
+    if (fields && provider === "pi") return pi(fields.piProviderId);
     if (fields) return { ...row, usesOpenRouter: Boolean(provider === "codex" ? fields.codexUseOpenRouter : fields.claudeCodeUseOpenRouter) };
     try {
       // Default can also be routed by the daemon's environment: ask the predicates the session uses.
       const s = resolveEffectiveSettings({ kind: "new-chat", provider, profile: DEFAULT_API_PROFILE_ID }, settings);
+      if (provider === "pi") return pi(s.piProviderId);
       return { ...row, usesOpenRouter: provider === "codex" ? isCodexRoutedThroughOpenRouter(s) : isClaudeCodeRoutedThroughOpenRouter(s) };
     } catch {
       return row; // unreadable settings: unknown

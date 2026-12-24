@@ -100,8 +100,11 @@ export interface ReadAloudModelInfo {
 export interface ReadAloudModelsResponse extends OpenRouterListInfo {
   /** mp3-capable and PCM-only models alike, sorted by id. Empty when the listing failed. */
   models: ReadAloudModelInfo[];
-  /** {@link DEFAULT_READ_ALOUD_MODEL}, so the client need not hardcode it. */
+  /**
+   * What a blank setting uses, so the client need not hardcode it: {@link DEFAULT_READ_ALOUD_MODEL},
+   * or with `list: "key"` another one when the key can't use that.
+   */
   defaultModel: string;
-  /** {@link DEFAULT_READ_ALOUD_VOICE}. */
+  /** The voice sent with `defaultModel` when none is configured; `""` when none is sent. */
   defaultVoice: string;
 }

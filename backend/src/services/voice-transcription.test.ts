@@ -15,9 +15,13 @@ vi.mock("./agent-settings.js", () => ({
 
 // The list lookup is covered in openrouter-voice-models.test.ts; here only its
 // answer matters, so the kind is pinned per case.
+const mockKind = vi.hoisted(() => vi.fn<(model: string, signal?: AbortSignal) => Promise<VoiceModelKind | null>>());
 vi.mock("./openrouter-voice-models.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./openrouter-voice-models.js")>()),
-  resolveVoiceModelKind: vi.fn(async (): Promise<VoiceModelKind | null> => "transcription"),
+  resolveVoiceModel: async (settings: AgentSettings, signal?: AbortSignal) => {
+    const model = settings.openRouterVoiceModel?.trim() || "openai/whisper-large-v3-turbo";
+    return { model, kind: await mockKind(model, signal) };
+  },
 }));
 
 import { DEFAULT_VOICE_MODEL, VOICE_SERVER_BUDGET_MS } from "shared";
@@ -33,13 +37,11 @@ import {
 import { RETRY_DELAYS_MS } from "./openrouter-completion.js";
 import { VOICE_KIND_LOOKUP_TIMEOUT_MS } from "./openrouter-voice-models.js";
 import { getAgentSettings } from "./agent-settings.js";
-import { resolveVoiceModelKind } from "./openrouter-voice-models.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
 /** Runs with the (mocked) stored settings, as the scope-less default did. */
 const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const mockGetAgentSettings = vi.mocked(getAgentSettings);
-const mockKind = vi.mocked(resolveVoiceModelKind);
 
 const configured = (extra?: Partial<AgentSettings>): AgentSettings => ({ proxyMode: "local", openRouterApiKey: "sk-or-test", ...extra });
 

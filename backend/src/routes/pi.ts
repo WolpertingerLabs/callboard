@@ -54,8 +54,10 @@ piRouter.get("/models", async (req, res) => {
 
   // Only the openrouter provider has a per-key list; any other pi provider's
   // models come from pi's own catalog whatever the profile.
-  if (providerId === "openrouter" && req.query.apiProfile !== undefined) {
-    const scope = modelListScope("pi", req.query.apiProfile);
+  const { apiProfile } = req.query;
+  if (apiProfile !== undefined && typeof apiProfile !== "string") return res.status(400).json({ error: "apiProfile must be a string" });
+  if (providerId === "openrouter" && apiProfile !== undefined) {
+    const scope = modelListScope("pi", apiProfile);
     if (!("source" in scope)) return res.status(scope.status).json(scope.body);
     const { models, ...status } = await getPiModelsForKey(scope.source);
     return res.json({ providerId, models, ...listStatusFields(status) });

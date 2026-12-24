@@ -25,6 +25,8 @@ codexRouter.get("/models", async (_req, res) => {
 });
 
 codexRouter.get("/reasoning", async (req, res) => {
+  const { apiProfile } = req.query;
+  if (apiProfile !== undefined && typeof apiProfile !== "string") return res.status(400).json({ error: "apiProfile must be a string" });
   try {
     return res.json(
       await resolveReasoningCapability({
@@ -36,7 +38,7 @@ codexRouter.get("/reasoning", async (req, res) => {
           kind: "new-chat",
           provider: typeof req.query.provider === "string" ? req.query.provider : undefined,
           // The profile picked for it; omitted ⇒ the active one.
-          ...(typeof req.query.apiProfile === "string" && req.query.apiProfile.trim() && { profile: req.query.apiProfile }),
+          ...(apiProfile?.trim() && { profile: apiProfile.trim() }),
         }),
       }),
     );

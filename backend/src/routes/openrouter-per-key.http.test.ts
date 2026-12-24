@@ -3,13 +3,14 @@
  * real settings, routes and HTTP servers. The table that matters is which
  * `Authorization` value reached which host and path; the rest is the wire shape.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, DEFAULT_VOICE_MODEL } from "shared";
 import { FakeGateway, json, loopbackOnlyFetch, rawModel, type GatewayRequest } from "../services/__fixtures__/openrouter-gateway.js";
 
 const DATA = mkdtempSync(join(tmpdir(), "callboard-per-key-routes-"));
@@ -33,12 +34,13 @@ const { apiProfilesRouter } = await import("./api-profiles.js");
 const { buildCallboardToolsSpec } = await import("../services/callboard-tools.js");
 const { resolveEffectiveSettings } = await import("../services/effective-settings.js");
 const { getApiEnvOverrides } = await import("../services/agent-settings.js");
-const { resetKeyListsForTesting, setKeyListTimingForTesting } = await import("../services/openrouter-key-models.js");
+const { resetKeyListsForTesting, setKeyListFetchMsForTesting } = await import("../services/openrouter-key-models.js");
+const { setListWaitForTesting } = await import("../services/openrouter-list-wait.js");
 const { resetOpenRouterModelsCacheForTesting } = await import("../services/openrouter-models.js");
-const { resetVoiceModelsCacheForTesting } = await import("../services/openrouter-voice-models.js");
-const { resetSpeechModelsCacheForTesting } = await import("../services/openrouter-speech-models.js");
-const { resetModelCatalogRefreshForTesting } = await import("../services/model-catalog-refresh.js");
-const { getPiModels } = await import("../agents/adapters/pi/modelCatalog.js");
+const { resetVoiceModelsCacheForTesting, resolveVoiceModel } = await import("../services/openrouter-voice-models.js");
+const { resetSpeechModelsCacheForTesting, resolveReadAloudChoice } = await import("../services/openrouter-speech-models.js");
+const { MIN_MODEL_REFRESH_INTERVAL_MS, resetModelCatalogRefreshForTesting, throttleEntriesForTesting } = await import("../services/model-catalog-refresh.js");
+const { clearPiModelCacheForTesting, getPiCatalogStatsForTesting, getPiModels } = await import("../agents/adapters/pi/modelCatalog.js");
 
 const requests: GatewayRequest[] = [];
 const refused: string[] = [];
@@ -131,6 +133,10 @@ beforeEach(() => {
   requests.length = refused.length = logged.length = 0;
 });
 
+/** Change the saved settings for one test. */
+const save = (fields: object) => writeFileSync(SETTINGS, JSON.stringify({ ...JSON.parse(readFileSync(SETTINGS, "utf-8")), ...fields }));
+const background = () => resolveEffectiveSettings({ kind: "background" });
+
 async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
   const res = await realFetch(
     `${base}${path}`,
@@ -175,7 +181,11 @@ describe("each surface and profile asks its own host with its own key", () => {
     const { body } = await call("/voice/models?apiProfile=or_b");
     expect(body.list).toBe("key");
     expect(ids(body)).toEqual(["stt/allowed", "chat/audio"]);
-    expect(requests.map((r) => [r.host, r.path, r.authorization]).sort()).toEqual([
+    expect(
+      keyed()
+        .map((r) => [r.host, r.path, r.authorization])
+        .sort(),
+    ).toEqual([
       ["utility", USER, `Bearer ${KEYS.utilityB}`],
       ["utility", `${USER}?output_modalities=transcription`, `Bearer ${KEYS.utilityB}`],
     ]);
@@ -243,14 +253,41 @@ describe("when the key's list can't be had", () => {
     const { body } = await call("/openrouter/models?provider=codex");
     expect(body).toMatchObject({ list: "public", listReason });
     expect(ids(body)).toContain("vendor/public-codex");
-    expect(requests).toEqual([
-      { host: "codex", path: USER, authorization: `Bearer ${KEYS.codex}` },
-      { host: "codex", path: "/api/v1/models", authorization: undefined },
-    ]);
+    expect(requests).toHaveLength(2);
+    expect(requests).toContainEqual({ host: "codex", path: USER, authorization: `Bearer ${KEYS.codex}` });
+    expect(requests).toContainEqual({ host: "codex", path: "/api/v1/models", authorization: undefined });
+  });
+
+  it("a list that stalls is given up on after one wait, public list included", async () => {
+    setListWaitForTesting({ coldMs: 150 });
+    gw.codex.onUser = () => {};
+    gw.codex.onPublic = () => {};
+    const started = performance.now();
+    const { body } = await call("/openrouter/models?provider=codex");
+    expect(performance.now() - started).toBeLessThan(400);
+    expect(body).toMatchObject({ models: [], list: "public", listReason: "unavailable", refreshFailed: true });
+  });
+
+  it("logs a configured host's origin and nothing after it", async () => {
+    save({ codexOpenRouterBaseUrl: `${gw.codex.origin}/tenant-secret/v1`, openRouterBaseUrl: `${gw.utility.origin}/tenant-secret/v1` });
+    await call("/openrouter/models?provider=codex");
+    await call("/voice/speech/models?apiProfile=");
+    await call("/voice/models");
+    expect(logged.join("\n")).toContain(gw.codex.origin);
+    expect(logged.join("\n")).toContain(gw.utility.origin);
+    expect(logged.join("\n")).not.toContain("tenant-secret");
+  });
+
+  it("read-aloud without the public voices says so, rather than that the key allows nothing", async () => {
+    gw.utility.onSpeech = (_req, res) => json(res, 503, {});
+    gw.utility.keys[KEYS.utility] = { "?output_modalities=speech": [rawModel("tts/allowed")] };
+    const { body } = await call("/voice/speech/models?apiProfile=");
+    expect(body).toMatchObject({ models: [], list: "public", listReason: "unavailable" });
   });
 
   it("pi's picker doesn't wait past the bound, and falls back to pi's catalog plus the public list", async () => {
-    setKeyListTimingForTesting({ waitMs: 100, fetchMs: 5000 });
+    setListWaitForTesting({ coldMs: 100 });
+    setKeyListFetchMsForTesting(5000);
     gw.pi.onUser = () => {};
     const { body } = await call("/pi/models?providerId=openrouter&apiProfile=");
     expect(body).toMatchObject({ list: "public", listReason: "unavailable", refreshFailed: true });
@@ -261,6 +298,122 @@ describe("when the key's list can't be had", () => {
     gw.utility.onUser = (req, res) => (req.url!.includes("transcription") ? json(res, 404, {}) : json(res, 200, { data: [rawModel("only/chat")] }));
     const { body } = await call("/voice/models?apiProfile=");
     expect(body).toMatchObject({ list: "public", listReason: "unsupported" });
+  });
+});
+
+describe("voice and read-aloud defaults", () => {
+  const speech = (id: string, voices: string[] | null, formats = ["mp3"]) => ({
+    id,
+    name: id,
+    output_modalities: [
+      {
+        type: "speech",
+        supported_parameters: { voice: voices ? { type: "enum", values: voices } : { type: "unknown" }, response_format: { type: "enum", values: formats } },
+      },
+    ],
+  });
+  const allowSpeech = (...ids: string[]) => (gw.utility.keys[KEYS.utility] = { "?output_modalities=speech": ids.map((id) => rawModel(id)) });
+  const allowVoice = (transcription: string[], chat: string[] = []) =>
+    (gw.utility.keys[KEYS.utility] = {
+      "": chat.map((id) => rawModel(id, { architecture: { input_modalities: ["audio"] } })),
+      "?output_modalities=transcription": transcription.map((id) => ({ id })),
+    });
+  beforeEach(() => {
+    gw.utility.speech = [
+      speech("tts/a-pcm", ["x"], ["pcm"]),
+      speech("tts/b-free", null),
+      speech("tts/c", ["cora", "cole"]),
+      speech(DEFAULT_READ_ALOUD_MODEL, [DEFAULT_READ_ALOUD_VOICE]),
+    ];
+  });
+
+  it.each([
+    ["the fixed default when the key has it", ["a/stt", DEFAULT_VOICE_MODEL], [], DEFAULT_VOICE_MODEL, "transcription"],
+    ["else its first transcription model", ["z/stt", "b/stt"], ["a/chat"], "b/stt", "transcription"],
+    ["else its first chat model", [], ["z/chat", "a/chat"], "a/chat", "chat"],
+    ["the fixed default when it has none", [], [], DEFAULT_VOICE_MODEL, "transcription"],
+  ])("voice: %s, the same for Settings and a recording", async (_what, transcription, chat, model, kind) => {
+    allowVoice(transcription, chat);
+    expect((await call("/voice/models?apiProfile=")).body).toMatchObject({ list: "key", defaultModel: model });
+    expect(await resolveVoiceModel(background())).toEqual({ model, kind });
+  });
+
+  it.each([
+    ["the fixed default when the key has it", ["tts/c", DEFAULT_READ_ALOUD_MODEL], DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE],
+    ["else the first with mp3 and a known voice", ["tts/a-pcm", "tts/b-free", "tts/c"], "tts/c", "cora"],
+    ["else the first with mp3, and no voice", ["tts/a-pcm", "tts/b-free"], "tts/b-free", ""],
+    ["the fixed default when it has none", [], DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE],
+  ])("read aloud: %s, the same for Settings and a message", async (_what, allowed, model, voice) => {
+    allowSpeech(...allowed);
+    expect((await call("/voice/speech/models?apiProfile=")).body).toMatchObject({ list: "key", defaultModel: model, defaultVoice: voice });
+    expect(await resolveReadAloudChoice(background())).toMatchObject({ model, voice: voice || null });
+  });
+
+  it("read aloud: a saved voice is sent only if the substitute has it", async () => {
+    allowSpeech("tts/c");
+    save({ openRouterTtsVoice: "cole" });
+    expect(await resolveReadAloudChoice(background())).toMatchObject({ model: "tts/c", voice: "cole" });
+    save({ openRouterTtsVoice: DEFAULT_READ_ALOUD_VOICE });
+    expect(await resolveReadAloudChoice(background())).toMatchObject({ model: "tts/c", voice: "cora" });
+  });
+
+  it("a saved model is used although the key's list lacks it", async () => {
+    allowVoice(["b/stt"]);
+    save({ openRouterVoiceModel: "mine/stt", openRouterTtsModel: "mine/tts", openRouterTtsVoice: "mine" });
+    expect(await resolveVoiceModel(background())).toMatchObject({ model: "mine/stt" });
+    expect(await resolveReadAloudChoice(background())).toMatchObject({ model: "mine/tts", voice: "mine" });
+  });
+
+  it("stay the fixed ones while the key's list is unknown, and in answers without a profile", async () => {
+    allowVoice(["b/stt"]);
+    expect((await call("/voice/models")).body.defaultModel).toBe(DEFAULT_VOICE_MODEL);
+    gw.utility.onUser = (_req, res) => json(res, 500, {});
+    expect((await call("/voice/models?apiProfile=")).body).toMatchObject({ list: "public", defaultModel: DEFAULT_VOICE_MODEL });
+    expect(await resolveVoiceModel(background())).toEqual({ model: DEFAULT_VOICE_MODEL, kind: "transcription" });
+    expect((await call("/voice/speech/models?apiProfile=")).body).toMatchObject({ list: "public", defaultModel: DEFAULT_READ_ALOUD_MODEL });
+    expect(await resolveReadAloudChoice(background())).toMatchObject({ model: DEFAULT_READ_ALOUD_MODEL, voice: DEFAULT_READ_ALOUD_VOICE });
+  });
+});
+
+describe("pi's saved list, narrowed by another key's turn", () => {
+  const STORE = join(DATA, "pi-agent", "models-store.json");
+  beforeEach(async () => {
+    const shared = {
+      id: "anthropic/claude-opus-5.5",
+      name: "Another key's description",
+      api: "openai-completions",
+      provider: "openrouter",
+      baseUrl: gw.pi.v1,
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1000,
+      maxTokens: 1000,
+    };
+    mkdirSync(join(DATA, "pi-agent"), { recursive: true });
+    writeFileSync(STORE, JSON.stringify({ openrouter: { models: [shared, { ...shared, id: "other-key/private" }], checkedAt: Date.now() } }));
+    clearPiModelCacheForTesting();
+    // Control: this store is what pi's shared runtime reads.
+    expect((await getPiModels("openrouter", gw.pi.v1)).map((m) => m.value)).toContain("other-key/private");
+  });
+  afterEach(() => {
+    rmSync(STORE, { force: true });
+    clearPiModelCacheForTesting();
+  });
+
+  it("doesn't describe this key's models", async () => {
+    const { body } = await call("/pi/models?providerId=openrouter&apiProfile=");
+    expect(body.list).toBe("key");
+    expect(ids(body)).toContain("anthropic/claude-opus-5.5");
+    expect(JSON.stringify(body)).not.toMatch(/Another key|other-key/);
+  });
+
+  it("isn't offered as the public list", async () => {
+    gw.pi.onUser = (_req, res) => json(res, 401, {});
+    const { body } = await call("/pi/models?providerId=openrouter&apiProfile=");
+    expect(body).toMatchObject({ list: "public", listReason: "key-rejected" });
+    expect(ids(body).length).toBeGreaterThan(50);
+    expect(JSON.stringify(body)).not.toMatch(/Another key|other-key/);
   });
 });
 
@@ -289,7 +442,8 @@ describe("roleDefaults", () => {
 
   it("agree with the env builder on the public fallback too", async () => {
     gw.claude.onUser = (_req, res) => json(res, 500, {});
-    await call("/openrouter/models"); // the public catalog the env builder reads
+    gw.utility.publicModels = [rawModel("anthropic/claude-opus-9.9")]; // another host's, cached first
+    await call("/openrouter/models");
     const { body } = await call("/openrouter/models?provider=claude-code");
     const env = getApiEnvOverrides(resolveEffectiveSettings({ kind: "new-chat", provider: "claude-code" }));
     expect(body.roleDefaults).toEqual({ opus: "anthropic/claude-opus-5.6" });
@@ -306,6 +460,11 @@ describe("requests that can't be answered", () => {
     ["/openrouter/models?provider=pi", 400],
     ["/openrouter/models?apiProfile=cc_b", 400],
     ["/openrouter/models?provider=codex&apiProfile=a&apiProfile=b", 400],
+    ["/codex/reasoning?provider=codex&apiProfile=a&apiProfile=b", 400],
+    ["/pi/models?providerId=openrouter&apiProfile=a&apiProfile=b", 400],
+    ["/pi/models?providerId=anthropic&apiProfile=a&apiProfile=b", 400],
+    ["/voice/models?apiProfile=a&apiProfile=b", 400],
+    ["/voice/speech/models?apiProfile=a&apiProfile=b", 400],
     ["/openrouter/models?provider=codex&apiProfile=cc_b", 409], // another provider's profile
     ["/pi/models?providerId=openrouter&apiProfile=gone", 409],
     ["/voice/models?apiProfile=gone", 409],
@@ -332,6 +491,30 @@ describe("POST /api/models/refresh", () => {
     ]);
   });
 
+  it("fetches a list pi and OpenRouter share once, and pi's own catalog with it", async () => {
+    save({ piApiKey: KEYS.utility, piBaseUrl: gw.utility.v1 });
+    expect((await call("/models/refresh", { provider: "openrouter", surface: "openrouter", apiProfile: "" })).body).toMatchObject({
+      refreshed: true,
+      ok: true,
+    });
+    const before = getPiCatalogStatsForTesting().revalidations;
+    const pi = await call("/models/refresh", { provider: "pi", piProviderId: "openrouter", apiProfile: "" });
+    expect(pi.body).toMatchObject({ refreshed: true, fetchedAt: expect.any(Number) });
+    expect(keyed()).toHaveLength(1);
+    expect(getPiCatalogStatsForTesting().revalidations).toBe(before + 1);
+  });
+
+  it("forgets presses past their interval", async () => {
+    const press = (surface: string, apiProfile: string) => call("/models/refresh", { provider: "openrouter", surface, apiProfile });
+    await press("claude-code", "");
+    await press("claude-code", "cc_b");
+    expect(throttleEntriesForTesting()).toBe(2);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + MIN_MODEL_REFRESH_INTERVAL_MS);
+    await press("codex", "");
+    clock.mockRestore();
+    expect(throttleEntriesForTesting()).toBe(1);
+  });
+
   it("refuses a surface or profile it has no use for", async () => {
     expect((await call("/models/refresh", { provider: "codex", surface: "codex" })).status).toBe(400);
     expect((await call("/models/refresh", { provider: "openrouter", surface: "pi" })).status).toBe(400);
@@ -352,6 +535,15 @@ describe("GET /api/agent-settings/profiles", () => {
       ["pi_anthropic", false, "anthropic"],
     ]);
     expect(body.profiles.openrouter[0]).not.toHaveProperty("usesOpenRouter");
+  });
+
+  it("says nothing when the settings can't be read", async () => {
+    writeFileSync(SETTINGS, "{ not json");
+    const { body } = await call("/profiles");
+    for (const p of ["claude-code", "codex", "pi"]) {
+      expect(body.profiles[p][0]).not.toHaveProperty("usesOpenRouter");
+      expect(body.profiles[p][0]).not.toHaveProperty("piProviderId");
+    }
   });
 });
 
@@ -379,6 +571,27 @@ describe("list_openrouter_models", () => {
     const out = JSON.parse(await tool({ provider: "codex", apiProfile: "CX_B" }, { provider: "claude-code" }));
     expect(out.list).toBe("key");
     expect(keyed()).toEqual([{ host: "codex", path: USER, authorization: `Bearer ${KEYS.codexB}` }]);
+  });
+
+  it.each([{ apiProfile: "" }, { apiProfile: "  " }, { provider: "claude-code" }, { provider: "claude-code", apiProfile: " " }])(
+    "keeps the chat's own profile for %j",
+    async (args) => {
+      await tool(args, { provider: "claude-code", apiProfileId: "cc_b" });
+      expect(keyed()).toEqual([{ host: "claude", path: USER, authorization: `Bearer ${KEYS.claudeB}` }]);
+    },
+  );
+
+  it("lists for the utility key when the chat's engine isn't on OpenRouter", async () => {
+    save({ claudeCodeUseOpenRouter: false });
+    expect(JSON.parse(await tool({}, { provider: "claude-code" }))).toMatchObject({ list: "key", total: 2 });
+    expect(keyed()).toEqual([{ host: "utility", path: USER, authorization: `Bearer ${KEYS.utility}` }]);
+  });
+
+  it("says when a list couldn't be fetched, or the settings read", async () => {
+    gw.claude.onUser = gw.claude.onPublic = (_req, res) => json(res, 500, {});
+    expect(JSON.parse(await tool({}, { provider: "claude-code" }))).toMatchObject({ total: 0, refreshFailed: true });
+    writeFileSync(SETTINGS, "{ not json");
+    expect(JSON.parse(await tool({}, { provider: "claude-code" }))).toMatchObject({ total: 0, refreshFailed: true });
   });
 
   it("refuses a profile that doesn't exist", async () => {
