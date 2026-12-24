@@ -1,6 +1,6 @@
 /**
  * The catalog's role-model defaults reach the env builder: loading
- * `openrouter-models.ts` registers its lookup with `anthropic-role-models.ts`,
+ * `openrouter-surface-models.ts` registers its lookup with `anthropic-role-models.ts`,
  * and `getApiEnvOverrides` fills a stored-key routed config's blank
  * `ANTHROPIC_DEFAULT_*_MODEL` fields from it — but not an env-routed one's,
  * whose own vars are not ours to replace. Real modules end to end; only
@@ -17,6 +17,7 @@ process.env.CALLBOARD_DATA_DIR = DATA;
 writeFileSync(join(DATA, "agent-settings.json"), JSON.stringify({ proxyMode: "local", openRouterApiKey: "sk-or-catalog" }));
 
 const { getApiEnvOverrides } = await import("./agent-settings.js");
+await import("./openrouter-surface-models.js"); // registers the lookup
 const { refreshOpenRouterModelsCache, resetOpenRouterModelsCacheForTesting, stopOpenRouterModelsRefresh } = await import("./openrouter-models.js");
 const { effectiveSettingsForTest } = await import("./effective-settings.js");
 
@@ -25,12 +26,16 @@ const CATALOG = ["anthropic/claude-opus-4.8", "anthropic/claude-opus-4.9", "anth
 beforeAll(async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => ({ data: CATALOG.map((id) => ({ id, name: id, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" } })) }),
-    })),
+    vi.fn(async (url: unknown) =>
+      String(url).endsWith("/user")
+        ? new Response(null, { status: 503 })
+        : {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            json: async () => ({ data: CATALOG.map((id) => ({ id, name: id, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" } })) }),
+          },
+    ),
   );
   await refreshOpenRouterModelsCache();
 });

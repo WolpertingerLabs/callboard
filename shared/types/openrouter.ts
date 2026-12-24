@@ -77,3 +77,27 @@ export interface OpenRouterModelAliasInfo {
   /** Completion (output) price of the target in USD per token, if known. */
   completionPrice?: string;
 }
+
+/**
+ * Why a model list is OpenRouter's public one rather than the key's own:
+ * - `no-key`: callboard holds no key for this engine and profile;
+ * - `key-rejected`: the endpoint refused the key (401/403), or it can't be sent;
+ * - `unsupported`: the endpoint has no per-key listing (a custom gateway);
+ * - `unavailable`: the per-key listing couldn't be fetched just now.
+ */
+export type OpenRouterListReason = "no-key" | "key-rejected" | "unsupported" | "unavailable";
+
+/**
+ * Which list a model-list response carries. Optional everywhere: absent on an
+ * older daemon, and on a request that named no engine or profile.
+ */
+export interface OpenRouterListInfo {
+  /** `"key"`: only what the key can use. `"public"`: everything OpenRouter lists, whatever the key can use. */
+  list?: "key" | "public";
+  /** With `"public"`, why. */
+  listReason?: OpenRouterListReason;
+}
+
+/** The engines, and the account-wide OpenRouter credential, that hold an OpenRouter key of their own. */
+export const OPENROUTER_SURFACES = ["claude-code", "codex", "pi", "openrouter"] as const;
+export type OpenRouterSurface = (typeof OPENROUTER_SURFACES)[number];

@@ -11,6 +11,7 @@
  * shares this router and {@link VOICE_ERROR_CODES}; its own constants and types
  * are in `./readAloud.ts`.
  */
+import type { OpenRouterListInfo } from "./openrouter.js";
 
 /**
  * The model used when `AgentSettings.openRouterVoiceModel` is blank.
@@ -59,7 +60,7 @@ export interface VoiceModelInfo {
 }
 
 /** Response of `GET /api/voice/models`. */
-export interface VoiceModelsResponse {
+export interface VoiceModelsResponse extends OpenRouterListInfo {
   /** Transcription models first, then chat models; each group sorted by id. */
   models: VoiceModelInfo[];
   /** {@link DEFAULT_VOICE_MODEL}, so the client need not hardcode it. */

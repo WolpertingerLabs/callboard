@@ -30,10 +30,10 @@
  * Mirrors the cache shape of {@link ./sdk-info.ts}.
  */
 import type { OpenRouterModelInfo } from "shared/types/index.js";
-import { parseOpenRouterReasoning } from "shared/types/reasoning.js";
-import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { parseOpenRouterModels } from "./openrouter-model-parse.js";
 import { resolveEffectiveSettings } from "./effective-settings.js";
-import { provideAnthropicRoleModels, type AnthropicRoleModels } from "./anthropic-role-models.js";
+import type { AnthropicRoleModels } from "./anthropic-role-models.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("openrouter-models");
@@ -79,18 +79,6 @@ export interface OpenRouterCatalogStatus {
   refreshFailed: boolean;
 }
 
-// Raw shape of the relevant fields from OpenRouter's /models response.
-interface RawOpenRouterModel {
-  reasoning?: unknown;
-  id?: string;
-  name?: string;
-  supported_parameters?: string[];
-  pricing?: { prompt?: string; completion?: string; input_cache_read?: string; input_cache_write?: string };
-  context_length?: number;
-  top_provider?: { context_length?: number };
-  architecture?: { input_modalities?: unknown };
-}
-
 let cache: OpenRouterModelsCache | null = null;
 let cacheEndpoint: string | undefined;
 let fetchPromise: Promise<OpenRouterModelsCache> | null = null;
@@ -126,37 +114,10 @@ async function fetchOpenRouterModels(endpoint?: string, previous: OpenRouterMode
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
-    const body = (await res.json()) as { data?: RawOpenRouterModel[] };
+    const body = (await res.json()) as { data?: unknown[] };
     const raw = Array.isArray(body.data) ? body.data : [];
 
-    const models: OpenRouterModelInfo[] = raw
-      // Keep only models that advertise tool calling.
-      .filter((m) => m !== null && typeof m === "object")
-      .filter((m) => Array.isArray(m.supported_parameters) && m.supported_parameters.includes("tools"))
-      .filter((m): m is RawOpenRouterModel & { id: string } => typeof m.id === "string" && m.id.length > 0)
-      .map((m) => {
-        // `top_provider.context_length` is the window the routed provider will
-        // actually honour; the top-level one is the model's nominal maximum.
-        // Prefer the former and fall back, so a model routed to a shorter
-        // backend does not advertise a window it will reject.
-        const contextLength = m.top_provider?.context_length ?? m.context_length;
-        const reasoning = parseOpenRouterReasoning(m.reasoning);
-        return {
-          ...(reasoning ? { reasoning } : {}),
-          id: m.id,
-          name: m.name || m.id,
-          promptPrice: m.pricing?.prompt ?? "0",
-          completionPrice: m.pricing?.completion ?? "0",
-          ...(typeof m.pricing?.input_cache_read === "string" ? { cacheReadPrice: m.pricing.input_cache_read } : {}),
-          ...(typeof m.pricing?.input_cache_write === "string" ? { cacheWritePrice: m.pricing.input_cache_write } : {}),
-          supportedParameters: m.supported_parameters ?? [],
-          ...(typeof contextLength === "number" && contextLength > 0 ? { contextLength } : {}),
-          ...(Array.isArray(m.architecture?.input_modalities)
-            ? { inputModalities: m.architecture.input_modalities.filter((x): x is string => typeof x === "string") }
-            : {}),
-        };
-      })
-      .sort((a, b) => a.id.localeCompare(b.id));
+    const models = parseOpenRouterModels(raw);
 
     log.info(`OpenRouter models fetched: ${models.length} tool-calling models (of ${raw.length} total)`);
     const now = Date.now();
@@ -335,16 +296,10 @@ export async function getOpenRouterModelsAsync(executionApiBaseUrl?: string): Pr
 
 /** Normalised `<base>/models` for an execution API root, or null when it is not a URL we will fetch. */
 function endpointModelsUrl(executionApiBaseUrl: string): string | null {
-  const base = executionApiBaseUrl.trim().replace(/\/+$/, "");
   // Do not accidentally fall back to the unrelated utility catalog for a bad
   // explicit execution URL. Offline/unknown capabilities are the safe answer.
-  try {
-    const url = new URL(base);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
-  } catch {
-    return null;
-  }
-  return `${base}/models`;
+  const base = plainApiBase(executionApiBaseUrl);
+  return base === null ? null : `${base}/models`;
 }
 
 async function ensureEndpointCatalog(executionApiBaseUrl: string, opts?: { force?: boolean }): Promise<OpenRouterModelsCache | null> {
@@ -374,9 +329,13 @@ function statusOf(entry: OpenRouterModelsCache | null | undefined): OpenRouterCa
   return { ...(entry?.okAt !== undefined && { fetchedAt: entry.okAt }), refreshFailed: entry ? !entry.ok : false };
 }
 
-/** The utility catalog plus its status, for `GET /api/openrouter/models`. */
-export async function getOpenRouterCatalogAsync(): Promise<{ models: OpenRouterModelInfo[] } & OpenRouterCatalogStatus> {
-  const entry = await ensureOpenRouterModels();
+/**
+ * A public catalog plus its status: the utility one or, given an execution API
+ * root, that endpoint's (empty and failed when it is not a URL we will fetch).
+ */
+export async function getOpenRouterCatalogAsync(executionApiBaseUrl?: string): Promise<{ models: OpenRouterModelInfo[] } & OpenRouterCatalogStatus> {
+  const entry = executionApiBaseUrl === undefined ? await ensureOpenRouterModels() : await ensureEndpointCatalog(executionApiBaseUrl);
+  if (!entry) return { models: [], refreshFailed: true };
   return { models: entry.models, ...statusOf(entry) };
 }
 
@@ -460,8 +419,9 @@ function compareVersions(a: string, b: string): number {
  * catalog (e.g. `anthropic/claude-opus-4.8`). Variant suffixes (`-fast`,
  * `-image`) and the legacy `claude-3-haiku` naming are intentionally excluded
  * so the result is always a clean base model. Returns the role keys that have a
- * match; absent when the catalog is empty/unwarmed. Drives the Claude-Code-via-
- * OpenRouter role-model defaults (Settings → API and the env builder).
+ * match; absent when the catalog is empty/unwarmed. The Claude-Code-via-
+ * OpenRouter role defaults pass the list of the key in use, and use the public
+ * list only when that one isn't known: see openrouter-surface-models.ts.
  */
 export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): AnthropicRoleModels {
   const list = models ?? getOpenRouterModelsSnapshot();
@@ -479,9 +439,6 @@ export function getLatestAnthropicRoleModels(models?: OpenRouterModelInfo[]): An
   }
   return result;
 }
-
-// The settings store reads the role defaults through the leaf module, not this one — see anthropic-role-models.ts.
-provideAnthropicRoleModels(() => getLatestAnthropicRoleModels());
 
 /**
  * Invalidate and re-fetch the models cache. Useful after the base URL changes.
@@ -536,12 +493,8 @@ function isSubsequence(query: string, target: string): boolean {
   return i === q.length;
 }
 
-/**
- * Subsequence-search the cached tool-calling models by slug.
- * An empty query returns the full (sorted) list.
- */
-export async function searchOpenRouterModels(query: string, limit = 50): Promise<OpenRouterModelInfo[]> {
-  const models = await getOpenRouterModelsAsync();
+/** Subsequence-search `models` by slug. An empty query matches all of them. */
+export function filterOpenRouterModels(models: OpenRouterModelInfo[], query: string, limit = 50): OpenRouterModelInfo[] {
   const q = query.trim();
   const matched = q === "" ? models : models.filter((m) => isSubsequence(q, m.id));
   return matched.slice(0, Math.max(1, limit));

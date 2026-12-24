@@ -313,7 +313,8 @@ export type { Keyword, KeywordsFile, KeywordCreateInput, KeywordUpdateInput } fr
 
 export type { McpToolParameter, McpToolDefinition, McpToolServerInfo, McpToolsResponse } from "./mcpTool.js";
 
-export type { OpenRouterModelInfo, OpenRouterModelAliasInfo } from "./openrouter.js";
+export type { OpenRouterModelInfo, OpenRouterModelAliasInfo, OpenRouterListInfo, OpenRouterListReason, OpenRouterSurface } from "./openrouter.js";
+export { OPENROUTER_SURFACES } from "./openrouter.js";
 
 export type { VoiceModelKind, VoiceModelInfo, VoiceModelsResponse, TranscribeResponse, VoiceErrorCode } from "./voice.js";
 export {

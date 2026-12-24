@@ -31,3 +31,19 @@ export function resolveOpenRouterApiUrl(path: string, settings: EffectiveSetting
   const base = (configured || OPENROUTER_DEFAULT_BASE_URL).replace(/\/+$/, "");
   return `${base}${path}`;
 }
+
+/**
+ * `value` as an API root we are willing to fetch from (trailing slashes
+ * trimmed), or null: http(s) only, with no credentials, query or fragment, none
+ * of which could be told apart from a mistake or a secret in the wrong field.
+ */
+export function plainApiBase(value: string): string | null {
+  const base = value.trim().replace(/\/+$/, "");
+  try {
+    const url = new URL(base);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
+  } catch {
+    return null;
+  }
+  return base;
+}

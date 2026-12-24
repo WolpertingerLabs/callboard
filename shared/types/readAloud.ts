@@ -8,6 +8,7 @@
  * into one stream and answers the bytes. Plain REST — nothing here is on the
  * stream wire.
  */
+import type { OpenRouterListInfo } from "./openrouter.js";
 
 /**
  * The model used when `AgentSettings.openRouterTtsModel` is blank.
@@ -96,7 +97,7 @@ export interface ReadAloudModelInfo {
 }
 
 /** Response of `GET /api/voice/speech/models`. */
-export interface ReadAloudModelsResponse {
+export interface ReadAloudModelsResponse extends OpenRouterListInfo {
   /** mp3-capable and PCM-only models alike, sorted by id. Empty when the listing failed. */
   models: ReadAloudModelInfo[];
   /** {@link DEFAULT_READ_ALOUD_MODEL}, so the client need not hardcode it. */
