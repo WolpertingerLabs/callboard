@@ -3109,7 +3109,8 @@ export async function getReadAloudModels(apiProfile: string): Promise<ReadAloudM
   return {
     models: Array.isArray(data.models) ? data.models : [],
     defaultModel: typeof data.defaultModel === "string" && data.defaultModel ? data.defaultModel : DEFAULT_READ_ALOUD_MODEL,
-    defaultVoice: typeof data.defaultVoice === "string" && data.defaultVoice ? data.defaultVoice : DEFAULT_READ_ALOUD_VOICE,
+    // "" is an answer: no voice is sent with the default model.
+    defaultVoice: typeof data.defaultVoice === "string" ? data.defaultVoice : DEFAULT_READ_ALOUD_VOICE,
     ...listInfoOf(data),
   };
 }

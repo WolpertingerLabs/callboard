@@ -94,6 +94,11 @@ describe("getReadAloudModels", () => {
     stubFetch(new Response("{}", { status: 200 }));
     await expect(getReadAloudModels("default")).resolves.toEqual({ models: [], defaultModel: "hexgrad/kokoro-82m", defaultVoice: "af_heart" });
   });
+
+  it("keeps an empty default voice: the server sends none with that model", async () => {
+    stubFetch(new Response(JSON.stringify({ models: [], defaultModel: "x/y", defaultVoice: "" }), { status: 200 }));
+    await expect(getReadAloudModels("default")).resolves.toMatchObject({ defaultModel: "x/y", defaultVoice: "" });
+  });
 });
 
 describe("synthesizeSpeech — percent-encoded ids", () => {
