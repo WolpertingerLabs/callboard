@@ -150,6 +150,7 @@ import ApiProfileChip from "../components/ApiProfileChip";
 import ApiProfilePicker from "../components/ApiProfilePicker";
 import { API_PROFILES_FAILED_REASON, useApiProfilesState } from "../hooks/useApiProfiles";
 import { apiProfileProviderOf, chooseApiProfile, confirmLeavingContained, leavesContainedProfile } from "../utils/apiProfileChoice";
+import { activeProfileRoutes, settledApiProfile } from "../utils/modelPickerSource";
 
 const FORK_PROVIDER_LABELS: Record<ForkProvider, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi" };
 import ToolCallBubble from "../components/ToolCallBubble";
@@ -1570,8 +1571,21 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   profileSwitchBlockedRef.current = profileSwitchBlockedReason ?? deletedProfileBlockedReason;
   // Whether the pinned native harness is routed through OpenRouter — flips the
   // composer's model picker to OpenRouter's catalog. Sourced from /system-info.
-  const claudeCodeUseOpenRouter = Boolean(systemInfo?.claudeCodeUseOpenRouter);
-  const codexUseOpenRouter = Boolean(systemInfo?.codexUseOpenRouter);
+  const activeRoutes = activeProfileRoutes(systemInfo);
+  // The profile whose models the pickers offer: unknown until, for an existing
+  // chat, the chat (its stamp) has loaded, and then as settledApiProfile says.
+  const chatStampKnown = !id || chat?.id === id;
+  const settledChatProfile = chatStampKnown
+    ? settledApiProfile(
+        profilesStatus,
+        id || profileListing ? currentApiProfile : (newChatApiProfile ?? getDefaultApiProfiles()[chatProvider] ?? ""),
+        profileProvider,
+        activeRoutes,
+      )
+    : null;
+  // Another engine's active profile isn't where content of a named profile
+  // goes: that one must be picked, once there is a listing to pick from.
+  const otherEngineRoutes = profilesStatus === "loading" && (!chatStampKnown || sourceProfileId) ? {} : activeRoutes;
   // For effort we need a tri-state: `null` = no change pending,
   // `undefined` = user explicitly cleared (revert to model default),
   // an EffortLevel = user picked a new level.
@@ -6072,8 +6086,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                 piModel={pendingModel ?? currentModel}
                 onPiModelChange={(v) => setPendingModel(v === currentModel ? null : v)}
                 codexConfigured={true}
-                claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
-                codexUseOpenRouter={codexUseOpenRouter}
+                apiProfile={pendingApiProfile ?? settledChatProfile}
+                profileListing={profileListing}
+                {...activeRoutes}
                 onOpenApiSettings={() => navigate("/settings/api")}
               />
               <div style={{ marginTop: 12 }}>
@@ -6228,6 +6243,9 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     blockedReason={composerLeadsWithCommand ? ASIDE_COMMAND_BLOCKED : (deletedProfileBlockedReason ?? undefined)}
                     sameEngineBlockedReason={profileSwitchBlockedReason}
                     profileListing={profileListing}
+                    profilesLoading={profilesStatus === "loading"}
+                    chatApiProfile={settledChatProfile}
+                    activeRoutes={otherEngineRoutes}
                     sourceProfileName={sourceProfileName}
                     onTargetChange={(target) => setTrayAsideProvider(target?.provider ?? null)}
                     onAsk={handleAskAside}
@@ -6364,6 +6382,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         target={pendingHandoff?.provider ?? null}
         from={forkSourceProvider}
         profileListing={profileListing}
+        profilesLoading={profilesStatus === "loading"}
+        activeRoutes={otherEngineRoutes}
         sourceProfileName={sourceProfileName}
         onCancel={() => setPendingHandoff(null)}
         onConfirm={({ model, apiProfile }) => {

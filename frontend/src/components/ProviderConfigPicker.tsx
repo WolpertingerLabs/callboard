@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { getReasoningCapability } from "../api";
 import type { AgentProviderKind, EffortLevel } from "../utils/localStorage";
-import OpenRouterModelSelector from "./OpenRouterModelSelector";
-import ClaudeModelSelector from "./ClaudeModelSelector";
-import CodexModelSelector from "./CodexModelSelector";
-import PiModelSelector from "./PiModelSelector";
+import type { ApiProfilesListing } from "shared/types/index.js";
+import { modelPickerSource } from "../utils/modelPickerSource";
+import HarnessModelSelector from "./HarnessModelSelector";
 
 export type ProviderConfigPickerMode = "panel" | "inline";
 
@@ -58,11 +57,16 @@ interface ProviderConfigPickerProps {
   // Use for the chat composer, where the provider is already pinned for the
   // lifetime of the chat and only model/effort are mutable. Defaults true.
   showProviderToggle?: boolean;
-  // True when the native Claude Code harness is routed through OpenRouter — the
-  // Claude model picker then lists OpenRouter slugs (anthropic/* first).
+  // The API profile the chat (or automation) will run on: its id, "" for
+  // whichever is active then, or null while that isn't known yet (no
+  // OpenRouter list is shown). It decides both whether the model picker lists
+  // OpenRouter slugs or the engine's own models, and whose key's list it is.
+  apiProfile: string | null;
+  // The API profiles, to look that profile up in (null: none listed).
+  profileListing: ApiProfilesListing | null;
+  // Whether each engine's *active* profile is routed through OpenRouter
+  // (/system-info). Used only when the listing doesn't say: an older daemon.
   claudeCodeUseOpenRouter?: boolean;
-  // True when the native Codex harness is routed through OpenRouter — the Codex
-  // model picker then lists OpenRouter slugs (openai/* first).
   codexUseOpenRouter?: boolean;
 }
 
@@ -97,6 +101,8 @@ export default function ProviderConfigPicker({
   onOpenApiSettings,
   mode = "panel",
   showProviderToggle = true,
+  apiProfile,
+  profileListing,
   claudeCodeUseOpenRouter = false,
   codexUseOpenRouter = false,
 }: ProviderConfigPickerProps) {
@@ -111,19 +117,24 @@ export default function ProviderConfigPicker({
   const selectedModel = provider === "codex" ? codexModel : provider === "pi" ? piModel : claudeModel;
   // Key the result as well as cancelling the request: a changed selection must
   // never render the previous model's tiers, even for the frame before effects.
-  const capabilityKey = JSON.stringify([provider, selectedModel ?? "", cwd, codexUseOpenRouter, claudeCodeUseOpenRouter]);
-  const [result, setResult] = useState<{ key: string; capability: Awaited<ReturnType<typeof getReasoningCapability>> }>();
+  const source = modelPickerSource({ listing: profileListing, provider, apiProfile, fallback: { claudeCodeUseOpenRouter, codexUseOpenRouter } });
+  // The route is the profile's and folder's, whatever the model.
+  const routeKey = JSON.stringify([provider, cwd, apiProfile, source.openRouter]);
+  const capabilityKey = JSON.stringify([routeKey, selectedModel ?? ""]);
+  const [result, setResult] = useState<{ key: string; routeKey: string; capability: Awaited<ReturnType<typeof getReasoningCapability>> }>();
   useEffect(() => {
-    if (!showEffort) return;
+    // Not on a profile yet: another one's efforts would be the wrong answer.
+    if (!showEffort || apiProfile === null) return;
     let cancelled = false;
-    getReasoningCapability(provider, selectedModel ?? "", cwd)
+    getReasoningCapability(provider, selectedModel ?? "", cwd, apiProfile)
       .then((capability) => {
-        if (!cancelled) setResult({ key: capabilityKey, capability });
+        if (!cancelled) setResult({ key: capabilityKey, routeKey, capability });
       })
       .catch(() => {
         if (!cancelled)
           setResult({
             key: capabilityKey,
+            routeKey,
             capability: {
               provider,
               route: "unknown",
@@ -136,7 +147,7 @@ export default function ProviderConfigPicker({
     return () => {
       cancelled = true;
     };
-  }, [capabilityKey, provider, selectedModel, showEffort, cwd]);
+  }, [capabilityKey, routeKey, provider, selectedModel, showEffort, cwd, apiProfile]);
   const capability = result?.key === capabilityKey ? result.capability : undefined;
   const efforts = capability?.efforts ?? [];
   const legacyNone = effort === "none" && capability?.legacySummaryNone === true;
@@ -150,7 +161,16 @@ export default function ProviderConfigPicker({
   useEffect(() => {
     onEffortValidityChange?.(effortBlocked);
   }, [effortBlocked, onEffortValidityChange]);
-  const routedCodexViaOpenRouter = capability ? capability.route === "openrouter" : codexUseOpenRouter;
+  // The profile's own routing, or the user's config.toml sending Codex to
+  // OpenRouter, which only the route probe sees. Kept across a change of model,
+  // so the field isn't swapped for the other picker on every keystroke.
+  const codexViaOpenRouter = source.openRouter || (provider === "codex" && result?.routeKey === routeKey && result.capability.route === "openrouter");
+  const modelField = {
+    provider,
+    listing: profileListing,
+    apiProfile,
+    fallback: { claudeCodeUseOpenRouter, codexUseOpenRouter },
+  };
 
   // The reasoning-effort selector, shared by each provider's control row. Only
   // one provider's row renders at a time, so the element id never collides.
@@ -236,25 +256,16 @@ export default function ProviderConfigPicker({
       >
         Model
       </label>
-      {claudeCodeUseOpenRouter ? (
-        <OpenRouterModelSelector
-          id={inline ? "inlineClaudeModel" : "newChatClaudeModel"}
-          value={claudeModel}
-          onChange={onClaudeModelChange}
-          priorityPrefix="anthropic/"
-          placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
-        />
-      ) : (
-        <ClaudeModelSelector
-          id={inline ? "inlineClaudeModel" : "newChatClaudeModel"}
-          value={claudeModel}
-          onChange={onClaudeModelChange}
-          placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
-        />
-      )}
+      <HarnessModelSelector
+        {...modelField}
+        id={inline ? "inlineClaudeModel" : "newChatClaudeModel"}
+        value={claudeModel}
+        onChange={onClaudeModelChange}
+        placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
+      />
       {!inline && (
         <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-          {claudeCodeUseOpenRouter
+          {source.openRouter
             ? "Optional — an OpenRouter slug (anthropic/* recommended). Leave empty to use the global default from Settings → API."
             : "Optional — alias (opus, sonnet, haiku, opusplan) or full model ID. Leave empty to use the global default from Settings → API."}
         </div>
@@ -283,25 +294,17 @@ export default function ProviderConfigPicker({
             >
               Model
             </label>
-            {routedCodexViaOpenRouter ? (
-              <OpenRouterModelSelector
-                id={inline ? "inlineCodexModel" : "newChatCodexModel"}
-                value={codexModel ?? ""}
-                onChange={onCodexModelChange ?? (() => {})}
-                priorityPrefix="openai/"
-                placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
-              />
-            ) : (
-              <CodexModelSelector
-                id={inline ? "inlineCodexModel" : "newChatCodexModel"}
-                value={codexModel ?? ""}
-                onChange={onCodexModelChange ?? (() => {})}
-                placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
-              />
-            )}
+            <HarnessModelSelector
+              {...modelField}
+              openRouter={codexViaOpenRouter}
+              id={inline ? "inlineCodexModel" : "newChatCodexModel"}
+              value={codexModel ?? ""}
+              onChange={onCodexModelChange ?? (() => {})}
+              placeholder={inline ? "(default)" : "(default — uses Settings → API)"}
+            />
             {!inline && (
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                {routedCodexViaOpenRouter
+                {codexViaOpenRouter
                   ? "Optional — an OpenRouter slug (openai/* recommended). Leave empty to use the global default from Settings → API."
                   : "Optional — a Codex model slug. Leave empty to use the global default from Settings → API."}
               </div>
@@ -326,7 +329,8 @@ export default function ProviderConfigPicker({
             >
               Model
             </label>
-            <PiModelSelector
+            <HarnessModelSelector
+              {...modelField}
               id={inline ? "inlinePiModel" : "newChatPiModel"}
               value={piModel ?? ""}
               onChange={onPiModelChange}

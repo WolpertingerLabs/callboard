@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * Settings → API with API profiles: the tab edits the profile picked in its
@@ -91,6 +92,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  resetModelCatalogsForTesting();
   cleanup();
   vi.restoreAllMocks();
 });

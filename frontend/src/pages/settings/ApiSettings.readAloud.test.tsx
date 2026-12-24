@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * Settings → API → OpenRouter → Read aloud: the model and voice pickers.
@@ -87,7 +88,10 @@ beforeEach(() => {
   h.getReadAloudModels.mockResolvedValue(MODELS);
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetModelCatalogsForTesting();
+});
 
 describe("Settings → API → Read aloud", () => {
   it("disables both pickers, with a hint, until an OpenRouter key is entered", async () => {
@@ -156,11 +160,12 @@ describe("Settings → API → Read aloud", () => {
     expect(Array.from(modelSelect().options).find((o) => o.value === "someone/custom-tts")?.textContent).toMatch(/custom/);
   });
 
-  it("still renders the defaults when the list cannot be fetched", async () => {
+  it("still renders both fields, naming no default, when the list cannot be fetched", async () => {
     h.getReadAloudModels.mockRejectedValue(new Error("offline"));
     await renderPickers({ openRouterApiKey: "sk-or-test" }, { loaded: false });
-    expect(modelSelect().options[0].textContent).toBe("Default (hexgrad/kokoro-82m)");
-    expect((voiceField() as HTMLSelectElement).options[0].textContent).toBe("Default (af_heart)");
+    await screen.findByText("Couldn't load the models.");
+    expect(modelSelect().options[0].textContent).toBe("Default");
+    expect((voiceField() as HTMLSelectElement).options[0].textContent).toBe("Default");
   });
 
   it("sends the chosen model and voice on Save", async () => {

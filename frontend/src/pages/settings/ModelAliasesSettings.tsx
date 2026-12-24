@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { Route, Plus, Trash2, Save, Check } from "lucide-react";
-import { getAgentSettings, updateAgentSettings } from "../../api";
+import { getAgentSettings, updateAgentSettings, type ForkProvider } from "../../api";
 import { validateModelAliases } from "shared/types/index.js";
-import ClaudeModelSelector from "../../components/ClaudeModelSelector";
-import CodexModelSelector from "../../components/CodexModelSelector";
-import PiModelSelector from "../../components/PiModelSelector";
+import HarnessModelSelector from "../../components/HarnessModelSelector";
+import { useApiProfilesState } from "../../hooks/useApiProfiles";
+import { useSystemInfo } from "../../hooks/useSystemInfo";
+import { activeProfileRoutes, settledApiProfile } from "../../utils/modelPickerSource";
 import { emptyRow, toRows, toAliases, hasEditableTarget, hasRetiredTarget, onlyRetiredTargets, RETIRED_ALIAS_TARGETS, type AliasRow } from "./modelAliasRows";
 import { errorMessage } from "../../utils/errorMessage";
 import { sectionStyle } from "./styles";
@@ -39,6 +40,17 @@ const inputStyle: React.CSSProperties = {
 const colLabel: React.CSSProperties = { fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4, display: "block" };
 
 export default function ModelAliasesSettings() {
+  // An alias belongs to no API profile, so each column lists the models of
+  // its engine's active one. Any other model can still be typed.
+  const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
+  const { info: systemInfo } = useSystemInfo();
+  const routes = activeProfileRoutes(systemInfo);
+  const activeProfileOf = (provider: ForkProvider) => ({
+    provider,
+    listing: profileListing,
+    apiProfile: settledApiProfile(profilesStatus, "", provider, routes),
+    fallback: routes,
+  });
   const [rows, setRows] = useState<AliasRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -171,19 +183,26 @@ export default function ModelAliasesSettings() {
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 8 }}>
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>Claude Code</label>
-                  <ClaudeModelSelector value={row.claudeCode} onChange={(v) => update(i, { claudeCode: v })} placeholder="opus / claude-sonnet-4-6" />
+                  <HarnessModelSelector
+                    {...activeProfileOf("claude-code")}
+                    value={row.claudeCode}
+                    onChange={(v) => update(i, { claudeCode: v })}
+                    placeholder="opus / claude-sonnet-4-6"
+                  />
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>Codex</label>
-                  <CodexModelSelector value={row.codex} onChange={(v) => update(i, { codex: v })} placeholder="gpt-6.2-sol" />
+                  <HarnessModelSelector {...activeProfileOf("codex")} value={row.codex} onChange={(v) => update(i, { codex: v })} placeholder="gpt-6.2-sol" />
                 </div>
-                {/* A real selector: pi's catalog is bundled with
-                    the package and answered offline, so it is available here
-                    without knowing which provider is configured — and at ~300
-                    models it needs the filtering more than any other column. */}
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>pi</label>
-                  <PiModelSelector value={row.pi} onChange={(v) => update(i, { pi: v })} placeholder="google/gemini-3.6-flash" compact />
+                  <HarnessModelSelector
+                    {...activeProfileOf("pi")}
+                    value={row.pi}
+                    onChange={(v) => update(i, { pi: v })}
+                    placeholder="google/gemini-3.6-flash"
+                    compact
+                  />
                 </div>
               </div>
 
