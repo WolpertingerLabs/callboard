@@ -28,7 +28,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { OpenRouterListReason, OpenRouterModelInfo } from "shared/types/index.js";
 import { createLogger } from "../utils/logger.js";
-import { plainApiBase } from "./openrouter-endpoint.js";
+import { isPossibleApiKey, plainApiBase } from "./openrouter-endpoint.js";
 import { parseOpenRouterModels } from "./openrouter-model-parse.js";
 import { setListWaitForTesting, waitForList, type FetchState, type ListWaitOptions } from "./openrouter-list-wait.js";
 import type { OpenRouterModelSource } from "./openrouter-model-source.js";
@@ -85,9 +85,7 @@ type KeyedSource = OpenRouterModelSource & { apiKey: string };
 function target(source: KeyedSource, listing: KeyListing<unknown>): { id: string; url: string } | FailureReason {
   const base = plainApiBase(source.baseUrl);
   if (base === null) return "unavailable";
-  // Printable ASCII only. Anything else (a pasted line break) can't be a key,
-  // and `fetch` would throw an error quoting it.
-  if (!/^[\x21-\x7e]+$/.test(source.apiKey)) return "key-rejected";
+  if (!isPossibleApiKey(source.apiKey)) return "key-rejected";
   const url = `${base}/models/user${listing.query}`;
   return { id: `${url}\n${createHmac("sha256", digestSecret).update(source.apiKey).digest("hex")}`, url };
 }

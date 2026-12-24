@@ -42,6 +42,8 @@ export class FakeGateway {
   onSpeech?: GatewayHandler;
   /** The voice requests received, with their parsed bodies. Speech answers mp3, the rest a transcript. */
   posts: { path: string; authorization: string | undefined; body: Record<string, unknown> }[] = [];
+  /** Answers every POST instead, once its body has been read. */
+  onPost?: GatewayHandler;
   /** `/audio/speech/models`. */
   speech: Record<string, unknown>[] = [];
 
@@ -70,7 +72,7 @@ export class FakeGateway {
     this.keys = {};
     this.speech = [];
     this.posts = [];
-    this.onUser = this.onPublic = this.onSpeech = undefined;
+    this.onUser = this.onPublic = this.onSpeech = this.onPost = undefined;
   }
 
   stop(): void {
@@ -86,7 +88,8 @@ export class FakeGateway {
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
         this.posts.push({ path: url.pathname, authorization: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
-        if (url.pathname.endsWith("/speech")) res.writeHead(200, { "content-type": "audio/mpeg" }).end("ID3 sound");
+        if (this.onPost) this.onPost(req, res);
+        else if (url.pathname.endsWith("/speech")) res.writeHead(200, { "content-type": "audio/mpeg" }).end("ID3 sound");
         else json(res, 200, { text: "hello" });
       });
       return;

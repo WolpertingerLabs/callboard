@@ -35,7 +35,7 @@
 import { createHash } from "node:crypto";
 import { MAX_READ_ALOUD_CHARS, READ_ALOUD_NOT_CONFIGURED_MESSAGE, READ_ALOUD_SERVER_BUDGET_MS, type ReadAloudCacheStatus } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
-import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterTarget } from "./openrouter-request.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
 import { resolveReadAloudChoice } from "./openrouter-speech-models.js";
 import { joinMp3 } from "../utils/mp3.js";
@@ -87,7 +87,7 @@ export class ReadAloudUnsupportedModelError extends Error {
  * there was one, which is what decides whether it is retried. `retryable:
  * false` overrides that — for a response that may already have been billed.
  */
-export class ReadAloudUpstreamError extends Error {
+export class ReadAloudUpstreamError extends OpenRouterRequestError {
   constructor(
     message: string,
     readonly status?: number,
@@ -304,6 +304,7 @@ export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<Sy
   const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new ReadAloudNotConfiguredError();
+  const { url } = openRouterTarget("/audio/speech", settings, apiKey);
   if (req.signal?.aborted) throw callerAbort();
 
   const normalized = normalizeSpeechInput(req.text);
@@ -315,7 +316,6 @@ export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<Sy
 
   const { text, truncated } = truncateSpeechText(normalized);
   const chunks = chunkSpeechText(text);
-  const url = resolveOpenRouterApiUrl("/audio/speech", settings);
   const keys = chunks.map((c) => chunkKey(url, model, voice, c));
   const hits = keys.filter((k) => chunkCache.has(k)).length;
   const cache: ReadAloudCacheStatus = hits === chunks.length ? "hit" : hits === 0 ? "miss" : "partial";
@@ -405,7 +405,7 @@ async function synthesizeChunk(job: ChunkJob): Promise<Buffer> {
       if (!shouldRetry(err) || attempt >= MAX_ATTEMPTS) throw err;
       const wait = RETRY_DELAYS_MS[attempt - 1];
       if (Date.now() + wait >= job.deadline) throw deadlineTimeout();
-      log.warn(`Speech attempt ${attempt} of ${MAX_ATTEMPTS} failed (${(err as Error)?.message}) — retrying in ${wait}ms`);
+      log.warn(`Speech attempt ${attempt} of ${MAX_ATTEMPTS} failed (${openRouterErrorText(err)}) — retrying in ${wait}ms`);
       await delay(wait);
     }
   }
@@ -434,7 +434,7 @@ function looksLikeMp3(buf: Buffer): boolean {
 }
 
 async function send(job: ChunkJob, signal: AbortSignal): Promise<Buffer> {
-  const res = await fetch(job.url, {
+  const res = await openRouterFetch(job.url, {
     method: "POST",
     headers: { Authorization: `Bearer ${job.apiKey}`, "Content-Type": "application/json", "X-Title": "callboard" },
     body: JSON.stringify({ model: job.model, input: job.input, response_format: "mp3", ...(job.voice ? { voice: job.voice } : {}) }),
