@@ -22,6 +22,7 @@ import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModel
 import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
+import { modelLookupBase } from "./openrouter-request.js";
 import { awaitKeyList, peekKeyList, type KeyListResult, type KeyListing } from "./openrouter-key-models.js";
 import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
 import { sharedWait, type ListWaitOptions } from "./openrouter-list-wait.js";
@@ -213,7 +214,7 @@ export async function resolveReadAloudChoice(
   }
   // The default is known to be mp3-capable with a fixed voice; anything else
   // is looked up (capped) so a PCM-only model is refused before it is billed.
-  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, baseUrl, signal);
+  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, modelLookupBase(settings), signal);
   return { model, info, voice: await resolveReadAloudVoice(model, settings, signal, info) };
 }
 
@@ -229,7 +230,7 @@ export function resolveReadAloudModel(settings: EffectiveSettings): string {
  * {@link SPEECH_MODEL_LOOKUP_TIMEOUT_MS}. Rejects with an `AbortError` as soon
  * as `signal` aborts; the listing fetch itself carries on and warms the cache.
  */
-export async function lookupReadAloudModel(id: string, baseUrl: string, signal?: AbortSignal): Promise<ReadAloudModelInfo | null> {
+export async function lookupReadAloudModel(id: string, baseUrl: string | undefined, signal?: AbortSignal): Promise<ReadAloudModelInfo | null> {
   if (signal?.aborted) throw new OpenRouterAbortError("Speech model lookup cancelled by the caller", "caller");
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -268,7 +269,7 @@ export async function resolveReadAloudVoice(
   const configured = typeof settings.openRouterTtsVoice === "string" ? settings.openRouterTtsVoice.trim() : "";
   if (configured) return configured;
   if (model === DEFAULT_READ_ALOUD_MODEL) return DEFAULT_READ_ALOUD_VOICE;
-  const entry = info !== undefined ? info : await lookupReadAloudModel(model, openRouterModelSource(settings, "openrouter").baseUrl, signal);
+  const entry = info !== undefined ? info : await lookupReadAloudModel(model, modelLookupBase(settings), signal);
   return entry?.defaultVoice ?? null;
 }
 

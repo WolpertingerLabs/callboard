@@ -21,6 +21,7 @@ import { DEFAULT_VOICE_MODEL, type OpenRouterModelInfo, type VoiceModelInfo, typ
 import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS, awaitOpenRouterCatalog, getOpenRouterModelsAsync } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
+import { modelLookupBase } from "./openrouter-request.js";
 import { KEY_MODELS, awaitKeyList, peekKeyList, type KeyListResult, type KeyListing } from "./openrouter-key-models.js";
 import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
 import { sharedWait, type ListWaitOptions } from "./openrouter-list-wait.js";
@@ -120,7 +121,7 @@ function mergeVoiceModels(transcription: VoiceModelInfo[], catalog: OpenRouterMo
 export async function resolveVoiceModel(settings: EffectiveSettings, signal?: AbortSignal): Promise<{ model: string; kind: VoiceModelKind | null }> {
   const configured = typeof settings.openRouterVoiceModel === "string" ? settings.openRouterVoiceModel.trim() : "";
   const { baseUrl, apiKey } = openRouterModelSource(settings, "openrouter");
-  if (configured) return { model: configured, kind: await resolveVoiceModelKind(configured, baseUrl, signal) };
+  if (configured) return { model: configured, kind: await resolveVoiceModelKind(configured, modelLookupBase(settings), signal) };
   const { id, kind } = defaultVoiceModel(apiKey ? await keyVoiceModels({ baseUrl, apiKey }, { signal }) : { ok: false, reason: "unavailable" });
   return { model: id, kind };
 }
@@ -145,7 +146,7 @@ export const VOICE_KIND_LOOKUP_TIMEOUT_MS = 5_000;
  * Rejects with an `AbortError` as soon as `signal` aborts. The listing fetch
  * itself carries on and warms the cache for the next caller.
  */
-export async function resolveVoiceModelKind(model: string, baseUrl: string, signal?: AbortSignal): Promise<VoiceModelKind | null> {
+export async function resolveVoiceModelKind(model: string, baseUrl: string | undefined, signal?: AbortSignal): Promise<VoiceModelKind | null> {
   if (model === DEFAULT_VOICE_MODEL) return "transcription";
   if (signal?.aborted) throw new OpenRouterAbortError("Voice model lookup cancelled by the caller", "caller");
 

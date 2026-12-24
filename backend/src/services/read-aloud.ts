@@ -35,7 +35,7 @@
 import { createHash } from "node:crypto";
 import { MAX_READ_ALOUD_CHARS, READ_ALOUD_NOT_CONFIGURED_MESSAGE, READ_ALOUD_SERVER_BUDGET_MS, type ReadAloudCacheStatus } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
-import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterTarget } from "./openrouter-request.js";
+import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterSendUrl } from "./openrouter-request.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable } from "./openrouter-completion.js";
 import { resolveReadAloudChoice } from "./openrouter-speech-models.js";
 import { joinMp3 } from "../utils/mp3.js";
@@ -304,7 +304,7 @@ export async function synthesizeSpeech(req: SynthesizeSpeechRequest): Promise<Sy
   const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new ReadAloudNotConfiguredError();
-  const { url } = openRouterTarget("/audio/speech", settings, apiKey);
+  const url = openRouterSendUrl("/audio/speech", settings, apiKey);
   if (req.signal?.aborted) throw callerAbort();
 
   const normalized = normalizeSpeechInput(req.text);

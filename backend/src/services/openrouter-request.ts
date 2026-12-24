@@ -10,26 +10,51 @@
  */
 import { OpenRouterRequestParamsError } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
-import { errorKind, isPossibleApiKey, plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
+import { errorKind, plainApiBase, resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 
 /** A failed request in our own words or the provider's: the message is safe to show and to log. */
 export class OpenRouterRequestError extends Error {
   override name = "OpenRouterRequestError";
 }
 
-/** The URL for `path`, and the key to send there. Throws, naming the setting but never its value, when either can't be used. */
-export function openRouterTarget(path: string, settings: EffectiveSettings, apiKey: string): { url: string; apiKey: string } {
-  if (!isPossibleApiKey(apiKey)) {
+/** Whether `fetch` would open `url`: it refuses non-URLs, other schemes and credentials, quoting them. A query is fine. */
+function isSendableUrl(url: string): boolean {
+  try {
+    const { protocol, username, password } = new URL(url);
+    return ["http:", "https:"].includes(protocol) && !username && !password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The URL for `path`, once it and the key are known to be sendable. Refuses only
+ * what `fetch` itself would, so a gateway set up in an unusual way keeps working
+ * (the model lists are stricter: {@link plainApiBase}, `isPossibleApiKey`).
+ * Throws naming the setting, never its value.
+ */
+export function openRouterSendUrl(path: string, settings: EffectiveSettings, apiKey: string): string {
+  if (/[^\t\x20-\x7e\x80-\xff]/.test(apiKey)) {
     throw new OpenRouterRequestError(
-      "The saved OpenRouter API key contains a space, a line break or another character a key can't have. Save it again in Settings → API → OpenRouter.",
+      "The saved OpenRouter API key contains a line break or another character that can't be sent. Save it again in Settings → API → OpenRouter.",
     );
   }
-  if (plainApiBase(resolveOpenRouterApiUrl("", settings)) === null) {
+  const url = resolveOpenRouterApiUrl(path, settings);
+  if (!isSendableUrl(url)) {
     throw new OpenRouterRequestError(
-      "The saved OpenRouter base URL can't be used: it must be a plain http(s) address, without a user name, password, ? or #. Change it in Settings → API → OpenRouter.",
+      "The saved OpenRouter base URL can't be used: it must be an http(s) address without a user name or password. Change it in Settings → API → OpenRouter.",
     );
   }
-  return { url: resolveOpenRouterApiUrl(path, settings), apiKey };
+  return url;
+}
+
+/**
+ * The host to ask, without a key, about a model saved in `settings`: the one it
+ * will be sent to. Undefined ⇒ the account-wide host, for a base URL the model
+ * lists can't be fetched from (one with a query).
+ */
+export function modelLookupBase(settings: EffectiveSettings): string | undefined {
+  return plainApiBase(resolveOpenRouterApiUrl("", settings)) ?? undefined;
 }
 
 /**

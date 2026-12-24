@@ -153,37 +153,86 @@ describe("the provider's own explanation still reaches the user", () => {
   });
 });
 
-describe.each(senders)("%s", (_what, run) => {
+describe.each(senders)("%s", (what, run) => {
   /** Neither the response nor any log line may hold `secret`. */
   const nowhere = (text: string, secret: string) => {
     expect(text).not.toContain(secret);
     expect(logged.join("\n")).not.toContain(secret);
   };
 
-  it.each(["marker-a\nmarker-b", "marker-a marker-b", "marker-a\u2028marker-b"])(
-    "refuses a saved key that can't be one, without quoting it: %j",
-    async (key) => {
-      save({ openRouterApiKey: key });
-      const { status, text } = await run();
+  // `main` is what a bare fetch does with the value, which is what main sent;
+  // each row checks that too. Only what it refuses may be refused here.
+  const v1 = (change: (url: string) => string) => () => ({ openRouterBaseUrl: change(gw.v1) });
+  it.each<[string, "sent" | "refused", () => { openRouterApiKey?: string; openRouterBaseUrl?: string }]>([
+    ["an ordinary key and URL", "sent", () => ({})],
+    ["a key with a space", "sent", () => ({ openRouterApiKey: "marker needed" })],
+    ["a key with a tab", "sent", () => ({ openRouterApiKey: "marker\tneeded" })],
+    ["a key with Latin-1 characters", "sent", () => ({ openRouterApiKey: "marker\u0080\u00e9\u00ff" })],
+    ["a key with a trailing newline", "sent", () => ({ openRouterApiKey: "marker\n" })],
+    ["a key with a line feed", "refused", () => ({ openRouterApiKey: "marker\nb" })],
+    ["a key with a carriage return", "refused", () => ({ openRouterApiKey: "marker\rb" })],
+    ["a key with a NUL", "refused", () => ({ openRouterApiKey: "marker\u0000b" })],
+    ["a key with a control character", "refused", () => ({ openRouterApiKey: "marker\u001fb" })],
+    ["a key with a DEL", "refused", () => ({ openRouterApiKey: "marker\u007fb" })],
+    ["a key with a character above U+00FF", "refused", () => ({ openRouterApiKey: "marker\u0100b" })],
+    ["a URL with a trailing slash", "sent", v1((u) => `${u}/`)],
+    ["a URL with a query", "sent", v1((u) => `${u}?token=marker`)],
+    ["a URL with a forwarding query", "sent", v1((u) => `${u}?url=https://marker.example/v1`)],
+    ["a URL with a bare ?", "sent", v1((u) => `${u}?`)],
+    ["a URL with a bare #", "sent", v1((u) => `${u}#`)],
+    ["a URL with a fragment", "sent", v1((u) => `${u}#marker`)],
+    ["a URL with a user name and password", "refused", v1((u) => u.replace("://", "://user:marker@"))],
+    ["a URL with a user name", "refused", v1((u) => u.replace("://", "://marker@"))],
+    ["a URL with only a password", "refused", v1((u) => u.replace("://", "://:marker@"))],
+    ["a URL without a scheme", "refused", v1((u) => u.replace("http://", "").replace("/api", "/marker"))],
+    ["a URL with another scheme", "refused", v1((u) => u.replace("http:", "ftp:").replace("/api", "/marker"))],
+    ["text that is no URL", "refused", () => ({ openRouterBaseUrl: "marker text" })],
+  ])("%s: %s, as on main", async (_input, main, settings) => {
+    const { openRouterApiKey = KEY, openRouterBaseUrl = gw.v1 } = settings();
+    const endpoint = { transcription: "/audio/transcriptions", "read aloud": "/audio/speech", "utility completion": "/chat/completions" }[what]!;
+    const bare = realFetch(`${openRouterBaseUrl.replace(/\/+$/, "")}${endpoint}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${openRouterApiKey.trim()}` },
+      body: "{}",
+    });
+    if (main === "sent") await bare.then((res) => res.arrayBuffer());
+    else await expect(bare).rejects.toThrow();
+    const byMain = requests.splice(0);
+    gw.posts.length = 0;
+
+    save(settings());
+    const { status, text } = await run();
+    nowhere(text, "marker");
+    if (main === "sent") {
+      expect(gw.posts.length).toBeGreaterThan(0);
+      expect(requests).toContainEqual(byMain[0]);
+    } else {
       expect(status).toBe(502);
-      expect(text).toContain("saved OpenRouter API key");
-      nowhere(text, "marker-");
+      expect(text).toMatch(/The saved OpenRouter (API key contains|base URL can't be used)/);
       expect(gw.posts).toEqual([]);
+    }
+  });
+
+  it.each([{ openRouterApiKey: "a\nb" }, { openRouterBaseUrl: "http://user:pw@127.0.0.1/v1" }])(
+    "asks nobody about a saved model when it can't send: %j",
+    async (bad) => {
+      save({ openRouterVoiceModel: "mine/stt", openRouterTtsModel: "mine/tts", ...bad });
+      expect((await run()).status).toBe(502);
+      expect(requests).toEqual([]);
+      expect(refused).toEqual([]);
     },
   );
 
-  it.each([
-    ["a password", (v1: string) => v1.replace("://", "://user:marker-pw@")],
-    ["a query", (v1: string) => `${v1}?token=marker-query`],
-    ["a bare ?", (v1: string) => `${v1}?`],
-  ])("refuses a base URL with %s, without quoting it", async (_part, change) => {
-    save({ openRouterBaseUrl: change(gw.v1) });
-    const { status, text } = await run();
-    expect(status).toBe(502);
-    expect(text).toContain("saved OpenRouter base URL");
-    nowhere(text, "marker-");
-    expect(requests.filter((r) => r.authorization)).toEqual([]);
-    expect(gw.posts).toEqual([]);
+  it("doesn't print a base URL's query when the request fails", async () => {
+    save({ openRouterBaseUrl: `${gw.v1}?token=marker`, openRouterVoiceModel: "mine/stt", openRouterTtsModel: "mine/tts" });
+    gw.onPost = upstream(500, "broken");
+    const failed = await run();
+    expect(failed.text).toContain("broken");
+    nowhere(failed.text, "marker");
+    gw.onPost = (req) => void req.socket.destroy();
+    const dropped = await run();
+    expect(dropped.text).toContain("OpenRouter could not be reached");
+    nowhere(dropped.text, "marker");
   });
 
   it("reports an unreachable host by the kind of failure, not its address", async () => {

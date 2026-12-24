@@ -18,7 +18,7 @@
  * backoff; a 4xx, a timeout or a caller cancellation does not.
  */
 import type { EffectiveSettings } from "./effective-settings.js";
-import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterTarget } from "./openrouter-request.js";
+import { OpenRouterRequestError, openRouterErrorText, openRouterFetch, openRouterSendUrl } from "./openrouter-request.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable, withUserRequestParams } from "./openrouter-completion.js";
 import { resolveVoiceModel } from "./openrouter-voice-models.js";
 import { createLogger } from "../utils/logger.js";
@@ -130,7 +130,7 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   const { settings } = req;
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new VoiceNotConfiguredError();
-  const urlFor = (path: string) => openRouterTarget(path, settings, apiKey).url;
+  const urlFor = (path: string) => openRouterSendUrl(path, settings, apiKey);
   urlFor(""); // refuse unusable settings before anything is looked up
 
   // `null`: the list could not place this slug (a custom one, or the listing

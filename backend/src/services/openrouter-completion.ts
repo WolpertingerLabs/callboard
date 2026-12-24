@@ -18,7 +18,7 @@
  * names, themes) do not care which backend ran.
  */
 import type { EffectiveSettings } from "./effective-settings.js";
-import { OpenRouterRequestError, openRouterFetch, openRouterTarget, withoutFetchText } from "./openrouter-request.js";
+import { OpenRouterRequestError, openRouterFetch, openRouterSendUrl, withoutFetchText } from "./openrouter-request.js";
 import { createLogger } from "../utils/logger.js";
 import { applyOpenRouterRequestParams, resolveOpenRouterRequestParams, type AgentSettings } from "shared";
 
@@ -202,7 +202,7 @@ export async function runOpenRouterCompletion(req: OpenRouterCompletionRequest):
     throw new Error("OpenRouter is selected for utility completions but no API key is configured in Settings → API.");
   }
 
-  const { url } = openRouterTarget("/chat/completions", settings, apiKey);
+  const url = openRouterSendUrl("/chat/completions", settings, apiKey);
   const effort = req.effort ?? "low";
   const body = JSON.stringify(
     withUserRequestParams(

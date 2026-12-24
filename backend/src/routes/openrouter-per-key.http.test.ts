@@ -521,6 +521,14 @@ describe("two OpenRouter profiles on different hosts", () => {
     expect(keyed().map((r) => r.path)).toEqual(["/api/v1/audio/transcriptions"]);
   });
 
+  it("still looks a saved model up, on the account-wide host as before, when the base URL has a query", async () => {
+    save({ openRouterVoiceModel: "mine/stt", openRouterBaseUrl: `${gw.utility.v1}?token=x` });
+    // Such a base puts every path into its query: a gateway that routes on it.
+    gw.utility.onRequest = (req, res) => json(res, 200, { data: req.url!.includes("transcription") ? [{ id: "mine/stt" }] : [] });
+    expect(await resolveVoiceModel(background())).toEqual({ model: "mine/stt", kind: "transcription" });
+    expect(keyed()).toEqual([]);
+  });
+
   it.each(profiles)("asks $id's own host, without the key, about a saved read-aloud model", async (p) => {
     saveModel({ openRouterTtsModel: "mine/tts" });
     const mine = { ...speech(p.tts), id: "mine/tts" };
