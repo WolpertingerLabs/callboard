@@ -424,16 +424,17 @@ export function optionId(listId: string, index: number): string {
 /**
  * The picker's highlighted row. Back to the first when the list is another
  * scope's (`listKey`) or no longer has that row: a highlight past the end shows
- * nothing, makes Enter do nothing, and sends the next ↓ to the footer.
+ * nothing, makes Enter do nothing, and sends the next ↓ to the footer. An
+ * engine's own list (`clamp` false) only starts over when the list is another.
  */
-export function useListHighlight(listKey: string | null, count: number): [number, Dispatch<SetStateAction<number>>] {
+export function useListHighlight(listKey: string | null, count: number, clamp: boolean): [number, Dispatch<SetStateAction<number>>] {
   const [highlight, setHighlight] = useState(0);
   const [prevKey, setPrevKey] = useState(listKey);
   // Adjusted during render, so no frame shows (or acts on) the stale row.
   if (prevKey !== listKey) {
     setPrevKey(listKey);
     setHighlight(0);
-  } else if (count > 0 && highlight >= count) {
+  } else if (clamp && count > 0 && highlight >= count) {
     setHighlight(0);
   }
   return [highlight, setHighlight];

@@ -334,9 +334,9 @@ function useCatalog<T>(key: ModelCatalogKey | null, spec: CatalogSpec<T>): Model
   return { ...snapshot, key, refresh, revalidate: revalidateNow };
 }
 
-/** Claude's catalog, from `/api/system-info` (the SDK's supported models). */
-export function useClaudeModelCatalog(): ModelCatalog<SystemInfoModel[]> {
-  return useCatalog<SystemInfoModel[]>("claude-code", {
+/** Claude's catalog, from `/api/system-info` (the SDK's supported models). Not `enabled`: nothing is loaded or listed. */
+export function useClaudeModelCatalog(enabled = true): ModelCatalog<SystemInfoModel[]> {
+  return useCatalog<SystemInfoModel[]>(enabled ? "claude-code" : null, {
     refresh: { provider: "claude-code" },
     load: async (fresh) => {
       const info = await (fresh ? getSystemInfo({ refresh: true }) : getSystemInfo());
@@ -345,8 +345,9 @@ export function useClaudeModelCatalog(): ModelCatalog<SystemInfoModel[]> {
   });
 }
 
-export function useCodexModelCatalog(): ModelCatalog<CodexModelInfo[]> {
-  return useCatalog<CodexModelInfo[]>("codex", {
+/** Codex's own catalog. Not `enabled`: nothing is loaded or listed. */
+export function useCodexModelCatalog(enabled = true): ModelCatalog<CodexModelInfo[]> {
+  return useCatalog<CodexModelInfo[]>(enabled ? "codex" : null, {
     refresh: { provider: "codex" },
     load: async () => {
       const { models, fetchedAt, refreshFailed } = await getCodexModelCatalog();

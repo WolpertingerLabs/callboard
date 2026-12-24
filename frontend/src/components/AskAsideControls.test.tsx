@@ -10,16 +10,19 @@ import AskAsideControls, { readOnlyTooltip, type AskAsideResult } from "./AskAsi
 import { getAsideReadOnly, getAsideRecentTarget, saveAsideRecentTarget } from "../utils/localStorage";
 import { getAgentSettings } from "../api";
 
-// The model pickers fetch catalogs; a plain input stands in for each.
-const fakeSelector = vi.hoisted(() => (name: string) => ({
-  default: ({ id, value, onChange, providerId }: { id?: string; value: string; onChange: (v: string) => void; providerId?: string }) => (
-    <input id={id} data-testid={name} data-provider-id={providerId ?? ""} value={value} onChange={(e) => onChange(e.target.value)} />
+// The model picker fetches catalogs; a plain input named after its engine stands in.
+vi.mock("./HarnessModelSelector", () => ({
+  default: (p: { id?: string; value: string; onChange: (v: string) => void; provider: string; fallbackPiProviderId?: string }) => (
+    <input
+      id={p.id}
+      data-testid={`${p.provider}-model`}
+      data-provider-id={p.fallbackPiProviderId ?? ""}
+      value={p.value}
+      onChange={(e) => p.onChange(e.target.value)}
+    />
   ),
 }));
 vi.mock("../api", () => ({ getAgentSettings: vi.fn(async () => ({ piProviderId: "anthropic" })) }));
-vi.mock("./ClaudeModelSelector", () => fakeSelector("ClaudeModelSelector"));
-vi.mock("./CodexModelSelector", () => fakeSelector("CodexModelSelector"));
-vi.mock("./PiModelSelector", () => fakeSelector("PiModelSelector"));
 
 afterEach(() => {
   cleanup();
@@ -55,7 +58,7 @@ describe("AskAsideControls", () => {
     expect(harness().value).toBe("");
     expect(harness().selectedOptions[0]!.textContent).toBe("Same as chat (Claude Code)");
     fireEvent.change(harness(), { target: { value: "codex" } });
-    fireEvent.change(screen.getByTestId("CodexModelSelector"), { target: { value: " gpt-x " } });
+    fireEvent.change(screen.getByTestId("codex-model"), { target: { value: " gpt-x " } });
     ask();
     await waitFor(() => expect(onAsk).toHaveBeenCalledWith({ readOnly: false, target: { provider: "codex", model: "gpt-x" } }));
     await waitFor(() => expect(getAsideRecentTarget()).toEqual({ provider: "codex", model: "gpt-x" }));
@@ -129,7 +132,7 @@ describe("AskAsideControls", () => {
   it("offers pi models from the configured pi provider", async () => {
     renderControls();
     fireEvent.change(harness(), { target: { value: "pi" } });
-    await waitFor(() => expect(screen.getByTestId("PiModelSelector").getAttribute("data-provider-id")).toBe("anthropic"));
+    await waitFor(() => expect(screen.getByTestId("pi-model").getAttribute("data-provider-id")).toBe("anthropic"));
     expect(getAgentSettings).toHaveBeenCalledTimes(1);
   });
 
