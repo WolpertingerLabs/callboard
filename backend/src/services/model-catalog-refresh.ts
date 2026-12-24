@@ -180,8 +180,11 @@ export function currentCatalogStatus(provider: ModelCatalogProvider, opts: Refre
 
 async function runRefresh(provider: ModelCatalogProvider, opts: RefreshOptions): Promise<CatalogStatus> {
   if (opts.list !== undefined) {
-    const [status] = await Promise.all([forceRefreshSurface(opts.list), provider === "pi" ? forceRevalidatePiCatalog() : undefined]);
-    return listStatus(provider, status);
+    if (provider !== "pi") return forceRefreshSurface(opts.list);
+    // pi's picker shows the same list as OpenRouter's for this key and host: one
+    // fetch, through that throttle, as the public overlay does below.
+    const [shared] = await Promise.all([refreshModelCatalog("openrouter", { list: opts.list }), forceRevalidatePiCatalog()]);
+    return listStatus(provider, { fetchedAt: shared.fetchedAt, refreshFailed: !shared.ok });
   }
   switch (provider) {
     case "claude-code":
@@ -309,6 +312,11 @@ onEngineRecheck(() => {
     log.warn(`model catalog refresh after Recheck failed: ${err instanceof Error ? err.message : String(err)}`),
   );
 });
+
+/** Test seam: how many refreshes the interval still remembers. */
+export function throttleEntriesForTesting(): number {
+  return lastRefreshAt.size;
+}
 
 /** Test seam: forget the interval and any in-flight refreshes. */
 export function resetModelCatalogRefreshForTesting(): void {
