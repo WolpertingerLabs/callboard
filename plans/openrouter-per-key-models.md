@@ -121,7 +121,11 @@ run path (Claude, pi, voice, read aloud):
 The fetch goes on in the background and is retried when due, but only a success
 makes turns wait again, so one outage costs one wait per list. Waits are measured
 from when the fetch started. Lists needed together load at the same time, so they
-share one wait. A picker waits at most 5 s for anything that isn't fresh.
+share one wait, and a public list needed only after the key's was refused gets what
+is left of it. A picker waits at most 5 s for anything that isn't fresh.
+
+The state is per list, not per key: a key's models, transcription models and speech
+models are separate lists, so one outage can cost one wait for each.
 
 ### Claude role defaults
 
@@ -157,8 +161,12 @@ key's list is empty or unknown. Otherwise:
 - Voice: the first model of the key's list as shown (transcription models by id,
   then chat models by id).
 - Read aloud: the first by id that answers mp3 and names its voices, with its first
-  voice; else the first that answers mp3, with no voice sent. A saved voice is kept
-  if that model has it.
+  voice; else the first that answers mp3, with no voice sent.
+- Read aloud with a voice saved: only a model that lists that voice, since a saved
+  voice is never changed. Without one, today's default and the saved voice.
+- A key whose speech models are all pcm or wav gets no substitute: read aloud needs
+  mp3, so today's default stays although the key can't use it. The scoped response
+  is then `list: "key"` with a `defaultModel` that isn't in the list.
 
 Scoped responses report this as `defaultModel` / `defaultVoice`, from the function
 the run uses. A saved model is never changed.
