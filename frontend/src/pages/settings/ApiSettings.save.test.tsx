@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * The page-wide Save button's request body, pinned literally.
@@ -37,7 +38,10 @@ vi.mock("../../utils/localStorage", async (importOriginal) => {
 });
 
 describe("Settings → API Save payload", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    resetModelCatalogsForTesting();
+  });
 
   it("sends every field, with the one edit applied and the rest as loaded", async () => {
     h.settings = {

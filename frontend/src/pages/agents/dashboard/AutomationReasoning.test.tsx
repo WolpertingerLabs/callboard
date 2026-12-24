@@ -180,7 +180,7 @@ describe("automation model-aware reasoning payloads", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create Job" }));
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0].payload.action).toMatchObject({ provider: "pi", model: "openai/example", effort: "high" });
-    expect(fetchMock).toHaveBeenCalledWith("/api/pi/models?providerId=openrouter", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith("/api/pi/models?providerId=openrouter&apiProfile=", expect.anything());
   });
 
   it("uses the pi catalog in cron edit and clears its saved effort", async () => {
@@ -193,6 +193,6 @@ describe("automation model-aware reasoning payloads", () => {
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0].payload.action).toMatchObject({ provider: "pi", model: "openai/example", folder: "/cron-folder", maxTurns: 33 });
     expect(writes[0].payload.action).not.toHaveProperty("effort");
-    expect(fetchMock).toHaveBeenCalledWith("/api/pi/models?providerId=openrouter", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith("/api/pi/models?providerId=openrouter&apiProfile=", expect.anything());
   });
 });

@@ -35,24 +35,24 @@ afterEach(() => {
 });
 
 function renderSelector(value = "", onChange = vi.fn(), providerId?: string) {
-  render(<PiModelSelector value={value} onChange={onChange} providerId={providerId} />);
+  render(<PiModelSelector apiProfile="" value={value} onChange={onChange} providerId={providerId} />);
   return onChange;
 }
 
 describe("PiModelSelector", () => {
   it("defaults to the openrouter catalog when no provider is given", async () => {
     renderSelector();
-    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("openrouter"));
+    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("openrouter", ""));
   });
 
   it("fetches the configured provider's catalog instead when one is given", async () => {
     renderSelector("", vi.fn(), "anthropic");
-    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("anthropic"));
+    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("anthropic", undefined));
   });
 
   it("treats a blank provider as the default rather than fetching nothing", async () => {
     renderSelector("", vi.fn(), "   ");
-    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("openrouter"));
+    await waitFor(() => expect(getPiModels).toHaveBeenCalledWith("openrouter", ""));
   });
 
   /**
@@ -76,10 +76,10 @@ describe("PiModelSelector", () => {
 
   it("drops the hint once the filter fits under the cap", async () => {
     const onChange = vi.fn();
-    const { rerender } = render(<PiModelSelector value="" onChange={onChange} />);
+    const { rerender } = render(<PiModelSelector apiProfile="" value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
     fireEvent.focus(screen.getByRole("combobox"));
-    rerender(<PiModelSelector value="model-11" onChange={onChange} />);
+    rerender(<PiModelSelector apiProfile="" value="model-11" onChange={onChange} />);
     await waitFor(() => expect(screen.queryByText(/keep typing to narrow/)).toBeNull());
   });
 
@@ -91,7 +91,7 @@ describe("PiModelSelector", () => {
         { value: "anthropic/claude-opus-4.8", displayName: "Claude Opus", description: "" },
       ],
     });
-    render(<PiModelSelector value="g36f" onChange={vi.fn()} />);
+    render(<PiModelSelector apiProfile="" value="g36f" onChange={vi.fn()} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
     fireEvent.focus(screen.getByRole("combobox"));
     expect(await screen.findByText("google/gemini-3.6-flash")).toBeTruthy();
@@ -104,7 +104,7 @@ describe("PiModelSelector", () => {
       models: [{ value: "google/gemini-3.6-flash", displayName: "Gemini", description: "" }],
     });
     const onChange = vi.fn();
-    render(<PiModelSelector value="" onChange={onChange} />);
+    render(<PiModelSelector apiProfile="" value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
     fireEvent.focus(screen.getByRole("combobox"));
     fireEvent.mouseDown(await screen.findByText("google/gemini-3.6-flash"));
@@ -116,14 +116,14 @@ describe("PiModelSelector", () => {
     // `findPiModel` falls back to pi's own default rather than failing the turn.
     getPiModels.mockRejectedValue(new Error("offline"));
     const onChange = vi.fn();
-    render(<PiModelSelector value="" onChange={onChange} />);
+    render(<PiModelSelector apiProfile="" value="" onChange={onChange} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "vendor/brand-new-model" } });
     expect(onChange).toHaveBeenCalledWith("vendor/brand-new-model");
   });
 
   it("shows no models when nothing matches — only the refresh row, not an empty box", async () => {
-    render(<PiModelSelector value="zzzzzzzzzz-no-such-model" onChange={vi.fn()} />);
+    render(<PiModelSelector apiProfile="" value="zzzzzzzzzz-no-such-model" onChange={vi.fn()} />);
     await waitFor(() => expect(getPiModels).toHaveBeenCalled());
     fireEvent.focus(screen.getByRole("combobox"));
     expect(screen.queryByText(/keep typing to narrow/)).toBeNull();

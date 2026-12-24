@@ -1,4 +1,5 @@
-import { useEffect, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useEffect, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type SetStateAction } from "react";
+import type { OpenRouterListInfo } from "shared/types/index.js";
 import type { ModelCatalog, ModelCatalogSnapshot } from "../hooks/useModelCatalog";
 import { visuallyHidden } from "../utils/visuallyHidden";
 
@@ -42,6 +43,51 @@ export function formatCatalogAge(fetchedAt: number, now: number, compact = false
   return compact ? `${days}d` : `${days} d ago`;
 }
 
+const PUBLIC_REASON: Record<string, string> = {
+  "no-key": "no key saved",
+  "key-rejected": "key rejected",
+  unsupported: "this endpoint can't filter by key",
+  unavailable: "couldn't check this key",
+};
+
+/**
+ * Whether the list is what the API key can use or everything OpenRouter has,
+ * and then why. Undefined for a list that isn't OpenRouter's, or one from a
+ * daemon that doesn't say.
+ */
+export function listLabel({ list, listReason }: OpenRouterListInfo): string | undefined {
+  if (list === "key") return "Models this key can use";
+  if (list !== "public") return undefined;
+  const reason = listReason && PUBLIC_REASON[listReason];
+  return reason ? `All OpenRouter models (${reason})` : "All OpenRouter models";
+}
+
+const PROFILE_GONE = "This API profile no longer exists";
+
+/** Whose list it is, or that the profile it was asked for is gone: the line above the refresh row. */
+function listStatus(catalog: ModelCatalogSnapshot<unknown>): string | undefined {
+  return catalog.loadFailed === "profile-gone" ? PROFILE_GONE : listLabel(catalog);
+}
+
+/** What a screen reader hears for a list that couldn't be had at all. */
+function loadFailedText({ loadFailed }: ModelCatalogSnapshot<unknown>): string {
+  return `${loadFailed === "profile-gone" ? `${PROFILE_GONE}. ` : ""}Couldn't load the model list.`;
+}
+
+/**
+ * What to say in place of rows when a labelled list shows none, so that a
+ * short per-key list doesn't read as a broken picker: the field is free text,
+ * and nothing is checked against the list.
+ */
+export function emptyListNote(catalog: ModelCatalogSnapshot<unknown>, count: number, query: string): string | undefined {
+  if (count > 0 || !listLabel(catalog)) return undefined;
+  const typed = query.trim();
+  if (typed) return `“${typed}” isn't in this list. You can still use it.`;
+  return catalog.list === "key"
+    ? "This key has no models that support tool calling. You can still type a model ID."
+    : "Nothing listed. You can still type a model ID.";
+}
+
 export type FooterTone = "normal" | "busy" | "failed";
 
 export interface FooterText {
@@ -58,7 +104,13 @@ export interface FooterText {
 
 /** What the footer says for a catalog state. Pure, so every state is testable. */
 export function footerText(catalog: ModelCatalogSnapshot<unknown>, now: number, compact = false): FooterText {
+  if (catalog.data === null) {
+    if (!catalog.loadFailed) return { action: "Loading…", tone: "busy", spoken: "Loading the model list…" };
+    return { action: compact ? "Failed" : "Couldn't load", retry: true, tone: "failed", spoken: `${loadFailedText(catalog)} Press Enter to retry.` };
+  }
   if (catalog.refreshing) return { action: "Refreshing…", tone: "busy", spoken: "Refreshing the model list…" };
+  const label = listLabel(catalog);
+  const whose = label ? `${label}. ` : "";
   const age = catalog.fetchedAt !== undefined ? formatCatalogAge(catalog.fetchedAt, now, compact) : undefined;
   if (catalog.refreshFailed) {
     const detail = age ? (compact ? age : `showing list from ${age}`) : undefined;
@@ -67,7 +119,7 @@ export function footerText(catalog: ModelCatalogSnapshot<unknown>, now: number, 
       detail,
       retry: true,
       tone: "failed",
-      spoken: `Couldn't refresh the model list${age ? `; showing the list from ${formatCatalogAge(catalog.fetchedAt!, now)}` : ""}. Press Enter to retry.`,
+      spoken: `${whose}Couldn't refresh the model list${age ? `; showing the list from ${formatCatalogAge(catalog.fetchedAt!, now)}` : ""}. Press Enter to retry.`,
     };
   }
   const action = compact ? "Refresh" : "Refresh list";
@@ -76,10 +128,8 @@ export function footerText(catalog: ModelCatalogSnapshot<unknown>, now: number, 
     detail = compact ? "checked" : "checked moments ago";
   } else if (age) {
     detail = compact ? age : `updated ${age}`;
-  } else if (catalog.data === null) {
-    detail = compact ? undefined : "not loaded yet";
   }
-  return { action, detail, tone: "normal", spoken: `Refresh the model list${detail ? `, ${detail}` : ""}. Press Enter to refresh.` };
+  return { action, detail, tone: "normal", spoken: `${whose}Refresh the model list${detail ? `, ${detail}` : ""}. Press Enter to refresh.` };
 }
 
 /**
@@ -145,9 +195,11 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
   // Opening or closing the dropdown always leaves the footer and forgets this
   // picker's refresh (adjusting state during render, React's pattern for
   // "reset when a prop changes").
-  const [prevOpen, setPrevOpen] = useState(open);
-  if (prevOpen !== open) {
-    setPrevOpen(open);
+  // A different list (the profile was switched) is a fresh start too: the
+  // refresh was of the other one.
+  const [prev, setPrev] = useState({ open, key: catalog.key });
+  if (prev.open !== open || prev.key !== catalog.key) {
+    setPrev({ open, key: catalog.key });
     setActiveAt(null);
     setStartedAt(null);
   }
@@ -170,7 +222,8 @@ export function useModelListFooter(catalog: ModelCatalog<unknown>, open: boolean
     const ours = startedAt !== null && catalog.outcomeAt !== undefined && catalog.outcomeAt >= startedAt;
     const outcomeIsLatest = ours && (activeAt === null || catalog.outcomeAt! >= activeAt);
     if (catalog.refreshing && startedAt !== null) announcement = OUTCOME_ANNOUNCEMENT.refreshing;
-    else if (catalog.outcome && outcomeIsLatest) announcement = OUTCOME_ANNOUNCEMENT[catalog.outcome];
+    else if (catalog.loadFailed && (activeAt === null || outcomeIsLatest)) announcement = loadFailedText(catalog);
+    else if (catalog.outcome && outcomeIsLatest) announcement = [OUTCOME_ANNOUNCEMENT[catalog.outcome], listLabel(catalog)].filter(Boolean).join(" ");
     else if (activeAt !== null) announcement = footerText(catalog, activeAt).spoken;
   }
 
@@ -238,6 +291,21 @@ interface FooterProps {
   catalog: ModelCatalogSnapshot<unknown>;
   state: ModelListFooterState;
   compact?: boolean;
+  /** Rows shown, and the field's text, for {@link emptyListNote}. */
+  count?: number;
+  query?: string;
+}
+
+/** The footer's label or status, and note, as one text for the combobox's description. */
+function listInfo(catalog: ModelCatalogSnapshot<unknown>, note?: string): string | undefined {
+  if (catalog.data === null) return catalog.loadFailed ? loadFailedText(catalog) : "Loading the model list…";
+  const label = listLabel(catalog);
+  return label && [label, note].filter(Boolean).join(". ");
+}
+
+/** The DOM id of {@link listInfo}'s text, for the combobox's `aria-describedby`; undefined when there is nothing to describe. */
+export function listInfoId(footerId: string, catalog: ModelCatalogSnapshot<unknown>, open: boolean): string | undefined {
+  return open && listInfo(catalog) ? `${footerId}-info` : undefined;
 }
 
 const toneColor: Record<FooterTone, string> = {
@@ -246,12 +314,13 @@ const toneColor: Record<FooterTone, string> = {
   failed: "var(--warning)",
 };
 
-/** The footer row itself. Lives inside the dropdown, after (not inside) the listbox. */
-export function ModelListFooter({ id, catalog, state, compact = false }: FooterProps) {
+/** The footer: whose list this is, then the refresh row. Lives inside the dropdown, after (not inside) the listbox. */
+export function ModelListFooter({ id, catalog, state, compact = false, count = 0, query = "" }: FooterProps) {
   const text = footerText(catalog, state.now, compact);
+  const label = listStatus(catalog);
+  const note = emptyListNote(catalog, count, query);
+  const info = listInfo(catalog, note);
   const style: CSSProperties = {
-    position: "sticky",
-    bottom: 0,
     display: "flex",
     alignItems: "center",
     gap: 4,
@@ -259,7 +328,6 @@ export function ModelListFooter({ id, catalog, state, compact = false }: FooterP
     minHeight: compact ? 28 : 32,
     padding: compact ? "4px 8px" : "6px 12px",
     border: "none",
-    borderTop: "1px solid var(--border)",
     // Opaque: it is sticky over scrolling rows, and the highlight colour is
     // translucent, so the highlight is layered over the surface rather than
     // replacing it.
@@ -272,41 +340,62 @@ export function ModelListFooter({ id, catalog, state, compact = false }: FooterP
     boxSizing: "border-box",
   };
   return (
-    <button
-      type="button"
-      id={id}
-      tabIndex={-1}
-      aria-label={text.spoken}
-      aria-disabled={catalog.refreshing || undefined}
-      title={text.spoken}
-      data-testid="model-list-refresh"
-      onMouseDown={(e) => {
-        // mousedown + preventDefault, like the option rows: the input keeps
-        // focus and the dropdown stays open.
-        e.preventDefault();
-        if (!catalog.refreshing) state.refresh();
-      }}
-      onClick={(e) => e.preventDefault()}
-      style={style}
-    >
-      <span aria-hidden="true" style={{ flexShrink: 0, display: "inline-flex", width: 12, justifyContent: "center" }}>
-        {text.tone === "busy" ? <Spinner /> : text.tone === "failed" ? "⚠" : "⟳"}
-      </span>
-      {/* Only the detail shrinks: on a narrow picker the action and "Retry" stay whole. */}
-      <span aria-hidden="true" style={{ flexShrink: 0, color: text.tone === "failed" ? "var(--warning)" : "var(--text)", whiteSpace: "nowrap" }}>
-        {text.action}
-      </span>
-      {text.detail && (
-        <span aria-hidden="true" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          · {text.detail}
-        </span>
+    <>
+      {note && (
+        <div style={{ padding: compact ? "8px" : "10px 12px", fontSize: compact ? 11 : 12, color: "var(--text-muted)", overflowWrap: "anywhere" }}>{note}</div>
       )}
-      {text.retry && (
-        <span aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-text)", whiteSpace: "nowrap" }}>
-          · Retry
-        </span>
+      <div style={{ position: "sticky", bottom: 0, borderTop: "1px solid var(--border)", background: "var(--surface)" }}>
+        {label && (
+          // Wraps rather than truncates: the reason is the part that must not be cut off.
+          <div
+            data-testid="model-list-label"
+            style={{ padding: compact ? "4px 8px 0" : "6px 12px 0", fontSize: 11, lineHeight: 1.4, color: "var(--text-muted)" }}
+          >
+            {label}
+          </div>
+        )}
+        <button
+          type="button"
+          id={id}
+          tabIndex={-1}
+          aria-label={text.spoken}
+          aria-disabled={catalog.refreshing || undefined}
+          title={text.spoken}
+          data-testid="model-list-refresh"
+          onMouseDown={(e) => {
+            // mousedown + preventDefault, like the option rows: the input keeps
+            // focus and the dropdown stays open.
+            e.preventDefault();
+            if (!catalog.refreshing) state.refresh();
+          }}
+          onClick={(e) => e.preventDefault()}
+          style={style}
+        >
+          <span aria-hidden="true" style={{ flexShrink: 0, display: "inline-flex", width: 12, justifyContent: "center" }}>
+            {text.tone === "busy" ? <Spinner /> : text.tone === "failed" ? "⚠" : "⟳"}
+          </span>
+          {/* Only the detail shrinks: on a narrow picker the action and "Retry" stay whole. */}
+          <span aria-hidden="true" style={{ flexShrink: 0, color: text.tone === "failed" ? "var(--warning)" : "var(--text)", whiteSpace: "nowrap" }}>
+            {text.action}
+          </span>
+          {text.detail && (
+            <span aria-hidden="true" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              · {text.detail}
+            </span>
+          )}
+          {text.retry && (
+            <span aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-text)", whiteSpace: "nowrap" }}>
+              · Retry
+            </span>
+          )}
+        </button>
+      </div>
+      {info && (
+        <div id={`${id}-info`} hidden>
+          {info}
+        </div>
       )}
-    </button>
+    </>
   );
 }
 
@@ -330,4 +419,23 @@ function Spinner() {
 /** DOM id of the listbox option at `index`, for `aria-activedescendant`. */
 export function optionId(listId: string, index: number): string {
   return `${listId}-opt-${index}`;
+}
+
+/**
+ * The picker's highlighted row. Back to the first when the list is another
+ * scope's (`listKey`) or no longer has that row: a highlight past the end shows
+ * nothing, makes Enter do nothing, and sends the next ↓ to the footer. An
+ * engine's own list (`clamp` false) only starts over when the list is another.
+ */
+export function useListHighlight(listKey: string | null, count: number, clamp: boolean): [number, Dispatch<SetStateAction<number>>] {
+  const [highlight, setHighlight] = useState(0);
+  const [prevKey, setPrevKey] = useState(listKey);
+  // Adjusted during render, so no frame shows (or acts on) the stale row.
+  if (prevKey !== listKey) {
+    setPrevKey(listKey);
+    setHighlight(0);
+  } else if (clamp && count > 0 && highlight >= count) {
+    setHighlight(0);
+  }
+  return [highlight, setHighlight];
 }

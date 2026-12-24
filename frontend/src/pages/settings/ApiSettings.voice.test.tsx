@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * Settings → API → OpenRouter → Voice input: the model picker.
@@ -59,7 +60,10 @@ beforeEach(() => {
   h.getVoiceModels.mockResolvedValue(MODELS);
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetModelCatalogsForTesting();
+});
 
 describe("Settings → API → Voice input", () => {
   it("is disabled, with a hint, until an OpenRouter key is entered", async () => {

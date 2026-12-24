@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * The Credentials control, at the level `credentialMode.test.ts` cannot reach.
@@ -82,7 +83,10 @@ async function renderSettings(settings: Record<string, unknown>, systemInfo: Rec
 }
 
 describe("Settings → API credentials control", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    resetModelCatalogsForTesting();
+  });
   beforeEach(() => {
     h.getSystemInfo.mockReset();
     h.updateAgentSettings.mockReset();

@@ -5,6 +5,7 @@ import { listAgents, getAgentIdentityPrompt, cachedSystemInfo, updateSpace, type
 import { useApiProfilesState } from "../hooks/useApiProfiles";
 import ApiProfilePicker from "./ApiProfilePicker";
 import { apiProfileProviderOf, chooseApiProfile, type ApiProfileChoice } from "../utils/apiProfileChoice";
+import { activeProfileRoutes, settledApiProfile } from "../utils/modelPickerSource";
 import { useSpaces } from "../contexts/SpaceContext";
 import { ALL_SPACES, DEFAULT_SPACE_ID } from "shared/types/space.js";
 import { normalizePermissions } from "shared/types/permissions.js";
@@ -187,8 +188,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
   const [piModel, setPiModel] = useState<string>(getDefaultPiModel);
   // Whether each native harness is routed through OpenRouter — flips the model
   // pickers to OpenRouter's catalog. Sourced from /system-info.
-  const claudeCodeUseOpenRouter = Boolean((systemInfo ?? seed)?.claudeCodeUseOpenRouter);
-  const codexUseOpenRouter = Boolean((systemInfo ?? seed)?.codexUseOpenRouter);
+  const activeRoutes = activeProfileRoutes(systemInfo ?? seed);
   const agentsLoading = chatMode === "agent" && !agentsFetched;
 
   // ── Space ────────────────────────────────────────────────────────
@@ -387,6 +387,22 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
     profileTouchedRef.current.add(provider);
     setProfileChoices((prev) => ({ ...prev, [provider]: { id } }));
   };
+  // The profile the picker below shows, and so the one whose models are offered.
+  const shownApiProfile = profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default";
+  // Before the listing is had, what it would start on: a space's default that
+  // can't be read yet leaves that unknown.
+  const spaceProfile = targetSpace?.defaults?.apiProfileId;
+  const expectedApiProfile =
+    (spaceProfile && (targetSpace?.defaults?.provider ?? "claude-code") === provider ? spaceProfile : undefined) ?? globals.apiProfiles[provider] ?? "";
+  const modelListProfile =
+    profilesStatus === "loading" && !targetSpace && targetSpaceId !== DEFAULT_SPACE_ID
+      ? null
+      : settledApiProfile(
+          profilesStatus,
+          profileChoices[provider]?.id ?? (profileListing ? shownApiProfile : expectedApiProfile),
+          apiProfileProviderOf(provider),
+          activeRoutes,
+        );
   const profilePicker =
     profilesStatus === "failed" ? (
       <div role="alert" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--warning)", marginBottom: 12 }}>
@@ -415,7 +431,7 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
       <ApiProfilePicker
         listing={profileListing}
         provider={provider}
-        value={profileChoices[provider]?.id ?? profileListing?.active[apiProfileProviderOf(provider)] ?? "default"}
+        value={shownApiProfile}
         onChange={userSetApiProfile}
         notice={profileChoices[provider]?.notice}
         hint="Which Settings → API profile this chat runs on: its endpoint, key and prompt caching. Kept for every later message."
@@ -689,8 +705,9 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexModel={codexModel}
               onCodexModelChange={userSetCodexModel}
               codexConfigured={codexConfigured}
-              claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
-              codexUseOpenRouter={codexUseOpenRouter}
+              apiProfile={modelListProfile}
+              profileListing={profileListing}
+              {...activeRoutes}
               onOpenApiSettings={openApiSettings}
             />
             {profilePicker}
@@ -917,8 +934,9 @@ export default function NewChatPanel({ onClose }: NewChatPanelProps) {
               codexModel={codexModel}
               onCodexModelChange={userSetCodexModel}
               codexConfigured={codexConfigured}
-              claudeCodeUseOpenRouter={claudeCodeUseOpenRouter}
-              codexUseOpenRouter={codexUseOpenRouter}
+              apiProfile={modelListProfile}
+              profileListing={profileListing}
+              {...activeRoutes}
               onOpenApiSettings={openApiSettings}
             />
             {profilePicker}

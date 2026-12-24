@@ -5,7 +5,8 @@ import { useSystemInfo } from "../../../hooks/useSystemInfo";
 import ConfirmModal from "../../../components/ConfirmModal";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
 import ApiProfilePicker from "../../../components/ApiProfilePicker";
-import { useApiProfiles } from "../../../hooks/useApiProfiles";
+import { useApiProfilesState } from "../../../hooks/useApiProfiles";
+import { activeProfileRoutes, settledApiProfile, type ActiveProfileRoutes } from "../../../utils/modelPickerSource";
 import { getAgentCronJobs, createAgentCronJob, updateAgentCronJob, deleteAgentCronJob, runAgentCronJob } from "../../../api";
 import type { CronJob, AgentConfig } from "../../../api";
 import type { AgentProviderKind } from "../../../utils/localStorage";
@@ -193,8 +194,8 @@ const checkboxRowStyle: React.CSSProperties = { display: "flex", alignItems: "ce
 interface CronPickerContext {
   cwd: string | undefined;
   codexConfigured: boolean | null;
-  claudeCodeUseOpenRouter: boolean;
-  codexUseOpenRouter: boolean;
+  /** The active profiles' OpenRouter routing; unset until /system-info has answered. */
+  activeRoutes: ActiveProfileRoutes;
 }
 
 /**
@@ -216,7 +217,7 @@ function CronJobFormFields({
   picker: CronPickerContext;
 }) {
   const set = (patch: Partial<CronJobForm>) => setForm((prev) => ({ ...prev, ...patch }));
-  const profileListing = useApiProfiles();
+  const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
   const setModel = (provider: AgentProviderKind, model: string) => setForm((prev) => ({ ...prev, models: { ...prev.models, [provider]: model } }));
   return (
     <>
@@ -257,8 +258,9 @@ function CronJobFormFields({
           piModel={form.models.pi ?? ""}
           onPiModelChange={(model) => setModel("pi", model)}
           codexConfigured={picker.codexConfigured}
-          claudeCodeUseOpenRouter={picker.claudeCodeUseOpenRouter}
-          codexUseOpenRouter={picker.codexUseOpenRouter}
+          apiProfile={settledApiProfile(profilesStatus, form.apiProfiles[form.provider] ?? "", form.provider, picker.activeRoutes)}
+          profileListing={profileListing}
+          {...picker.activeRoutes}
           onOpenApiSettings={() => {
             window.location.href = "/settings/api";
           }}
@@ -326,8 +328,6 @@ export default function CronJobs({ agent }: { agent: AgentConfig }) {
   // not a lesser version of it, so this one pays the round trip.
   const { info: systemInfo, failed: systemInfoFailed } = useSystemInfo({ refresh: true });
   const codexConfigured = systemInfo ? (systemInfo.codexConfigured ?? false) : systemInfoFailed ? false : null;
-  const claudeCodeUseOpenRouter = Boolean(systemInfo?.claudeCodeUseOpenRouter);
-  const codexUseOpenRouter = Boolean(systemInfo?.codexUseOpenRouter);
 
   // Delete confirmation state
   const [deleteTarget, setDeleteTarget] = useState<CronJob | null>(null);
@@ -434,7 +434,7 @@ export default function CronJobs({ agent }: { agent: AgentConfig }) {
   };
 
   // Shared by the create and edit forms' provider pickers.
-  const pickerContext: CronPickerContext = { cwd: agent.workspacePath, codexConfigured, claudeCodeUseOpenRouter, codexUseOpenRouter };
+  const pickerContext: CronPickerContext = { cwd: agent.workspacePath, codexConfigured, activeRoutes: activeProfileRoutes(systemInfo) };
 
   const scheduleTz = agent.userTimezone || agent.serverTimezone || "UTC";
 
