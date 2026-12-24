@@ -17,10 +17,18 @@ vi.mock("./agent-settings.js", () => ({
 
 // The listing is covered in openrouter-speech-models.test.ts; here only the
 // lookup's answer matters, so it is pinned per case.
-vi.mock("./openrouter-speech-models.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./openrouter-speech-models.js")>()),
-  lookupReadAloudModel: vi.fn(async (): Promise<ReadAloudModelInfo | null> => null),
-}));
+const mockLookup = vi.hoisted(() => vi.fn<(id: string, signal?: AbortSignal) => Promise<ReadAloudModelInfo | null>>());
+vi.mock("./openrouter-speech-models.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./openrouter-speech-models.js")>();
+  return {
+    ...real,
+    resolveReadAloudChoice: async (settings: EffectiveSettings, signal?: AbortSignal) => {
+      const model = real.resolveReadAloudModel(settings);
+      const info = model === "hexgrad/kokoro-82m" ? undefined : await mockLookup(model, signal);
+      return { model, info, voice: await real.resolveReadAloudVoice(model, settings, signal, info) };
+    },
+  };
+});
 
 import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, MAX_READ_ALOUD_CHARS, READ_ALOUD_SERVER_BUDGET_MS } from "shared";
 import {
@@ -37,14 +45,13 @@ import {
   truncateSpeechText,
 } from "./read-aloud.js";
 import { RETRY_DELAYS_MS } from "./openrouter-completion.js";
-import { SPEECH_MODEL_LOOKUP_TIMEOUT_MS, lookupReadAloudModel } from "./openrouter-speech-models.js";
+import { SPEECH_MODEL_LOOKUP_TIMEOUT_MS } from "./openrouter-speech-models.js";
 import { getAgentSettings } from "./agent-settings.js";
-import { resolveEffectiveSettings } from "./effective-settings.js";
+import { resolveEffectiveSettings, type EffectiveSettings } from "./effective-settings.js";
 /** Runs with the (mocked) stored settings, as the scope-less default did. */
 const withSettings = <T extends object>(request: T) => ({ ...request, settings: resolveEffectiveSettings({ kind: "background" }) });
 
 const mockSettings = vi.mocked(getAgentSettings);
-const mockLookup = vi.mocked(lookupReadAloudModel);
 
 const configured = (extra?: Partial<AgentSettings>): AgentSettings => ({ proxyMode: "local", openRouterApiKey: "sk-or-test", ...extra });
 

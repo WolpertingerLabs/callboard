@@ -63,7 +63,10 @@ export interface VoiceModelInfo {
 export interface VoiceModelsResponse extends OpenRouterListInfo {
   /** Transcription models first, then chat models; each group sorted by id. */
   models: VoiceModelInfo[];
-  /** {@link DEFAULT_VOICE_MODEL}, so the client need not hardcode it. */
+  /**
+   * What a blank setting uses, so the client need not hardcode it: {@link DEFAULT_VOICE_MODEL},
+   * or with `list: "key"` another one when the key can't use that.
+   */
   defaultModel: string;
 }
 

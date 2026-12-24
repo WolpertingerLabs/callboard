@@ -18,12 +18,13 @@
  * rate is documented nowhere), so a model whose formats exclude mp3 is listed
  * with `mp3: false` and refused before anything is billed.
  */
-import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type OpenRouterListInfo, type ReadAloudModelInfo } from "shared";
+import { DEFAULT_READ_ALOUD_MODEL, DEFAULT_READ_ALOUD_VOICE, type ReadAloudModelInfo, type ReadAloudModelsResponse } from "shared";
 import type { EffectiveSettings } from "./effective-settings.js";
 import { OPENROUTER_MODELS_RETRY_MS, OPENROUTER_MODELS_TTL_MS } from "./openrouter-models.js";
 import { OpenRouterAbortError } from "./openrouter-completion.js";
-import { getKeyList, type KeyListing } from "./openrouter-key-models.js";
-import type { OpenRouterModelSource } from "./openrouter-model-source.js";
+import { awaitKeyList, peekKeyList, type KeyListResult, type KeyListing } from "./openrouter-key-models.js";
+import { openRouterModelSource, type OpenRouterModelSource } from "./openrouter-model-source.js";
+import type { ListWaitOptions } from "./openrouter-list-wait.js";
 import { createOpenRouterListingCache } from "./openrouter-listing-cache.js";
 
 /** How long a successful listing is served before re-fetching. */
@@ -121,10 +122,15 @@ function defaultVoiceFor(id: string, voices: string[] | null): string | null {
  * Every speech model OpenRouter lists, sorted by id — PCM-only ones included
  * (`mp3: false`) so Settings can show them as unsupported. Never rejects.
  */
-export async function getReadAloudModelsAsync(baseUrl?: string): Promise<ReadAloudModelInfo[]> {
-  const [models, prices] = await Promise.all([speechListing.get(baseUrl), pricingListing.get(baseUrl)]);
-  const priceById = new Map(prices.items.map((p) => [p.id, p.pricePerMillionChars]));
-  return models.items
+export async function getReadAloudModelsAsync(): Promise<ReadAloudModelInfo[]> {
+  const [models, prices] = await Promise.all([speechListing.get(), pricingListing.get()]);
+  return withPrices(models.items, prices.items);
+}
+
+/** `models` with their default voice and price, sorted by id. */
+function withPrices(models: RawSpeechModel[], prices: { id: string; pricePerMillionChars?: number }[]): ReadAloudModelInfo[] {
+  const priceById = new Map(prices.map((p) => [p.id, p.pricePerMillionChars]));
+  return models
     .map((m): ReadAloudModelInfo => {
       const price = priceById.get(m.id);
       return { ...m, defaultVoice: defaultVoiceFor(m.id, m.voices), ...(price !== undefined ? { pricePerMillionChars: price } : {}) };
@@ -133,29 +139,73 @@ export async function getReadAloudModelsAsync(baseUrl?: string): Promise<ReadAlo
 }
 
 /**
- * The speech models `source`'s key can use, at that key's prices, else the public
- * ones, labelled. OpenRouter has no per-key version of the listing that carries
- * voices and formats, so those come from the public one, matched by id. `null` ⇒
- * the settings couldn't be read.
+ * The speech models `source`'s key can use, at that key's prices. OpenRouter has
+ * no per-key version of the listing that carries voices and formats, so those
+ * come from the public one, matched by id; without it there is nothing to match,
+ * which is a failure and not an empty list.
  */
-export async function getReadAloudModelCatalog(source: OpenRouterModelSource | null): Promise<{ models: ReadAloudModelInfo[] } & OpenRouterListInfo> {
-  if (!source) return { models: [] };
-  const [all, keyed] = await Promise.all([
-    getReadAloudModelsAsync(source.baseUrl),
-    source.apiKey ? getKeyList({ ...source, apiKey: source.apiKey }, KEY_SPEECH) : undefined,
-  ]);
-  if (!keyed) return { models: all, list: "public", listReason: "no-key" };
-  if (!keyed.ok) return { models: all, list: "public", listReason: keyed.reason };
-  const allowed = new Map(keyed.items.map((m) => [m.id, m.pricePerMillionChars]));
-  return {
-    models: all
-      .filter((m) => allowed.has(m.id))
-      .map(({ pricePerMillionChars: _public, ...m }) => {
-        const price = allowed.get(m.id);
-        return { ...m, ...(price !== undefined && { pricePerMillionChars: price }) };
-      }),
-    list: "key",
-  };
+async function keySpeechModels(source: OpenRouterModelSource & { apiKey: string }, wait: ListWaitOptions): Promise<KeyListResult<ReadAloudModelInfo>> {
+  const [voices, keyed] = await Promise.all([speechListing.await(source.baseUrl, wait), awaitKeyList(source, KEY_SPEECH, wait)]);
+  if (!keyed?.ok) return keyed ?? { ok: false, reason: "unavailable" };
+  if (voices.items.length === 0 && keyed.items.length > 0) return { ok: false, reason: "unavailable" };
+  const allowed = new Set(keyed.items.map((m) => m.id));
+  const models = voices.items.filter((m) => allowed.has(m.id));
+  return { ...keyed, items: withPrices(models, keyed.items) };
+}
+
+/**
+ * The model a blank setting means for a key, when it isn't
+ * {@link DEFAULT_READ_ALOUD_MODEL}: that one stands if the key can use it, or if
+ * the key's list is empty or unknown. Else the first the key can use, by id,
+ * that answers mp3 and names its voices (so the voice sent is a valid one), or
+ * failing that the first that answers mp3, with no voice.
+ */
+function substituteReadAloudModel(known: KeyListResult<ReadAloudModelInfo>): ReadAloudModelInfo | undefined {
+  if (!known.ok || known.items.some((m) => m.id === DEFAULT_READ_ALOUD_MODEL)) return undefined;
+  const usable = known.items.filter((m) => m.mp3);
+  return usable.find((m) => m.defaultVoice !== null) ?? usable[0];
+}
+
+/** The speech models `source`'s key can use, else its host's public ones, labelled, and the defaults. `null` ⇒ the settings couldn't be read. */
+export async function getReadAloudModelCatalog(source: OpenRouterModelSource | null): Promise<ReadAloudModelsResponse> {
+  const defaults = { defaultModel: DEFAULT_READ_ALOUD_MODEL, defaultVoice: DEFAULT_READ_ALOUD_VOICE };
+  if (!source) return { models: [], ...defaults };
+  const wait = { picker: true };
+  const listPublic = () => Promise.all([speechListing.await(source.baseUrl, wait), pricingListing.await(source.baseUrl, wait)]);
+  const keyed = source.apiKey ? { ...source, apiKey: source.apiKey } : undefined;
+  // Alongside a key's list that isn't known yet, not after it, so that both fit in one wait.
+  const listed = keyed && peekKeyList(keyed, KEY_SPEECH)?.ok ? undefined : listPublic();
+  const known = keyed && (await keySpeechModels(keyed, wait));
+  if (known?.ok) {
+    const other = substituteReadAloudModel(known);
+    return { models: known.items, ...defaults, ...(other && { defaultModel: other.id, defaultVoice: other.defaultVoice ?? "" }), list: "key" };
+  }
+  const [voices, prices] = await (listed ?? listPublic());
+  return { models: withPrices(voices.items, prices.items), ...defaults, list: "public", listReason: known?.reason ?? "no-key" };
+}
+
+/**
+ * The model and voice a synthesis uses: the configured slug, whatever the key's
+ * list says, else the default Settings shows. A configured voice is kept, unless
+ * the model is a substitute that doesn't have it. `info` is the model's listing
+ * entry: `undefined` for the fixed default, whose format and voice are known,
+ * `null` when the listing can't place it.
+ */
+export async function resolveReadAloudChoice(
+  settings: EffectiveSettings,
+  signal?: AbortSignal,
+): Promise<{ model: string; info?: ReadAloudModelInfo | null; voice: string | null }> {
+  const model = resolveReadAloudModel(settings);
+  const { baseUrl, apiKey } = openRouterModelSource(settings, "openrouter");
+  if (!settings.openRouterTtsModel?.trim() && apiKey) {
+    const other = substituteReadAloudModel(await keySpeechModels({ baseUrl, apiKey }, { signal }));
+    const configured = settings.openRouterTtsVoice?.trim();
+    if (other) return { model: other.id, info: other, voice: configured && other.voices?.includes(configured) ? configured : other.defaultVoice };
+  }
+  // The default is known to be mp3-capable with a fixed voice; anything else
+  // is looked up (capped) so a PCM-only model is refused before it is billed.
+  const info = model === DEFAULT_READ_ALOUD_MODEL ? undefined : await lookupReadAloudModel(model, signal);
+  return { model, info, voice: await resolveReadAloudVoice(model, settings, signal, info) };
 }
 
 /** The configured read-aloud model slug, else {@link DEFAULT_READ_ALOUD_MODEL}. */

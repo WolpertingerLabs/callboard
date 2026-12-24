@@ -20,7 +20,7 @@
 import type { EffectiveSettings } from "./effective-settings.js";
 import { resolveOpenRouterApiUrl } from "./openrouter-endpoint.js";
 import { OpenRouterAbortError, RETRY_DELAYS_MS, delay, isRetryable, withUserRequestParams } from "./openrouter-completion.js";
-import { resolveVoiceModel, resolveVoiceModelKind } from "./openrouter-voice-models.js";
+import { resolveVoiceModel } from "./openrouter-voice-models.js";
 import { createLogger } from "../utils/logger.js";
 import { VOICE_NOT_CONFIGURED_MESSAGE, type TranscribeResponse, type VoiceModelKind } from "shared";
 
@@ -131,12 +131,11 @@ export async function transcribeAudio(req: TranscribeAudioRequest): Promise<Tran
   const apiKey = settings.openRouterApiKey?.trim();
   if (!apiKey) throw new VoiceNotConfiguredError();
 
-  const model = resolveVoiceModel(settings);
   // `null`: the list could not place this slug (a custom one, or the listing
   // has not loaded). Chat completions is tried first; a 4xx there that is not
   // about the key gets one try on the speech-to-text endpoint instead, since a
   // transcriber sent to the wrong endpoint is refused before it is billed.
-  const known = await resolveVoiceModelKind(model, req.signal);
+  const { model, kind: known } = await resolveVoiceModel(settings, req.signal);
   let kind: VoiceModelKind = known ?? "chat";
   let canFallBack = known === null;
   const request = () => ({
