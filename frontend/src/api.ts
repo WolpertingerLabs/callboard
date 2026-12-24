@@ -1,4 +1,4 @@
-import { ASIDE_ROLE, asideForkPoint, handshakeHeaders, type AsideQuote } from "shared/types/index.js";
+import { ASIDE_ROLE, asideForkPoint, handshakeHeaders, type AsideQuote, type OpenRouterListInfo } from "shared/types/index.js";
 import type { ApiProfile, ApiProfileProvider, ApiProfilesListing } from "shared/types/index.js";
 import type {
   PermissionReviewSettings,
@@ -246,7 +246,8 @@ function errorBodyMessage(body: unknown, fallback: string): string {
 async function assertOk(res: Response, fallback: string): Promise<void> {
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(errorBodyMessage(body, fallback));
+    // `status` for the few callers that react to one (the model lists' 409: the API profile is gone).
+    throw Object.assign(new Error(errorBodyMessage(body, fallback)), { status: res.status });
   }
 }
 
@@ -2733,9 +2734,15 @@ export async function getPiProviders(): Promise<{ providers: string[] }> {
  * catalog could not be read, not that the provider has no models — every model
  * field accepts free text, so the picker degrades to an input rather than
  * blocking.
+ *
+ * `apiProfile` (openrouter only): list what that pi profile's key can use; `""` is the active one.
  */
-export async function getPiModels(providerId: string): Promise<{ providerId: string; models: PiModelInfo[] } & ModelCatalogStatus> {
-  return request(`/pi/models?providerId=${encodeURIComponent(providerId)}`, { error: "Failed to get pi models" });
+export async function getPiModels(providerId: string, apiProfile?: string): Promise<{ providerId: string; models: PiModelInfo[] } & ModelCatalogStatus> {
+  const params = new URLSearchParams({ providerId, ...(apiProfile !== undefined && { apiProfile }) });
+  const data = await request<{ providerId: string; models: PiModelInfo[] } & ModelCatalogStatus>(`/pi/models?${params}`, {
+    error: "Failed to get pi models",
+  });
+  return { providerId: data.providerId, models: Array.isArray(data.models) ? data.models : [], ...catalogStatusOf(data) };
 }
 
 /**
@@ -2939,9 +2946,10 @@ export async function getCodexModels(): Promise<CodexModelInfo[]> {
 /**
  * Status fields the model-list endpoints may add beside the list. Both are
  * optional: an older daemon sends neither, and the picker's footer then just
- * offers "Refresh list" without an age.
+ * offers "Refresh list" without an age. `list`/`listReason` say whether an
+ * OpenRouter list is what the key can use or the public one, and why.
  */
-export interface ModelCatalogStatus {
+export interface ModelCatalogStatus extends OpenRouterListInfo {
   /** When the list was last fetched successfully (ms since epoch). */
   fetchedAt?: number;
   /** The most recent fetch failed; the list is the previous one, or a fallback. */
@@ -2958,6 +2966,14 @@ function catalogStatusOf(data: ModelCatalogStatus): ModelCatalogStatus {
   return {
     ...(typeof data.fetchedAt === "number" && { fetchedAt: data.fetchedAt }),
     ...(data.refreshFailed === true && { refreshFailed: true }),
+    ...listInfoOf(data),
+  };
+}
+
+function listInfoOf(data: OpenRouterListInfo): OpenRouterListInfo {
+  return {
+    ...((data.list === "key" || data.list === "public") && { list: data.list }),
+    ...(typeof data.listReason === "string" && { listReason: data.listReason }),
   };
 }
 
@@ -2985,14 +3001,18 @@ export interface ModelCatalogRefreshResult {
 /**
  * Ask the daemon to re-fetch one provider's model catalog now. Re-read the
  * provider's list afterwards. Throttled server-side: `refreshed: false` means
- * the answer is a moment old, not that nothing happened.
+ * the answer is a moment old, not that nothing happened. `surface` and
+ * `apiProfile` name whose OpenRouter list to re-fetch.
  */
-export async function refreshModelCatalog(provider: ModelCatalogProvider, piProviderId?: string): Promise<ModelCatalogRefreshResult> {
+export async function refreshModelCatalog(
+  provider: ModelCatalogProvider,
+  target: { piProviderId?: string; surface?: OpenRouterListScope["surface"]; apiProfile?: string } = {},
+): Promise<ModelCatalogRefreshResult> {
   const res = await fetch(`${BASE}/models/refresh`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ provider, ...(piProviderId ? { piProviderId } : {}) }),
+    body: JSON.stringify({ provider, ...target }),
   });
   // A daemon older than the endpoint: the SPA fallback or the router answers
   // 404/405. Distinct, so the caller can fall back to a plain re-read.
@@ -3009,29 +3029,49 @@ export async function refreshModelCatalog(provider: ModelCatalogProvider, piProv
 }
 
 /**
- * The OpenRouter model catalog. `aliases` is always empty: the route stopped
+ * Whose OpenRouter models to list: the engine (or the account-wide credential)
+ * and one of its API profiles, `""` being whichever is active. The daemon looks
+ * up the key; the client never sends one.
+ */
+export interface OpenRouterListScope {
+  surface: "claude-code" | "codex" | "openrouter";
+  apiProfile: string;
+}
+
+export interface OpenRouterCatalog {
+  models: OpenRouterModelInfo[];
+  aliases: OpenRouterModelAliasInfo[];
+  /** Claude Code only: what the daemon sets for each blank role model. A role left out stays unset. */
+  roleDefaults?: { opus?: string; sonnet?: string; haiku?: string };
+}
+
+/**
+ * The OpenRouter models `scope`'s key can use. `aliases` is always empty: the route stopped
  * serving the deprecated OpenRouter-only aliases (#465), whose `openrouter`
  * target resolves nowhere. It is read here only so the type stays honest.
  */
-export async function getOpenRouterCatalog(): Promise<{ models: OpenRouterModelInfo[]; aliases: OpenRouterModelAliasInfo[] } & ModelCatalogStatus> {
-  const data = await request<{ models?: OpenRouterModelInfo[]; aliases?: OpenRouterModelAliasInfo[] } & ModelCatalogStatus>("/openrouter/models", {
+export async function getOpenRouterCatalog(scope: OpenRouterListScope): Promise<OpenRouterCatalog & ModelCatalogStatus> {
+  const params = new URLSearchParams({ provider: scope.surface, apiProfile: scope.apiProfile });
+  const data = await request<Partial<OpenRouterCatalog> & ModelCatalogStatus>(`/openrouter/models?${params}`, {
     error: "Failed to get OpenRouter models",
   });
   return {
     models: Array.isArray(data.models) ? data.models : [],
     aliases: Array.isArray(data.aliases) ? data.aliases : [],
+    ...(data.roleDefaults && { roleDefaults: data.roleDefaults }),
     ...catalogStatusOf(data),
   };
 }
 
 // Voice input API
 
-/** Models the Settings → API voice picker offers, plus the server's default. */
-export async function getVoiceModels(): Promise<VoiceModelsResponse> {
-  const data = await request<Partial<VoiceModelsResponse>>("/voice/models", { error: "Failed to get voice models" });
+/** Models the Settings → API voice picker offers for an OpenRouter profile's key, plus the server's default. */
+export async function getVoiceModels(apiProfile: string): Promise<VoiceModelsResponse> {
+  const data = await request<Partial<VoiceModelsResponse>>(`/voice/models?${new URLSearchParams({ apiProfile })}`, { error: "Failed to get voice models" });
   return {
     models: Array.isArray(data.models) ? data.models : [],
     defaultModel: typeof data.defaultModel === "string" && data.defaultModel ? data.defaultModel : DEFAULT_VOICE_MODEL,
+    ...listInfoOf(data),
   };
 }
 
@@ -3061,13 +3101,16 @@ export async function transcribeAudio(wav: Blob, signal?: AbortSignal, scope?: V
 
 // Read aloud API
 
-/** Models (and their voices) the Settings → API read-aloud picker offers, plus the server's defaults. */
-export async function getReadAloudModels(): Promise<ReadAloudModelsResponse> {
-  const data = await request<Partial<ReadAloudModelsResponse>>("/voice/speech/models", { error: "Failed to get read-aloud models" });
+/** Models (and their voices) the Settings → API read-aloud picker offers for an OpenRouter profile's key, plus the server's defaults. */
+export async function getReadAloudModels(apiProfile: string): Promise<ReadAloudModelsResponse> {
+  const data = await request<Partial<ReadAloudModelsResponse>>(`/voice/speech/models?${new URLSearchParams({ apiProfile })}`, {
+    error: "Failed to get read-aloud models",
+  });
   return {
     models: Array.isArray(data.models) ? data.models : [],
     defaultModel: typeof data.defaultModel === "string" && data.defaultModel ? data.defaultModel : DEFAULT_READ_ALOUD_MODEL,
     defaultVoice: typeof data.defaultVoice === "string" && data.defaultVoice ? data.defaultVoice : DEFAULT_READ_ALOUD_VOICE,
+    ...listInfoOf(data),
   };
 }
 
@@ -3393,10 +3436,11 @@ export function retryJobStep(runId: string): Promise<JobRun> {
   return postJobRunAction(runId, "retry-step");
 }
 
-/** Resolved by the same backend routing/model defaults used for execution. */
-export async function getReasoningCapability(provider: string, model: string, cwd?: string): Promise<ReasoningCapability> {
+/** Resolved by the same backend routing/model defaults used for execution, on `apiProfile` (blank: the active one). */
+export async function getReasoningCapability(provider: string, model: string, cwd?: string, apiProfile?: string): Promise<ReasoningCapability> {
   const params = new URLSearchParams({ provider, model });
   if (cwd) params.set("cwd", cwd);
+  if (apiProfile) params.set("apiProfile", apiProfile);
   const data = await request<ReasoningCapability | null>(`/codex/reasoning?${params}`, { error: "Failed to get reasoning capabilities" });
   if (
     !data ||

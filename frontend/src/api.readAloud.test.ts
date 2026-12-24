@@ -86,13 +86,13 @@ describe("getReadAloudModels", () => {
   it("reads the list and the defaults", async () => {
     const model = { id: "a/b", name: "A", voices: ["v"], defaultVoice: "v", formats: ["mp3"], mp3: true };
     const calls = stubFetch(new Response(JSON.stringify({ models: [model], defaultModel: "x/y", defaultVoice: "z" }), { status: 200 }));
-    await expect(getReadAloudModels()).resolves.toEqual({ models: [model], defaultModel: "x/y", defaultVoice: "z" });
-    expect(calls()[0][0]).toBe("/api/voice/speech/models");
+    await expect(getReadAloudModels("default")).resolves.toEqual({ models: [model], defaultModel: "x/y", defaultVoice: "z" });
+    expect(calls()[0][0]).toBe("/api/voice/speech/models?apiProfile=default");
   });
 
   it("tolerates a malformed body", async () => {
     stubFetch(new Response("{}", { status: 200 }));
-    await expect(getReadAloudModels()).resolves.toEqual({ models: [], defaultModel: "hexgrad/kokoro-82m", defaultVoice: "af_heart" });
+    await expect(getReadAloudModels("default")).resolves.toEqual({ models: [], defaultModel: "hexgrad/kokoro-82m", defaultVoice: "af_heart" });
   });
 });
 

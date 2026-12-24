@@ -49,13 +49,13 @@ describe("transcribeAudio", () => {
 describe("getVoiceModels", () => {
   it("reads the list and the default", async () => {
     const calls = stubFetch({ ok: true, body: { models: [{ id: "a/b", name: "A", kind: "chat" }], defaultModel: "x/y" } });
-    await expect(getVoiceModels()).resolves.toEqual({ models: [{ id: "a/b", name: "A", kind: "chat" }], defaultModel: "x/y" });
-    expect(calls()[0][0]).toBe("/api/voice/models");
+    await expect(getVoiceModels("default")).resolves.toEqual({ models: [{ id: "a/b", name: "A", kind: "chat" }], defaultModel: "x/y" });
+    expect(calls()[0][0]).toBe("/api/voice/models?apiProfile=default");
   });
 
   it("tolerates a malformed body", async () => {
     stubFetch({ ok: true, body: {} });
-    const res = await getVoiceModels();
+    const res = await getVoiceModels("default");
     expect(res.models).toEqual([]);
     expect(res.defaultModel).toBe("openai/whisper-large-v3-turbo");
   });

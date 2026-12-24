@@ -3,17 +3,20 @@ import {
   getCodexModelCatalog,
   getOpenRouterCatalog,
   getPiModels,
+  getReadAloudModels,
   getSystemInfo,
+  getVoiceModels,
   ModelRefreshUnsupportedError,
   onSystemInfoStale,
   refreshModelCatalog,
   type CodexModelInfo,
   type ModelCatalogProvider,
-  type OpenRouterModelAliasInfo,
-  type OpenRouterModelInfo,
+  type OpenRouterCatalog,
+  type OpenRouterListScope,
   type PiModelInfo,
   type SystemInfoModel,
 } from "../api";
+import type { OpenRouterListInfo, ReadAloudModelsResponse, VoiceModelsResponse } from "shared/types/index.js";
 
 /**
  * One tab-wide store for every model picker's catalog.
@@ -24,16 +27,24 @@ import {
  * Claude picker's own module-level cache, which did the sharing for Claude
  * alone and could never be refreshed.)
  *
- * Keys follow what the daemon caches: one per provider, and per pi provider id
- * for pi, whose catalog is per provider. None is per API profile, because no
- * daemon catalog is (see `services/model-catalog-refresh.ts`).
+ * Keys follow whose list it is. Claude Code's and Codex's own catalogs are one
+ * each. An OpenRouter list belongs to one API key, so it is keyed by the engine
+ * and API profile that hold the key (`""`: the active profile), and pi's by
+ * provider too. A list is only ever written to, and read from, its own key, so
+ * a late answer after a profile switch can't show under the new profile.
  */
-export type ModelCatalogKey = "claude-code" | "codex" | "openrouter" | `pi:${string}`;
+export type ModelCatalogKey =
+  | "claude-code"
+  | "codex"
+  | `openrouter:${OpenRouterListScope["surface"]}:${string}`
+  | `pi:${string}`
+  | `voice:${string}`
+  | `speech:${string}`;
 
 /** How the last explicit refresh in this tab ended. */
 export type ModelCatalogOutcome = "refreshed" | "checked" | "failed";
 
-export interface ModelCatalogSnapshot<T> {
+export interface ModelCatalogSnapshot<T> extends OpenRouterListInfo {
   /** The provider's list, or `null` until the first load succeeds. */
   data: T | null;
   /** When the daemon last fetched the list successfully. Absent on an older daemon. */
@@ -53,15 +64,21 @@ export interface ModelCatalogSnapshot<T> {
   updatedAt?: number;
 }
 
-interface Loaded<T> {
+interface Loaded<T> extends OpenRouterListInfo {
   data: T;
   fetchedAt?: number;
   refreshFailed?: boolean;
 }
 
 interface CatalogSpec<T> {
-  provider: ModelCatalogProvider;
-  piProviderId?: string;
+  /** What `POST /api/models/refresh` is asked for; `null` for a list it doesn't cover, which is just re-read. */
+  refresh: { provider: ModelCatalogProvider; target?: Parameters<typeof refreshModelCatalog>[1] } | null;
+  /**
+   * The list belongs to one API key. After a settings save, or once its profile
+   * is gone, it is dropped at once rather than shown until the re-read lands:
+   * the save may have changed the key.
+   */
+  perKey?: boolean;
   /** `fresh` bypasses any tab-side cache (system-info has one). */
   load: (fresh: boolean) => Promise<Loaded<T>>;
 }
@@ -73,6 +90,8 @@ interface Entry {
   loading: Promise<void> | null;
   /** Bumped by every read and refresh; only the newest may write. */
   seq: number;
+  /** The {@link seq} of the refresh in progress, so a superseded one can't clear a newer one's flag. */
+  refreshSeq: number;
   /** When the last read finished (tab clock); revalidation waits {@link REVALIDATE_INTERVAL_MS} after it. */
   loadedAt: number;
   /** The next read must bypass tab-side caches (after a Recheck or a settings save). */
@@ -117,7 +136,7 @@ function entryFor<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): Entry {
   subscribeToSettingsSaves();
   let entry = entries.get(key);
   if (!entry) {
-    entry = { snapshot: EMPTY, listeners: new Set(), loading: null, seq: 0, loadedAt: 0, fresh: false, spec: spec as CatalogSpec<unknown> };
+    entry = { snapshot: EMPTY, listeners: new Set(), loading: null, seq: 0, refreshSeq: 0, loadedAt: 0, fresh: false, spec: spec as CatalogSpec<unknown> };
     entries.set(key, entry);
   }
   return entry;
@@ -130,7 +149,19 @@ function update(entry: Entry, patch: Partial<ModelCatalogSnapshot<unknown>>): vo
 
 /** The GET is authoritative for the age: a refresh's own `fetchedAt` may describe a run a settings save superseded. */
 function applyLoaded(loaded: Loaded<unknown>): Partial<ModelCatalogSnapshot<unknown>> {
-  return { data: loaded.data, fetchedAt: loaded.fetchedAt, refreshFailed: loaded.refreshFailed === true };
+  return {
+    data: loaded.data,
+    fetchedAt: loaded.fetchedAt,
+    refreshFailed: loaded.refreshFailed === true,
+    list: loaded.list,
+    listReason: loaded.listReason,
+  };
+}
+
+/** What a failed read changes: a per-key list whose API profile no longer exists (409) is nobody's, so it goes. */
+function dropIfProfileGone(entry: Entry, err: unknown): Partial<ModelCatalogSnapshot<unknown>> | null {
+  if (!entry.spec.perKey || (err as { status?: unknown } | null)?.status !== 409) return null;
+  return { data: null, fetchedAt: undefined, list: undefined, listReason: undefined };
 }
 
 /**
@@ -158,8 +189,10 @@ function revalidate(entry: Entry, force = false): Promise<void> {
       // A refresh (or a newer read) started meanwhile owns the entry now.
       if (seq === entry.seq) update(entry, applyLoaded(loaded));
     })
-    .catch(() => {
+    .catch((err: unknown) => {
       if (owed) entry.fresh = true; // still owed a fresh read (after a save or Recheck)
+      const dropped = seq === entry.seq ? dropIfProfileGone(entry, err) : null;
+      if (dropped) update(entry, dropped);
     })
     .finally(() => {
       if (entry.loading === run) entry.loading = null;
@@ -171,12 +204,13 @@ function revalidate(entry: Entry, force = false): Promise<void> {
 async function refreshEntry(entry: Entry): Promise<void> {
   if (entry.snapshot.refreshing) return;
   const seq = ++entry.seq;
+  entry.refreshSeq = seq;
   update(entry, { refreshing: true });
   let result: Awaited<ReturnType<typeof refreshModelCatalog>> | null = null;
   try {
-    if (!refreshUnsupported) {
+    if (entry.spec.refresh && !refreshUnsupported) {
       try {
-        result = await refreshModelCatalog(entry.spec.provider, entry.spec.piProviderId);
+        result = await refreshModelCatalog(entry.spec.refresh.provider, entry.spec.refresh.target);
       } catch (err) {
         if (!(err instanceof ModelRefreshUnsupportedError)) throw err;
         refreshUnsupported = true;
@@ -194,12 +228,13 @@ async function refreshEntry(entry: Entry): Promise<void> {
       outcome: result === null ? (failed ? "failed" : "checked") : failed ? "failed" : result.refreshed ? "refreshed" : "checked",
       outcomeAt: Date.now(),
     });
-  } catch {
+  } catch (err) {
     // Network error: keep the list, say it failed. No error text is shown — it
     // says nothing actionable here.
-    if (seq === entry.seq) update(entry, { refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
+    if (seq === entry.seq)
+      update(entry, { ...dropIfProfileGone(entry, err), refreshing: false, refreshFailed: true, outcome: "failed", outcomeAt: Date.now() });
   } finally {
-    if (seq !== entry.seq && entry.snapshot.refreshing) update(entry, { refreshing: false });
+    if (seq !== entry.seq && seq === entry.refreshSeq && entry.snapshot.refreshing) update(entry, { refreshing: false });
   }
 }
 
@@ -210,6 +245,8 @@ async function refreshEntry(entry: Entry): Promise<void> {
  *   the previous configuration's lists, so must the tab. Mounted pickers re-read
  *   now (bypassing tab caches); every other entry forgets its list, so the next
  *   picker loads afresh instead of showing the old configuration's as current.
+ *   A per-key list is forgotten even while mounted: the save may have changed
+ *   its key, and one key's list must not stand in for another's.
  * - `recheck` — the engine card's Recheck refreshed every catalog on the
  *   daemon. Mounted pickers run their refresh (which joins the daemon's, so it
  *   costs no extra fetch); the rest re-read fresh when next shown — the Claude
@@ -223,6 +260,10 @@ export function invalidateModelCatalogs(reason: "settings" | "recheck"): void {
       if (mounted) {
         entry.seq++; // a read already in flight describes the old settings
         entry.loading = null;
+        if (entry.spec.perKey) {
+          entry.snapshot = EMPTY;
+          for (const listener of entry.listeners) listener();
+        }
         void revalidate(entry, true);
       } else {
         entry.seq++;
@@ -248,14 +289,17 @@ export function resetModelCatalogsForTesting(): void {
 }
 
 export interface ModelCatalog<T> extends ModelCatalogSnapshot<T> {
+  /** Whose list this is; null while that isn't known, when nothing is loaded or shown. */
+  key: ModelCatalogKey | null;
   refresh: () => Promise<void>;
   /** Re-read in the background (the dropdown opened); rate-limited and shared. */
   revalidate: () => void;
 }
 
-function useCatalog<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): ModelCatalog<T> {
+function useCatalog<T>(key: ModelCatalogKey | null, spec: CatalogSpec<T>): ModelCatalog<T> {
   const subscribe = useCallback(
     (listener: () => void) => {
+      if (key === null) return () => {};
       const entry = entryFor(key, spec);
       entry.listeners.add(listener);
       return () => entry.listeners.delete(listener);
@@ -264,21 +308,21 @@ function useCatalog<T>(key: ModelCatalogKey, spec: CatalogSpec<T>): ModelCatalog
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key],
   );
-  const snapshot = useSyncExternalStore(subscribe, () => entries.get(key)?.snapshot ?? EMPTY) as ModelCatalogSnapshot<T>;
+  const snapshot = useSyncExternalStore(subscribe, () => (key !== null && entries.get(key)?.snapshot) || EMPTY) as ModelCatalogSnapshot<T>;
   useEffect(() => {
     // Mount: load if cold, else revalidate in the background (shared, rate-limited).
-    void revalidate(entryFor(key, spec));
+    if (key !== null) void revalidate(entryFor(key, spec));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  const refresh = useCallback(() => refreshEntry(entryFor(key, spec)), [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const revalidateNow = useCallback(() => void revalidate(entryFor(key, spec)), [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { ...snapshot, refresh, revalidate: revalidateNow };
+  const refresh = useCallback(async () => (key === null ? undefined : refreshEntry(entryFor(key, spec))), [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  const revalidateNow = useCallback(() => void (key !== null && revalidate(entryFor(key, spec))), [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { ...snapshot, key, refresh, revalidate: revalidateNow };
 }
 
 /** Claude's catalog, from `/api/system-info` (the SDK's supported models). */
 export function useClaudeModelCatalog(): ModelCatalog<SystemInfoModel[]> {
   return useCatalog<SystemInfoModel[]>("claude-code", {
-    provider: "claude-code",
+    refresh: { provider: "claude-code" },
     load: async (fresh) => {
       const info = await (fresh ? getSystemInfo({ refresh: true }) : getSystemInfo());
       return { data: info.models ?? [], fetchedAt: info.modelsFetchedAt, refreshFailed: info.modelsRefreshFailed };
@@ -288,7 +332,7 @@ export function useClaudeModelCatalog(): ModelCatalog<SystemInfoModel[]> {
 
 export function useCodexModelCatalog(): ModelCatalog<CodexModelInfo[]> {
   return useCatalog<CodexModelInfo[]>("codex", {
-    provider: "codex",
+    refresh: { provider: "codex" },
     load: async () => {
       const { models, fetchedAt, refreshFailed } = await getCodexModelCatalog();
       return { data: models, fetchedAt, refreshFailed };
@@ -296,23 +340,57 @@ export function useCodexModelCatalog(): ModelCatalog<CodexModelInfo[]> {
   });
 }
 
-export function useOpenRouterModelCatalog(): ModelCatalog<{ models: OpenRouterModelInfo[]; aliases: OpenRouterModelAliasInfo[] }> {
-  return useCatalog("openrouter", {
-    provider: "openrouter",
+/** The OpenRouter models `scope`'s key can use. `null`: whose key isn't known yet, so nothing is listed. */
+export function useOpenRouterModelCatalog(scope: OpenRouterListScope | null): ModelCatalog<OpenRouterCatalog> {
+  const { surface, apiProfile } = scope ?? { surface: "openrouter", apiProfile: "" };
+  return useCatalog<OpenRouterCatalog>(scope && `openrouter:${surface}:${apiProfile}`, {
+    refresh: { provider: "openrouter", target: { surface, apiProfile } },
+    perKey: true,
     load: async () => {
-      const { models, aliases, fetchedAt, refreshFailed } = await getOpenRouterCatalog();
-      return { data: { models, aliases }, fetchedAt, refreshFailed };
+      const { models, aliases, roleDefaults, ...status } = await getOpenRouterCatalog({ surface, apiProfile });
+      return { data: { models, aliases, ...(roleDefaults && { roleDefaults }) }, ...status };
     },
   });
 }
 
-export function usePiModelCatalog(providerId: string): ModelCatalog<PiModelInfo[]> {
-  return useCatalog<PiModelInfo[]>(`pi:${providerId}`, {
-    provider: "pi",
-    piProviderId: providerId,
+/**
+ * A pi provider's models. For `openrouter`, what `apiProfile`'s key can use;
+ * any other provider's list comes with pi and is the same for every profile, so
+ * it is keyed (and requested) without one. `null`: profile not known yet.
+ */
+export function usePiModelCatalog(providerId: string, apiProfile: string | null): ModelCatalog<PiModelInfo[]> {
+  const perKey = providerId === "openrouter";
+  const profile = perKey ? (apiProfile ?? "") : undefined;
+  return useCatalog<PiModelInfo[]>(apiProfile === null ? null : perKey ? `pi:${providerId}:${profile}` : `pi:${providerId}`, {
+    refresh: { provider: "pi", target: { piProviderId: providerId, ...(profile !== undefined && { apiProfile: profile }) } },
+    perKey,
     load: async () => {
-      const { models, fetchedAt, refreshFailed } = await getPiModels(providerId);
-      return { data: models ?? [], fetchedAt, refreshFailed };
+      const { models, fetchedAt, refreshFailed, list, listReason } = await getPiModels(providerId, profile);
+      return { data: models ?? [], fetchedAt, refreshFailed, list, listReason };
+    },
+  });
+}
+
+/** Voice-input models an OpenRouter profile's key can use. */
+export function useVoiceModelCatalog(apiProfile: string): ModelCatalog<VoiceModelsResponse> {
+  return useCatalog<VoiceModelsResponse>(`voice:${apiProfile}`, {
+    refresh: null,
+    perKey: true,
+    load: async () => {
+      const data = await getVoiceModels(apiProfile);
+      return { data, list: data.list, listReason: data.listReason };
+    },
+  });
+}
+
+/** Read-aloud models (with their voices) an OpenRouter profile's key can use. */
+export function useReadAloudModelCatalog(apiProfile: string): ModelCatalog<ReadAloudModelsResponse> {
+  return useCatalog<ReadAloudModelsResponse>(`speech:${apiProfile}`, {
+    refresh: null,
+    perKey: true,
+    load: async () => {
+      const data = await getReadAloudModels(apiProfile);
+      return { data, list: data.list, listReason: data.listReason };
     },
   });
 }

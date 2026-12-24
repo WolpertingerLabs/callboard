@@ -46,8 +46,3 @@ export function useApiProfilesState(): ApiProfilesState {
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return { ...state, settled: state.status === "ready" || state.status === "unsupported", retry };
 }
-
-/** {@link useApiProfilesState}'s listing alone. */
-export function useApiProfiles(): ApiProfilesListing | null {
-  return useApiProfilesState().listing;
-}
