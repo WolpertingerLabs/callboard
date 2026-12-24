@@ -288,6 +288,29 @@ describe("when the key's list can't be had", () => {
     },
   );
 
+  it.each([
+    ["/openrouter/models?provider=openrouter", { id: "vendor/public" }],
+    ["/voice/models?apiProfile=", { id: "stt/public" }],
+    // Its voices load with the key's list in any case; the prices only with the public one.
+    ["/voice/speech/models?apiProfile=", { id: "tts/public", pricePerMillionChars: 3 }],
+  ])("a stalled key list still leaves the public one, loaded alongside it: %s", async (path, expected) => {
+    setListWaitForTesting({ coldMs: 400 });
+    gw.utility.onUser = () => {};
+    const slowly = (data: unknown[]) => (_req: unknown, res: Parameters<typeof json>[0]) => void setTimeout(() => json(res, 200, { data }), 60);
+    gw.utility.onSpeech = slowly([{ id: "tts/public" }]);
+    gw.utility.onPublic = (req, res) =>
+      slowly(
+        req.url!.includes("speech")
+          ? [rawModel("tts/public", { pricing: { prompt: "0.000003" } })]
+          : req.url!.includes("transcription")
+            ? [{ id: "stt/public" }]
+            : [rawModel("vendor/public")],
+      )(req, res);
+    const { body } = await call(path);
+    expect(body).toMatchObject({ list: "public", listReason: "unavailable" });
+    expect(body.models).toEqual([expect.objectContaining(expected)]);
+  });
+
   it("logs a configured host's origin and nothing after it", async () => {
     save({ codexOpenRouterBaseUrl: `${gw.codex.origin}/tenant-secret/v1`, openRouterBaseUrl: `${gw.utility.origin}/tenant-secret/v1` });
     await call("/openrouter/models?provider=codex");
