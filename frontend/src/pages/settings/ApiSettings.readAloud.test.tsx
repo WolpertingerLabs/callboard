@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * Settings → API → OpenRouter → Read aloud: the model and voice pickers.
@@ -87,7 +88,10 @@ beforeEach(() => {
   h.getReadAloudModels.mockResolvedValue(MODELS);
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetModelCatalogsForTesting();
+});
 
 describe("Settings → API → Read aloud", () => {
   it("disables both pickers, with a hint, until an OpenRouter key is entered", async () => {

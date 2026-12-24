@@ -5,6 +5,8 @@ import { validateModelAliases } from "shared/types/index.js";
 import ClaudeModelSelector from "../../components/ClaudeModelSelector";
 import CodexModelSelector from "../../components/CodexModelSelector";
 import PiModelSelector from "../../components/PiModelSelector";
+import { useApiProfilesState } from "../../hooks/useApiProfiles";
+import { modelPickerSource, settledApiProfile } from "../../utils/modelPickerSource";
 import { emptyRow, toRows, toAliases, hasEditableTarget, hasRetiredTarget, onlyRetiredTargets, RETIRED_ALIAS_TARGETS, type AliasRow } from "./modelAliasRows";
 import { errorMessage } from "../../utils/errorMessage";
 import { sectionStyle } from "./styles";
@@ -39,6 +41,10 @@ const inputStyle: React.CSSProperties = {
 const colLabel: React.CSSProperties = { fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4, display: "block" };
 
 export default function ModelAliasesSettings() {
+  // An alias belongs to no API profile, so the pi column lists the active one's
+  // models. Any other model can still be typed.
+  const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
+  const piSource = modelPickerSource({ listing: profileListing, provider: "pi", apiProfile: "", fallback: {} });
   const [rows, setRows] = useState<AliasRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -177,13 +183,16 @@ export default function ModelAliasesSettings() {
                   <label style={colLabel}>Codex</label>
                   <CodexModelSelector value={row.codex} onChange={(v) => update(i, { codex: v })} placeholder="gpt-6.2-sol" />
                 </div>
-                {/* A real selector: pi's catalog is bundled with
-                    the package and answered offline, so it is available here
-                    without knowing which provider is configured — and at ~300
-                    models it needs the filtering more than any other column. */}
                 <div style={{ minWidth: 0 }}>
                   <label style={colLabel}>pi</label>
-                  <PiModelSelector value={row.pi} onChange={(v) => update(i, { pi: v })} placeholder="google/gemini-3.6-flash" compact />
+                  <PiModelSelector
+                    value={row.pi}
+                    onChange={(v) => update(i, { pi: v })}
+                    placeholder="google/gemini-3.6-flash"
+                    providerId={piSource.piProviderId}
+                    apiProfile={settledApiProfile(profilesStatus, "")}
+                    compact
+                  />
                 </div>
               </div>
 

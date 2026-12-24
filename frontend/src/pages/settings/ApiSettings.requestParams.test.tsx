@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import ApiSettings from "./ApiSettings";
+import { resetModelCatalogsForTesting } from "../../hooks/useModelCatalog";
 
 /**
  * The OpenRouter request-parameter fields on the page: only a field the user
@@ -52,7 +53,10 @@ function tab(name: string): HTMLElement {
 const lastSaveBody = () => JSON.parse(JSON.stringify(h.updateAgentSettings.mock.calls.at(-1)![0])) as Record<string, unknown>;
 
 describe("Settings → API request parameters", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    resetModelCatalogsForTesting();
+  });
   beforeEach(() => {
     h.updateAgentSettings.mockReset();
     // As the daemon sees it: the body after JSON, where an `undefined` key is simply absent.
