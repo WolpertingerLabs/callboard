@@ -3,7 +3,8 @@ import { useState, useEffect, useRef } from "react";
 import { Plus, Zap, Play, Pause, Trash2, X, Search, ChevronDown, ChevronRight, Info, Pencil, Timer, AlertTriangle } from "lucide-react";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
 import ApiProfilePicker from "../../../components/ApiProfilePicker";
-import { useApiProfiles } from "../../../hooks/useApiProfiles";
+import { useApiProfilesState } from "../../../hooks/useApiProfiles";
+import { settledApiProfile } from "../../../utils/modelPickerSource";
 import type { AgentProviderKind, EffortLevel } from "../../../utils/localStorage";
 import ModalOverlay from "../../../components/ModalOverlay";
 import { useIsMobile } from "../../../hooks/useIsMobile";
@@ -56,7 +57,7 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
   const [formEffort, setFormEffort] = useState<EffortLevel | undefined>();
   // One API profile per provider, like the model ("" = whichever is active when it fires).
   const [formApiProfiles, setFormApiProfiles] = useState<Partial<Record<AgentProviderKind, string>>>({});
-  const profileListing = useApiProfiles();
+  const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
   const [originalAction, setOriginalAction] = useState<Trigger["action"] | null>(null);
   const { info: systemInfo } = useSystemInfo({ refresh: true });
 
@@ -564,6 +565,8 @@ export default function Triggers({ agent }: { agent: AgentConfig }) {
             piModel={formModels.pi ?? ""}
             onPiModelChange={(model) => changeModel("pi", model)}
             codexConfigured={systemInfo?.codexConfigured}
+            apiProfile={settledApiProfile(profilesStatus, formApiProfiles[formProvider] ?? "")}
+            profileListing={profileListing}
             codexUseOpenRouter={Boolean(systemInfo?.codexUseOpenRouter)}
             claudeCodeUseOpenRouter={Boolean(systemInfo?.claudeCodeUseOpenRouter)}
             onOpenApiSettings={() => {

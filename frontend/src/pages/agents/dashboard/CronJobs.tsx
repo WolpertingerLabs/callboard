@@ -5,7 +5,8 @@ import { useSystemInfo } from "../../../hooks/useSystemInfo";
 import ConfirmModal from "../../../components/ConfirmModal";
 import ProviderConfigPicker from "../../../components/ProviderConfigPicker";
 import ApiProfilePicker from "../../../components/ApiProfilePicker";
-import { useApiProfiles } from "../../../hooks/useApiProfiles";
+import { useApiProfilesState } from "../../../hooks/useApiProfiles";
+import { settledApiProfile } from "../../../utils/modelPickerSource";
 import { getAgentCronJobs, createAgentCronJob, updateAgentCronJob, deleteAgentCronJob, runAgentCronJob } from "../../../api";
 import type { CronJob, AgentConfig } from "../../../api";
 import type { AgentProviderKind } from "../../../utils/localStorage";
@@ -216,7 +217,7 @@ function CronJobFormFields({
   picker: CronPickerContext;
 }) {
   const set = (patch: Partial<CronJobForm>) => setForm((prev) => ({ ...prev, ...patch }));
-  const profileListing = useApiProfiles();
+  const { listing: profileListing, status: profilesStatus } = useApiProfilesState();
   const setModel = (provider: AgentProviderKind, model: string) => setForm((prev) => ({ ...prev, models: { ...prev.models, [provider]: model } }));
   return (
     <>
@@ -257,6 +258,8 @@ function CronJobFormFields({
           piModel={form.models.pi ?? ""}
           onPiModelChange={(model) => setModel("pi", model)}
           codexConfigured={picker.codexConfigured}
+          apiProfile={settledApiProfile(profilesStatus, form.apiProfiles[form.provider] ?? "")}
+          profileListing={profileListing}
           claudeCodeUseOpenRouter={picker.claudeCodeUseOpenRouter}
           codexUseOpenRouter={picker.codexUseOpenRouter}
           onOpenApiSettings={() => {
