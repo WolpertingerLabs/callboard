@@ -21,6 +21,7 @@ import { Route, Routes } from "react-router";
 import type { ReactNode } from "react";
 import Chat from "./Chat";
 import { addQuote, resetQuoteTraysForTests } from "../hooks/useQuoteTray";
+import { resetModelCatalogsForTesting } from "../hooks/useModelCatalog";
 
 const Q1 = "2026-01-01T10:00:00.000Z";
 const A1 = "2026-01-01T10:00:01.000Z";
@@ -175,6 +176,7 @@ beforeEach(() => {
   state.voiceScope = undefined;
   replies = {};
   resetQuoteTraysForTests();
+  resetModelCatalogsForTesting();
   Object.defineProperty(window, "innerWidth", { value: 1200, configurable: true });
   Element.prototype.scrollTo = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
@@ -302,6 +304,86 @@ describe("a staged profile switch", () => {
     await waitFor(() => expect(asked()).toEqual(["/api/openrouter/models?provider=claude-code&apiProfile=default"]));
     fireEvent.change(await screen.findByLabelText("API profile"), { target: { value: "prof_hipaa" } });
     await waitFor(() => expect(asked().at(-1)).toBe("/api/openrouter/models?provider=claude-code&apiProfile=prof_hipaa"));
+  });
+
+  describe("model lists", () => {
+    const asked = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.map(([url]) => String(url))
+        .filter((url) => /^\/api\/(openrouter|pi)\/models/.test(url));
+    const routed = {
+      ...LISTING,
+      profiles: { ...LISTING.profiles, "claude-code": LISTING.profiles["claude-code"].map((p) => ({ ...p, usesOpenRouter: true })) },
+    };
+    const quote = () =>
+      act(async () => {
+        addQuote("original", { id: "q1", messageIndex: 1, timestamp: A1, role: "assistant", text: "first" });
+      });
+
+    it("the composer lists nothing until the chat has loaded and its profile is known", async () => {
+      const api = await import("../api");
+      state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+      vi.mocked(api.fetchApiProfiles).mockResolvedValueOnce({ listing: routed });
+      let load!: () => void;
+      const real = vi.mocked(api.getChat).getMockImplementation()!;
+      vi.mocked(api.getChat).mockImplementation(async (...args) => {
+        await new Promise<void>((r) => (load = r));
+        return real(...args);
+      });
+      try {
+        render(tree());
+        fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+        await act(async () => {});
+        expect(asked()).toEqual([]);
+        await act(async () => load());
+        await waitFor(() => expect(asked()).toEqual(["/api/openrouter/models?provider=claude-code&apiProfile=prof_hipaa"]));
+      } finally {
+        vi.mocked(api.getChat).mockImplementation(real);
+      }
+    });
+
+    it("an aside on the chat's engine lists the chat's own profile's models", async () => {
+      const api = await import("../api");
+      state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+      vi.mocked(api.fetchApiProfiles).mockResolvedValueOnce({ listing: routed });
+      await open();
+      await quote();
+      fireEvent.change(await screen.findByLabelText("Aside harness"), { target: { value: "claude-code" } });
+      await waitFor(() => expect(asked()).toEqual(["/api/openrouter/models?provider=claude-code&apiProfile=prof_hipaa"]));
+    });
+
+    it("an aside and a hand-off list nothing of the target engine while the profiles load", async () => {
+      const api = await import("../api");
+      vi.mocked(api.fetchApiProfiles).mockReturnValueOnce(new Promise(() => {}));
+      await open();
+      await quote();
+      fireEvent.change(await screen.findByLabelText("Aside harness"), { target: { value: "pi" } });
+      fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+      fireEvent.click(screen.getByText("pi", { selector: "button" }));
+      await screen.findByRole("dialog");
+      await act(async () => {});
+      expect(asked()).toEqual([]);
+    });
+
+    it("with an older daemon's listing, an aside and a hand-off take the routing from /system-info", async () => {
+      const api = await import("../api");
+      vi.mocked(api.getSystemInfo).mockResolvedValue({ claudeCodeUseOpenRouter: true, codexUseOpenRouter: true } as Awaited<
+        ReturnType<typeof api.getSystemInfo>
+      >);
+      try {
+        await open();
+        await quote();
+        fireEvent.change(await screen.findByLabelText("Aside harness"), { target: { value: "claude-code" } });
+        await waitFor(() => expect(asked()).toEqual(["/api/openrouter/models?provider=claude-code&apiProfile=default"]));
+        fireEvent.click(screen.getAllByTitle("Fork conversation from here")[0]!);
+        fireEvent.click(screen.getByText("Codex", { selector: "button" }));
+        await screen.findByRole("dialog");
+        await waitFor(() => expect(asked()).toContain("/api/openrouter/models?provider=codex&apiProfile=prof_cx"));
+      } finally {
+        vi.mocked(api.getSystemInfo).mockResolvedValue({} as Awaited<ReturnType<typeof api.getSystemInfo>>);
+      }
+    });
   });
 
   it("is what voice uses: the staged engine and profile, not the chat id", async () => {

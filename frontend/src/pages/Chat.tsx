@@ -6233,6 +6233,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     blockedReason={composerLeadsWithCommand ? ASIDE_COMMAND_BLOCKED : (deletedProfileBlockedReason ?? undefined)}
                     sameEngineBlockedReason={profileSwitchBlockedReason}
                     profileListing={profileListing}
+                    profilesLoading={profilesStatus === "loading"}
                     chatApiProfile={settledChatProfile}
                     activeRoutes={{ claudeCodeUseOpenRouter, codexUseOpenRouter }}
                     sourceProfileName={sourceProfileName}
@@ -6371,6 +6372,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         target={pendingHandoff?.provider ?? null}
         from={forkSourceProvider}
         profileListing={profileListing}
+        profilesLoading={profilesStatus === "loading"}
         activeRoutes={{ claudeCodeUseOpenRouter, codexUseOpenRouter }}
         sourceProfileName={sourceProfileName}
         onCancel={() => setPendingHandoff(null)}

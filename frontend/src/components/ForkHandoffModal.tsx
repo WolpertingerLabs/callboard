@@ -18,6 +18,8 @@ interface Props {
   from: ForkProvider | null;
   /** The API profiles, to pick the target engine's (null: none listed — an older daemon). */
   profileListing?: ApiProfilesListing | null;
+  /** The listing hasn't been answered yet: the target's profile isn't known, so no models are listed. */
+  profilesLoading?: boolean;
   /** The active profiles' OpenRouter routing, for a daemon whose listing doesn't say. */
   activeRoutes?: ActiveProfileRoutes;
   /**
@@ -51,7 +53,16 @@ const LABELS: Record<ForkProvider, string> = {
  * on the target harness — a different target remounts it, so a slug typed for
  * one harness can't leak into a handoff to another where it means nothing.
  */
-export default function ForkHandoffModal({ target, from, profileListing = null, activeRoutes = {}, sourceProfileName, onCancel, onConfirm }: Props) {
+export default function ForkHandoffModal({
+  target,
+  from,
+  profileListing = null,
+  profilesLoading = false,
+  activeRoutes = {},
+  sourceProfileName,
+  onCancel,
+  onConfirm,
+}: Props) {
   const [model, setModel] = useState("");
   const titleId = useId();
   const noteId = useId();
@@ -117,8 +128,8 @@ export default function ForkHandoffModal({ target, from, profileListing = null, 
             placeholder={mustPick && !apiProfile ? "Default model (choose a profile to list models)" : "Default model"}
             provider={target}
             listing={profileListing}
-            // Nothing picked yet: whose models to list isn't known either.
-            apiProfile={mustPick && !apiProfile ? null : (apiProfile ?? "")}
+            // Nothing picked, or no profiles loaded yet: whose models to list isn't known either.
+            apiProfile={profilesLoading || (mustPick && !apiProfile) ? null : (apiProfile ?? "")}
             fallback={activeRoutes}
           />
         </div>

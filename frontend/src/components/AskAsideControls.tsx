@@ -56,6 +56,8 @@ interface Props {
   sameEngineBlockedReason?: string;
   /** The API profiles, for an aside on another engine (null: none listed). */
   profileListing?: ApiProfilesListing | null;
+  /** The listing hasn't been answered yet: another engine's profile isn't known, so none of its models are listed. */
+  profilesLoading?: boolean;
   /** The chat's own API profile, which an aside on the chat's engine runs on; `null` while not known. */
   chatApiProfile: string | null;
   /** The active profiles' OpenRouter routing, for a daemon whose listing doesn't say. */
@@ -138,6 +140,7 @@ export default function AskAsideControls({
   blockedReason: baseBlockedReason,
   sameEngineBlockedReason,
   profileListing = null,
+  profilesLoading = false,
   chatApiProfile,
   activeRoutes = {},
   sourceProfileName,
@@ -211,9 +214,11 @@ export default function AskAsideControls({
 
   const [piProviderId, setPiProviderId] = useState<string | undefined>(undefined);
   // Whose models to list: this chat's profile, or the one picked for another engine.
-  const modelProfile = !otherEngine ? chatApiProfile : mustPick && !targetProfile ? null : (targetProfile ?? "");
+  const modelProfile = !otherEngine ? chatApiProfile : profilesLoading || (mustPick && !targetProfile) ? null : (targetProfile ?? "");
   const wantsPi =
-    target?.provider === "pi" && !modelPickerSource({ listing: profileListing, provider: "pi", apiProfile: modelProfile, fallback: activeRoutes }).piProviderId;
+    target?.provider === "pi" &&
+    modelProfile !== null &&
+    !modelPickerSource({ listing: profileListing, provider: "pi", apiProfile: modelProfile, fallback: activeRoutes }).piProviderId;
   useEffect(() => {
     if (!wantsPi) return;
     let live = true;
