@@ -207,6 +207,34 @@ describe("voice and read-aloud", () => {
     expect(labelled("openRouterTtsModel")).toBe("Models this key can use");
   });
 
+  it("the saved voice is the edited profile's, not Default's", async () => {
+    saveVoice("luna");
+    speech([["d/aura", ["asteria", "luna"]]], "d/aura", "asteria");
+    const bar = await open("openrouter");
+    await waitFor(() => expect(first("openRouterTtsVoice")).toBe("Default"));
+    edit(bar, "prof_a"); // no voice saved there: the default model's own is used, and can be named
+    await waitFor(() => expect((field("openRouterTtsVoice") as unknown as HTMLSelectElement).value).toBe(""));
+    await waitFor(() => expect(first("openRouterTtsModel")).toBe("Default (d/aura)"));
+    expect(first("openRouterTtsVoice")).toBe("Default (asteria)");
+  });
+
+  it("a save whose second write fails still drops the lists: the first went through", async () => {
+    const bar = await open("openrouter");
+    edit(bar, "prof_a");
+    await waitFor(() => expect(labelled("openRouterVoiceModel")).toBe("Models this key can use"));
+    fireEvent.change(field("openRouterApiKey"), { target: { value: "sk-or-new" } });
+    let puts = 0;
+    const real = fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (init?.method === "PUT" && ++puts === 2) return { ok: false, status: 500, json: async () => ({ error: "no" }), text: async () => "" };
+      return real(url, init);
+    });
+    daemon.requests.length = 0;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(daemon.requests.some((r) => r.url.startsWith("/api/voice/models?"))).toBe(true));
+    expect(puts).toBe(2);
+  });
+
   it("a key with no usable speech or voice model doesn't have its default passed off as usable", async () => {
     speech([["g/pcm-only", ["kore"], false]], "hexgrad/kokoro-82m", "af_heart");
     daemon.answers.set("/api/voice/models", { body: { models: [], list: "key", defaultModel: "openai/whisper-large-v3-turbo" } });

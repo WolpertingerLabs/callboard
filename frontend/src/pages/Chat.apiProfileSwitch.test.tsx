@@ -69,6 +69,7 @@ vi.mock("../api", async (importOriginal) => ({
   markAsRead: vi.fn(async () => ({})),
   getSlashCommandsAndPlugins: vi.fn(async () => ({ slashCommands: [], plugins: [] })),
   getSystemInfo: vi.fn(async () => ({})),
+  getCodexModelCatalog: vi.fn(async () => ({ models: [{ id: "codex-own", name: "C" }] })),
   getMcpTools: vi.fn(async () => ({ tools: [], servers: [] })),
   listKeywords: vi.fn(async () => ({ keywords: [] })),
   getNewChatInfo: vi.fn(async () => ({ folder: "/tmp", slash_commands: [], plugins: [] })),
@@ -342,6 +343,62 @@ describe("a staged profile switch", () => {
         vi.mocked(api.getChat).mockImplementation(real);
       }
     });
+
+    /** `/system-info` says both engines' active profiles are native; run `body` with the profiles held until `release()`. */
+    async function native(body: (release: () => Promise<void>) => Promise<void>) {
+      const api = await import("../api");
+      vi.mocked(api.getSystemInfo).mockResolvedValue({ models: [] } as unknown as Awaited<ReturnType<typeof api.getSystemInfo>>);
+      let answer!: (v: Awaited<ReturnType<typeof api.fetchApiProfiles>>) => void;
+      vi.mocked(api.fetchApiProfiles).mockReturnValueOnce(new Promise((r) => (answer = r)));
+      try {
+        await body(() => act(async () => answer({ listing: LISTING })));
+      } finally {
+        vi.mocked(api.getSystemInfo).mockResolvedValue({} as Awaited<ReturnType<typeof api.getSystemInfo>>);
+      }
+    }
+    const named = (name: string) => screen.queryAllByRole("option", { name });
+
+    it("the composer lists a native chat's models before the profiles answer, and typing goes on through it", () =>
+      native(async (release) => {
+        state.metadata = JSON.stringify({});
+        await open();
+        fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+        const input = document.getElementById("inlineClaudeModel") as HTMLInputElement;
+        act(() => input.focus());
+        await waitFor(() => expect(named("opus Opus")).toHaveLength(1));
+        fireEvent.change(input, { target: { value: "claude-opus-5-" } });
+        await release();
+        expect(document.getElementById("inlineClaudeModel")).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("claude-opus-5-");
+      }));
+
+    it("a chat on a named profile waits for them, whatever the active one runs on", () =>
+      native(async () => {
+        state.metadata = JSON.stringify({ apiProfileId: "prof_hipaa" });
+        await open();
+        fireEvent.click(await screen.findByRole("button", { name: /^menu Model/ }));
+        act(() => (document.getElementById("inlineClaudeModel") as HTMLInputElement).focus());
+        await act(async () => {});
+        expect(screen.getByTestId("model-list-refresh").textContent).toMatch(/Loading…/);
+        expect(named("opus Opus")).toEqual([]);
+      }));
+
+    it.each([
+      ["Default", {}, 1],
+      ["a named profile, so the target's must be picked", { apiProfileId: "prof_hipaa" }, 0],
+    ])("an aside on another native engine, from a chat on %s, before the profiles answer", (_name, metadata, listed) =>
+      native(async () => {
+        state.metadata = JSON.stringify(metadata);
+        await open();
+        await quote();
+        fireEvent.change(await screen.findByLabelText("Aside harness"), { target: { value: "codex" } });
+        act(() => screen.getByLabelText("Aside model").focus());
+        await act(async () => {});
+        expect(named("codex-own C")).toHaveLength(listed);
+        expect(screen.getByTestId("model-list-refresh").textContent?.includes("Loading…")).toBe(listed === 0);
+      }),
+    );
 
     it("an aside on the chat's engine lists the chat's own profile's models", async () => {
       const api = await import("../api");
