@@ -165,6 +165,13 @@ interface RouteState {
   detached?: boolean;
   /** The child's live content lineage, when known. */
   getChildSource?: () => ContentSource | undefined;
+  /**
+   * Set when a parent stop was decided as "keep" (the parent was starting or
+   * running again): what the stop saw, so that if that new start is abandoned
+   * before registering (`start_abandoned`, no `session_stopped` follows) the
+   * same decision is made again then. Cleared by the next decision.
+   */
+  kept?: { noticeWasQueued: boolean };
 }
 
 /** requestId → route. Only open prompts; a route is deleted when disposed. */
@@ -352,17 +359,23 @@ function isParked(entry: PendingRequest | undefined): entry is PendingRequest {
   return false;
 }
 
-/** Send the open tab the question again with its new routing. */
-function reemit(route: RouteState): void {
+/**
+ * Send the open tab the question again with its new routing — or, for a
+ * question whose chat was split off its parent while it was with the user,
+ * with no `questionRoute` at all, as any parentless chat's question has.
+ * Plan reviews carry no route on the wire, so they are never re-sent.
+ */
+function reemit(route: RouteState, opts: { withoutRoute?: boolean } = {}): void {
   const entry = route.entry;
-  if (!entry) return;
-  entry.eventData.questionRoute = questionRouteWire(route);
+  if (!entry || route.kind !== "question") return;
+  if (opts.withoutRoute) delete entry.eventData.questionRoute;
+  else entry.eventData.questionRoute = questionRouteWire(route);
   route.emitter.emit("event", {
     type: "user_question",
     requestId: route.requestId,
     content: "",
     questions: entry.input.questions as unknown[],
-    questionRoute: questionRouteWire(route),
+    ...(!opts.withoutRoute && { questionRoute: questionRouteWire(route) }),
   } as StreamEvent);
 }
 
@@ -400,7 +413,10 @@ function escalateQuestion(route: RouteState, by: "parent" | "fallback", reason: 
     reason:
       reason === "parent_escalated"
         ? PARENT_ESCALATED_TEXT
-        : FALLBACK_TEXT[reason] + ((reason === "deadline" || reason === "parent_did_not_answer") && parentCanStillAnswer(route) ? STILL_ANSWERABLE_SUFFIX : ""),
+        : FALLBACK_TEXT[reason] +
+          ((reason === "deadline" || reason === "parent_did_not_answer" || reason === "parent_unreachable") && parentCanStillAnswer(route)
+            ? STILL_ANSWERABLE_SUFFIX
+            : ""),
     ...(note && { note }),
   };
   delete route.entry.heldForParent;
@@ -418,6 +434,7 @@ function installStopListener(): void {
   if (stopListenerInstalled) return;
   stopListenerInstalled = true;
   sessionRegistry.on("change", onSessionChange);
+  sessionRegistry.on("start_abandoned", onStartAbandoned);
   onNoticeDeliveryFailure(onNoticeFailure);
 }
 
@@ -470,18 +487,45 @@ function onSessionChange(event: SessionEvent): void {
   queueMicrotask(() => {
     for (const { route, queued } of affected) {
       if (route.done || !route.held) continue;
-      const reason = afterParentStop(route, startFailed, queued);
-      if (reason === "keep") continue;
-      if (reason) escalateQuestion(route, "fallback", reason);
-      else {
-        // The turn that ended began before this question and was never told
-        // of it: wake the parent again for a turn of its own.
-        try {
-          route.noticeId = enqueueChatNotice(route.parentChatId, wakeNoticeText(route.getChildKey(), route.mode)).id;
-        } catch {
-          escalateQuestion(route, "fallback", "parent_unreachable");
-        }
-      }
+      decideAfterStop(route, startFailed, queued);
+    }
+  });
+}
+
+/** Act on {@link afterParentStop}'s answer for one held route. */
+function decideAfterStop(route: RouteState, startFailed: boolean, noticeWasQueued: boolean): void {
+  route.kept = undefined;
+  const reason = afterParentStop(route, startFailed, noticeWasQueued);
+  if (reason === "keep") {
+    route.kept = { noticeWasQueued };
+    return;
+  }
+  if (reason) escalateQuestion(route, "fallback", reason);
+  else {
+    // The turn that ended began before this question and was never told
+    // of it: wake the parent again for a turn of its own.
+    try {
+      route.noticeId = enqueueChatNotice(route.parentChatId, wakeNoticeText(route.getChildKey(), route.mode)).id;
+    } catch {
+      escalateQuestion(route, "fallback", "parent_unreachable");
+    }
+  }
+}
+
+/**
+ * A start on the parent ended without registering. A route whose stop was
+ * kept for that start would otherwise have no owner but the deadline: decide
+ * again, as the stop would have with the parent idle — unless yet another
+ * start or run is on the parent by then, which keeps it for that one.
+ */
+function onStartAbandoned(chatId: string): void {
+  const kept = [...routes.values()].filter((r) => !r.done && r.held && r.kept && r.parentKeys.has(chatId));
+  if (!kept.length) return;
+  queueMicrotask(() => {
+    for (const route of kept) {
+      if (route.done || !route.held || !route.kept) continue;
+      // Another start or run on the parent by now: afterParentStop keeps it again.
+      decideAfterStop(route, false, route.kept.noticeWasQueued);
     }
   });
 }
@@ -525,15 +569,18 @@ export function reconcileChildQuestionRouting(childKeys: readonly string[], mode
 }
 
 /**
- * The child was split off its parent (chat-detach.ts): a held question goes
- * to the user, and no parent may see or answer its questions from here on.
+ * The child was split off its parent (chat-detach.ts): no parent may see or
+ * answer its questions from here on. A held question goes to the user, with
+ * the reason. One that was already with the user is re-sent without its
+ * `questionRoute`, so the open tab stops showing a parent that can see it.
  */
 export function detachChildQuestions(childKeys: readonly string[]): number {
   let count = 0;
   for (const route of routesOfChild(childKeys)) {
     if (route.detached) continue;
-    if (route.held) escalateQuestion(route, "fallback", "detached");
+    const escalated = route.held && escalateQuestion(route, "fallback", "detached");
     route.detached = true;
+    if (!escalated && isParked(route.entry)) reemit(route, { withoutRoute: true });
     count++;
   }
   return count;

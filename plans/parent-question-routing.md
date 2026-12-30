@@ -25,9 +25,9 @@ Every held question is released to the user by the first of these:
 
 1. **At routing time:** the parent has no record, is archived, is awaiting a restart decision, was last stopped by the user, or may not read the child or answer into it under contentPolicy (`parent_cannot_read`).
 2. **The wake fails.** The completion handler reports a wake notice whose delivery turn failed to start (before registering, so no `session_stopped` follows), or that was dropped undelivered (parent archived or gone, attempt cap, queue full), through `onNoticeDeliveryFailure` in chat-notices.ts. The question goes to the user at once as `parent_unreachable`, unless the parent is running or starting anyway.
-3. **The parent's session stops** after the parent was told about the question (its `wait` was ended, a listing showed it, or the wake notice started its turn) without answering. Also when it was stopped by the user, or its start failed. A turn that started before the question and ended without being told re-queues the wake notice instead. When the parent is already starting or registered again by the time the stop is decided (a send to a busy chat stops and restarts it), nothing happens: its next stop decides.
+3. **The parent's session stops** after the parent was told about the question (its `wait` was ended, a listing showed it, or the wake notice started its turn) without answering. Also when it was stopped by the user, or its start failed. A turn that started before the question and ended without being told re-queues the wake notice instead. When the parent is already starting or registered again by the time the stop is decided (a send to a busy chat stops and restarts it), nothing happens: its next stop decides. If that new start is abandoned before registering (`start_abandoned`, with no `session_stopped`), the stop is decided again then.
 4. **`PARENT_QUESTION_DEADLINE_MS`** (15 minutes).
-5. **The child's setting changes to `user`,** or the child is detached.
+5. **The child's setting changes to `user`,** or the child is detached. On detach, a question already with the user is re-sent without `questionRoute`, as any parentless chat's question is.
 
 A fallback's text says the parent can still answer only when that is true at the time (its mode is still a parent mode and contentPolicy allows it).
 
