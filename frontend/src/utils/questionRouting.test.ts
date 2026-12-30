@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { normalizeQuestionRouting, readQuestionRoute } from "./questionRouting";
+import { normalizeQuestionRouting } from "shared/types/permissions.js";
+import { readQuestionRoute } from "./questionRouting";
 
 it("normalizes routing: only the two parent values survive, anything else is the user", () => {
   expect(normalizeQuestionRouting("parent")).toBe("parent");

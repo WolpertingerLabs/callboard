@@ -1,7 +1,7 @@
 import { normalizePermissions } from "shared/types/permissions.js";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
 import { DefaultPermissions, PermissionLevel } from "../api";
-import type { QuestionRouting } from "../utils/questionRouting";
+import type { QuestionRouting } from "shared/types/permissions.js";
 
 interface PermissionSettingsProps {
   permissions: DefaultPermissions;

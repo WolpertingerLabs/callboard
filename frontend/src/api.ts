@@ -10,7 +10,8 @@ import type {
   SandboxProfileBuildReview,
 } from "shared/types/index.js";
 import type { ContinueInterruptedResponse, DismissInterruptedResponse, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
-import type { QuestionRoute, QuestionRouting } from "./utils/questionRouting";
+import type { QuestionRouting } from "shared/types/permissions.js";
+import type { QuestionRoute } from "./utils/questionRouting";
 import { DEFAULT_VOICE_MODEL, type TranscribeResponse, type VoiceModelsResponse } from "shared/types/voice.js";
 import {
   DEFAULT_READ_ALOUD_MODEL,

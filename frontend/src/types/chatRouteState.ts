@@ -1,5 +1,5 @@
 import type { DefaultPermissions, EffortLevel, QueueItemImage, UiAgentProviderKind } from "shared/types/index.js";
-import type { QuestionRouting } from "../utils/questionRouting";
+import type { QuestionRouting } from "shared/types/permissions.js";
 
 /** An optimistic message with attached files, as carried in router state. */
 export interface InFlightHandoff {

@@ -1,39 +1,18 @@
 /**
- * Who answers a child chat's `AskUserQuestion`s, and how a question card reads
- * the routing the daemon attached to it.
- *
- * TODO(parent-question-routing): `QuestionRouting` and `normalizeQuestionRouting`
- * move to `shared/types/permissions.ts` with the backend PR; once that lands,
- * re-export them from there and delete the local copies below.
+ * How a question card reads the routing the daemon attached to a child chat's
+ * question. `QuestionRouting` itself (who answers a child chat's
+ * `AskUserQuestion`s) lives in `shared/types/permissions.ts`.
  */
-
-/** `metadata.questionRouting` on a child chat. Absent means `"user"`. */
-export type QuestionRouting = "user" | "parent_decides" | "parent";
-
-export const QUESTION_ROUTINGS: readonly QuestionRouting[] = ["user", "parent_decides", "parent"];
-
-/** Anything but a known value reads as `"user"`: the human is always the safe answerer. */
-export function normalizeQuestionRouting(value: unknown): QuestionRouting {
-  return value === "parent_decides" || value === "parent" ? value : "user";
-}
+import { normalizeQuestionRouting } from "shared/types/permissions.js";
+import type { StreamEvent } from "shared/types/stream.js";
 
 /**
  * `questionRoute` on a `user_question` event (and its `/pending` replay), as
- * far as the card trusts it. Read field by field: a daemon may send more, an
- * older one sends nothing.
+ * far as the card trusts it. Read field by field with {@link readQuestionRoute}:
+ * a daemon may send more, an older one sends nothing, and `mode` may be a value
+ * this bundle predates.
  */
-export interface QuestionRoute {
-  parentChatId: string;
-  mode: QuestionRouting;
-  heldForParent: boolean;
-  escalation?: {
-    by: "parent" | "fallback";
-    /** Fixed Callboard text. */
-    reason: string;
-    /** The parent's own words: shown as plain text, labelled as the parent's. */
-    note?: string;
-  };
-}
+export type QuestionRoute = NonNullable<StreamEvent["questionRoute"]>;
 
 /** The route a card renders, or `undefined` when there is none to render (or it is malformed). */
 export function readQuestionRoute(value: unknown): QuestionRoute | undefined {

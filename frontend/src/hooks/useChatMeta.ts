@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import type { NativeCodexAgent } from "shared/types/chat.js";
 import type { DefaultPermissions, EffortLevel, PermissionReviewSettings, UiAgentProviderKind } from "shared/types/index.js";
-import { normalizeQuestionRouting, type QuestionRouting } from "../utils/questionRouting";
+import { normalizeQuestionRouting, type QuestionRouting } from "shared/types/permissions.js";
 
 /**
  * The fields the Chat page reads off a chat's `metadata` JSON string, each

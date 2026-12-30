@@ -7,7 +7,7 @@ import RepoConfigNotice from "./RepoConfigNotice";
 import type { DefaultPermissions } from "../api";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
 import { updateChatPermissions } from "../api";
-import type { QuestionRouting } from "../utils/questionRouting";
+import type { QuestionRouting } from "shared/types/permissions.js";
 import { errorMessage } from "../utils/errorMessage";
 import { emitComputerControlSettled } from "../utils/computerControlEvents";
 

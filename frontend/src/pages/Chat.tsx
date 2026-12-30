@@ -1,7 +1,7 @@
 import { originatingChatView } from "../utils/chat-view.js";
 import { mostPermissiveLevel, normalizePermissions } from "shared/types/permissions.js";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
-import { normalizeQuestionRouting, type QuestionRouting } from "../utils/questionRouting";
+import { normalizeQuestionRouting, type QuestionRouting } from "shared/types/permissions.js";
 import ComputerUseHeader from "../components/ComputerUseHeader";
 import { usePendingFeedback } from "../hooks/usePendingFeedback";
 import { useComputerUseController } from "../hooks/useComputerUseController";
@@ -2132,8 +2132,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     reviewerNotes: event.reviewerNotes,
                     reviewerVerdict: event.reviewerVerdict,
                     offeredToParent: event.offeredToParent,
-                    // Not yet on the shared StreamEvent type (parent question routing, backend PR).
-                    questionRoute: (event as { questionRoute?: unknown }).questionRoute as PendingAction["questionRoute"],
+                    questionRoute: event.questionRoute,
                   },
                   true,
                 );
