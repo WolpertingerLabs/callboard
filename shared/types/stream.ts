@@ -208,4 +208,34 @@ export interface StreamEvent {
    * event type: an old tab ignores it and finds out on its next answer (409).
    */
   promptResolved?: { requestId: string; allowed: boolean; message: string };
+  /**
+   * On a `user_question` raised in a child chat: how the question is routed
+   * between the child's parent chat and the human (the child's
+   * `questionRouting` setting). Absent when the chat has no parent.
+   *
+   * - `parentChatId` — the parent chat that can see the question.
+   * - `mode` — `"user"` (the human answers; the parent only sees it),
+   *   `"parent"` (the parent answers) or `"parent_decides"` (the parent
+   *   answers or passes it to the human). A client must read any other value
+   *   as `"user"`.
+   * - `heldForParent` — the question is waiting for the parent and the human
+   *   is not being asked yet. The human may still answer it, which overrides
+   *   the parent; whoever answers first wins.
+   * - `escalation` — why a question that was held is now the human's:
+   *   `by: "parent"` (the parent passed it on, with an optional `note` in its
+   *   own words — agent text, show it as plain text) or `by: "fallback"` (the
+   *   parent could not answer in time, or is gone or stopped). `reason` is
+   *   fixed, human-facing text written by Callboard.
+   *
+   * When the routing changes (held → the human's), the same `user_question`
+   * is sent again with the same `requestId` and the new value. An optional
+   * field, so no capability: an old client ignores it and shows the ordinary
+   * question card, and answering it works as before.
+   */
+  questionRoute?: {
+    parentChatId: string;
+    mode: "user" | "parent" | "parent_decides";
+    heldForParent: boolean;
+    escalation?: { by: "parent" | "fallback"; reason: string; note?: string };
+  };
 }

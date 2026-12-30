@@ -220,7 +220,8 @@ export function resetPreviewCache(): void {
 export const ROLLUP_DEPS: RollupDeps = {
   isSessionActive: (chatId, sessionId) => sessionRegistry.has(chatId) || sessionRegistry.has(sessionId),
   pendingKindOf: (chatId, sessionId) => {
-    const pending = getPendingRequest(chatId) ?? getPendingRequest(sessionId);
+    // A child's question held for its parent is not waiting on the human yet.
+    const pending = [getPendingRequest(chatId), getPendingRequest(sessionId)].find((p) => p && !p.heldForParent);
     return pending ? PENDING_KIND_BY_EVENT[pending.eventType] : undefined;
   },
   activityOf: (chatId, sessionId) => {

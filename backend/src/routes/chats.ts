@@ -31,7 +31,8 @@ import { getGitInfo, resolveWorktreeToMainRepoCached, type GitInfo } from "../ut
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { apiProfileRefusal, resolveApiProfileSelection, resolveEffectiveSettings } from "../services/effective-settings.js";
 import { implicitHandoffError, isNamedApiProfile } from "../services/api-profile-choice.js";
-import { DEFAULT_API_PROFILE_ID } from "shared/types/index.js";
+import { DEFAULT_API_PROFILE_ID, QUESTION_ROUTINGS } from "shared/types/index.js";
+import { reconcileChildQuestionRouting } from "../services/parent-questions.js";
 import { SessionRoutingError } from "../agents/ports/SessionProvider.js";
 import { readChatSessionMessages, withSessionProvider, withSessionProviderMeta, findChat } from "../utils/chat-lookup.js";
 import { buildChatTree, buildLineageIndex, getParentChatId, paginateTreeRows, walkToRootId } from "../services/chat-lineage.js";
@@ -1948,6 +1949,8 @@ function continuationMeta(source: ForkSource): Record<string, unknown> {
     // chose — N sits in C's own slot under C's parent, so the parent C was
     // allowed to answer for is the parent N answers to.
     ...(meta.parentAnswers === true && { parentAnswers: true }),
+    // Who answers its questions, for the same reason: N answers to C's parent.
+    ...((meta.questionRouting === "parent" || meta.questionRouting === "parent_decides") && { questionRouting: meta.questionRouting }),
     // A chat setting like the permissions: the nudge-until-objective_complete
     // loop keeps applying to the conversation that continues.
     ...(meta.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
@@ -1978,6 +1981,7 @@ function continuationSendOptions(source: ForkSource): Partial<SendMessageOptions
     ...(carried.agentAlias && { agentAlias: carried.agentAlias }),
     ...(typeof carried.proxyCaller === "string" && { proxyCaller: carried.proxyCaller }),
     ...(carried.parentAnswers === true && { parentAnswers: true }),
+    ...(carried.questionRouting && { questionRouting: carried.questionRouting }),
     ...(carried.requireExplicitCompletion === true && { requireExplicitCompletion: true }),
   };
 }
@@ -3178,7 +3182,8 @@ chatsRouter.patch("/:id/permissions", (req, res) => {
               }
             },
             modelReview: { type: "boolean", description: "Screen permission asks with the model safety reviewer before a person sees them. Omit to keep the stored value." },
-            parentAnswers: { type: "boolean", description: "Also offer permission prompts to the parent chat. Omit to keep the stored value." }
+            parentAnswers: { type: "boolean", description: "Also offer permission prompts to the parent chat. Omit to keep the stored value." },
+            questionRouting: { type: "string", enum: ["user", "parent", "parent_decides"], description: "Who answers this chat's questions (AskUserQuestion): user, parent (held for the parent chat) or parent_decides (held for the parent, which may pass one to the user). Changing it to user hands any question held for the parent to the user now. Omit to keep the stored value." }
           }
         }
       }
@@ -3211,12 +3216,17 @@ chatsRouter.patch("/:id/permissions", (req, res) => {
   // Who else may answer an "ask" (shared/types/permissions.ts). Same actors as
   // the four axes: an API key that may set an axis to "allow" gains nothing
   // by letting a reviewer or a parent (capped at its own policy) answer.
-  const { modelReview, parentAnswers } = req.body;
+  const { modelReview, parentAnswers, questionRouting } = req.body;
   for (const [key, value] of [
     ["modelReview", modelReview],
     ["parentAnswers", parentAnswers],
   ] as const) {
     if (value !== undefined && typeof value !== "boolean") return res.status(400).json({ error: `${key} must be a boolean` });
+  }
+  // Who answers the chat's questions (parent-questions.ts). Same actors as
+  // parentAnswers: it gives the parent no tool authority.
+  if (questionRouting !== undefined && !(QUESTION_ROUTINGS as readonly unknown[]).includes(questionRouting)) {
+    return res.status(400).json({ error: `questionRouting must be one of: ${QUESTION_ROUTINGS.join(", ")}` });
   }
 
   try {
@@ -3307,8 +3317,14 @@ chatsRouter.patch("/:id/permissions", (req, res) => {
     ] as const) {
       if (value !== undefined) fields[key] = value ? true : null;
     }
+    if (questionRouting !== undefined) fields.questionRouting = questionRouting === "user" ? null : questionRouting;
     if (writeQuietMetadata(chat, fields) === "unwritten") {
       return res.status(500).json({ error: "Failed to update permissions" });
+    }
+    // An open question held for the parent follows the new setting now: to
+    // the user when it is "user" (never left held under a setting that says otherwise).
+    if (questionRouting !== undefined) {
+      reconcileChildQuestionRouting([chat.id, ...(chat.session_id && chat.session_id !== chat.id ? [chat.session_id] : [])], questionRouting);
     }
 
     clearListCaches();
