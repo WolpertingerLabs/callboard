@@ -88,6 +88,7 @@ streamRouter.post("/new/message", async (req, res) => {
             defaultPermissions: { type: "object", description: "Default tool permissions (fileRead, fileWrite, codeExecution, webAccess, browserControl, computerControl, sandboxControl — each one of allow, deny, or ask). browserControl (Browser Use), computerControl (Computer Use) and sandboxControl (Sandbox desktop) default to deny when omitted; setting any of them to ask/allow from an API key is allowed at creation and recorded in the server log." },
             modelReview: { type: "boolean", description: "Screen every permission ask with a one-shot model safety reviewer before it reaches a person (approve is final, deny returns to the agent, escalate passes on). Not applied to Codex. Persisted for the chat. Default: false." },
             parentAnswers: { type: "boolean", description: "Also offer permission prompts to the parent chat (needs parentChatId); it may answer within its own permissions, first answer wins. Persisted for the chat. Default: false." },
+            questionRouting: { type: "string", enum: ["user", "parent", "parent_decides"], description: "Who answers the chat's questions (AskUserQuestion; needs parentChatId, Claude Code only): user (default), parent (held for the parent chat to answer), or parent_decides (held for the parent, which may pass one to the user). The user can always answer a held question. Persisted for the chat. Any other value is ignored." },
             imageIds: { type: "array", items: { type: "string" }, description: "Previously uploaded image/file IDs to attach. Images are sent as images; other files are inlined into the prompt when small text, otherwise referenced by their stored path" },
             activePlugins: { type: "array", items: { type: "string" }, description: "Active plugin IDs" },
             maxTurns: { type: "number", description: "Maximum agentic turns before stopping (default: 200)" },
@@ -138,6 +139,7 @@ streamRouter.post("/new/message", async (req, res) => {
     requireExplicitCompletion,
     modelReview,
     parentAnswers,
+    questionRouting,
     apiProfile,
     parentChatId,
     chatRole,
@@ -414,6 +416,7 @@ streamRouter.post("/new/message", async (req, res) => {
       ...(requireExplicitCompletion === true && { requireExplicitCompletion: true }),
       ...(modelReview === true && { modelReview: true }),
       ...(parentAnswers === true && { parentAnswers: true }),
+      ...((questionRouting === "parent" || questionRouting === "parent_decides") && { questionRouting }),
       // Parentage-tree linkage — sendMessage skips it silently when the
       // parent has no stored record. This is also what makes the new chat a
       // member of its root's card: membership is lineage, so nothing else

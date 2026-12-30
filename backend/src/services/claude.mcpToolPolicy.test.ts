@@ -548,3 +548,38 @@ describe("Codex ask: withdrawals, the busy slot and the automated answerers (#62
     expect(resultJson(await call).error).toBeUndefined();
   });
 });
+
+describe("questionRouting through sendMessage (parent-questions.ts)", () => {
+  const QUESTIONS = [{ question: "Which one?", header: "Pick", multiSelect: false, options: [{ label: "A" }, { label: "B" }] }];
+
+  it("a Claude Code child pins it, and its live hooks hold the question for the parent", async () => {
+    const parent = await chat(ALLOW);
+    const parentId = chatFileService.getChatBySessionId(parent.sessionId)!.id;
+    const c = await chat(ALLOW, "claude-code", { extra: { parentChatId: parentId, questionRouting: "parent" } });
+    const record = chatFileService.getChatBySessionId(c.sessionId)!;
+    expect(JSON.parse(record.metadata!)).toMatchObject({ parentChatId: parentId, questionRouting: "parent" });
+
+    const answered = c.ask("AskUserQuestion", { questions: QUESTIONS });
+    await vi.waitFor(() => expect(pendingRequests.get(c.sessionId)?.heldForParent).toBe(true));
+    expect(pendingRequests.get(c.sessionId)?.eventData.questionRoute).toMatchObject({ parentChatId: parentId, mode: "parent", heldForParent: true });
+    const { respondToChildQuestion } = await import("./parent-questions.js");
+    expect(
+      respondToChildQuestion({
+        callerChatId: parentId,
+        chatId: c.sessionId,
+        requestId: pendingRequests.get(c.sessionId)!.requestId!,
+        answers: { "Which one?": "B" },
+      }),
+    ).toMatchObject({ ok: true, action: "answered" });
+    await expect(answered).resolves.toMatchObject({ behavior: "allow", updatedInput: { answers: { "Which one?": "B" } } });
+  });
+
+  it("is not pinned for a Codex child, nor without a parent", async () => {
+    const parent = await chat(ALLOW);
+    const parentId = chatFileService.getChatBySessionId(parent.sessionId)!.id;
+    const codex = await chat(ALLOW, "codex", { extra: { parentChatId: parentId, questionRouting: "parent" } });
+    expect(JSON.parse(chatFileService.getChatBySessionId(codex.sessionId)!.metadata!)).not.toHaveProperty("questionRouting");
+    const orphan = await chat(ALLOW, "claude-code", { extra: { questionRouting: "parent" } });
+    expect(JSON.parse(chatFileService.getChatBySessionId(orphan.sessionId)!.metadata!)).not.toHaveProperty("questionRouting");
+  });
+});

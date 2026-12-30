@@ -46,6 +46,12 @@ vi.mock("../services/chat-file-service.js", () => ({
 }));
 vi.mock("../services/session-registry.js", () => ({ sessionRegistry: { has: () => false, notifyMetadata: () => {} } }));
 vi.mock("../services/claude.js", () => ({ hasPendingRequest: () => false }));
+const reconcileChildQuestionRouting = vi.fn();
+vi.mock("../services/parent-questions.js", () => ({
+  reconcileChildQuestionRouting: (...args: any[]) => (reconcileChildQuestionRouting as any)(...args),
+  repointQuestionParent: () => 0,
+  detachChildQuestions: () => 0,
+}));
 
 const { chatsRouter } = await import("./chats.js");
 
@@ -106,6 +112,7 @@ function setStored(computerControl?: string, browserControl: string | undefined 
 
 beforeEach(() => {
   updateChatMetadata.mockClear();
+  reconcileChildQuestionRouting.mockClear();
   setStored("ask");
 });
 
@@ -331,7 +338,9 @@ describe("PATCH /api/chats/:id/permissions — review-chain toggles", () => {
   const fields = () => updateChatMetadata.mock.calls.at(-1)?.[1] as Record<string, unknown> | undefined;
 
   it("stores modelReview / parentAnswers when on, clears them when off", async () => {
-    expect((await patch({ ...FOUR, browserControl: "ask", computerControl: "ask" }, { authMethod: "bearer" }, { modelReview: true, parentAnswers: true })).code).toBe(200);
+    expect(
+      (await patch({ ...FOUR, browserControl: "ask", computerControl: "ask" }, { authMethod: "bearer" }, { modelReview: true, parentAnswers: true })).code,
+    ).toBe(200);
     expect(fields()).toMatchObject({ modelReview: true, parentAnswers: true });
     expect((await patch({ ...FOUR, browserControl: "ask", computerControl: "ask" }, { authMethod: "session" }, { modelReview: false })).code).toBe(200);
     expect(fields()).toMatchObject({ modelReview: null });
@@ -347,5 +356,55 @@ describe("PATCH /api/chats/:id/permissions — review-chain toggles", () => {
     const result = await patch({ ...FOUR, browserControl: "ask", computerControl: "ask" }, { authMethod: "session" }, { parentAnswers: "yes" });
     expect(result.code).toBe(400);
     expect(updateChatMetadata).not.toHaveBeenCalled();
+  });
+});
+
+describe("PATCH /api/chats/:id/permissions — questionRouting", () => {
+  const fields = () => updateChatMetadata.mock.calls.at(-1)?.[1] as Record<string, unknown> | undefined;
+  const PERMS = { ...FOUR, browserControl: "ask", computerControl: "ask" };
+
+  const withMeta = (extra: Record<string, unknown>) => (chat.metadata = JSON.stringify({ ...JSON.parse(chat.metadata), ...extra }));
+
+  it("stores a parent mode and hands open questions the new mode, by both of the chat's keys", async () => {
+    withMeta({ parentChatId: "the-parent" });
+    const result = await patch(PERMS, { authMethod: "bearer" }, { questionRouting: "parent_decides" });
+    expect(result.code).toBe(200);
+    expect(result.body).not.toHaveProperty("questionRoutingNote");
+    expect(fields()).toMatchObject({ questionRouting: "parent_decides" });
+    expect(reconcileChildQuestionRouting).toHaveBeenCalledWith(["chat-1", "session-1"], "parent_decides");
+  });
+
+  it.each([
+    [{}, "no parent chat"],
+    [{ parentChatId: "the-parent", provider: "codex" }, "codex chat has no question tool"],
+    [{ parentChatId: "the-parent", provider: "pi" }, "pi chat has no question tool"],
+  ])("a chat that can't use a parent mode (%j) stores user and says why, as start_chat_session does", async (extra, note) => {
+    withMeta({ ...extra, questionRouting: "parent" });
+    const result = await patch(PERMS, { authMethod: "session" }, { questionRouting: "parent" });
+    expect(result.code).toBe(200);
+    expect(fields()).toMatchObject({ questionRouting: null });
+    expect(result.body.questionRoutingNote).toContain(note);
+    expect(reconcileChildQuestionRouting).toHaveBeenCalledWith(["chat-1", "session-1"], "user");
+  });
+
+  it('clears the key for "user" (absent = user), and still reconciles so a held question goes to the user', async () => {
+    chat.metadata = JSON.stringify({ ...JSON.parse(chat.metadata), questionRouting: "parent" });
+    expect((await patch(PERMS, { authMethod: "session" }, { questionRouting: "user" })).code).toBe(200);
+    expect(fields()).toMatchObject({ questionRouting: null });
+    expect(reconcileChildQuestionRouting).toHaveBeenCalledWith(["chat-1", "session-1"], "user");
+  });
+
+  it("leaves it alone when omitted", async () => {
+    chat.metadata = JSON.stringify({ ...JSON.parse(chat.metadata), questionRouting: "parent" });
+    await patch(PERMS);
+    expect(fields()).toMatchObject({ questionRouting: "parent" });
+    expect(reconcileChildQuestionRouting).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unknown mode and writes nothing", async () => {
+    const result = await patch(PERMS, { authMethod: "session" }, { questionRouting: "grandparent" });
+    expect(result.code).toBe(400);
+    expect(updateChatMetadata).not.toHaveBeenCalled();
+    expect(reconcileChildQuestionRouting).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,10 @@
-export type { PermissionLevel, DefaultPermissions, PermissionReviewSettings } from "./permissions.js";
+export type { PermissionLevel, DefaultPermissions, PermissionReviewSettings, QuestionRouting } from "./permissions.js";
 export {
   normalizePermissions,
   mergePermissions,
   normalizeReviewSettings,
+  normalizeQuestionRouting,
+  QUESTION_ROUTINGS,
   mostPermissiveLevel,
   effectivePermissions,
   failClosedPermissions,

@@ -3,6 +3,7 @@ import { buildLineageIndex, getParentChatId, walkToRootId } from "./chat-lineage
 import { isNativeRecord } from "./card-membership.js";
 import { mergeTrails, parseGitTrail } from "./git-trail.js";
 import { pendingRequests, repointParentOffers } from "./pending-requests.js";
+import { repointQuestionParent } from "./parent-questions.js";
 import { peekComputerUseHost, peekSandboxProfileProposals, WITHDRAWN } from "./computer-use.js";
 import { repointCallbacksForParent } from "./session-callbacks.js";
 import { sessionRegistry } from "./session-registry.js";
@@ -398,7 +399,7 @@ export function supersedeChat(opts: SupersedeOptions): SupersedeResult {
   const parentKeys = [chat.id, ...(chat.session_id && chat.session_id !== chat.id ? [chat.session_id] : [])];
   const includeCallback = kind === "continue" || kind === "rerun" ? (cb: { createdAt: number }) => cb.createdAt <= cutoffMs : undefined;
   const repointedCallbacks = rewritten ? repointCallbacksForParent(parentKeys, created.id, includeCallback).length : 0;
-  const repointedOffers = rewritten ? repointParentOffers(parentKeys, created.id).length : 0;
+  const repointedOffers = rewritten ? repointParentOffers(parentKeys, created.id).length + repointQuestionParent(parentKeys, created.id) : 0;
   // C's open computer-control requests belong to the history being replaced,
   // and its sessions stay C's. Withdraw them; the notice goes to N, which is
   // where the conversation — and the agent that asked — carries on.

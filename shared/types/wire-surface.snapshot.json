@@ -63,6 +63,10 @@
             "optional": true,
             "type": "{ requestId: string; allowed: boolean; message: string }"
           },
+          "questionRoute": {
+            "optional": true,
+            "type": "{ parentChatId: string; mode: \"user\" | \"parent\" | \"parent_decides\"; heldForParent: boolean; escalation?: { by: \"parent\" | \"fallback\"; reason: string; note?: string }; }"
+          },
           "questions": {
             "optional": true,
             "type": "unknown[]"

@@ -32,9 +32,9 @@ import { chatFileService, ChatRecordUnreadableError } from "./chat-file-service.
 import { failClosedNote, livePermissionsReader } from "./live-permissions.js";
 import { findChat } from "../utils/chat-lookup.js";
 import { setSlashCommandsForDirectory } from "./slashCommands.js";
-import type { Chat, DefaultPermissions, PermissionReviewSettings } from "shared/types/index.js";
+import type { Chat, DefaultPermissions, PermissionReviewSettings, QuestionRouting } from "shared/types/index.js";
 import type { StreamEvent, TaskListItem } from "shared/types/index.js";
-import { TASK_LIST_TOOLS, normalizeReviewSettings, appendAttachmentBlocks } from "shared/types/index.js";
+import { TASK_LIST_TOOLS, normalizeReviewSettings, normalizeQuestionRouting, appendAttachmentBlocks } from "shared/types/index.js";
 import { buildAttachmentBlocks, titleSourceFor, type FileAttachment } from "./file-attachments.js";
 import { buildPluginOptions, buildMcpServerOptions, buildHookOptions, buildPermissionRequestGate, type PluginDescriptor } from "./claude-session-options.js";
 import type { PermissionRequestGate } from "./claude-session-options.js";
@@ -42,7 +42,7 @@ import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
 import { apiProfileContributor } from "./api-profile-spawn.js";
 import type { ApiProfileRef } from "shared/types/index.js";
-import { chatContentOrigin } from "./api-profile-choice.js";
+import { chatContentOrigin, type ContentSource } from "./api-profile-choice.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
@@ -92,6 +92,13 @@ import {
 import { startReviewAudit, type PermissionAuditHooks, type ReviewAuditResult, type ReviewAuditTrace } from "./permission-review-audit.js";
 import { redactToolInputForReview } from "./tool-input-redaction.js";
 import { notifyParentOfChildPrompt } from "./parent-answers.js";
+import {
+  activateChildQuestionRoute,
+  contentSourceForPolicy,
+  disposeChildQuestionRoute,
+  prepareChildQuestionRoute,
+  questionRouteWire,
+} from "./parent-questions.js";
 import { resolveParentage, walkToRootId } from "./chat-lineage.js";
 import { answeringParentFor } from "./superseded-parent.js";
 import { asideInstructionFor } from "./aside.js";
@@ -495,6 +502,17 @@ export interface PermissionReviewHooks {
   getSettings: () => PermissionReviewSettings;
   /** The chat's direct parent (metadata `parentChatId`), if any. */
   getParentChatId: () => string | undefined;
+  /**
+   * Live `questionRouting` (parent-questions.ts): who answers this chat's
+   * `AskUserQuestion`. Absent or throwing reads as `"user"`.
+   */
+  getQuestionRouting?: () => QuestionRouting;
+  /**
+   * The chat's live content lineage (engine, API profile, content origin),
+   * for the contentPolicy check on routing a question to the parent. Absent or
+   * throwing: the check runs only when the parent lists or answers.
+   */
+  getContentSource?: () => ContentSource | undefined;
   cwd: string;
   /**
    * The chat's own settings, resolved per review (see ReviewOptions.settings).
@@ -558,7 +576,9 @@ export const STRICT_REVIEW_FALLBACK: PermissionReviewSettings & { approveAllowed
  * - The parent step does not hide anything: the human prompt is raised as
  *   usual and the parent may also answer it (parent-answers.ts).
  * - `AskUserQuestion` / `ExitPlanMode` and PreToolUse-hook asks skip both
- *   answerers: they are explicitly for the user.
+ *   answerers. A child's `AskUserQuestion` follows its `questionRouting`
+ *   instead — the user, or held for its parent (parent-questions.ts); its
+ *   plan reviews stay the user's, visible to the parent.
  */
 export function buildCanUseTool(
   emitter: EventEmitter,
@@ -877,6 +897,27 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
       );
     }
 
+    // A child chat's question or plan review is routed with its parent in mind
+    // (parent-questions.ts). Read once per prompt; a read that fails leaves
+    // it with the user.
+    const questionKind = toolName === "AskUserQuestion" ? "question" : toolName === "ExitPlanMode" ? "plan_review" : undefined;
+    let questionParent: string | undefined;
+    let questionMode: QuestionRouting = "user";
+    if (questionKind && review) {
+      try {
+        questionParent = review.getParentChatId();
+      } catch {
+        questionParent = undefined;
+      }
+      if (questionParent && questionKind === "question") {
+        try {
+          questionMode = review.getQuestionRouting?.() ?? "user";
+        } catch {
+          questionMode = "user";
+        }
+      }
+    }
+
     // Optional wire fields (stream.ts) — absent unless an answerer ran.
     const reviewFields = {
       ...(reviewerNotes && { reviewerNotes }),
@@ -887,8 +928,33 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
       ...(hardStop && { humanOnly: true }),
     };
 
-    return new Promise<PermissionResult>((resolve) => {
+    return new Promise<PermissionResult>((resolvePromise) => {
       const requestId = randomUUID();
+      const route =
+        questionKind && questionParent
+          ? prepareChildQuestionRoute({
+              requestId,
+              kind: questionKind,
+              parentChatId: questionParent,
+              mode: questionMode,
+              getChildKey: getTrackingId,
+              emitter,
+              getChildSource: () => {
+                try {
+                  return review?.getContentSource?.();
+                } catch {
+                  return undefined;
+                }
+              },
+            })
+          : undefined;
+      const questionRoute = route && questionKind === "question" ? questionRouteWire(route) : undefined;
+      // Every way this prompt settles also ends its routing (timer, notice):
+      // a settled question is never escalated or re-sent.
+      const resolve = (result: PermissionResult) => {
+        if (route) disposeChildQuestionRoute(route);
+        resolvePromise(result);
+      };
       ctx.onParked?.(requestId);
       if (toolName === "AskUserQuestion") {
         emitter.emit("event", {
@@ -896,6 +962,7 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
           requestId,
           content: "",
           questions: input.questions as unknown[],
+          ...(questionRoute && { questionRoute }),
         } as StreamEvent);
       } else if (toolName === "ExitPlanMode") {
         emitter.emit("event", {
@@ -919,7 +986,7 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
       let eventData: Record<string, unknown>;
       if (toolName === "AskUserQuestion") {
         eventType = "user_question";
-        eventData = { questions: input.questions };
+        eventData = { questions: input.questions, ...(questionRoute && { questionRoute }) };
       } else if (toolName === "ExitPlanMode") {
         eventType = "plan_review";
         eventData = { content: JSON.stringify(input) };
@@ -946,6 +1013,7 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
         ...(hardStop && { humanOnly: true as const }),
       };
       pendingRequests.set(trackingId, entry);
+      if (route) activateChildQuestionRoute(route, entry);
       reportAudit(hardStop ? "human_only" : offeredToParent ? "offered_to_parent" : "escalated_to_human", requestId);
       if (offeredToParent) {
         try {
@@ -1087,6 +1155,13 @@ export interface SendMessageOptions {
    * human (needs `parentChatId`). Pinned into metadata; read live afterwards.
    */
   parentAnswers?: boolean;
+  /**
+   * For new chats: who answers this chat's questions (`AskUserQuestion`) —
+   * see parent-questions.ts. Needs `parentChatId`; Claude Code only (the
+   * other engines have no question tool). Pinned into metadata when not
+   * `"user"`; read live afterwards.
+   */
+  questionRouting?: QuestionRouting;
   /** Maximum number of agent turns before stopping (default: 200) */
   maxTurns?: number;
   /** Agent identity prompt — appended to Claude Code's preset system prompt */
@@ -1534,6 +1609,11 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
       // defaultPermissions, only when on (absent reads as off).
       ...(opts.modelReview === true && { modelReview: true }),
       ...(opts.parentAnswers === true && { parentAnswers: true }),
+      ...(opts.questionRouting &&
+        opts.questionRouting !== "user" &&
+        opts.parentChatId &&
+        // The same test as the stored `provider` below: absent ⇒ Claude Code, the only engine with a question tool.
+        !(isInternalProvider(opts.provider) && opts.provider !== "claude-code") && { questionRouting: normalizeQuestionRouting(opts.questionRouting) }),
       ...(opts.agentAlias && { agentAlias: opts.agentAlias }),
       ...(!opts.agentAlias && typeof opts.proxyCaller === "string" && { proxyCaller: opts.proxyCaller }),
       ...(opts.triggered && { triggered: true }),
@@ -1995,6 +2075,9 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
   });
   const reviewHooks: PermissionReviewHooks = {
     getSettings: () => normalizeReviewSettings(readLiveMetadataStrict()),
+    // Strict too: a failed read throws, and the ask chain then leaves the question with the user.
+    getQuestionRouting: () => normalizeQuestionRouting(readLiveMetadataStrict().questionRouting),
+    getContentSource: () => contentSourceForPolicy(readLiveMetadataStrict()),
     getParentChatId: () => {
       const parent = readLiveMetadata().parentChatId;
       if (typeof parent !== "string" || !parent) return undefined;

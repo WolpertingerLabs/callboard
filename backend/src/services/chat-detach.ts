@@ -4,6 +4,7 @@ import { chatFileService } from "./chat-file-service.js";
 import { buildLineageIndex, getParentChatId, walkToRootId } from "./chat-lineage.js";
 import { isNativeRecord } from "./card-membership.js";
 import { withdrawParentOffer } from "./pending-requests.js";
+import { detachChildQuestions } from "./parent-questions.js";
 import { removeCallbacksForChild } from "./session-callbacks.js";
 import { sessionRegistry } from "./session-registry.js";
 import { spaceOfChat } from "./space-service.js";
@@ -150,6 +151,8 @@ export function detachChatFromParent(chat: { id: string; session_id?: string; me
   const keys = [chat.id, ...(chat.session_id && chat.session_id !== chat.id ? [chat.session_id] : [])];
   const callbacks = removeCallbacksForChild(keys);
   const withdrawnFrom = withdrawParentOffer(keys);
+  // Its questions too: one held for the old parent goes to the user now.
+  detachChildQuestions(keys);
 
   let restampedDescendants = 0;
   const snapshot = chatFileService.getAllChats();

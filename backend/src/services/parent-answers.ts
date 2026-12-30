@@ -1,6 +1,7 @@
 /**
  * "Parent can answer" — a chat's direct parent answering that chat's
- * permission prompt.
+ * permission prompt. (Its questions are parent-questions.ts: there the parent
+ * chooses at spawn whether it, the user, or it-then-the-user answers them.)
  *
  * ## Design: offered, not hidden
  *
@@ -38,8 +39,11 @@
  * review a child's calls delegates deliberately with the tool's `permissions`
  * argument (e.g. `codeExecution: "ask"` while it holds `allow` itself).
  *
- * `AskUserQuestion` / `ExitPlanMode` are never offered: they are questions for
- * the user, and a parent answering them would be the agent talking to itself.
+ * `AskUserQuestion` / `ExitPlanMode` are never offered HERE: they are not tool
+ * permissions, and `parentAnswers` does not route them. A child's questions
+ * follow its own `questionRouting` instead (parent-questions.ts), which the
+ * parent sets at spawn and which may hold them for the parent; plan reviews
+ * stay the user's in every mode, though the parent can see them.
  *
  * ## Notification
  *
@@ -78,7 +82,7 @@ export const CHILD_PROMPT_RELEASE_PREFIX = "child_permission:";
  * full directory scan on every miss (~45ms) — and a brand-new child is always a
  * miss: its prompt is keyed on a temp tracking id (`new-…`) with no record yet.
  */
-function metadataIndex(): (chatId: string) => Record<string, unknown> | null {
+export function metadataIndex(): (chatId: string) => Record<string, unknown> | null {
   let index: Map<string, Record<string, unknown>> | null = null;
   return (chatId) => {
     if (chatId.startsWith("new-")) return null; // a temp id never has a record
@@ -105,6 +109,7 @@ function isOfferedTo(entry: PendingRequest, callerChatId: string): boolean {
 }
 
 export interface AnswerableRequest {
+  kind: "permission";
   chatId: string;
   title: string | null;
   requestId: string;
@@ -135,6 +140,7 @@ export function listAnswerableRequests(
     if (canRead && !canRead(meta ?? {})) continue;
     const title = meta?.title;
     rows.push({
+      kind: "permission",
       chatId,
       title: typeof title === "string" ? title : null,
       requestId: entry.requestId,
@@ -154,7 +160,7 @@ export type ParentAnswerResult =
   | { ok: false; error: string; message: string };
 
 /** The `pendingRequests` key currently holding the prompt with this (UUID) requestId. */
-function findKeyByRequestId(requestId: string): string | undefined {
+export function findKeyByRequestId(requestId: string): string | undefined {
   for (const [key, entry] of pendingRequests) if (entry.requestId === requestId) return key;
   return undefined;
 }
@@ -207,7 +213,10 @@ export function respondAsParent(args: {
     return {
       ok: false,
       error: "not_a_permission",
-      message: "Only tool-permission prompts can be answered by a parent chat; questions and plan reviews are for the user.",
+      message:
+        entry.eventType === "user_question"
+          ? "That prompt is a question, not a tool permission: answer it with answers (or escalate), not allow."
+          : "Plan reviews are for the user only; a parent chat can see them but not answer them.",
     };
   if (!entry.offeredToParent || !childStillOffers(metadataIndex()(chatId))) {
     return {

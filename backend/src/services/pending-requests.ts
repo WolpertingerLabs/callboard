@@ -83,6 +83,25 @@ export interface PendingRequest {
   /** The model reviewer's (or pre-check's) reasoning, when one ran and passed the call on. */
   reviewerNotes?: string;
   reviewerVerdict?: "escalate" | "kill";
+  /**
+   * A child chat's question held for its parent (parent-questions.ts): the
+   * human is not being asked yet, so it does not count as awaiting input. It
+   * is still in the slot, and the human may still answer it.
+   */
+  heldForParent?: boolean;
+  /**
+   * Called once when this entry has left the map for good — answered,
+   * aborted, stopped, by whatever path deletes it. Checked after the current
+   * tick, so the temp-id → session-id rekey (delete, then set the same entry
+   * under the new key) does not count as leaving.
+   */
+  onRemoved?: () => void;
+}
+
+/** Is `entry` still parked under any key? (By identity: the rekey moves the same object.) */
+function isStillParked(map: Map<string, PendingRequest>, entry: PendingRequest): boolean {
+  for (const value of map.values()) if (value === entry) return true;
+  return false;
 }
 
 /**
@@ -103,14 +122,31 @@ export const pendingRequests = new (class PendingRequestMap extends Map<string, 
     return this;
   }
   override delete(key: string): boolean {
+    const entry = super.get(key);
     const removed = super.delete(key);
-    if (removed) sessionRegistry.bumpVersion();
+    if (removed) {
+      sessionRegistry.bumpVersion();
+      if (entry?.onRemoved) this.scheduleRemoved(entry);
+    }
     return removed;
   }
   override clear(): void {
-    const had = this.size > 0;
+    const entries = [...super.values()];
     super.clear();
-    if (had) sessionRegistry.bumpVersion();
+    if (entries.length) sessionRegistry.bumpVersion();
+    for (const entry of entries) if (entry.onRemoved) this.scheduleRemoved(entry);
+  }
+  private scheduleRemoved(entry: PendingRequest): void {
+    queueMicrotask(() => {
+      if (isStillParked(this, entry)) return;
+      const onRemoved = entry.onRemoved;
+      delete entry.onRemoved; // once
+      try {
+        onRemoved?.();
+      } catch (err) {
+        log.warn(`[PERM-DIAG] cleanup for a removed ${entry.toolName} prompt threw: ${err}`);
+      }
+    });
   }
 })();
 
@@ -121,9 +157,21 @@ export const pendingRequests = new (class PendingRequestMap extends Map<string, 
  * though nothing is suspended on them: the human still has a question to answer.
  */
 export function listAwaitingChatIds(): string[] {
-  const ids = new Set<string>(pendingRequests.keys());
+  const ids = new Set<string>();
+  // A child's question held for its parent is not waiting on the human yet.
+  for (const [chatId, entry] of pendingRequests) if (!entry.heldForParent) ids.add(chatId);
   for (const entry of openApprovals.values()) ids.add(entry.chatId);
   return [...ids];
+}
+
+/**
+ * Is this chat's only open prompt a question held for its parent? Then the
+ * human is not being asked yet, and status displays should not say "waiting
+ * on you" — though {@link hasPendingRequest} stays true, since the human may
+ * still answer it (`/respond`).
+ */
+export function isHeldForParent(chatId: string): boolean {
+  return pendingRequests.get(chatId)?.heldForParent === true && firstOpenApproval(chatId) === undefined;
 }
 
 /** Is the human being asked anything in this chat — the blocking slot, or an open approval. */
@@ -138,6 +186,21 @@ export function hasPendingRequest(chatId: string): boolean {
 export function getPendingRequest(chatId: string): Omit<PendingRequest, "resolve"> | null {
   const p = pendingRequests.get(chatId);
   if (p) {
+    const { resolve: _, ...rest } = p;
+    return rest;
+  }
+  const open = firstOpenApproval(chatId);
+  return open ? presentOpenApproval(open) : null;
+}
+
+/**
+ * The prompt this chat is waiting on the *human* for: the blocking slot unless
+ * it is a question held for the parent chat, then the oldest open approval.
+ * Status displays use this, so a held question never hides an open approval.
+ */
+export function getHumanFacingPending(chatId: string): Omit<PendingRequest, "resolve"> | null {
+  const p = pendingRequests.get(chatId);
+  if (p && !p.heldForParent) {
     const { resolve: _, ...rest } = p;
     return rest;
   }

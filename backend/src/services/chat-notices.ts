@@ -95,6 +95,12 @@ export function enqueueChatNotice(chatId: string, text: string, options: { wake?
   if (list.length > MAX_NOTICES_PER_CHAT) {
     const dropped = list.splice(0, list.length - MAX_NOTICES_PER_CHAT);
     log.warn(`Dropped ${dropped.length} undelivered notice(s) for ${chatId}: over ${MAX_NOTICES_PER_CHAT} queued`);
+    notices.set(chatId, list);
+    reportFailure(
+      chatId,
+      dropped.map((notice) => notice.id),
+      "dropped",
+    );
   }
   notices.set(chatId, list);
   if (!wake) return notice;
@@ -193,6 +199,34 @@ export function prependToPrompt(prompt: string | AsyncIterable<unknown>, block: 
 }
 
 /**
+ * Told when a wake notice's delivery turn failed to start, or a notice was
+ * dropped undelivered (attempt cap, the chat archived or gone, the queue
+ * full). A producer whose notice stands in for someone waiting on the chat
+ * (parent-questions.ts) uses it to stop waiting at once rather than at a
+ * deadline. Called synchronously, with the notice ids concerned.
+ */
+export type NoticeFailureListener = (chatId: string, ids: readonly string[], how: "start_failed" | "dropped") => void;
+
+const failureListeners = new Set<NoticeFailureListener>();
+
+/** Subscribe to failed and dropped notices. Returns the unsubscribe. */
+export function onNoticeDeliveryFailure(listener: NoticeFailureListener): () => void {
+  failureListeners.add(listener);
+  return () => failureListeners.delete(listener);
+}
+
+function reportFailure(chatId: string, ids: readonly string[], how: "start_failed" | "dropped"): void {
+  if (ids.length === 0) return;
+  for (const listener of failureListeners) {
+    try {
+      listener(chatId, ids, how);
+    } catch (err) {
+      log.warn(`A notice failure listener threw for ${chatId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+/**
  * Count a failed delivery of these notices; drop any that reached
  * {@link MAX_NOTICE_DELIVERY_ATTEMPTS}. Returns how many were dropped.
  */
@@ -209,14 +243,21 @@ export function recordNoticeDeliveryFailure(chatId: string, ids: string[]): numb
   if (dropped) log.warn(`Dropped ${dropped} notice(s) for ${chatId} after ${MAX_NOTICE_DELIVERY_ATTEMPTS} failed delivery attempts`);
   if (kept.length) notices.set(chatId, kept);
   else notices.delete(chatId);
+  // After the queue is updated, so a listener sees (and may change) the current state.
+  reportFailure(chatId, ids, "start_failed");
   return dropped;
 }
 
 /** Forget every notice for a chat (archived or deleted). Returns how many. */
 export function dropChatNotices(chatId: string): number {
-  const count = notices.get(chatId)?.length ?? 0;
+  const list = notices.get(chatId) ?? [];
   notices.delete(chatId);
-  return count;
+  reportFailure(
+    chatId,
+    list.map((notice) => notice.id),
+    "dropped",
+  );
+  return list.length;
 }
 
 /** Forget delivered notices by id. */
