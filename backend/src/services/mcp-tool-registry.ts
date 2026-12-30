@@ -205,6 +205,14 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
         required: false,
       },
       {
+        name: "questionRouting",
+        type: "enum",
+        description:
+          'Who answers the child\'s questions: "user" (default; this chat only sees them), "parent" (held for this chat to answer) or "parent_decides" (held for this chat, which may pass one to the user). Claude Code children only',
+        required: false,
+        enumValues: ["user", "parent", "parent_decides"],
+      },
+      {
         name: "provider",
         type: "enum",
         description: "Agent engine for the new session. Defaults to the engine this session is running on.",
@@ -445,7 +453,8 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
   {
     name: "list_pending_requests",
     qualifiedName: "mcp__callboard-tools__list_pending_requests",
-    description: 'List open tool-permission prompts of this chat\'s direct children that have "parent can answer" on, flagged canApprove.',
+    description:
+      'List what this chat\'s direct children wait on: permission prompts of children with "parent can answer" on (flagged canApprove), and every open question (with its routing and whether it is held for this chat) or plan review.',
     parameters: [],
     serverName: "callboard-tools",
     serverLabel: "Callboard Tools",
@@ -455,12 +464,15 @@ const CALLBOARD_TOOLS: McpToolDefinition[] = [
     name: "respond_to_request",
     qualifiedName: "mcp__callboard-tools__respond_to_request",
     description:
-      "Allow or deny a child chat's open permission prompt. Allow only where this chat itself allows the category; hard stops are for the user only.",
+      "Answer a child chat's open prompt: allow or deny a permission prompt (allow only where this chat itself allows the category; hard stops are for the user only), answer a question routed to this chat, or pass a held question to the user.",
     parameters: [
       { name: "chatId", type: "string", description: "The child chat whose prompt to answer", required: true },
       { name: "requestId", type: "string", description: "The open prompt's requestId", required: true },
-      { name: "allow", type: "boolean", description: "Allow (true) or deny (false)", required: true },
-      { name: "reason", type: "string", description: "Why — shown to the user, and to the child on a deny", required: true },
+      { name: "allow", type: "boolean", description: "Permission prompt: allow (true) or deny (false)", required: false },
+      { name: "reason", type: "string", description: "Permission prompt: why — shown to the user, and to the child on a deny", required: false },
+      { name: "answers", type: "object", description: "Question: answers keyed by the exact question text", required: false },
+      { name: "escalate", type: "boolean", description: 'Held question of a "parent_decides" child: pass it to the user', required: false },
+      { name: "note", type: "string", description: "With escalate: a short note shown to the user", required: false },
     ],
     serverName: "callboard-tools",
     serverLabel: "Callboard Tools",

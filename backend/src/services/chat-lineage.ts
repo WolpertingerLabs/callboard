@@ -2,6 +2,7 @@ import { withNativeCodexChats, readNativeLifecycle, createLifecycleBudget, type 
 import { chatFileService, type Chat } from "./chat-file-service.js";
 import { sessionRegistry } from "./session-registry.js";
 import { hasPendingRequest } from "./claude.js";
+import { isHeldForParent } from "./pending-requests.js";
 import type { AsideQuote, ChatTreeAncestor, ChatTreeNode, ChatTreeResponse } from "shared/types/index.js";
 import { ASIDE_ROLE, parseAsideQuotes } from "shared/types/index.js";
 import { createLogger } from "../utils/logger.js";
@@ -148,8 +149,11 @@ function chatStatus(chat: Chat): "ongoing" | "waiting" | "stopped" {
   // A pending request outranks "ongoing", as in the card rollup (card-rollup.ts):
   // a run blocked on a permission prompt or question is still registered, and
   // blocked-on-you is the state the tree must surface. Open (non-blocking)
-  // approvals count too — the human still has something to answer.
-  if (hasPendingRequest(chat.id) || hasPendingRequest(chat.session_id)) return "waiting";
+  // approvals count too — the human still has something to answer. A child's
+  // question held for its parent does not (parent-questions.ts): the human
+  // is not being asked yet, so the chat reads as running.
+  const waiting = (id: string) => hasPendingRequest(id) && !isHeldForParent(id);
+  if (waiting(chat.id) || waiting(chat.session_id)) return "waiting";
   if (sessionRegistry.has(chat.id) || sessionRegistry.has(chat.session_id)) return "ongoing";
   return "stopped";
 }

@@ -266,6 +266,22 @@ describe("parentAnswers", () => {
   });
 });
 
+describe("questionRouting", () => {
+  it("carries over to the chat that takes the original's slot: it answers to the same parent", async () => {
+    const parent = makeChat({});
+    const chat = makeChat({ parentChatId: parent.id, rootChatId: parent.id, chatRole: "subagent", questionRouting: "parent_decides" });
+    const res = await call("/:id/continue-from", chat.id, { timestamp: t(1) });
+    expect(metaOf(res.body.chat.id)).toMatchObject({ parentChatId: parent.id, questionRouting: "parent_decides" });
+  });
+
+  it("carries nothing for a chat whose questions go to the user", async () => {
+    const parent = makeChat({});
+    const chat = makeChat({ parentChatId: parent.id, rootChatId: parent.id, questionRouting: "bogus" });
+    const res = await call("/:id/continue-from", chat.id, { timestamp: t(1) });
+    expect(metaOf(res.body.chat.id)).not.toHaveProperty("questionRouting");
+  });
+});
+
 describe("gitTrail", () => {
   const trail = [{ cwd: "/repos/supersede-route.gone", repoPath: "/repos/supersede-route", branch: "feat/gone", firstSeen: t(0), lastSeen: t(1) }];
 

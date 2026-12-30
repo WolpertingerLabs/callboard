@@ -133,3 +133,27 @@ export function normalizeReviewSettings(value: unknown): PermissionReviewSetting
   const source = record(value);
   return { modelReview: source.modelReview === true, parentAnswers: source.parentAnswers === true };
 }
+
+/**
+ * Who handles a child chat's questions (`AskUserQuestion`), chosen by the
+ * parent that spawns it and stored in the child's metadata as
+ * `questionRouting` (absent = `"user"`). Separate from `parentAnswers`, which
+ * is about tool permissions. See backend/src/services/parent-questions.ts.
+ *
+ *  - `"user"` — the user is asked, as for any chat. The parent can see the
+ *    question but not answer it. The default.
+ *  - `"parent"` — the question is held for the parent, which answers it.
+ *  - `"parent_decides"` — the question is held for the parent, which answers
+ *    it or passes it to the user.
+ *
+ * Whatever the mode, the user can answer a held question too, and a parent
+ * that cannot answer (gone, stopped, out of time) hands it to the user.
+ */
+export type QuestionRouting = "user" | "parent" | "parent_decides";
+
+export const QUESTION_ROUTINGS: readonly QuestionRouting[] = ["user", "parent", "parent_decides"];
+
+/** Anything but a known mode reads as `"user"`: an unknown value must never hold a question back from the user. */
+export function normalizeQuestionRouting(value: unknown): QuestionRouting {
+  return value === "parent" || value === "parent_decides" ? value : "user";
+}
