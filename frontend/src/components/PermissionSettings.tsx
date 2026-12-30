@@ -1,6 +1,7 @@
 import { normalizePermissions } from "shared/types/permissions.js";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
 import { DefaultPermissions, PermissionLevel } from "../api";
+import type { QuestionRouting } from "../utils/questionRouting";
 
 interface PermissionSettingsProps {
   permissions: DefaultPermissions;
@@ -29,6 +30,54 @@ interface PermissionSettingsProps {
      */
     parent?: { available: boolean };
   };
+  /**
+   * "Questions from this chat" — who answers the chat's AskUserQuestions.
+   * Omit where it does not apply: a chat with no parent, or not on Claude Code.
+   */
+  questions?: {
+    value: QuestionRouting;
+    onChange: (next: QuestionRouting) => void;
+  };
+}
+
+const QUESTION_ROUTING_OPTIONS: { value: QuestionRouting; label: string; description: string }[] = [
+  { value: "user", label: "Ask me", description: "Questions come to you. The parent chat can see them." },
+  { value: "parent_decides", label: "Parent decides", description: "The parent chat answers, or passes the question to you." },
+  { value: "parent", label: "Parent answers", description: "The parent chat answers; you can still answer first." },
+];
+
+function QuestionRoutingRow({ value, onChange }: { value: QuestionRouting; onChange: (next: QuestionRouting) => void }) {
+  return (
+    <div data-testid="question-routing-settings" role="radiogroup" aria-label="Questions from this chat" style={{ marginTop: 12 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)", marginBottom: 2 }}>Questions from this chat</div>
+      {QUESTION_ROUTING_OPTIONS.map((option) => (
+        <label
+          key={option.value}
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            gap: 10,
+            padding: "8px 0",
+            borderBottom: "1px solid var(--border-light)",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="radio"
+            name="questionRouting"
+            value={option.value}
+            checked={value === option.value}
+            onChange={() => onChange(option.value)}
+            style={{ margin: "3px 0 0" }}
+          />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 500, fontSize: 14 }}>{option.label}</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{option.description}</div>
+          </div>
+        </label>
+      ))}
+    </div>
+  );
 }
 
 function ToggleRow({
@@ -129,7 +178,7 @@ function PermissionRow({
   );
 }
 
-export default function PermissionSettings({ permissions, onChange, title, provider, review }: PermissionSettingsProps) {
+export default function PermissionSettings({ permissions, onChange, title, provider, review, questions }: PermissionSettingsProps) {
   permissions = normalizePermissions(permissions);
   const updatePermission = (category: keyof DefaultPermissions, level: PermissionLevel) => {
     onChange({
@@ -239,6 +288,8 @@ export default function PermissionSettings({ permissions, onChange, title, provi
           )}
         </div>
       )}
+
+      {questions && <QuestionRoutingRow value={questions.value} onChange={questions.onChange} />}
 
       <div
         style={{

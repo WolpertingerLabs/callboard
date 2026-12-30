@@ -1,4 +1,5 @@
 import type { DefaultPermissions, EffortLevel, QueueItemImage, UiAgentProviderKind } from "shared/types/index.js";
+import type { QuestionRouting } from "../utils/questionRouting";
 
 /** An optimistic message with attached files, as carried in router state. */
 export interface InFlightHandoff {
@@ -41,6 +42,8 @@ export interface ChatRouteState {
   modelReview?: boolean;
   /** Offer a new linked chat's permission prompts to its parent too. Only meaningful with `parentChatId`. */
   parentAnswers?: boolean;
+  /** Who answers a new linked chat's questions (absent = the user). Only meaningful with `parentChatId`. */
+  questionRouting?: QuestionRouting;
   /**
    * The space a new chat is filed into, as picked on the New Chat panel.
    * Absent falls back to the tab's active space. Ignored by the server when

@@ -10,6 +10,7 @@ import type {
   SandboxProfileBuildReview,
 } from "shared/types/index.js";
 import type { ContinueInterruptedResponse, DismissInterruptedResponse, InterruptedRunsResponse } from "shared/types/interruptedRuns.js";
+import type { QuestionRoute, QuestionRouting } from "./utils/questionRouting";
 import { DEFAULT_VOICE_MODEL, type TranscribeResponse, type VoiceModelsResponse } from "shared/types/voice.js";
 import {
   DEFAULT_READ_ALOUD_MODEL,
@@ -578,7 +579,11 @@ export async function regenerateChatTitle(id: string): Promise<{ title: string }
   return request(`/chats/${seg(id)}/regenerate-title`, { method: "POST", error: "Failed to regenerate chat title" });
 }
 
-export async function updateChatPermissions(id: string, permissions: DefaultPermissions, review?: Partial<PermissionReviewSettings>): Promise<Chat> {
+export async function updateChatPermissions(
+  id: string,
+  permissions: DefaultPermissions,
+  review?: Partial<PermissionReviewSettings> & { questionRouting?: QuestionRouting },
+): Promise<Chat> {
   return request(`/chats/${seg(id)}/permissions`, {
     method: "PATCH",
     json: { defaultPermissions: normalizePermissions(permissions), ...review },
@@ -1214,6 +1219,11 @@ export interface PendingAction {
   reviewerVerdict?: "escalate" | "kill";
   /** Parent chat this prompt was also offered to; first answer wins. */
   offeredToParent?: string;
+  /**
+   * A child chat's question routed to (or through) its parent chat. Absent from
+   * daemons that predate parent question routing; read with `readQuestionRoute`.
+   */
+  questionRoute?: QuestionRoute;
   /** True when reconstructed from message history (no live backend session) */
   stale?: boolean;
 }
