@@ -35,6 +35,7 @@ const { initSessionCompletionHandler } = await import("./session-completion-hand
 const { flagged: restartFlagged } = await import("./interrupted-runs-state.js");
 const { enqueueChatNotice, dropChatNotices, recordNoticeDeliveryFailure } = await import("./chat-notices.js");
 const { createApiProfile, updateApiProfile } = await import("./api-profiles.js");
+const { continueAcrossProfilesRefusal } = await import("./api-profile-choice.js");
 const { ROLLUP_DEPS } = await import("./card-rollup.js");
 const { buildChatTree } = await import("./chat-lineage.js");
 const { openHumanApproval, clearOpenApprovalsForTest } = await import("./pending-requests.js");
@@ -598,7 +599,9 @@ describe("the parent's session stopping", () => {
     ask("child");
     stopParent({ startFailed: true });
     await flush();
-    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({ escalation: { reason: pq.FALLBACK_TEXT.parent_unreachable } });
+    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({
+      escalation: { reason: pq.FALLBACK_TEXT.parent_unreachable + pq.STILL_ANSWERABLE_SUFFIX },
+    });
     expect(peekChatNotices("parent")).toHaveLength(0);
   });
 
@@ -688,7 +691,7 @@ describe("a wake that cannot reach the parent hands the question to the user at 
     await flush();
     expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({
       heldForParent: false,
-      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.parent_unreachable },
+      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.parent_unreachable + pq.STILL_ANSWERABLE_SUFFIX },
     });
     expect(listAwaitingChatIds()).toContain("child");
     expect(vi.getTimerCount()).toBe(0); // the deadline went with the hold
@@ -979,5 +982,153 @@ describe("hardening", () => {
     expect(result.updatedInput.annotations[SECRET_QUESTION]).toEqual({ notes: "Answered by your parent chat parent on the user's behalf — not by the user" });
     expect(result.updatedInput.annotations.other).toEqual({ notes: "kept" });
     expect(Object.keys(result.updatedInput.annotations).sort()).toEqual([SECRET_QUESTION, "other"].sort());
+  });
+});
+
+describe("round 2: a kept stop whose new start is abandoned", () => {
+  const stopParent = () => sessionRegistry.emit("change", { event: "session_stopped", chatId: "parent" });
+  /** The reviewer's N1: a told parent is stopped by sendMessage's stopSession, the stop is kept, and the new start fails before register. */
+  async function keptThenAbandoned(opts: { told?: boolean; anotherStart?: boolean } = {}) {
+    if (opts.told !== false) await list("parent");
+    stopParent();
+    const token = sessionRegistry.markStarting("parent");
+    await flush();
+    expect(isHeldForParent("child")).toBe(true); // kept
+    const other = opts.anotherStart ? sessionRegistry.markStarting("parent") : undefined;
+    sessionRegistry.clearStarting("parent", token);
+    sessionRegistry.notifyStartAbandoned("parent");
+    await flush();
+    return () => other && sessionRegistry.clearStarting("parent", other);
+  }
+
+  it("N1: the abandoned start re-runs the stop decision — told, so it goes to the user now, not at the deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { events } = ask("child");
+    await keptThenAbandoned();
+    expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({
+      heldForParent: false,
+      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.parent_did_not_answer + pq.STILL_ANSWERABLE_SUFFIX },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the wake notice already taken (not told otherwise) decides the same way", async () => {
+    ask("child");
+    removeChatNotices("parent", [peekChatNotices("parent")[0].id]); // delivered: its turn is the one now stopping
+    await keptThenAbandoned({ told: false });
+    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({
+      escalation: { reason: pq.FALLBACK_TEXT.parent_did_not_answer + pq.STILL_ANSWERABLE_SUFFIX },
+    });
+  });
+
+  it("the user having stopped it by then: parent_stopped", async () => {
+    ask("child");
+    await list("parent");
+    stopParent();
+    const token = sessionRegistry.markStarting("parent");
+    await flush();
+    chatFileService.markStoppedByUser("parent");
+    sessionRegistry.clearStarting("parent", token);
+    sessionRegistry.notifyStartAbandoned("parent");
+    await flush();
+    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({ escalation: { reason: pq.FALLBACK_TEXT.parent_stopped } });
+  });
+
+  it("another start still on the parent keeps it held for that one", async () => {
+    ask("child");
+    const release = await keptThenAbandoned({ anotherStart: true });
+    try {
+      expect(isHeldForParent("child")).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
+  it("an abandoned start on the parent with no kept stop changes nothing", async () => {
+    ask("child");
+    await list("parent");
+    sessionRegistry.notifyStartAbandoned("parent");
+    await flush();
+    expect(isHeldForParent("child")).toBe(true);
+  });
+
+  it("only an abandoned start on the parent itself re-decides", async () => {
+    ask("child");
+    await list("parent");
+    stopParent();
+    const token = sessionRegistry.markStarting("parent");
+    await flush();
+    sessionRegistry.clearStarting("parent", token);
+    sessionRegistry.notifyStartAbandoned("other");
+    await flush();
+    expect(isHeldForParent("child")).toBe(true);
+    sessionRegistry.notifyStartAbandoned("parent");
+    await flush();
+    expect(isHeldForParent("child")).toBe(false);
+  });
+});
+
+describe("round 2: parent_unreachable's text and the notice queue cap", () => {
+  it("a wake notice pushed out of the parent's full queue is reported, and the question goes to the user — saying the parent can still answer", () => {
+    const { events } = ask("child");
+    const wake = peekChatNotices("parent")[0].id;
+    for (let i = 0; i < 20; i++) enqueueChatNotice("parent", `filler ${i}`);
+    expect(peekChatNotices("parent").map((n) => n.id)).not.toContain(wake);
+    expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({
+      heldForParent: false,
+      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.parent_unreachable + pq.STILL_ANSWERABLE_SUFFIX },
+    });
+  });
+
+  it("parent_unreachable does not claim the parent can still answer when its live mode is user", () => {
+    const { events } = ask("child");
+    setRouting("child", "user"); // live, before any reconcile
+    dropChatNotices("parent");
+    expect(questionEvents(events).at(-1)!.questionRoute!.escalation!.reason).toBe(pq.FALLBACK_TEXT.parent_unreachable);
+  });
+});
+
+describe("round 2: questionContentRefusal's read half on its own", () => {
+  it("refuses when only the read check does (shared contained origin, both on Default)", () => {
+    const origin = createApiProfile("claude-code", { name: "PQ origin" });
+    const ref = { provider: "claude-code" as const, id: origin.id };
+    const parent = { provider: "claude-code", apiProfileId: undefined, contentOrigin: ref };
+    const child = { provider: "claude-code", apiProfileId: undefined, contentOrigin: ref };
+    expect(continueAcrossProfilesRefusal(parent, child)).toBeUndefined(); // the hand-off half allows it
+    expect(pq.questionContentRefusal(parent, child)).toBeDefined();
+  });
+});
+
+describe("round 2: detaching a child whose question is with the user", () => {
+  it("re-sends it without questionRoute, so the tab drops the parent line", async () => {
+    setRouting("child", undefined);
+    const { events, requestId } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ mode: "user" });
+    expect(pq.detachChildQuestions(["child"])).toBe(1);
+    const last = questionEvents(events).at(-1)!;
+    expect(questionEvents(events)).toHaveLength(2);
+    expect(last).toMatchObject({ requestId: requestId(), questions: QUESTIONS });
+    expect(last).not.toHaveProperty("questionRoute");
+    expect(pendingRequests.get("child")?.eventData).not.toHaveProperty("questionRoute");
+    expect((await list("parent")).requests).toEqual([]);
+    // Idempotent: a second detach sends nothing.
+    pq.detachChildQuestions(["child"]);
+    expect(questionEvents(events)).toHaveLength(2);
+  });
+
+  it("a held question still goes to the user with the detached reason", () => {
+    const { events } = ask("child");
+    pq.detachChildQuestions(["child"]);
+    expect(questionEvents(events)).toHaveLength(2);
+    expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({ escalation: { reason: pq.FALLBACK_TEXT.detached } });
+  });
+
+  it("a plan review is never re-sent as a question (detach or supersede)", () => {
+    writeChat("parent2", { title: "parent v2", defaultPermissions: ALLOW_ALL, parentChatId: "root" });
+    const { events } = ask("child", { toolName: "ExitPlanMode", input: { plan: "1. do it" } });
+    expect(pq.repointQuestionParent(["parent"], "parent2")).toBe(1);
+    pq.detachChildQuestions(["child"]);
+    expect(questionEvents(events)).toHaveLength(0);
+    expect(events.filter((e) => e.type === "plan_review")).toHaveLength(1);
   });
 });

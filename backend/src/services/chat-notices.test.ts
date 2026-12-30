@@ -37,8 +37,17 @@ const { sessionRegistry } = await import("./session-registry.js");
 const { chatFileService } = await import("./chat-file-service.js");
 vi.spyOn(chatFileService, "getChat").mockImplementation((id: string) => (existing.chats.has(id) ? ({ id } as never) : null));
 const { initSessionCompletionHandler, setIdleDeliveryHook } = await import("./session-completion-handler.js");
-const { enqueueChatNotice, peekChatNotices, clearChatNoticesForTest, claimRideAlongNotices, prependToPrompt, RIDE_ALONG_HEADER, MAX_NOTICE_DELIVERY_ATTEMPTS } =
-  await import("./chat-notices.js");
+const {
+  enqueueChatNotice,
+  peekChatNotices,
+  clearChatNoticesForTest,
+  claimRideAlongNotices,
+  prependToPrompt,
+  RIDE_ALONG_HEADER,
+  MAX_NOTICE_DELIVERY_ATTEMPTS,
+  onNoticeDeliveryFailure,
+  dropChatNotices,
+} = await import("./chat-notices.js");
 const { EventEmitter } = await import("events");
 
 async function drain(iterable: AsyncIterable<{ message: { content: unknown } }>): Promise<string> {
@@ -221,4 +230,47 @@ it(`gives up on a notice after ${MAX_NOTICE_DELIVERY_ATTEMPTS} failed deliveries
   }
   expect(peekChatNotices("stuck-chat")).toEqual([]);
   expect(sent).toEqual([]);
+});
+
+it("reports failures to listeners: a start that fails, a queue over its cap, a drop — with the notice ids concerned", async () => {
+  const reports: Array<{ chatId: string; ids: readonly string[]; how: string }> = [];
+  const off = onNoticeDeliveryFailure((chatId, ids, how) => reports.push({ chatId, ids: [...ids], how }));
+  try {
+    // A wake whose start throws.
+    failingSends.add("stuck-chat");
+    const stuck = enqueueChatNotice("stuck-chat", "wake", { wake: true });
+    await settle();
+    expect(reports).toEqual([{ chatId: "stuck-chat", ids: [stuck.id], how: "start_failed" }]);
+
+    // Over the per-chat cap (20): the oldest is dropped and reported, synchronously.
+    reports.length = 0;
+    active.add("busy-chat");
+    const first = enqueueChatNotice("busy-chat", "n0");
+    for (let i = 1; i < 20; i++) enqueueChatNotice("busy-chat", `n${i}`);
+    expect(reports).toEqual([]);
+    enqueueChatNotice("busy-chat", "n20");
+    expect(reports).toEqual([{ chatId: "busy-chat", ids: [first.id], how: "dropped" }]);
+    expect(peekChatNotices("busy-chat")).toHaveLength(20);
+
+    // Dropped wholesale (archived or deleted).
+    reports.length = 0;
+    const remaining = peekChatNotices("busy-chat").map((n) => n.id);
+    expect(dropChatNotices("busy-chat")).toBe(20);
+    expect(reports).toEqual([{ chatId: "busy-chat", ids: remaining, how: "dropped" }]);
+
+    // A listener that throws never breaks the queue or the other listeners.
+    reports.length = 0;
+    const offThrowing = onNoticeDeliveryFailure(() => {
+      throw new Error("boom");
+    });
+    try {
+      enqueueChatNotice("busy-chat", "x");
+      expect(dropChatNotices("busy-chat")).toBe(1);
+      expect(reports).toHaveLength(1);
+    } finally {
+      offThrowing();
+    }
+  } finally {
+    off();
+  }
 });
