@@ -1,6 +1,7 @@
 import { originatingChatView } from "../utils/chat-view.js";
 import { mostPermissiveLevel, normalizePermissions } from "shared/types/permissions.js";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
+import { normalizeQuestionRouting, type QuestionRouting } from "shared/types/permissions.js";
 import ComputerUseHeader from "../components/ComputerUseHeader";
 import { usePendingFeedback } from "../hooks/usePendingFeedback";
 import { useComputerUseController } from "../hooks/useComputerUseController";
@@ -450,6 +451,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   // honored on creation; the chat's permissions modal edits it afterwards.
   const newChatModelReview = routeState.modelReview;
   const newChatParentAnswers = routeState.parentAnswers;
+  const newChatQuestionRouting = routeState.questionRouting;
   // Parentage-tree linkage for new chats spawned from an existing chat or
   // card. Forwarded to the new-chat request so
   // the backend stamps parentChatId/rootChatId.
@@ -690,6 +692,16 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   const [chatPermissions, setChatPermissions] = useState<DefaultPermissions | null>(null);
   // Saved from the permissions modal; overrides the (possibly stale) chat record until navigation.
   const [chatReview, setChatReview] = useState<PermissionReviewSettings | null>(null);
+  // Same, for who answers this chat's questions (absent = the chat record's, "user" when unset).
+  const [chatQuestionRouting, setChatQuestionRouting] = useState<QuestionRouting | null>(null);
+  // The override only bridges the gap until the chat record catches up: once
+  // the stored value changes (this save landing, or another tab's), the record
+  // wins again, so the modal never shows a choice that is no longer stored.
+  const [questionRoutingSeen, setQuestionRoutingSeen] = useState(chatMeta.questionRouting);
+  if (questionRoutingSeen !== chatMeta.questionRouting) {
+    setQuestionRoutingSeen(chatMeta.questionRouting);
+    setChatQuestionRouting(null);
+  }
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
@@ -1028,6 +1040,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   useEffect(() => {
     setChatPermissions(null);
     setChatReview(null);
+    setChatQuestionRouting(null);
     // Reset per-run cost too. The next message_complete on this chat will
     // repopulate; without the reset, switching chats would show the prior
     // chat's spend until a new run completes.
@@ -2127,6 +2140,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
                     reviewerNotes: event.reviewerNotes,
                     reviewerVerdict: event.reviewerVerdict,
                     offeredToParent: event.offeredToParent,
+                    questionRoute: event.questionRoute,
                   },
                   true,
                 );
@@ -3303,6 +3317,10 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
             requestBody.parentChatId = newChatParentId;
             if (newChatParentAnswers === true) {
               requestBody.parentAnswers = true;
+            }
+            // "user" is the default, so only a parent-routed choice is sent.
+            if (newChatQuestionRouting && normalizeQuestionRouting(newChatQuestionRouting) !== "user") {
+              requestBody.questionRouting = normalizeQuestionRouting(newChatQuestionRouting);
             }
           }
           // The route answers only once the worktree exists, so the wait for
@@ -6027,6 +6045,7 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
           onRespond={handleRespond}
           agentName={providerDisplayName}
           approveLocked={approveLocked}
+          onOpenChat={(chatId) => navigate(`/chat/${encodeURIComponent(chatId)}`)}
         />
       )}
       {/* Wrap the composer in a positioned container so the model/effort
@@ -6373,6 +6392,8 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
         review={chatReview ?? chatMeta.review}
         hasParent={!!chatMeta.parentChatId}
         onReviewChange={setChatReview}
+        questionRouting={chatQuestionRouting ?? chatMeta.questionRouting ?? "user"}
+        onQuestionRoutingChange={setChatQuestionRouting}
         folder={!id ? folder : chat?.folder}
       />
 

@@ -10,6 +10,7 @@ import {
 import MarkdownRenderer from "./MarkdownRenderer";
 import SandboxProfileProposalCard, { promptProfileProposal } from "./SandboxProfileProposalCard";
 import type { PendingAction } from "../api";
+import { readQuestionRoute, type QuestionRoute } from "../utils/questionRouting";
 
 /**
  * How the daemon runs the sandbox this prompt is about (`input.sandbox`), read
@@ -73,6 +74,54 @@ interface Props {
    * Set by the chat page (`usePendingFeedback`); clears itself.
    */
   approveLocked?: boolean;
+  /** Open another chat (the parent a question is routed to). Without it, the parent is named but not linked. */
+  onOpenChat?: (chatId: string) => void;
+}
+
+const HELD_TEXT: Record<"parent" | "parent_decides", string> = {
+  parent_decides: "Held for the parent chat — it will answer or pass it to you. You can answer now instead.",
+  parent: "Routed to the parent chat, which answers this chat's questions. You can answer now instead.",
+};
+
+/**
+ * What a child chat's question card says about its parent chat
+ * (`questionRoute`). Nothing at all without a route: an older daemon, or a chat
+ * with no parent, gets today's card unchanged.
+ */
+function QuestionRouteNotice({ route, onOpenChat }: { route: QuestionRoute | undefined; onOpenChat?: (chatId: string) => void }) {
+  if (!route) return null;
+  const parentLink = onOpenChat && (
+    <button type="button" data-testid="question-route-parent-link" onClick={() => onOpenChat(route.parentChatId)} style={linkBtn}>
+      Open parent chat
+    </button>
+  );
+  if (route.heldForParent) {
+    return (
+      <div data-testid="question-route-held" style={heldBannerStyle}>
+        {HELD_TEXT[route.mode === "parent" ? "parent" : "parent_decides"]} {parentLink}
+      </div>
+    );
+  }
+  if (route.escalation) {
+    const { by, reason, note } = route.escalation;
+    return (
+      <div data-testid="question-route-escalated" style={{ ...notesStyle, flexShrink: 0 }}>
+        {reason && <div>{reason}</div>}
+        {by === "parent" && note && (
+          <div data-testid="question-route-parent-note" style={{ marginTop: reason ? 6 : 0, color: "var(--text)" }}>
+            <span style={{ fontWeight: 600 }}>Note from the parent chat: </span>
+            {note}
+          </div>
+        )}
+        {parentLink && <div style={{ marginTop: 4 }}>{parentLink}</div>}
+      </div>
+    );
+  }
+  return (
+    <div data-testid="question-route-visible" style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 8, flexShrink: 0 }}>
+      Your parent chat can see this question. {parentLink}
+    </div>
+  );
 }
 
 export default function FeedbackPanel(props: Props) {
@@ -83,7 +132,7 @@ export default function FeedbackPanel(props: Props) {
     </fieldset>
   );
 }
-function FeedbackContent({ action, onRespond, agentName = "Claude", approveLocked = false }: Props) {
+function FeedbackContent({ action, onRespond, agentName = "Claude", approveLocked = false, onOpenChat }: Props) {
   const [answers, setAnswers] = useState<Record<number, string | string[]>>({});
   const [otherText, setOtherText] = useState<Record<number, string>>({});
   const [planExpanded, setPlanExpanded] = useState(false);
@@ -262,6 +311,11 @@ function FeedbackContent({ action, onRespond, agentName = "Claude", approveLocke
     return (
       <div style={questionPanelStyle}>
         <div style={{ fontSize: 13, color: "var(--text-muted)", marginBottom: 8, flexShrink: 0 }}>{agentName} is asking</div>
+        {/* One live region for the card's life, so a held → escalated change
+            (same request, same mounted card) is announced. */}
+        <div role="status" data-testid="question-route-status" style={{ flexShrink: 0 }}>
+          <QuestionRouteNotice route={readQuestionRoute(action.questionRoute)} onOpenChat={onOpenChat} />
+        </div>
         <div style={questionScrollArea}>
           {questions.map((q, qi) => (
             <div key={qi} style={{ marginBottom: 12 }}>
@@ -458,6 +512,27 @@ const questionScrollArea: React.CSSProperties = {
   minHeight: 0,
   marginBottom: 8,
   WebkitOverflowScrolling: "touch",
+};
+
+const heldBannerStyle: React.CSSProperties = {
+  fontSize: 13,
+  color: "var(--text)",
+  background: "var(--info-bg)",
+  border: "1px solid var(--accent)",
+  borderRadius: 6,
+  padding: "8px 10px",
+  marginBottom: 8,
+  flexShrink: 0,
+};
+
+const linkBtn: React.CSSProperties = {
+  background: "none",
+  border: "none",
+  padding: 0,
+  font: "inherit",
+  color: "var(--accent-text)",
+  textDecoration: "underline",
+  cursor: "pointer",
 };
 
 const preStyle: React.CSSProperties = {

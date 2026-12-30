@@ -74,6 +74,12 @@ describe("parseChatMeta", () => {
     expect(parseChatMeta(JSON.stringify({ modelReview: null })).review).toBeUndefined();
   });
 
+  it("reads who answers the chat's questions, omitting the default and anything unknown", () => {
+    expect(parseChatMeta(JSON.stringify({ questionRouting: "parent" })).questionRouting).toBe("parent");
+    expect(parseChatMeta(JSON.stringify({ questionRouting: "parent_decides" })).questionRouting).toBe("parent_decides");
+    for (const value of ["user", "robots", true, null]) expect(parseChatMeta(JSON.stringify({ questionRouting: value })).questionRouting).toBeUndefined();
+  });
+
   it("drops fields of the wrong type rather than passing them on", () => {
     const meta = parseChatMeta(JSON.stringify({ provider: 7, jobRunId: 1, parentChatId: {}, acpProviderId: false, model: null, effort: 3, agentAlias: [] }));
     expect(meta).toEqual(parseChatMeta("{}"));

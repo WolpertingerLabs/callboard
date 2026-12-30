@@ -7,6 +7,7 @@ import RepoConfigNotice from "./RepoConfigNotice";
 import type { DefaultPermissions } from "../api";
 import type { PermissionReviewSettings } from "shared/types/permissions.js";
 import { updateChatPermissions } from "../api";
+import type { QuestionRouting } from "shared/types/permissions.js";
 import { errorMessage } from "../utils/errorMessage";
 import { emitComputerControlSettled } from "../utils/computerControlEvents";
 
@@ -23,6 +24,12 @@ interface ChatPermissionsModalProps {
   /** Whether the chat has a parent — "Parent can answer" is greyed without one. */
   hasParent?: boolean;
   onReviewChange?: (review: PermissionReviewSettings) => void;
+  /**
+   * Who answers the chat's questions. The control renders only for an existing
+   * chat with a parent on Claude Code (the only harness with AskUserQuestion routing).
+   */
+  questionRouting?: QuestionRouting;
+  onQuestionRoutingChange?: (routing: QuestionRouting) => void;
   /** The folder the chat runs in, for the repository Claude config notice. */
   folder?: string;
 }
@@ -39,10 +46,13 @@ export default function ChatPermissionsModal({
   review = REVIEW_OFF,
   hasParent = false,
   onReviewChange,
+  questionRouting = "user",
+  onQuestionRoutingChange,
   folder,
 }: ChatPermissionsModalProps) {
   const [localPermissions, setLocalPermissions] = useState<DefaultPermissions>(() => normalizePermissions(permissions));
   const [localReview, setLocalReview] = useState<PermissionReviewSettings>(review);
+  const [localQuestionRouting, setLocalQuestionRouting] = useState<QuestionRouting>(questionRouting);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -51,11 +61,14 @@ export default function ChatPermissionsModal({
     if (isOpen) {
       setLocalPermissions(normalizePermissions(permissions));
       setLocalReview(review);
+      setLocalQuestionRouting(questionRouting);
       setError(null);
     }
     // `review` is compared by value: a fresh object with the same flags must not reset edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, permissions, review.modelReview, review.parentAnswers]);
+  }, [isOpen, permissions, review.modelReview, review.parentAnswers, questionRouting]);
+
+  const showQuestionRouting = !!chatId && hasParent && provider === "claude-code";
 
   if (!isOpen) return null;
 
@@ -70,9 +83,10 @@ export default function ChatPermissionsModal({
         // effect above re-seeds both whenever `review` changes): another tab
         // (remote access makes two tabs the normal case) may have changed the
         // other one since, and re-sending this tab's copy would flip it back.
-        const reviewDelta: Partial<PermissionReviewSettings> = {
+        const reviewDelta: Partial<PermissionReviewSettings> & { questionRouting?: QuestionRouting } = {
           ...(localReview.modelReview !== review.modelReview && { modelReview: localReview.modelReview }),
           ...(localReview.parentAnswers !== review.parentAnswers && { parentAnswers: localReview.parentAnswers }),
+          ...(localQuestionRouting !== questionRouting && { questionRouting: localQuestionRouting }),
         };
         await updateChatPermissions(chatId, localPermissions, reviewDelta);
         // A permission change withdraws open computer-control requests (on the
@@ -80,6 +94,7 @@ export default function ChatPermissionsModal({
         emitComputerControlSettled(chatId);
         onPermissionsChange(localPermissions);
         onReviewChange?.(localReview);
+        if (localQuestionRouting !== questionRouting) onQuestionRoutingChange?.(localQuestionRouting);
         onClose();
       } catch (err: unknown) {
         setError(errorMessage(err, "Failed to save permissions"));
@@ -102,7 +117,8 @@ export default function ChatPermissionsModal({
     localPermissions.computerControl !== normalizePermissions(permissions).computerControl ||
     localPermissions.sandboxControl !== normalizePermissions(permissions).sandboxControl ||
     localReview.modelReview !== review.modelReview ||
-    localReview.parentAnswers !== review.parentAnswers;
+    localReview.parentAnswers !== review.parentAnswers ||
+    localQuestionRouting !== questionRouting;
 
   return (
     <ModalOverlay onClose={onClose}>
@@ -154,6 +170,7 @@ export default function ChatPermissionsModal({
             title={chatId ? "Permissions for This Chat" : "Default Permissions for New Chat"}
             provider={provider}
             {...(chatId && { review: { value: localReview, onChange: setLocalReview, parent: { available: hasParent || localReview.parentAnswers } } })}
+            {...(showQuestionRouting && { questions: { value: localQuestionRouting, onChange: setLocalQuestionRouting } })}
           />
           {folder && <RepoConfigNotice folder={folder} codeExecution={localPermissions.codeExecution} provider={provider} existingChat={!!chatId} inDialog />}
         </div>
