@@ -42,7 +42,7 @@ import type { RepoLockdownSettings } from "./repo-config-trust.js";
 import { ClaudeSpawner, repoConfigContributor } from "./claude-spawn-options.js";
 import { apiProfileContributor } from "./api-profile-spawn.js";
 import type { ApiProfileRef } from "shared/types/index.js";
-import { chatContentOrigin } from "./api-profile-choice.js";
+import { chatContentOrigin, type ContentSource } from "./api-profile-choice.js";
 import { protectedPathsContributor, withProtectedPathGate } from "./claude-protected-paths.js";
 import { buildCodexExtras, buildPiExtras, type ProviderOptionsContext } from "./provider-session-options.js";
 import { buildAgentToolsSpec, setMessageSender } from "./agent-tools.js";
@@ -92,7 +92,13 @@ import {
 import { startReviewAudit, type PermissionAuditHooks, type ReviewAuditResult, type ReviewAuditTrace } from "./permission-review-audit.js";
 import { redactToolInputForReview } from "./tool-input-redaction.js";
 import { notifyParentOfChildPrompt } from "./parent-answers.js";
-import { activateChildQuestionRoute, disposeChildQuestionRoute, prepareChildQuestionRoute, questionRouteWire } from "./parent-questions.js";
+import {
+  activateChildQuestionRoute,
+  contentSourceForPolicy,
+  disposeChildQuestionRoute,
+  prepareChildQuestionRoute,
+  questionRouteWire,
+} from "./parent-questions.js";
 import { resolveParentage, walkToRootId } from "./chat-lineage.js";
 import { answeringParentFor } from "./superseded-parent.js";
 import { asideInstructionFor } from "./aside.js";
@@ -501,6 +507,12 @@ export interface PermissionReviewHooks {
    * `AskUserQuestion`. Absent or throwing reads as `"user"`.
    */
   getQuestionRouting?: () => QuestionRouting;
+  /**
+   * The chat's live content lineage (engine, API profile, content origin),
+   * for the contentPolicy check on routing a question to the parent. Absent or
+   * throwing: the check runs only when the parent lists or answers.
+   */
+  getContentSource?: () => ContentSource | undefined;
   cwd: string;
   /**
    * The chat's own settings, resolved per review (see ReviewOptions.settings).
@@ -920,7 +932,21 @@ export function buildAskChain(emitter: EventEmitter, getTrackingId: () => string
       const requestId = randomUUID();
       const route =
         questionKind && questionParent
-          ? prepareChildQuestionRoute({ requestId, kind: questionKind, parentChatId: questionParent, mode: questionMode, getChildKey: getTrackingId, emitter })
+          ? prepareChildQuestionRoute({
+              requestId,
+              kind: questionKind,
+              parentChatId: questionParent,
+              mode: questionMode,
+              getChildKey: getTrackingId,
+              emitter,
+              getChildSource: () => {
+                try {
+                  return review?.getContentSource?.();
+                } catch {
+                  return undefined;
+                }
+              },
+            })
           : undefined;
       const questionRoute = route && questionKind === "question" ? questionRouteWire(route) : undefined;
       // Every way this prompt settles also ends its routing (timer, notice):
@@ -2051,6 +2077,7 @@ async function runSendMessage(opts: SendMessageOptions, startToken: symbol | und
     getSettings: () => normalizeReviewSettings(readLiveMetadataStrict()),
     // Strict too: a failed read throws, and the ask chain then leaves the question with the user.
     getQuestionRouting: () => normalizeQuestionRouting(readLiveMetadataStrict().questionRouting),
+    getContentSource: () => contentSourceForPolicy(readLiveMetadataStrict()),
     getParentChatId: () => {
       const parent = readLiveMetadata().parentChatId;
       if (typeof parent !== "string" || !parent) return undefined;

@@ -31,7 +31,7 @@ import { getGitInfo, resolveWorktreeToMainRepoCached, type GitInfo } from "../ut
 import { parseChatMetadata } from "../utils/chat-metadata.js";
 import { apiProfileRefusal, resolveApiProfileSelection, resolveEffectiveSettings } from "../services/effective-settings.js";
 import { implicitHandoffError, isNamedApiProfile } from "../services/api-profile-choice.js";
-import { DEFAULT_API_PROFILE_ID, QUESTION_ROUTINGS } from "shared/types/index.js";
+import { DEFAULT_API_PROFILE_ID, QUESTION_ROUTINGS, type QuestionRouting } from "shared/types/index.js";
 import { reconcileChildQuestionRouting } from "../services/parent-questions.js";
 import { SessionRoutingError } from "../agents/ports/SessionProvider.js";
 import { readChatSessionMessages, withSessionProvider, withSessionProviderMeta, findChat } from "../utils/chat-lookup.js";
@@ -3183,13 +3183,13 @@ chatsRouter.patch("/:id/permissions", (req, res) => {
             },
             modelReview: { type: "boolean", description: "Screen permission asks with the model safety reviewer before a person sees them. Omit to keep the stored value." },
             parentAnswers: { type: "boolean", description: "Also offer permission prompts to the parent chat. Omit to keep the stored value." },
-            questionRouting: { type: "string", enum: ["user", "parent", "parent_decides"], description: "Who answers this chat's questions (AskUserQuestion): user, parent (held for the parent chat) or parent_decides (held for the parent, which may pass one to the user). Changing it to user hands any question held for the parent to the user now. Omit to keep the stored value." }
+            questionRouting: { type: "string", enum: ["user", "parent", "parent_decides"], description: "Who answers this chat's questions (AskUserQuestion): user, parent (held for the parent chat) or parent_decides (held for the parent, which may pass one to the user). Changing it to user hands any question held for the parent to the user now. A Codex or pi chat, or one with no parent, stores user instead, and the response carries a questionRoutingNote saying why. Omit to keep the stored value." }
           }
         }
       }
     }
   } */
-  /* #swagger.responses[200] = { description: "Updated chat" } */
+  /* #swagger.responses[200] = { description: "Updated chat, plus questionRoutingNote when the requested questionRouting was stored as user" } */
   /* #swagger.responses[400] = { description: "Invalid request body" } */
   /* #swagger.responses[403] = { description: "Changing browserControl, computerControl or sandboxControl from a bearer key or a cross-origin request" } */
   /* #swagger.responses[409] = { description: "A request that changes computerControl to ask/allow without a browserControl key (an older tab, from before the axes were split); nothing is applied" } */
@@ -3317,18 +3317,32 @@ chatsRouter.patch("/:id/permissions", (req, res) => {
     ] as const) {
       if (value !== undefined) fields[key] = value ? true : null;
     }
-    if (questionRouting !== undefined) fields.questionRouting = questionRouting === "user" ? null : questionRouting;
+    // Same rule as start_chat_session: only a Claude Code chat with a parent
+    // asks questions a parent could answer. Anything else stores "user" and
+    // says why, rather than keeping a mode that would never apply.
+    const routingProvider = typeof meta.provider === "string" && meta.provider ? meta.provider : "claude-code";
+    const hasParent = typeof meta.parentChatId === "string" && meta.parentChatId !== "";
+    const appliedRouting: string | undefined =
+      questionRouting === undefined || questionRouting === "user" || (routingProvider === "claude-code" && hasParent) ? questionRouting : "user";
+    const questionRoutingNote =
+      appliedRouting === questionRouting
+        ? undefined
+        : routingProvider !== "claude-code"
+          ? `questionRouting "${questionRouting}" was not applied: a ${routingProvider} chat has no question tool, so it never asks one. Stored "user".`
+          : `questionRouting "${questionRouting}" was not applied: this chat has no parent chat to answer its questions. Stored "user".`;
+    if (appliedRouting !== undefined) fields.questionRouting = appliedRouting === "user" ? null : appliedRouting;
     if (writeQuietMetadata(chat, fields) === "unwritten") {
       return res.status(500).json({ error: "Failed to update permissions" });
     }
     // An open question held for the parent follows the new setting now: to
     // the user when it is "user" (never left held under a setting that says otherwise).
-    if (questionRouting !== undefined) {
-      reconcileChildQuestionRouting([chat.id, ...(chat.session_id && chat.session_id !== chat.id ? [chat.session_id] : [])], questionRouting);
+    if (appliedRouting !== undefined) {
+      reconcileChildQuestionRouting([chat.id, ...(chat.session_id && chat.session_id !== chat.id ? [chat.session_id] : [])], appliedRouting as QuestionRouting);
     }
 
     clearListCaches();
-    res.json(findChat(chat.id, false) ?? chat);
+    const updated = findChat(chat.id, false) ?? chat;
+    res.json(questionRoutingNote ? { ...updated, questionRoutingNote } : updated);
   } catch (err: any) {
     log.error(`Error updating permissions: ${err}`);
     res.status(500).json({ error: "Failed to update permissions", details: err.message });

@@ -29,21 +29,27 @@
  * hands it to the user (an "escalation", by the parent or by fallback):
  *
  *  - at routing time, a parent that cannot answer — no readable record,
- *    archived, cut off by a restart and waiting for the user's decision, or
- *    last stopped by the user — means the question is never held;
+ *    archived, cut off by a restart and waiting for the user's decision,
+ *    last stopped by the user, or barred by contentPolicy from reading the
+ *    child or answering into it — means the question is never held;
+ *  - the wake fails ({@link onNoticeFailure}): its delivery turn failed to
+ *    start before registering (no `session_stopped` follows), or the notice
+ *    was dropped undelivered — unless the parent is running anyway;
  *  - the parent's session stops ({@link onSessionChange}): it was stopped by
  *    the user, or its start failed, or it was told about the question (its
  *    `wait` was ended, a listing showed it, or the wake notice started its
  *    turn) and ended that turn without answering. A turn that stops before it
- *    was told leaves the notice to wake it again;
+ *    was told leaves the notice to wake it again, and a parent already
+ *    starting or running again by then is left to its next stop;
  *  - {@link PARENT_QUESTION_DEADLINE_MS} after routing, whatever the parent is
  *    doing (a long tool call, its own prompt);
  *  - the child's setting is changed to `"user"`, or it is split off its
  *    parent.
  *
  * A fallback does not take the question from the parent: in `"parent"` and
- * `"parent_decides"` mode it may still answer it, first answer wins. Only the
- * parent's own escalation ends its part.
+ * `"parent_decides"` mode it may still answer it, first answer wins, if
+ * contentPolicy allows (the fallback's text says so only when it does). Only
+ * the parent's own escalation ends its part.
  *
  * Every route is disposed when its prompt leaves the slot by any path
  * (answered, aborted, stopped — `PendingRequest.onRemoved`, and the wrapped
@@ -68,7 +74,8 @@
  * contentPolicy read check as any read of the child), never in a wake note or
  * a log line. Notes, banners and logs here are fixed text plus ids. The one
  * agent-written thing the user sees is the parent's escalation note, marked
- * as the parent's.
+ * as the parent's, with control and bidi-override characters stripped.
+ * Answers and annotations handed to the child are null-prototype objects.
  */
 import type { EventEmitter } from "node:events";
 import type { QuestionRouting, StreamEvent } from "shared/types/index.js";
@@ -77,7 +84,9 @@ import { pendingRequests, type PendingRequest } from "./pending-requests.js";
 import { chatFileService } from "./chat-file-service.js";
 import { listActivities, releaseActivity } from "./chat-activity.js";
 import { sessionRegistry, type SessionEvent } from "./session-registry.js";
-import { enqueueChatNotice, peekChatNotices, removeChatNotices } from "./chat-notices.js";
+import { enqueueChatNotice, onNoticeDeliveryFailure, peekChatNotices, removeChatNotices } from "./chat-notices.js";
+import { continueAcrossProfilesRefusal, contentSourceOfMeta, readRefusal, type ContentSource } from "./api-profile-choice.js";
+import { parseChatMetadataRecord } from "../utils/chat-metadata.js";
 import { isChatArchived } from "./chat-archived.js";
 import { isAwaitingRestartDecision } from "./interrupted-runs-state.js";
 import { findKeyByRequestId, metadataIndex } from "./parent-answers.js";
@@ -100,6 +109,7 @@ export type FallbackReason =
   | "parent_stopped"
   | "parent_did_not_answer"
   | "parent_unreachable"
+  | "parent_cannot_read"
   | "deadline"
   | "routing_changed"
   | "detached";
@@ -110,14 +120,23 @@ export const FALLBACK_TEXT: Readonly<Record<FallbackReason, string>> = {
   parent_archived: "The parent chat is archived, so this question is yours to answer.",
   parent_restart_pending: "The parent chat is waiting for you to continue or dismiss it after a restart, so this question is yours to answer.",
   parent_stopped: "The parent chat was stopped, so this question is yours to answer.",
-  parent_did_not_answer: "The parent chat ended its turn without answering, so this question is yours to answer. It can still answer it too.",
+  parent_did_not_answer: "The parent chat ended its turn without answering, so this question is yours to answer.",
   parent_unreachable: "The parent chat could not be started to answer, so this question is yours to answer.",
-  deadline: `The parent chat has not answered within ${PARENT_QUESTION_DEADLINE_MS / 60_000} minutes, so this question is yours to answer. It can still answer it too.`,
+  parent_cannot_read:
+    "This chat's content is kept on an API profile its parent chat may not read or send to, so the parent can't see or answer this question. It is yours to answer.",
+  deadline: `The parent chat has not answered within ${PARENT_QUESTION_DEADLINE_MS / 60_000} minutes, so this question is yours to answer.`,
   routing_changed: "This chat's questions now go to you.",
   detached: "This chat was split off its parent, so this question is yours to answer.",
 };
 
 export const PARENT_ESCALATED_TEXT = "The parent chat passed this question to you.";
+
+/**
+ * Appended to a fallback's text only when the parent really can still answer
+ * (its mode is still a parent mode and contentPolicy lets it), checked when
+ * the question is handed over — never claimed otherwise.
+ */
+export const STILL_ANSWERABLE_SUFFIX = " The parent chat can still answer it too.";
 
 const MAX_NOTE = 500;
 const MAX_ANSWER = 2000;
@@ -144,6 +163,8 @@ interface RouteState {
   done: boolean;
   /** The child was split off its parent: no parent may see or answer this any more. */
   detached?: boolean;
+  /** The child's live content lineage, when known. */
+  getChildSource?: () => ContentSource | undefined;
 }
 
 /** requestId → route. Only open prompts; a route is deleted when disposed. */
@@ -161,13 +182,34 @@ function parentIsRunning(keys: Set<string>): boolean {
   return false;
 }
 
+/** A chat's content lineage for the policy checks; no stored engine means Claude Code. */
+export function contentSourceForPolicy(meta: Readonly<Record<string, unknown>>): ContentSource {
+  const source = contentSourceOfMeta(meta);
+  return { ...source, provider: source.provider ?? "claude-code" };
+}
+
+/**
+ * Why `parent` could never see or answer a question of `child`, or undefined
+ * when it could: the read side of contentPolicy (`readRefusal`) and the
+ * hand-off of its answer into the child (`continueAcrossProfilesRefusal`) —
+ * the same two checks `list_pending_requests` / `respond_to_request` apply,
+ * without the taint a real read leaves. Used where nothing is read yet: at
+ * spawn (start_chat_session) and when a question is routed.
+ */
+export function questionContentRefusal(parent: ContentSource, child: ContentSource): string | undefined {
+  return readRefusal(parent, child) ?? continueAcrossProfilesRefusal(parent, child);
+}
+
 /** Why this parent cannot be handed a question now, or null if it can. */
-function parentUnavailable(parentChatId: string): FallbackReason | null {
+function parentUnavailable(parentChatId: string, childSource?: ContentSource): FallbackReason | null {
   const record = chatFileService.getChat(parentChatId);
   if (!record) return "parent_gone";
   if (isChatArchived(parentChatId)) return "parent_archived";
   if (isAwaitingRestartDecision(parentChatId)) return "parent_restart_pending";
   if (record.stoppedByUserAt && !parentIsRunning(parentKeysOf(parentChatId))) return "parent_stopped";
+  // A parent that may not read the child, or send it an answer, could only
+  // be woken to be refused: the question is the user's from the start.
+  if (childSource && questionContentRefusal(contentSourceForPolicy(parseChatMetadataRecord(record.metadata)), childSource)) return "parent_cannot_read";
   return null;
 }
 
@@ -198,6 +240,8 @@ export function prepareChildQuestionRoute(args: {
   mode: QuestionRouting;
   getChildKey: () => string;
   emitter: EventEmitter;
+  /** The child's live content lineage (engine, profile, origin), for the contentPolicy check. Absent: checked only when the parent lists or answers. */
+  getChildSource?: () => ContentSource | undefined;
 }): RouteState {
   const mode = args.kind === "question" ? normalizeQuestionRouting(args.mode) : "user";
   const route: RouteState = {
@@ -211,11 +255,12 @@ export function prepareChildQuestionRoute(args: {
     held: false,
     told: false,
     done: false,
+    ...(args.getChildSource && { getChildSource: args.getChildSource }),
   };
   if (mode !== "user") {
     let unavailable: FallbackReason | null;
     try {
-      unavailable = parentUnavailable(args.parentChatId);
+      unavailable = parentUnavailable(args.parentChatId, args.getChildSource?.());
     } catch {
       unavailable = "parent_gone"; // fail toward the user
     }
@@ -322,6 +367,25 @@ function reemit(route: RouteState): void {
 }
 
 /**
+ * Whether the parent could still answer this question after a fallback: the
+ * child's live mode is a parent mode, the parent still exists, and
+ * contentPolicy lets it read the child and answer into it. Any doubt is "no".
+ */
+function parentCanStillAnswer(route: RouteState): boolean {
+  try {
+    const meta = metadataIndex()(route.getChildKey());
+    const mode = meta ? normalizeQuestionRouting(meta.questionRouting) : route.mode;
+    if (mode === "user") return false;
+    const record = chatFileService.getChat(route.parentChatId);
+    if (!record) return false;
+    const child = route.getChildSource?.() ?? (meta ? contentSourceForPolicy(meta) : undefined);
+    return !!child && !questionContentRefusal(contentSourceForPolicy(parseChatMetadataRecord(record.metadata)), child);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Hand a held question to the user. False (and nothing done) when it is no
  * longer held or no longer open — a disposed or answered route never escalates.
  */
@@ -333,7 +397,10 @@ function escalateQuestion(route: RouteState, by: "parent" | "fallback", reason: 
   withdrawNotice(route);
   route.escalation = {
     by,
-    reason: reason === "parent_escalated" ? PARENT_ESCALATED_TEXT : FALLBACK_TEXT[reason],
+    reason:
+      reason === "parent_escalated"
+        ? PARENT_ESCALATED_TEXT
+        : FALLBACK_TEXT[reason] + ((reason === "deadline" || reason === "parent_did_not_answer") && parentCanStillAnswer(route) ? STILL_ANSWERABLE_SUFFIX : ""),
     ...(note && { note }),
   };
   delete route.entry.heldForParent;
@@ -351,6 +418,36 @@ function installStopListener(): void {
   if (stopListenerInstalled) return;
   stopListenerInstalled = true;
   sessionRegistry.on("change", onSessionChange);
+  onNoticeDeliveryFailure(onNoticeFailure);
+}
+
+function parentIsStartingOrRunning(route: RouteState): boolean {
+  for (const key of route.parentKeys) if (sessionRegistry.isStarting(key)) return true;
+  return parentIsRunning(route.parentKeys);
+}
+
+/**
+ * A wake notice could not do its job: its delivery turn failed to start
+ * before registering (a missing API profile, unreadable settings, a chat that
+ * cannot be resolved — no `session_stopped` follows), or it was dropped
+ * undelivered (the parent archived or gone, the attempt cap). The parent is
+ * not going to hear of the question, so it goes to the user now rather than
+ * at the deadline — unless the parent is running or starting after all, in
+ * which case its next stop decides.
+ */
+function onNoticeFailure(chatId: string, ids: readonly string[]): void {
+  const failed = new Set(ids);
+  for (const route of [...routes.values()]) {
+    if (route.done || !route.held || route.parentChatId !== chatId || route.noticeId === undefined || !failed.has(route.noticeId)) continue;
+    if (parentIsStartingOrRunning(route)) continue;
+    let reason: FallbackReason;
+    try {
+      reason = parentUnavailable(route.parentChatId) ?? "parent_unreachable";
+    } catch {
+      reason = "parent_unreachable";
+    }
+    escalateQuestion(route, "fallback", reason);
+  }
 }
 
 /**
@@ -374,6 +471,7 @@ function onSessionChange(event: SessionEvent): void {
     for (const { route, queued } of affected) {
       if (route.done || !route.held) continue;
       const reason = afterParentStop(route, startFailed, queued);
+      if (reason === "keep") continue;
       if (reason) escalateQuestion(route, "fallback", reason);
       else {
         // The turn that ended began before this question and was never told
@@ -388,10 +486,17 @@ function onSessionChange(event: SessionEvent): void {
   });
 }
 
-function afterParentStop(route: RouteState, startFailed: boolean, noticeWasQueued: boolean): FallbackReason | null {
+/**
+ * What a parent's stop means for a held question: escalate (with why),
+ * `null` (it was never told: wake it again), or `"keep"` (it is running or
+ * starting again already — a message sent to the busy parent stops and
+ * re-registers it — and was told: the next real stop decides).
+ */
+function afterParentStop(route: RouteState, startFailed: boolean, noticeWasQueued: boolean): FallbackReason | "keep" | null {
   if (startFailed) return "parent_unreachable";
   const record = chatFileService.getChat(route.parentChatId);
   if (!record) return "parent_gone";
+  if (parentIsStartingOrRunning(route)) return route.told || !noticeWasQueued ? "keep" : null;
   if (record.stoppedByUserAt) return "parent_stopped";
   // Told (wait ended / listed), or the wake notice was taken by a turn that has now ended.
   if (route.told || !noticeWasQueued) return "parent_did_not_answer";
@@ -603,7 +708,7 @@ export function respondToChildQuestion(args: {
         message: `Chat "${chatId}" has this chat answer all its questions, so it cannot pass one to the user. Answer it with answers.`,
       };
     if (!route.held) return { ok: false, error: "already_with_user", message: "This question is already with the user. You can still answer it with answers." };
-    const note = typeof args.note === "string" ? args.note.trim().slice(0, MAX_NOTE) : "";
+    const note = typeof args.note === "string" ? sanitizeNote(args.note) : "";
     if (!escalateQuestion(route, "parent", "parent_escalated", note || undefined))
       return { ok: false, error: "not_found", message: "The question is no longer open — call list_pending_requests again." };
     return { ok: true, chatId, requestId, action: "escalated" };
@@ -617,10 +722,20 @@ export function respondToChildQuestion(args: {
   // First answer wins: the slot and the requestId were checked synchronously
   // above, and deleting the entry here is what makes a later human click 409.
   pendingRequests.delete(chatId);
-  const notes = `Answered by your parent chat ${safeId(callerChatId)} on the user's behalf — not by the user.`;
-  const existing = entry.input.annotations && typeof entry.input.annotations === "object" ? (entry.input.annotations as Record<string, unknown>) : {};
-  const annotations: Record<string, unknown> = { ...existing };
-  for (const question of Object.keys(answers)) annotations[question] = { ...(existing[question] as object | undefined), notes };
+  // No trailing period: the CLI appends one after the notes.
+  const notes = `Answered by your parent chat ${safeId(callerChatId)} on the user's behalf — not by the user`;
+  // Null-prototype throughout: a question's text is the child's, and a key
+  // like "__proto__" must stay a key. Only plain-object annotations of the
+  // child's own are kept; anything else is ignored rather than spread.
+  const existing = isPlainRecord(entry.input.annotations) ? entry.input.annotations : undefined;
+  const annotations: Record<string, unknown> = Object.create(null);
+  if (existing) for (const [question, value] of Object.entries(existing)) if (isPlainRecord(value)) annotations[question] = value;
+  for (const question of Object.keys(answers)) {
+    const own = annotations[question];
+    const merged: Record<string, unknown> = Object.assign(Object.create(null), isPlainRecord(own) ? own : undefined);
+    merged.notes = notes;
+    annotations[question] = merged;
+  }
   entry.resolve({ behavior: "allow", updatedInput: { ...entry.input, answers, annotations } });
   log.info(`[PERM-DIAG] question ${requestId} on ${chatId} answered by parent ${callerChatId} (${Object.keys(answers).length} answer(s))`);
   route.emitter.emit("event", {
@@ -632,13 +747,33 @@ export function respondToChildQuestion(args: {
   return { ok: true, chatId, requestId, action: "answered" };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * The parent's escalation note as the user will see it: C0/C1 controls and
+ * bidi controls removed (they can hide or reorder text), whitespace collapsed,
+ * capped. It is still agent text, shown as such.
+ */
+export function sanitizeNote(raw: string): string {
+  return (
+    raw
+      // eslint-disable-next-line no-control-regex -- matching control characters is the point
+      .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, MAX_NOTE)
+  );
+}
+
 /** `answers` keyed by question text, each a non-empty string — or why not. */
 function validateAnswers(raw: unknown, questions: unknown): Record<string, string> | string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "answers must be an object keyed by the question text.";
   const asked = new Set(
     (Array.isArray(questions) ? (questions as unknown[]) : []).map((q) => field(q, "question")).filter((q): q is string => typeof q === "string"),
   );
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [question, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!asked.has(question)) return "Each key of answers must be the exact text of one of the questions asked (see list_pending_requests).";
     if (typeof value !== "string" || !value.trim())

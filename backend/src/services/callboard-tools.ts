@@ -47,7 +47,7 @@ import { createLogger } from "../utils/logger.js";
 import type { SendMessageOptions } from "./claude.js";
 import { awaitChatCreated, toPromptIterable, unattendedPermissions } from "./session-spawn.js";
 import { childPromptWaitNote, listAnswerableRequests, respondAsParent } from "./parent-answers.js";
-import { childQuestionWaitNote, listChildQuestions, respondToChildQuestion } from "./parent-questions.js";
+import { childQuestionWaitNote, listChildQuestions, questionContentRefusal, respondToChildQuestion } from "./parent-questions.js";
 import {
   chatContentOrigin,
   childApiProfile,
@@ -909,15 +909,25 @@ export function buildCallboardToolsSpec(
 
             // Questions only reach Callboard from a Claude Code child, and a
             // parent mode needs the tree edge. Anything else reads as "user".
+            // contentPolicy: a parent that could not read the child's
+            // questions, or send an answer into it, can't be its answerer.
             const requestedRouting = args.questionRouting ?? "user";
-            const questionRouting =
-              requestedRouting !== "user" && parentChat && !independent && providerModel.provider === "claude-code" ? requestedRouting : "user";
+            const routingStructural = requestedRouting !== "user" && parentChat && !independent && providerModel.provider === "claude-code";
+            const routingContentRefusal = routingStructural
+              ? questionContentRefusal(
+                  { provider: opts?.provider ?? "claude-code", apiProfileId: opts?.apiProfileId, contentOrigin: currentOrigin() },
+                  { provider: providerModel.provider, apiProfileId: childProfile.id, contentOrigin: callerContentOrigin() },
+                )
+              : undefined;
+            const questionRouting = routingStructural && !routingContentRefusal ? requestedRouting : "user";
             const questionRoutingNote =
               requestedRouting === questionRouting
                 ? undefined
                 : providerModel.provider !== "claude-code"
                   ? `questionRouting "${requestedRouting}" was not applied: a ${providerModel.provider} child has no question tool, so it never asks one. Its questions, if any, would go to the user.`
-                  : `questionRouting "${requestedRouting}" was not applied: it needs the child linked under this chat (not independent, and this chat must have a stored record), so its questions go to the user.`;
+                  : routingContentRefusal
+                    ? `questionRouting "${requestedRouting}" was not applied: this chat's API profile policy does not let it read the child's questions or answer into the child, so its questions go to the user.`
+                    : `questionRouting "${requestedRouting}" was not applied: it needs the child linked under this chat (not independent, and this chat must have a stored record), so its questions go to the user.`;
 
             const childCaller = childProxyCaller(callerIdentity());
             const emitter = await sendMessage({
