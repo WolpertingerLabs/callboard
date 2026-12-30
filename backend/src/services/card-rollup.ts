@@ -27,6 +27,7 @@ import { buildLineageIndex } from "./chat-lineage.js";
 import { cardFieldsFromChat, isCardEligible } from "./card-fields.js";
 import { sessionRegistry } from "./session-registry.js";
 import { getPendingRequest } from "./claude.js";
+import { getHumanFacingPending } from "./pending-requests.js";
 import { resolveSessionLog } from "../utils/session-log.js";
 import { parseChatMetadata, parseChatMetadataRecord } from "../utils/chat-metadata.js";
 import { isRetiredProvider } from "../agents/ports/AgentProvider.js";
@@ -220,8 +221,13 @@ export function resetPreviewCache(): void {
 export const ROLLUP_DEPS: RollupDeps = {
   isSessionActive: (chatId, sessionId) => sessionRegistry.has(chatId) || sessionRegistry.has(sessionId),
   pendingKindOf: (chatId, sessionId) => {
-    // A child's question held for its parent is not waiting on the human yet.
-    const pending = [getPendingRequest(chatId), getPendingRequest(sessionId)].find((p) => p && !p.heldForParent);
+    // A child's question held for its parent is not waiting on the human yet,
+    // but an open approval beside it still is.
+    const humanFacing = (id: string) => {
+      const slot = getPendingRequest(id);
+      return slot?.heldForParent ? getHumanFacingPending(id) : slot;
+    };
+    const pending = humanFacing(chatId) ?? humanFacing(sessionId);
     return pending ? PENDING_KIND_BY_EVENT[pending.eventType] : undefined;
   },
   activityOf: (chatId, sessionId) => {

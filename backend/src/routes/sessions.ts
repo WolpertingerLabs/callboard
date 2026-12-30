@@ -56,7 +56,10 @@ export const sessionsRouter = Router();
  *
  * The ids (same keys as `sessions`) of chats blocked on the human: a tool
  * permission prompt, a question, a plan review, or an open computer-control
- * approval. The sidebar paints their dot — and every ancestor's — yellow
+ * approval. A question held for the parent chat (`heldForParent`,
+ * parent-questions.ts) is not blocked on the human and is left out, unless
+ * the chat also has an open approval; it joins the list when it is escalated
+ * to the user, which bumps the session version too. The sidebar paints their dot — and every ancestor's — yellow
  * instead of green. Another optional field, so no capability gate: an old
  * client ignores it, and a new client facing an old daemon reads its absence
  * as "nobody is waiting". It is sent with `sessions` because the session

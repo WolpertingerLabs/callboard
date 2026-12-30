@@ -32,17 +32,28 @@ const { clearChatNoticesForTest, peekChatNotices, removeChatNotices } = await im
 const pq = await import("./parent-questions.js");
 const { effectiveSettingsForTest } = await import("./effective-settings.js");
 const { initSessionCompletionHandler } = await import("./session-completion-handler.js");
+const { flagged: restartFlagged } = await import("./interrupted-runs-state.js");
+const { enqueueChatNotice, dropChatNotices, recordNoticeDeliveryFailure } = await import("./chat-notices.js");
+const { createApiProfile, updateApiProfile } = await import("./api-profiles.js");
+const { ROLLUP_DEPS } = await import("./card-rollup.js");
+const { buildChatTree } = await import("./chat-lineage.js");
+const { openHumanApproval, clearOpenApprovalsForTest } = await import("./pending-requests.js");
 
 // Importing claude.js installed the real completion handler, which delivers
 // wake notices by starting a real turn. Never in a test: deliveries are
-// recorded and refused here (a refused start keeps the notice queued).
+// recorded, and what happens to them is the test's choice —
+//  - "busy" (default): every chat reads as mid-turn, so a notice stays queued;
+//  - "throw": the turn fails to start before registering;
+//  - "accept": the turn "starts" (nothing runs) and the notice is consumed.
 const deliveries: string[] = [];
+let engine: "busy" | "throw" | "accept" = "busy";
 initSessionCompletionHandler({
   sendMessage: async (opts) => {
     deliveries.push(String(opts.chatId));
+    if (engine === "accept") return new EventEmitter();
     throw new Error("no real turns in tests");
   },
-  getActiveSession: () => undefined,
+  getActiveSession: (() => (engine === "busy" ? { chatId: "busy" } : undefined)) as never,
   stopSession: () => false,
 });
 import type { PermissionResult } from "../agents/adapters/claude-code/types.js";
@@ -101,10 +112,11 @@ function setRouting(childId: string, routing: QuestionRouting | undefined): void
   writeChat(childId, meta);
 }
 
-function tool(name: string, callerId: string): ToolDefinition<any> {
+function tool(name: string, callerId: string, apiProfileId?: string): ToolDefinition<any> {
   const spec = buildCallboardToolsSpec(() => callerId, undefined, {
     includeJobTools: false,
     provider: "claude-code",
+    ...(apiProfileId && { apiProfileId }),
     getPermissions: () => ALLOW_ALL,
   });
   const found = spec.tools.find((t) => t.name === name);
@@ -116,8 +128,9 @@ function payload(result: { content: Array<{ type: string; text?: string }> }): a
   return JSON.parse(result.content[0].text!);
 }
 
-const list = async (caller: string) => payload(await tool("list_pending_requests", caller).handler({}));
-const respond = async (caller: string, args: Record<string, unknown>) => payload(await tool("respond_to_request", caller).handler(args));
+const list = async (caller: string, apiProfileId?: string) => payload(await tool("list_pending_requests", caller, apiProfileId).handler({}));
+const respond = async (caller: string, args: Record<string, unknown>, apiProfileId?: string) =>
+  payload(await tool("respond_to_request", caller, apiProfileId).handler(args));
 
 /**
  * Raise `toolName` in `childId` through the real ask chain, with the child's
@@ -136,6 +149,8 @@ function ask(childId: string, opts: { toolName?: string; input?: Record<string, 
       if (opts.routingThrows) throw new Error("unreadable");
       return (readMeta(childId).questionRouting as QuestionRouting | undefined) ?? "user";
     },
+    // As sendMessage's hook: the child's live lineage from its record.
+    getContentSource: () => pq.contentSourceForPolicy(readMeta(childId)),
     getApiSettings: () => effectiveSettingsForTest({ proxyMode: "local" }),
     cwd: "/repo",
   });
@@ -179,6 +194,8 @@ beforeEach(() => {
   writeChat("other", { title: "other", defaultPermissions: ALLOW_ALL });
   logged = [];
   deliveries.length = 0;
+  engine = "busy";
+  restartFlagged.clear();
   const write = process.stdout.write.bind(process.stdout);
   vi.spyOn(process.stdout, "write").mockImplementation((chunk: any, ...rest: any[]) => {
     logged.push(String(chunk));
@@ -190,6 +207,8 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   pendingRequests.clear();
+  clearOpenApprovalsForTest();
+  restartFlagged.clear();
   await flush();
   pq.__resetParentQuestionsForTest();
   clearChatNoticesForTest();
@@ -223,6 +242,7 @@ describe("routing when a question is raised", () => {
   });
 
   it('"parent" mode: held — out of awaitingInput, parent woken (notice + its wait ended with a fixed note)', async () => {
+    engine = "accept";
     let releasedBy: string | undefined;
     startActivity("parent", { kind: "wait", label: "waiting", interruptible: true }, (reason) => (releasedBy = reason));
     const { events } = ask("child");
@@ -241,9 +261,10 @@ describe("routing when a question is raised", () => {
     expect(notices).toHaveLength(1);
     expect(notices[0].text).toContain("list_pending_requests");
     expect(notices[0].text).not.toContain("SECRET-QUESTION-TEXT");
-    // An idle parent is resumed for it (here the start is refused, so the notice stays queued).
+    // An idle parent is resumed for it: the notice is delivered and the question stays held for its turn.
     await flush();
     expect(deliveries).toContain("parent");
+    expect(isHeldForParent("child")).toBe(true);
     expect(logged.join("")).not.toContain("SECRET-QUESTION-TEXT");
   });
 
@@ -305,7 +326,7 @@ describe("the parent answering", () => {
       updatedInput: {
         questions: QUESTIONS,
         answers: { [SECRET_QUESTION]: "Blue" },
-        annotations: { [SECRET_QUESTION]: { notes: "Answered by your parent chat parent on the user's behalf — not by the user." } },
+        annotations: { [SECRET_QUESTION]: { notes: "Answered by your parent chat parent on the user's behalf — not by the user" } },
       },
     });
     expect(events.at(-1)).toMatchObject({ promptResolved: { requestId: id, allowed: true, message: "Answered by the parent chat." } });
@@ -450,7 +471,7 @@ describe("races — first answer wins, a settled question never acts again", () 
     vi.advanceTimersByTime(1);
     expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({
       heldForParent: false,
-      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.deadline },
+      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.deadline + pq.STILL_ANSWERABLE_SUFFIX },
     });
     expect(listAwaitingChatIds()).toContain("child");
     expect(peekChatNotices("parent")).toHaveLength(0);
@@ -538,7 +559,9 @@ describe("the parent's session stopping", () => {
     expect(isHeldForParent("child")).toBe(true); // decided after the stop is recorded
     await flush();
     expect(isHeldForParent("child")).toBe(false);
-    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({ escalation: { reason: pq.FALLBACK_TEXT.parent_did_not_answer } });
+    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({
+      escalation: { reason: pq.FALLBACK_TEXT.parent_did_not_answer + pq.STILL_ANSWERABLE_SUFFIX },
+    });
   });
 
   it("a turn that ended without ever being told leaves it held, and wakes the parent again", async () => {
@@ -652,5 +675,309 @@ describe("start_chat_session's questionRouting", () => {
     expect(calls[0]).not.toHaveProperty("questionRouting");
     expect(result.questionRouting).toBe("user");
     expect(result.questionRoutingNote).toContain(note);
+  });
+});
+
+describe("a wake that cannot reach the parent hands the question to the user at once", () => {
+  it("a delivery turn that throws before it registers: escalated as unreachable, not left for the deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    engine = "throw";
+    const { events, requestId } = ask("child");
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.waitFor(() => expect(deliveries).toContain("parent"));
+    await flush();
+    expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({
+      heldForParent: false,
+      escalation: { by: "fallback", reason: pq.FALLBACK_TEXT.parent_unreachable },
+    });
+    expect(listAwaitingChatIds()).toContain("child");
+    expect(vi.getTimerCount()).toBe(0); // the deadline went with the hold
+    expect(peekChatNotices("parent")).toHaveLength(0);
+    // The question is still open; the human answers it.
+    expect(respondToPermission("child", true, { answers: { [SECRET_QUESTION]: "Red" } }, undefined, requestId()).ok).toBe(true);
+  });
+
+  it("a wake notice dropped undelivered (the parent archived or gone) escalates too", () => {
+    const { events } = ask("child");
+    expect(dropChatNotices("parent")).toBe(1);
+    expect(questionEvents(events).at(-1)!.questionRoute).toMatchObject({ heldForParent: false, escalation: { by: "fallback" } });
+  });
+
+  it("a failure of some other notice of the parent's changes nothing", () => {
+    ask("child");
+    const unrelated = enqueueChatNotice("parent", "something else");
+    expect(isHeldForParent("child")).toBe(true);
+    recordNoticeDeliveryFailure("parent", [unrelated.id]); // the parent's other notice failed: not this question's wake
+    removeChatNotices("parent", [unrelated.id]);
+    dropChatNotices("other");
+    expect(isHeldForParent("child")).toBe(true);
+  });
+
+  it("a failed wake while the parent is running anyway keeps the hold: its next stop decides", async () => {
+    const { requestId } = ask("child");
+    const token = sessionRegistry.markStarting("parent");
+    try {
+      dropChatNotices("parent");
+      expect(isHeldForParent("child")).toBe(true);
+    } finally {
+      sessionRegistry.clearStarting("parent", token);
+    }
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } })).toMatchObject({ ok: true });
+  });
+});
+
+describe("a stop immediately followed by a new run of the parent", () => {
+  const stopParent = () => sessionRegistry.emit("change", { event: "session_stopped", chatId: "parent" });
+
+  it("a told parent starting again is not 'ended its turn without answering'", async () => {
+    ask("child");
+    await list("parent"); // told
+    stopParent();
+    const token = sessionRegistry.markStarting("parent"); // e.g. the user's send stopped and restarts it
+    try {
+      await flush();
+      expect(isHeldForParent("child")).toBe(true);
+    } finally {
+      sessionRegistry.clearStarting("parent", token);
+    }
+    // Its next real stop decides.
+    stopParent();
+    await flush();
+    expect(pendingRequests.get("child")?.eventData.questionRoute).toMatchObject({
+      escalation: { reason: pq.FALLBACK_TEXT.parent_did_not_answer + pq.STILL_ANSWERABLE_SUFFIX },
+    });
+  });
+
+  it("a told parent registered again is kept held too", async () => {
+    ask("child");
+    await list("parent");
+    stopParent();
+    sessionRegistry.register("parent", { type: "web", emitter: new EventEmitter() } as never);
+    try {
+      await flush();
+      expect(isHeldForParent("child")).toBe(true);
+    } finally {
+      sessionRegistry.unregister("parent");
+    }
+  });
+
+  it("a parent running again that was never told is woken again", async () => {
+    ask("child");
+    const first = peekChatNotices("parent")[0].id;
+    stopParent();
+    const token = sessionRegistry.markStarting("parent");
+    try {
+      await flush();
+      expect(isHeldForParent("child")).toBe(true);
+      expect(peekChatNotices("parent").map((n) => n.id)).not.toContain(first);
+      expect(peekChatNotices("parent")).toHaveLength(1);
+    } finally {
+      sessionRegistry.clearStarting("parent", token);
+    }
+  });
+});
+
+describe("parent availability when the question is raised", () => {
+  it("an archived parent: the user is asked, and the parent is not woken", () => {
+    writeChat("parent", { title: "parent", defaultPermissions: ALLOW_ALL, parentChatId: "root", childArchived: true });
+    const { events } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ heldForParent: false, escalation: { reason: pq.FALLBACK_TEXT.parent_archived } });
+    expect(peekChatNotices("parent")).toHaveLength(0);
+  });
+
+  it("a parent a restart cut off (awaiting Continue or Dismiss): the user is asked", () => {
+    restartFlagged.add("parent");
+    const { events } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ heldForParent: false, escalation: { reason: pq.FALLBACK_TEXT.parent_restart_pending } });
+    expect(peekChatNotices("parent")).toHaveLength(0);
+  });
+});
+
+describe("contentPolicy, with real API profiles", () => {
+  // Both start contained (the default for a named profile).
+  const sealed = createApiProfile("claude-code", { name: "PQ sealed" });
+  const outbound = createApiProfile("claude-code", { name: "PQ outbound" });
+  updateApiProfile("claude-code", outbound.id, { contentPolicy: "contained" });
+
+  const onProfile = (id: string, profile: string | undefined, extra: Record<string, unknown> = {}) => {
+    const meta = { ...readMeta(id), ...extra };
+    if (profile) meta.apiProfileId = profile;
+    else delete meta.apiProfileId;
+    writeChat(id, meta);
+  };
+
+  it("a child on a contained profile its parent is not on: the user is asked at once, and the parent can neither list nor answer it", async () => {
+    onProfile("child", sealed.id);
+    const { events, requestId } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ heldForParent: false, escalation: { reason: pq.FALLBACK_TEXT.parent_cannot_read } });
+    expect(pq.FALLBACK_TEXT.parent_cannot_read).not.toMatch(/can still answer/);
+    expect(peekChatNotices("parent")).toHaveLength(0);
+    expect((await list("parent")).requests).toEqual([]);
+    // The read check alone refuses (the hand-off check would say api_profile_handoff_refused).
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } })).toMatchObject({
+      ok: false,
+      error: "api_profile_contained",
+    });
+    expect(pendingRequests.has("child")).toBe(true);
+  });
+
+  it("parent and child on the same contained profile: held, listed and answered", async () => {
+    onProfile("parent", sealed.id);
+    onProfile("child", sealed.id);
+    const { events, requestId, promise } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ heldForParent: true });
+    expect((await list("parent", sealed.id)).requests).toEqual([expect.objectContaining({ chatId: "child", canAnswer: true })]);
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } }, sealed.id)).toMatchObject({ ok: true });
+    await expect(promise).resolves.toMatchObject({ behavior: "allow" });
+  });
+
+  it("a parent on a contained profile may read a Default child but not answer into it (the hand-off check)", async () => {
+    onProfile("parent", outbound.id);
+    const { events, requestId } = ask("child");
+    expect(questionEvents(events)[0].questionRoute).toMatchObject({ heldForParent: false, escalation: { reason: pq.FALLBACK_TEXT.parent_cannot_read } });
+    // Readable: listed, as a question with the user.
+    expect((await list("parent", outbound.id)).requests).toEqual([expect.objectContaining({ chatId: "child" })]);
+    // Refused: the hand-off of its answer into a Default child is what fails.
+    expect(
+      pq.questionContentRefusal({ provider: "claude-code", apiProfileId: outbound.id }, { provider: "claude-code", apiProfileId: undefined }),
+    ).toBeDefined();
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } }, outbound.id)).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("respond_to_request's hand-off check alone refuses a held question (api_profile_handoff_refused)", async () => {
+    // Held (the route was made before the parent moved profile), then the parent moves onto a contained profile.
+    const { requestId } = ask("child");
+    expect(isHeldForParent("child")).toBe(true);
+    onProfile("parent", outbound.id);
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } }, outbound.id)).toMatchObject({
+      ok: false,
+      error: "api_profile_handoff_refused",
+    });
+    expect(pendingRequests.has("child")).toBe(true);
+  });
+
+  it("the deadline's text never claims the parent can still answer when it can't", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { events } = ask("child");
+    onProfile("child", sealed.id); // after the hold: the child's content is now sealed from the parent
+    vi.advanceTimersByTime(pq.PARENT_QUESTION_DEADLINE_MS);
+    const reason = questionEvents(events).at(-1)!.questionRoute!.escalation!.reason;
+    expect(reason).toBe(pq.FALLBACK_TEXT.deadline);
+    expect(reason).not.toMatch(/can still answer/);
+  });
+
+  it("start_chat_session degrades to the user, with a note, when this chat could not read or answer the child", async () => {
+    const calls: SendMessageOptions[] = [];
+    setCallboardMessageSender(async (opts) => {
+      calls.push(opts);
+      const emitter = new EventEmitter();
+      setTimeout(() => emitter.emit("event", { type: "chat_created", chatId: "kid" }), 0);
+      return emitter;
+    });
+    const result = payload(
+      await tool("start_chat_session", "parent").handler({
+        prompt: "go",
+        folder: "/nonexistent/callboard-pq-test",
+        apiProfile: sealed.id,
+        questionRouting: "parent",
+      }),
+    );
+    expect(calls[0].apiProfile).toBe(sealed.id);
+    expect(calls[0]).not.toHaveProperty("questionRouting");
+    expect(result.questionRouting).toBe("user");
+    expect(result.questionRoutingNote).toContain("API profile policy");
+  });
+});
+
+describe("respond_to_request on a permission prompt", () => {
+  it("allow needs a non-blank reason, checked at runtime", async () => {
+    const resolve = vi.fn();
+    pendingRequests.set("child", {
+      toolName: "Bash",
+      input: { command: "ls" },
+      eventType: "permission_request",
+      eventData: {},
+      resolve,
+      requestId: "perm-1",
+      offeredToParent: "parent",
+    });
+    expect(await respond("parent", { chatId: "child", requestId: "perm-1", allow: true, reason: "   " })).toMatchObject({
+      ok: false,
+      error: "reason_required",
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(pendingRequests.has("child")).toBe(true);
+  });
+});
+
+describe("status displays leave a held question out — but never an open approval", () => {
+  const findNode = (node: any, id: string): any => {
+    if (!node || typeof node !== "object") return undefined;
+    if (node.id === id || node.chatId === id) return node;
+    for (const value of Object.values(node)) {
+      const found = Array.isArray(value) ? value.map((v) => findNode(v, id)).find(Boolean) : findNode(value, id);
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  it("the chat tree: held reads as not waiting; with the user, waiting", () => {
+    ask("child");
+    expect(findNode(buildChatTree("parent"), "child")?.status).not.toBe("waiting");
+    pq.reconcileChildQuestionRouting(["child"], "user");
+    expect(findNode(buildChatTree("parent"), "child")?.status).toBe("waiting");
+  });
+
+  it("the card rollup: no pending kind while held, a question once with the user", () => {
+    ask("child");
+    expect(ROLLUP_DEPS.pendingKindOf("child", "child")).toBeUndefined();
+    pq.reconcileChildQuestionRouting(["child"], "user");
+    expect(ROLLUP_DEPS.pendingKindOf("child", "child")).toBe("question");
+  });
+
+  it("the card rollup: an open computer-control approval beside a held question still shows", () => {
+    ask("child");
+    openHumanApproval("child", { toolName: "mcp__computer_use__cu_action", input: { summary: "Click" } }, () => {});
+    expect(ROLLUP_DEPS.pendingKindOf("child", "child")).toBe("permission");
+    expect(listAwaitingChatIds()).toContain("child");
+    expect(findNode(buildChatTree("parent"), "child")?.status).toBe("waiting");
+  });
+});
+
+describe("hardening", () => {
+  it("the escalation note loses control and bidi-override characters", () => {
+    expect(pq.sanitizeNote("a\u0000b\u001bc\u202Ed\u2066e\u200Ff\u0085g\n\th")).toBe("a b c d e f g h");
+    expect(pq.sanitizeNote("x".repeat(600))).toHaveLength(500);
+  });
+
+  it("an escalation note reaches the user sanitized", async () => {
+    setRouting("child", "parent_decides");
+    const { events, requestId } = ask("child");
+    await respond("parent", { chatId: "child", requestId: requestId(), escalate: true, note: "please\u202E look" });
+    expect(questionEvents(events).at(-1)!.questionRoute!.escalation!.note).toBe("please look");
+  });
+
+  it("a question whose text is __proto__ is answered as an own key, not a prototype", async () => {
+    const questions = [{ question: "__proto__", header: "P", multiSelect: false, options: [{ label: "A", description: "a" }] }];
+    const { requestId, promise } = ask("child", { input: { questions } });
+    expect(await respond("parent", { chatId: "child", requestId: requestId(), answers: JSON.parse('{"__proto__":"A"}') })).toMatchObject({ ok: true });
+    const result: any = await promise;
+    expect(Object.getPrototypeOf(result.updatedInput.answers)).toBeNull();
+    expect(Object.hasOwn(result.updatedInput.answers, "__proto__")).toBe(true);
+    expect(result.updatedInput.answers.__proto__).toBe("A");
+    expect(Object.getPrototypeOf(result.updatedInput.annotations)).toBeNull();
+  });
+
+  it("the child's own annotations are kept when they are plain objects, and ignored otherwise", async () => {
+    const { requestId, promise } = ask("child", {
+      input: { questions: QUESTIONS, annotations: { [SECRET_QUESTION]: "not an object", other: { notes: "kept" }, junk: "a string", list: ["an array"] } },
+    });
+    await respond("parent", { chatId: "child", requestId: requestId(), answers: { [SECRET_QUESTION]: "Red" } });
+    const result: any = await promise;
+    expect(result.updatedInput.annotations[SECRET_QUESTION]).toEqual({ notes: "Answered by your parent chat parent on the user's behalf — not by the user" });
+    expect(result.updatedInput.annotations.other).toEqual({ notes: "kept" });
+    expect(Object.keys(result.updatedInput.annotations).sort()).toEqual([SECRET_QUESTION, "other"].sort());
   });
 });

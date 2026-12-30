@@ -194,6 +194,21 @@ export function getPendingRequest(chatId: string): Omit<PendingRequest, "resolve
 }
 
 /**
+ * The prompt this chat is waiting on the *human* for: the blocking slot unless
+ * it is a question held for the parent chat, then the oldest open approval.
+ * Status displays use this, so a held question never hides an open approval.
+ */
+export function getHumanFacingPending(chatId: string): Omit<PendingRequest, "resolve"> | null {
+  const p = pendingRequests.get(chatId);
+  if (p && !p.heldForParent) {
+    const { resolve: _, ...rest } = p;
+    return rest;
+  }
+  const open = firstOpenApproval(chatId);
+  return open ? presentOpenApproval(open) : null;
+}
+
+/**
  * Is this chat blocked on a prompt only a signed-in human may answer?
  *
  * The distinction is not cosmetic, and getting it wrong once already cost a
