@@ -694,6 +694,14 @@ export default function Chat({ onChatListRefresh, chatId: chatIdOverride, embedd
   const [chatReview, setChatReview] = useState<PermissionReviewSettings | null>(null);
   // Same, for who answers this chat's questions (absent = the chat record's, "user" when unset).
   const [chatQuestionRouting, setChatQuestionRouting] = useState<QuestionRouting | null>(null);
+  // The override only bridges the gap until the chat record catches up: once
+  // the stored value changes (this save landing, or another tab's), the record
+  // wins again, so the modal never shows a choice that is no longer stored.
+  const [questionRoutingSeen, setQuestionRoutingSeen] = useState(chatMeta.questionRouting);
+  if (questionRoutingSeen !== chatMeta.questionRouting) {
+    setQuestionRoutingSeen(chatMeta.questionRouting);
+    setChatQuestionRouting(null);
+  }
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);

@@ -88,3 +88,37 @@ it("switching back to the stored value leaves nothing to save", () => {
   fireEvent.click(screen.getByRole("radio", { name: /Parent answers/ }));
   expect(save.disabled).toBe(true);
 });
+
+it("re-seeds from the stored routing when it changes while the modal is open", () => {
+  const { rerender } = render(<ChatPermissionsModal {...base} chatId="c1" hasParent provider="claude-code" questionRouting="user" />);
+  expect((screen.getByRole("radio", { name: /Ask me/ }) as HTMLInputElement).checked).toBe(true);
+  rerender(<ChatPermissionsModal {...base} chatId="c1" hasParent provider="claude-code" questionRouting="parent" />);
+  expect((screen.getByRole("radio", { name: /Parent answers/ }) as HTMLInputElement).checked).toBe(true);
+  // Shown as stored, so there is nothing to save.
+  expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("a failed save keeps the modal open with the error and does not report the routing as saved", async () => {
+  const api = await import("../api");
+  vi.spyOn(api, "updateChatPermissions").mockRejectedValue(new Error("questionRouting must be one of: user, parent, parent_decides"));
+  const onRouting = vi.fn();
+  const onClose = vi.fn();
+  render(
+    <ChatPermissionsModal
+      {...base}
+      onClose={onClose}
+      chatId="c1"
+      hasParent
+      provider="claude-code"
+      questionRouting="user"
+      onQuestionRoutingChange={onRouting}
+    />,
+  );
+  fireEvent.click(screen.getByRole("radio", { name: /Parent answers/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByText(/questionRouting must be one of/);
+  expect(onClose).not.toHaveBeenCalled();
+  expect(onRouting).not.toHaveBeenCalled();
+  // The choice is still there to retry.
+  expect((screen.getByRole("radio", { name: /Parent answers/ }) as HTMLInputElement).checked).toBe(true);
+});

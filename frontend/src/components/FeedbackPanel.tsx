@@ -97,7 +97,7 @@ function QuestionRouteNotice({ route, onOpenChat }: { route: QuestionRoute | und
   );
   if (route.heldForParent) {
     return (
-      <div data-testid="question-route-held" role="status" style={heldBannerStyle}>
+      <div data-testid="question-route-held" style={heldBannerStyle}>
         {HELD_TEXT[route.mode === "parent" ? "parent" : "parent_decides"]} {parentLink}
       </div>
     );
@@ -311,7 +311,11 @@ function FeedbackContent({ action, onRespond, agentName = "Claude", approveLocke
     return (
       <div style={questionPanelStyle}>
         <div style={{ fontSize: 13, color: "var(--text-muted)", marginBottom: 8, flexShrink: 0 }}>{agentName} is asking</div>
-        <QuestionRouteNotice route={readQuestionRoute(action.questionRoute)} onOpenChat={onOpenChat} />
+        {/* One live region for the card's life, so a held → escalated change
+            (same request, same mounted card) is announced. */}
+        <div role="status" data-testid="question-route-status" style={{ flexShrink: 0 }}>
+          <QuestionRouteNotice route={readQuestionRoute(action.questionRoute)} onOpenChat={onOpenChat} />
+        </div>
         <div style={questionScrollArea}>
           {questions.map((q, qi) => (
             <div key={qi} style={{ marginBottom: 12 }}>

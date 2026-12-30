@@ -3,10 +3,12 @@
  * what it says while the question is held for the parent, after escalation,
  * and when it goes to the user — and that an older daemon's card is unchanged.
  */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import FeedbackPanel from "./FeedbackPanel";
 import type { PendingAction } from "../api";
+import { usePendingFeedback } from "../hooks/usePendingFeedback";
 
 afterEach(cleanup);
 
@@ -115,17 +117,40 @@ it("links to the parent chat when the page can open one", () => {
   expect(onOpenChat).toHaveBeenCalledWith("p1");
 });
 
-it("keeps the answers already typed when the same request is re-sent escalated", () => {
+/**
+ * Hosts the panel the way the Chat page does: keyed by `usePendingFeedback`'s
+ * `pendingKey`, so the test never chooses the key itself.
+ */
+function Host({ onRespond, showRef }: { onRespond: Props["onRespond"]; showRef: { current?: (action: PendingAction) => void } }) {
+  const { pendingAction, pendingKey, setPendingAction } = usePendingFeedback("chat:c1");
+  useLayoutEffect(() => {
+    showRef.current = (action) => setPendingAction(action, true);
+  }, [showRef, setPendingAction]);
+  return pendingAction ? <FeedbackPanel key={pendingKey} action={pendingAction} onRespond={onRespond} /> : null;
+}
+type Props = Parameters<typeof FeedbackPanel>[0];
+
+it("keeps the answers already typed when the same request is re-sent escalated, and starts clean for another request", () => {
   const onRespond = vi.fn();
-  const held = question({ parentChatId: "p1", mode: "parent_decides", heldForParent: true });
-  // The chat page keys the panel by requestId, so a re-send of the same request re-renders, not remounts.
-  const { rerender } = render(<FeedbackPanel key="server:q1" action={held} onRespond={onRespond} />);
+  const show: { current?: (action: PendingAction) => void } = {};
+  render(<Host onRespond={onRespond} showRef={show} />);
+  act(() => show.current!(question({ parentChatId: "p1", mode: "parent_decides", heldForParent: true })));
   fireEvent.change(screen.getByPlaceholderText("Other..."), { target: { value: "Green" } });
-  const escalated = question({ parentChatId: "p1", mode: "parent_decides", heldForParent: false, escalation: { by: "parent", reason: "Passed to you." } });
-  rerender(<FeedbackPanel key="server:q1" action={escalated} onRespond={onRespond} />);
+  const live = screen.getByTestId("question-route-status");
+  expect(live.getAttribute("role")).toBe("status");
+  expect(live.textContent).toContain("Held for the parent chat");
+  act(() =>
+    show.current!(question({ parentChatId: "p1", mode: "parent_decides", heldForParent: false, escalation: { by: "parent", reason: "Passed to you." } })),
+  );
+  // The same live region, now saying what changed, so a screen reader announces it.
+  expect(screen.getByTestId("question-route-status")).toBe(live);
+  expect(live.textContent).toContain("Passed to you.");
   expect(screen.queryByTestId("question-route-held")).toBeNull();
   expect(screen.getByTestId("question-route-escalated")).toBeTruthy();
   expect((screen.getByPlaceholderText("Other...") as HTMLInputElement).value).toBe("Green");
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onRespond).toHaveBeenCalledWith(true, { answers: { "Which colour?": "Green" } });
+  // Another request is another question: nothing typed for the first carries over.
+  act(() => show.current!({ ...question({ parentChatId: "p1", mode: "user", heldForParent: false }), requestId: "q2" }));
+  expect((screen.getByPlaceholderText("Other...") as HTMLInputElement).value).toBe("");
 });
